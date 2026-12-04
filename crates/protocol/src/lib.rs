@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 81;
+pub const PROTOCOL_VERSION: u32 = 84;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +115,14 @@ pub enum ClientMessage {
     /// Answered as a start is. Refused on a connection that already follows the thread.
     Open {
         thread: ThreadId,
+    },
+    /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end
+    /// of the turn `reply` answered in, leaving `thread` as it was. `reply` is one of the agent's replies the thread
+    /// shows, its own or one it was forked with; the turn must have ended. Answered as a start is, `send_id` included.
+    Fork {
+        thread: ThreadId,
+        reply: ItemId,
+        send_id: SendId,
     },
     /// Answered with [`DaemonMessage::List`], then a [`DaemonMessage::Listed`] for each start and each change of a
     /// summary. Refused on a connection that already follows the list.
@@ -323,6 +331,15 @@ pub enum ClientMessage {
     /// The answer may come after answers to later requests.
     Content {
         sha256: ContentHash,
+    },
+    /// A file for the user to look at, read whole as T3 Code's file viewer reads one: anywhere the user's account can
+    /// read but the daemon's own state, and only text. `path` is absolute on the daemon's machine, under `~/`, or from
+    /// the thread's folder. The answer names `request` and may come after answers to later requests; an unknown thread
+    /// gets a [`DaemonMessage::NoFile`].
+    File {
+        thread: ThreadId,
+        request: u64,
+        path: String,
     },
     /// Follows the thread's terminal of that number while it runs, or starts one at `size`. Answered with
     /// [`TerminalEvent::Screen`] and then each change, or [`TerminalEvent::Failed`], each in a
@@ -789,6 +806,16 @@ pub enum DaemonMessage {
     },
     NoContent {
         sha256: ContentHash,
+        reason: String,
+    },
+    File {
+        thread: ThreadId,
+        request: u64,
+        text: String,
+    },
+    NoFile {
+        thread: ThreadId,
+        request: u64,
         reason: String,
     },
     /// `following` is the client's number from the open or follow that asked for the terminal.
@@ -1504,6 +1531,17 @@ pub struct DelegatedFrom {
     pub native: bool,
 }
 
+/// A fork's items start with those of the thread it was forked from, through the end of the turn it was forked at, as
+/// that thread holds them while it has them; its own follow, numbered after them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkedFrom {
+    pub thread: ThreadId,
+    /// The item that opened the turn.
+    pub turn: ItemId,
+    /// Also the fork's title.
+    pub title: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ThreadId(pub u64);
@@ -1568,11 +1606,17 @@ pub struct Thread {
     pub tasks: Vec<Task>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ForkedFrom>,
     /// Oldest first. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<ItemId>,
-    /// Oldest first; absent for a turn that ended before the daemon kept times. A turn starts when the item that opened
-    /// it does.
+    /// A fork's: the turns of the conversation it carries on, which it shows ahead of its own, oldest first. Not kept:
+    /// read from the thread forked from whenever the fork is opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_turns: Vec<ItemId>,
+    /// Of its turns and those it inherits; absent for a turn that ended before the daemon kept times. A turn starts
+    /// when the item that opened it does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turn_ends: Vec<TurnEnd>,
     /// In the order linked.
@@ -2370,6 +2414,8 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            forked_from: None,
+            inherited_turns: Vec::new(),
             turns: Vec::new(),
             turn_ends: Vec::new(),
             issues: Vec::new(),
@@ -2467,13 +2513,13 @@ impl Thread {
             ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
                 if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
-                    self.turns.truncate(turn);
+                    let removed = self.turns.split_off(turn);
+                    self.turn_ends.retain(|end| !removed.contains(&end.turn));
                 }
                 if let Some(at) = self.items.iter().position(|item| item.id == *message) {
                     self.items.truncate(at);
                 }
                 // The user, who rewound, has seen where the thread now ends.
-                self.turn_ends.retain(|end| self.turns.contains(&end.turn));
                 if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
                     self.ended = self.turns.last().copied();
                 }
@@ -2749,6 +2795,9 @@ impl Thread {
             return Cow::Borrowed(renamed);
         }
         if let Some(from) = &self.delegated_from {
+            return Cow::Borrowed(&from.title);
+        }
+        if let Some(from) = &self.forked_from {
             return Cow::Borrowed(&from.title);
         }
         let first = self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| &item.text);

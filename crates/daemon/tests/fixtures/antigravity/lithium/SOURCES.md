@@ -1,6 +1,6 @@
 # Sources
 
-These sessions were recorded by Lithium with `agy acp` 1.5.18, `subagents_in_parallel.jsonl` with 1.5.21, and `questions_answered.jsonl` and `todos_kept_as_it_works.jsonl` with 1.5.24, through `crates/daemon/examples/record_antigravity.rs`, in a scratch folder, about nothing real.
+These sessions were recorded by Lithium with `agy acp` 1.5.18, `subagents_in_parallel.jsonl` with 1.5.21, and `questions_answered.jsonl`, `todos_kept_as_it_works.jsonl`, and `fork_handoff.jsonl` with 1.5.24, through `crates/daemon/examples/record_antigravity.rs`, in a scratch folder, about nothing real.
 
 | File | What it holds |
 | --- | --- |
@@ -11,6 +11,7 @@ These sessions were recorded by Lithium with `agy acp` 1.5.18, `subagents_in_par
 | `questions_answered.jsonl` | Two questions `ask_question` put together as one form, the first a choice of one and the second of several, answered with a choice and with words of the user's own in the field `agy` keeps for them; `agy` replied naming both answers. |
 | `subagents_in_parallel.jsonl` | Two subagents started in parallel by `invoke_subagent`, each reading a file, whose calls completed as they started; the turn ended once both had reported. |
 | `todos_kept_as_it_works.jsonl` | A turn asked to keep a list of three steps as it worked, which Antigravity told only as `update_steps` tool calls, each with the whole list, and never as ACP `plan` updates. |
+| `fork_handoff.jsonl` | A new session whose one prompt is the first message the daemon gives a fork of a thread holding `resume_after_restart.jsonl`'s first turn: the conversation through that turn from Lithium's own record, then the user's question, which Antigravity answered knowing the earlier reply. |
 
 Each file's first line names the program and its version. Then `{"process": "start"}` begins each `agy` process, `{"sent": ...}` is a line the recorder wrote to it, and `{"received": ...}` is a line it wrote, exactly as written. The recorder numbers its calls from 0 in each process, as the daemon does. It offers forms, as the daemon does, for `questions_answered.jsonl`, and no client capabilities for the others, which were recorded before either offered them.
 

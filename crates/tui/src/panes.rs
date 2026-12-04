@@ -4,6 +4,7 @@
 use crate::frame;
 use crate::machine::ThreadAt;
 use crate::pull_request::PullRequestId;
+use crate::viewer::FileId;
 use lithium_protocol::TerminalNumber;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,8 @@ pub enum Companion<Child = ThreadAt> {
     Child(Child),
     /// One of the thread's pull requests.
     PullRequest(PullRequestId),
+    /// A file the thread names.
+    File(FileId),
 }
 
 impl<Child> Companion<Child> {
@@ -31,6 +34,7 @@ impl<Child> Companion<Child> {
             Companion::Launcher => Companion::Launcher,
             Companion::Child(child) => Companion::Child(name(child)?),
             Companion::PullRequest(id) => Companion::PullRequest(id),
+            Companion::File(id) => Companion::File(id),
         })
     }
 }
