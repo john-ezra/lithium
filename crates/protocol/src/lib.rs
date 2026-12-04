@@ -317,7 +317,8 @@ pub enum ClientMessage {
     /// [`TerminalEvent::Screen`] and then each change, or [`TerminalEvent::Failed`], each in a
     /// [`DaemonMessage::Terminal`] carrying `following`, the client's number that tells this following from an earlier
     /// one's messages still in flight. Opening or following ends this connection's earlier following of the same
-    /// terminal.
+    /// terminal. That message names no terminal number, so `following` alone tells a client which of its terminals a
+    /// message is for, and must differ from every other following of the thread's terminals on this connection.
     OpenTerminal {
         thread: ThreadId,
         number: TerminalNumber,
