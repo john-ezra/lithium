@@ -5,6 +5,7 @@ use super::arguments::{flag, interaction_mode, invalid, number, object, one_of, 
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::daemon::{Launch, Unlaunched};
 use crate::delegation::{self, mode_name};
+use crate::setup::AskedBy;
 use lithium_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
 use serde_json::{Map, Value, json};
 
@@ -103,6 +104,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let mode = runtime_mode(&arguments)?.unwrap_or(held.mode);
         let plan = interaction_mode(&arguments)?.unwrap_or(held.plan);
         delegation::within(&held, mode, plan).map_err(refused)?;
+        let asked_by = AskedBy::agent(&held);
         // The caller's options go with its model, which they were chosen for.
         let (model, options) = match text(&model, "model", usize::MAX)? {
             Some(id) => (Some(id), Options::new()),
@@ -122,6 +124,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             worktree: worktree.as_ref(),
             message: message.map(|text| (text, named.message)),
             selection: selection.clone(),
+            asked_by,
         };
         let thread = caller.daemon.launch(launch).await.map_err(|unlaunched| match unlaunched {
             Unlaunched::Unstarted(why) => {

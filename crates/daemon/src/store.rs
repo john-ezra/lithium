@@ -808,6 +808,7 @@ pub(crate) mod tests {
             issues: Vec::new(),
             context: None,
             starting: None,
+            setup_printed: Vec::new(),
             commands: Vec::new(),
             renamed: None,
             titled: None,

@@ -4,11 +4,11 @@ use lithium_protocol::{
     DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction,
     GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind,
     ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree,
-    OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
-    Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    OptionValue, Options, Organize, Place, Project, ProjectAction, ProjectId, PullRequestCheck, PullRequestDetail,
+    PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered,
+    Removable, Reply, Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
+    Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -156,6 +156,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Question,
             ItemKind::Notice,
             ItemKind::Compaction,
+            ItemKind::Setup,
         ]
         .into_iter()
         .zip(0..)
@@ -210,6 +211,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             BackgroundCommand { id: None, text: text.clone(), awaited: false },
             BackgroundCommand { id: Some(text.clone()), text: text.clone(), awaited: true },
         ],
+        setup_printed: vec![text.clone()],
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
@@ -514,11 +516,21 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         added: Some(1),
         active: Some(u64::MAX),
         defaults: Defaults::default(),
+        actions: Vec::new(),
+    };
+    let setup = ProjectAction {
+        id: "setup".to_owned(),
+        name: text.clone(),
+        command: text.clone(),
+        run_on_worktree_create: true,
+        agent_waits: true,
     };
     let model = selections.last().unwrap().model.clone().unwrap();
     let model = DefaultModel { agent: text.clone(), model, options: selections.last().unwrap().options.clone() };
     let own = Defaults { model: Some(model), mode: Some(RuntimeMode::ApprovalRequired) };
-    let projects = vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), ..project.clone() }];
+    let actions = vec![setup.clone()];
+    let projects =
+        vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), actions, ..project.clone() }];
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
     let threads = summaries.to_vec();
@@ -568,6 +580,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::RemoveProject { project: project.id });
     round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: own });
     round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: Defaults::default() });
+    round_trip(&ClientMessage::SetProjectActions { project: project.id, actions: vec![setup] });
     round_trip(&ClientMessage::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits });
     round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
@@ -685,6 +698,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Starting { starting: None },
         ThreadEvent::Commands { commands: vec![BackgroundCommand { id: None, text: text.clone(), awaited: false }] },
         ThreadEvent::Commands { commands: Vec::new() },
+        ThreadEvent::SetupPrinted { lines: vec![text.clone()] },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: None },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: Some(9) },

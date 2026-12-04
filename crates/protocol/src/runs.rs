@@ -162,6 +162,7 @@ pub fn item_type(kind: ItemKind) -> &'static str {
         ItemKind::Question => "user_input_request",
         ItemKind::Notice => "system_notice",
         ItemKind::Compaction => "compaction",
+        ItemKind::Setup => "setup_script",
     }
 }
 

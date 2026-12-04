@@ -139,6 +139,7 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
     }
     // Before the turn is interrupted, so that the next message is not given to its agent as the turn ends.
     thread.hold_waiting();
+    thread.stop_setup();
     thread.end_watches();
     for task in thread.unended_tasks() {
         cancel(daemon, thread, &task);
