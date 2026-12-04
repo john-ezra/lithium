@@ -111,8 +111,8 @@ fn duration(millis: u64) -> String {
 
 /// A failed turn never folds, so the failure reads in place.
 fn folds(thread: &Thread, delegations: &Delegations) -> Vec<Fold> {
-    let opens: HashSet<ItemId> = thread.turns.iter().copied().collect();
-    let latest = thread.turns.last().copied();
+    let opens: HashSet<ItemId> = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+    let latest = thread.turns.last().or(thread.inherited_turns.last()).copied();
     let mut cards: HashMap<ItemId, Vec<&Task>> = HashMap::new();
     for task in &thread.tasks {
         if let Some(after) = card_after(delegations, task.after) {

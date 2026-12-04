@@ -852,6 +852,7 @@ pub(crate) mod tests {
             tasks: Vec::new(),
             delegated_from: None,
             forked_from: None,
+            inherited_turns: Vec::new(),
             turns: vec![ItemId(0)],
             turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1764547204100 }],
             issues: Vec::new(),

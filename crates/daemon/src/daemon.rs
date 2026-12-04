@@ -470,8 +470,9 @@ impl Daemon {
             let forked = stored.thread.forked_from.as_ref().and_then(|from| {
                 threads.get(&from.thread).and_then(|source: &Served| source.thread.fork_point_at(from.turn))
             });
+            // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked.
             let conversation = match (stored.kept.clone(), &forked) {
-                (None, Some(point)) => forked_conversation(point),
+                (kept, Some(point)) if kept.is_none() || stored.thread.turns.is_empty() => forked_conversation(point),
                 (kept, _) => Conversation::kept(kept),
             };
             // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
@@ -691,17 +692,19 @@ impl Daemon {
         let created =
             tokio::task::spawn_blocking(move || store.create_fork(&name, &folder, &origin, send_id, &from, first))
                 .await;
-        let mut stored = match created.map_err(io::Error::other).flatten() {
+        let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => return Err(format!("the daemon cannot keep a new thread: {error}")),
         };
-        stored.thread.selection = point.selection.take();
         let id = stored.thread.id;
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = Served::taken_up(stored, agent, chooses, account, self.serving());
         served.thread.inherit(&point);
+        if let Some(selection) = point.selection.take() {
+            served.thread.select(selection);
+        }
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -1026,10 +1029,26 @@ impl Daemon {
             match threads.get(&id) {
                 None => Err(no_such_thread(id)),
                 Some(_) if files && !restorable(&threads, id) => Err(SHARED_WORKSPACE.to_owned()),
-                Some(served) => Ok(served.thread.clone()),
+                Some(served) => Ok((served.thread.clone(), self.refork(&threads, &served.thread, message))),
             }
         };
-        async move { thread?.rewind(message, files).await }
+        async move {
+            let (thread, refork) = thread?;
+            thread.rewind(message, files, refork).await
+        }
+    }
+
+    /// A fork rewound to its first turn of its own is again a fork yet to be sent a message, and carries on from where
+    /// it was forked as one does, natively or not, rather than from a conversation of its own cut back to nothing. `None`
+    /// otherwise, and once the thread forked from is gone, when it starts afresh.
+    fn refork(&self, threads: &HashMap<ThreadId, Served>, thread: &Thread, message: ItemId) -> Option<Box<dyn Agent>> {
+        let first = |snapshot: &lithium_protocol::Thread| snapshot.turns.first() == Some(&message);
+        let (from, agent, folder) = thread.read(|snapshot| {
+            first(snapshot).then(|| (snapshot.forked_from.clone(), snapshot.agent.clone(), snapshot.folder.clone()))
+        })??;
+        let from = from?;
+        let point = threads.get(&from.thread)?.thread.fork_point_at(from.turn)?;
+        Some(self.agents.constructor(&agent)?(Path::new(&folder), forked_conversation(&point)))
     }
 
     pub(crate) fn stop_subagent(

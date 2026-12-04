@@ -12,7 +12,7 @@ use lithium_protocol::{
     Answer, Attachment, BackgroundCommand, CommandList, Context, DelegatedFrom, ForkedFrom, Head, Input, IssueLink,
     Item, ItemId, ItemKind, ItemState, Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot,
     PullRequestWatch, Question, Remembered, Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
+    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, TurnEnd, WaitingMessage, Writer,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -58,9 +58,15 @@ const INTERRUPT_FIRST: &str = "Interrupt the current turn before reverting check
 
 /// Carried out between turns by the task that answers the thread's messages.
 struct Rewinding {
+    rewind: Rewind,
+    said: oneshot::Sender<Result<(), String>>,
+}
+
+struct Rewind {
     message: ItemId,
     files: bool,
-    said: oneshot::Sender<Result<(), String>>,
+    /// For a fork rewound to its first turn of its own, the agent that takes the place of the thread's.
+    refork: Option<Box<dyn Agent>>,
 }
 
 pub struct Thread {
@@ -687,14 +693,15 @@ impl Thread {
 
     /// On error, in words for the user, the thread, its folder, and the provider's conversation are as they were,
     /// unless the error says otherwise.
-    pub async fn rewind(&self, message: ItemId, files: bool) -> Result<(), String> {
+    /// `refork`, for a fork rewound to its first turn of its own, takes the agent's place.
+    pub async fn rewind(&self, message: ItemId, files: bool, refork: Option<Box<dyn Agent>>) -> Result<(), String> {
         if self.turn_running() {
             return Err(INTERRUPT_FIRST.to_owned());
         }
         let (said, saying) = oneshot::channel();
         // The task that answers ends only with the thread or its store, when nothing more of it changes.
         let gone = || "the daemon is no longer answering this thread".to_owned();
-        self.rewinds.send(Rewinding { message, files, said }).map_err(|_| gone())?;
+        self.rewinds.send(Rewinding { rewind: Rewind { message, files, refork }, said }).map_err(|_| gone())?;
         saying.await.map_err(|_| gone())?
     }
 }
@@ -724,9 +731,9 @@ async fn answer(
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
-            Some(Rewinding { message, files, said }) = rewinds.recv() => {
+            Some(Rewinding { rewind: asked, said }) = rewinds.recv() => {
                 let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
-                let rewound = rewind(&record, &account, agent.as_mut(), checkpoints, folder, message, files);
+                let rewound = rewind(&record, &account, &mut agent, checkpoints, folder, asked);
                 let _ = said.send(rewound.await);
                 continue;
             }
@@ -777,11 +784,10 @@ async fn answer(
 async fn rewind(
     record: &Record,
     account: &Account,
-    agent: &mut dyn Agent,
+    agent: &mut Box<dyn Agent>,
     checkpoints: Option<&Checkpoints>,
     folder: &Path,
-    message: ItemId,
-    files: bool,
+    Rewind { message, files, refork }: Rewind,
 ) -> Result<(), String> {
     let (kept, turns) = record.rewindable(message)?;
     if !agent.rewinds() {
@@ -793,7 +799,14 @@ async fn rewind(
         _ => None,
     };
     // The provider goes first, so that one that refuses leaves the folder and its index as they are.
-    if let Err(not) = agent::rewind(agent, message, kept).await {
+    let rolled_back = match refork.filter(|_| kept == 0) {
+        Some(refork) => {
+            *agent = refork;
+            Ok(())
+        }
+        None => agent::rewind(agent.as_mut(), message, kept).await,
+    };
+    if let Err(not) = rolled_back {
         let (why, advice) = match not {
             NotRewound::Failed(why) => (why, " Try again; if it keeps failing, check the provider."),
             NotRewound::Cannot(why) => (why, ""),
@@ -931,6 +944,15 @@ struct Inherits {
     turn: ItemId,
 }
 
+/// What a fork shows ahead of its own, as [`Inherits`] says: the items, the turns they make up, and the ends of those
+/// that ended, each oldest first.
+#[derive(Default)]
+struct Shown {
+    items: Vec<Item>,
+    turns: Vec<ItemId>,
+    turn_ends: Vec<TurnEnd>,
+}
+
 /// Where a fork carries on from: the end of a turn of a thread's own.
 pub(crate) struct ForkPoint {
     source: Arc<Record>,
@@ -1041,17 +1063,17 @@ impl Record {
         }
     }
 
-    /// The items a fork shows ahead of its own, as [`Inherits`] says; none for a thread that is no fork, or once the
-    /// thread it was forked from no longer has them.
-    fn inherited(&self) -> Vec<Item> {
-        let Some(Inherits { source, turn }) = self.inherits.get() else { return Vec::new() };
+    /// What a fork shows ahead of its own, as [`Inherits`] says; nothing for a thread that is no fork, or once the
+    /// thread it was forked from no longer has it.
+    fn inherited(&self) -> Shown {
+        let Some(Inherits { source, turn }) = self.inherits.get() else { return Shown::default() };
         source.through(*turn).unwrap_or_default()
     }
 
-    /// The items it shows, those it was forked with first, through the end of the turn `turn` opened; `None` once it
-    /// is deleted, or where it has no such turn.
-    fn through(&self, turn: ItemId) -> Option<Vec<Item>> {
-        let mut items = self.inherited();
+    /// What it shows, what it was forked with first, through the end of the turn `turn` opened; `None` once it is
+    /// deleted, or where it has no such turn.
+    fn through(&self, turn: ItemId) -> Option<Shown> {
+        let mut shown = self.inherited();
         let state = self.lock();
         state.events.as_ref()?;
         let thread = &state.thread;
@@ -1060,8 +1082,11 @@ impl Record {
             Some(next) => thread.items.iter().position(|item| item.id == *next)?,
             None => thread.items.len(),
         };
-        items.extend_from_slice(&thread.items[..end]);
-        Some(items)
+        let turns = &thread.turns[..=at];
+        shown.items.extend_from_slice(&thread.items[..end]);
+        shown.turns.extend_from_slice(turns);
+        shown.turn_ends.extend(thread.turn_ends.iter().filter(|end| turns.contains(&end.turn)).cloned());
+        Some(shown)
     }
 
     /// The thread whose own item `item` is, of this one and those it shows items of.
@@ -1070,7 +1095,7 @@ impl Record {
             return Some(self.clone());
         }
         let Inherits { source, turn } = self.inherits.get()?;
-        source.through(*turn)?.iter().any(|shown| shown.id == item).then_some(())?;
+        source.through(*turn)?.items.iter().any(|shown| shown.id == item).then_some(())?;
         source.holder(item)
     }
 
@@ -1097,7 +1122,7 @@ impl Record {
     }
 
     fn fork_point(self: &Arc<Self>, turn: ItemId) -> Option<ForkPoint> {
-        let items = self.through(turn)?;
+        let items = self.through(turn)?.items;
         let state = self.lock();
         let thread = &state.thread;
         // With no mark, only a conversation that ends with this turn is carried on whole.
@@ -1951,10 +1976,12 @@ impl Record {
     }
 
     fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
-        let inherited = self.inherited();
+        let Shown { items, turns, turn_ends } = self.inherited();
         let state = self.lock();
         let mut thread = state.thread.clone();
-        thread.items.splice(0..0, inherited);
+        thread.items.splice(0..0, items);
+        thread.inherited_turns = turns;
+        thread.turn_ends.splice(0..0, turn_ends);
         Some((thread, state.events.as_ref()?.subscribe()))
     }
 

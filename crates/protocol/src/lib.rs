@@ -1521,8 +1521,12 @@ pub struct Thread {
     /// Oldest first. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<ItemId>,
-    /// Oldest first; absent for a turn that ended before the daemon kept times. A turn starts when the item that opened
-    /// it does.
+    /// A fork's: the turns of the conversation it carries on, which it shows ahead of its own, oldest first. Not kept:
+    /// read from the thread forked from whenever the fork is opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_turns: Vec<ItemId>,
+    /// Of its turns and those it inherits; absent for a turn that ended before the daemon kept times. A turn starts
+    /// when the item that opened it does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turn_ends: Vec<TurnEnd>,
     /// In the order linked.
@@ -2316,6 +2320,7 @@ impl Thread {
             tasks: Vec::new(),
             delegated_from: None,
             forked_from: None,
+            inherited_turns: Vec::new(),
             turns: Vec::new(),
             turn_ends: Vec::new(),
             issues: Vec::new(),
@@ -2413,13 +2418,13 @@ impl Thread {
             ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
                 if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
-                    self.turns.truncate(turn);
+                    let removed = self.turns.split_off(turn);
+                    self.turn_ends.retain(|end| !removed.contains(&end.turn));
                 }
                 if let Some(at) = self.items.iter().position(|item| item.id == *message) {
                     self.items.truncate(at);
                 }
                 // The user, who rewound, has seen where the thread now ends.
-                self.turn_ends.retain(|end| self.turns.contains(&end.turn));
                 if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
                     self.ended = self.turns.last().copied();
                 }

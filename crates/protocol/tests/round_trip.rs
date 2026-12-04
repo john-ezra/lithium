@@ -230,6 +230,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
         forked_from: Some(ForkedFrom { thread: ThreadId(3), turn: ItemId(1), title: text.clone() }),
         turns: vec![ItemId(0), ItemId(7)],
+        inherited_turns: vec![ItemId(8)],
         turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1_764_547_260_000 }],
         issues: vec![IssueLink {
             project: ProjectId(3),

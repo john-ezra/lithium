@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn the_reply_chosen_is_forked_from_and_the_fork_shows_once_the_daemon_answers() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+u");
+        app.press("ctrl+alt+e");
         settled(&app);
         app.press("up");
         app.press("enter");

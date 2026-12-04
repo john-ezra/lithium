@@ -79,6 +79,7 @@ pub(crate) fn earlier() -> Thread {
         tasks: Vec::new(),
         delegated_from: None,
         forked_from: None,
+        inherited_turns: Vec::new(),
         turns: vec![ItemId(0)],
         turn_ends: Default::default(),
         issues: Vec::new(),
