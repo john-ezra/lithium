@@ -923,4 +923,31 @@ mod tests {
             sent.borrow()
         );
     }
+
+    #[test]
+    fn terminals_shown_together_each_open_at_the_size_they_share_and_hidden_together_are_only_left() {
+        let (app, sent) = showing(200, 30, earlier());
+        for number in [1, 2] {
+            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
+        }
+        settled(&app);
+        app.press("alt+t");
+        settled(&app);
+        let shown = sent.borrow().clone();
+        for (following, size) in [1, 2].into_iter().zip(sizes(&sent)) {
+            terminal(&app, following, screen(size, LISTED));
+        }
+        settled(&app);
+        app.press("alt+t");
+        settled(&app);
+
+        let opened = shown.iter().filter_map(|message| match message {
+            ClientMessage::OpenTerminal { number, size, .. } => Some((*number, *size)),
+            _ => None,
+        });
+        let half = TerminalSize { cols: 45, rows: 29 };
+        assert_eq!(opened.collect::<Vec<_>>(), [(TerminalNumber(1), half), (TerminalNumber(2), half)]);
+        let leave = |number| ClientMessage::LeaveTerminal { thread: THREAD, number: TerminalNumber(number) };
+        assert_eq!(sent.borrow()[shown.len()..], [leave(1), leave(2)], "{:?}", sent.borrow());
+    }
 }

@@ -4758,18 +4758,21 @@ impl Screen {
     fn show_terminals(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let running = conversation.borrow().thread().terminals.clone();
-        let shown = if running.is_empty() { vec![TerminalNumber(1)] } else { running };
-        for number in shown {
-            self.open_terminal(app, number);
+        if !self.reachable() {
+            return;
         }
+        let numbers = if running.is_empty() { vec![TerminalNumber(1)] } else { running };
+        let shown: Vec<Companion> = numbers.into_iter().map(Companion::Terminal).collect();
+        for &companion in &shown {
+            self.engage(app, companion);
+        }
+        self.open_companions(app, shown);
     }
 
     /// They run on, as they do behind T3 Code's drawer hidden.
     fn hide_terminals(&mut self, app: &App) {
-        let shown: Vec<TerminalNumber> = self.terminals.keys().copied().collect();
-        for number in shown {
-            self.close_companion(app, Companion::Terminal(number));
-        }
+        let shown: Vec<Companion> = self.terminals.keys().map(|number| Companion::Terminal(*number)).collect();
+        self.close_companions(app, shown);
     }
 
     /// Opening a number that does not run starts a terminal of that number.
@@ -5112,15 +5115,29 @@ impl Screen {
     }
 
     fn open_companion(&mut self, app: &App, companion: Companion) {
+        self.open_companions(app, [companion]);
+    }
+
+    /// Laid out and drawn once all are placed, so that none is sized or opened for a layout between two of them.
+    fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
-        self.panes.open(companion, middle, height);
+        for companion in companions {
+            self.panes.open(companion, middle, height);
+        }
         self.reveal(app);
     }
 
     fn close_companion(&mut self, app: &App, companion: Companion) {
+        self.close_companions(app, [companion]);
+    }
+
+    /// As [`Screen::open_companions`], laid out and drawn once all are gone.
+    fn close_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
-        if self.panes.close(companion, middle, height) {
-            self.release_companion(companion);
+        for companion in companions {
+            if self.panes.close(companion, middle, height) {
+                self.release_companion(companion);
+            }
         }
         self.reveal(app);
     }
