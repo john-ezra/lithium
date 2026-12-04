@@ -782,7 +782,7 @@ impl Conversation {
         self.redrawn.push(id);
         match body {
             Body::Plain(text) => {
-                text.set_text(typed(item));
+                text.set_text(shown_text(item));
             }
             Body::Note(text) => {
                 text.set_text(printable(&item.text));
@@ -1689,7 +1689,7 @@ impl Conversation {
 
     fn copy(&mut self, app: &App, mark: Mark) -> Key {
         let text = match mark {
-            Mark::Message(id) => item(&self.thread, id).map(|item| item.text.clone()),
+            Mark::Message(id) => item(&self.thread, id).map(|item| shown_text(item).to_owned()),
             Mark::Code(id, at) => {
                 item(&self.thread, id).and_then(|item| Some(code_blocks(&item.text).into_iter().nth(at)?.code))
             }
@@ -1829,7 +1829,7 @@ impl Conversation {
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
         for item in &self.thread.items {
             // Text holding no match holds none as it reads.
-            let ranges = find::occurrences(typed(item), &finding.marking.borrow().sought);
+            let ranges = find::occurrences(shown_text(item), &finding.marking.borrow().sought);
             if ranges.is_empty() {
                 continue;
             }
@@ -1902,7 +1902,7 @@ impl Conversation {
             if let (Some(Shown::Own { body: Body::Plain(text), .. }), Some(item)) =
                 (self.items.get(&found), item(&self.thread, found))
             {
-                text.set_text(typed(item));
+                text.set_text(shown_text(item));
             }
         }
     }
@@ -1929,10 +1929,10 @@ impl Conversation {
         match self.items.get(&id) {
             Some(Shown::Own { body: Body::Plain(text), .. }) => {
                 let marking = finding.marking.borrow();
-                let ranges = find::occurrences(typed(item), &marking.sought);
+                let ranges = find::occurrences(shown_text(item), &marking.sought);
                 let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
                 let pieces = find::marked(
-                    vec![Span::raw(typed(item).to_owned())],
+                    vec![Span::raw(shown_text(item).to_owned())],
                     |piece| piece,
                     &ranges,
                     active,
@@ -2495,7 +2495,7 @@ impl Body {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
             Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
-            Body::Plain(_) => !typed(item).is_empty() || !item.attachments.is_empty(),
+            Body::Plain(_) => !shown_text(item).is_empty() || !item.attachments.is_empty(),
             Body::Note(_)
             | Body::Wake(_)
             | Body::Failure(_)
@@ -2782,7 +2782,7 @@ fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, S
 }
 
 /// A message the user sent shows without its comments' envelope; any other item's text shows as it is.
-fn typed(item: &Item) -> &str {
+fn shown_text(item: &Item) -> &str {
     match item.kind {
         ItemKind::UserMessage => comments::shown(&item.text),
         _ => &item.text,
