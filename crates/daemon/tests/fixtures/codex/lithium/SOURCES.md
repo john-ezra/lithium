@@ -1,12 +1,13 @@
 # Sources
 
-These are Lithium's own recordings of `codex-cli 0.172.0`, each a throwaway conversation through the real daemon and terminal interface in a scratch folder, recorded by `crates/daemon/examples/codex-record.rs` standing between the daemon and `codex app-server`. They are in T3 Code's transcript format, which `../t3code/SOURCES.md` describes.
+These are Lithium's own recordings of `codex-cli 0.172.0`, and `plan_updated.ndjson` of `codex-cli 0.174.0`, each a throwaway conversation through the real daemon and terminal interface in a scratch folder, recorded by `crates/daemon/examples/codex-record.rs` standing between the daemon and `codex app-server`. They are in T3 Code's transcript format, which `../t3code/SOURCES.md` describes.
 
 | File | What it holds |
 | --- | --- |
 | `allowed_refused_resumed.ndjson` | Three turns with someone signed in: a command the user allowed; a request to delete that file, which Codex turned down by itself, without asking the user, saying its read-only permissions did not allow it; and a turn on an app-server started again that resumed the conversation |
 | `no_sign_in.ndjson` | A Codex with nobody signed in, under a `CODEX_HOME` made empty for it: the daemon asks who is signed in, is told nobody, and sends nothing more |
 | `unauthorized.ndjson` | The same, recorded before Lithium asked who is signed in: Codex took the message, OpenAI refused it for want of a sign-in, and the turn failed. The replay has Codex answer the question as for an API key, standing in for a sign-in OpenAI refuses |
+| `plan_updated.ndjson` | One turn, with someone signed in, that asked Codex to keep a plan of three steps with its `update_plan` tool, which Codex offers only when the thread's settings turn it on, and to mark each step done in turn: four `turn/plan/updated` notifications, each with the whole plan. The recorder wrote every Codex process the daemon started into the one file, so the lines of the two that were not the thread's app-server, which listed the models and named the thread, were left out |
 
 ## What was replaced
 
@@ -24,7 +25,7 @@ In every file, wherever it appears:
 | Every id that embeds the moment it was made, the time-ordered (version 7) UUIDs of conversations, turns, and items, wherever they appear, in cursors and paths too | `00000000-0000-7000-8000-000000000001` and on, numbered in the order each first appears in the file |
 | The date and local time in a conversation's rollout path, `sessions/<date>/rollout-<date>T<time>-<id>.jsonl` | `sessions/2026/01/01/rollout-2026-01-01T00-00-00-<id>.jsonl` |
 
-In `allowed_refused_resumed.ndjson`, which ran with the user's own sign-in:
+In `allowed_refused_resumed.ndjson` and `plan_updated.ndjson`, which ran with the user's own sign-in:
 
 | What | Replaced by |
 | --- | --- |
@@ -35,6 +36,12 @@ In `allowed_refused_resumed.ndjson`, which ran with the user's own sign-in:
 | When the account's limit resets, `resetsAt` | 2026-01-01 00:00:00 UTC plus the limit's window, `windowDurationMins` |
 | The ids OpenAI gave messages and reasoning, `msg_` and `rs_` followed by 50 hexadecimal digits | The same prefix followed by a number in the order each first appears, padded with zeros to the same length |
 | The process id of the command the user allowed, `processId` | `1000` |
+| The account's email address, `email` | `replay-user@example.com` |
+| The account's user id, `userId` | `user-` followed by zeros, to the same length |
+| The account's id, `chatgptAccountId` | `00000000-0000-0000-0000-000000000000` |
+| The path of the daemon that serves Lithium's tools, `command` in `mcp_servers.lithium` and `mcp_servers.lithium-direct` | `/usr/local/bin/lithiumd` |
+| The daemon's socket, `LITHIUM_SOCKET` | `/tmp/codex-replay/lithium.sock` |
+| The token that lets Codex's tool servers reach the daemon, `LITHIUM_TOOLS` | The same number of zeros |
 
 In `no_sign_in.ndjson` and `unauthorized.ndjson`, which ran with an empty `CODEX_HOME`:
 
@@ -47,5 +54,7 @@ In `no_sign_in.ndjson` and `unauthorized.ndjson`, which ran with an empty `CODEX
 ## What was kept
 
 - `platformFamily` and `platformOs`, `unix` and `linux`, which say no more of the machine than which kind of system it is.
-- The ids Codex gives a command it runs, such as `exec-488427d2-b985-4827-afb3-837996ca6ea2`, which are random (version 4) UUIDs and embed nothing.
+- The ids Codex gives a command it runs, such as `exec-488427d2-b985-4827-afb3-837996ca6ea2`, and the `revision` of a conversation's read state, which are random (version 4) UUIDs and embed nothing.
+- What Lithium wrote with each turn, its own guidance to the agent.
+- The moderation results Codex passes on, which flag only categories of content.
 - Token counts, the model's name, and the length of the account's limit's window, which say nothing of whose account it was or when it ran.

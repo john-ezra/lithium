@@ -7,7 +7,7 @@ use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, OptionValue,
-    Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
+    Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread, Todo, TodoState,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -283,6 +283,31 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
     assert_eq!(expected[1]["method"], "session/resume");
     assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
+}
+
+/// Recorded with `agy acp` 1.5.24, which says its list of its own work only by calling its `update_steps` tool.
+#[test]
+fn antigravitys_list_of_its_work_shows_as_it_last_said_it_and_is_kept_across_a_restart() {
+    let process = recorded("todos_kept_as_it_works.jsonl").remove(0);
+    let (prompts, expected) = (prompts(&process), expected(&process));
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+
+    let running = Run::start(&path, agents(&antigravity));
+    let thread = running.block_on(converse(&path.0, &prompts));
+    running.stop();
+    let running = Run::start(&path, agents(&antigravity));
+    let reopened = running.block_on(async { Client::join(&path.0).await.open(thread.id).await });
+    running.stop();
+
+    let lists = |thread: &Thread| -> Vec<Vec<Todo>> {
+        thread.items.iter().filter(|item| item.kind == ItemKind::Todos).map(|item| item.todos.clone()).collect()
+    };
+    let done = |text: &str| Todo { text: text.to_owned(), state: TodoState::Done };
+    assert_eq!(lists(&thread), [vec![done("Create a.txt"), done("Create b.txt"), done("Create c.txt")]]);
+    assert!(conversation(&thread).iter().all(|(_, text, _)| !text.contains("update_steps")), "{thread:#?}");
+    assert_eq!(lists(&reopened), lists(&thread), "the list was not kept across the restart");
+    assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
 }
 
 #[tokio::test(flavor = "multi_thread")]

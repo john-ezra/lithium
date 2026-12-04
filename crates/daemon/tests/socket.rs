@@ -249,6 +249,7 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
         state,
         request: None,
         questions: None,
+        todos: Vec::new(),
         send_id: None,
         started: None,
         ended: None,

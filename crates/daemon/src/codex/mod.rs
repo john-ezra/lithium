@@ -547,7 +547,7 @@ impl Codex {
     ) -> Result<(Server, Settings), String> {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
-        let config = bridged.as_ref().map(config);
+        let config = config(bridged.as_ref());
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
@@ -619,21 +619,24 @@ impl Codex {
     }
 }
 
-/// Codex needs this again each time an app-server resumes the conversation. `lithium-direct` is kept out of the code
-/// Codex runs and out of the tools it holds back until asked for. Each server is set by its own path, so the user's own
-/// tool servers stay.
-fn config(tools: &tools::Server) -> protocol::Config {
-    let env: serde_json::Map<_, _> = tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
-    let server = json!({"command": tools.command, "args": tools.args, "env": env});
-    let mut all = server.clone();
-    all["disabled_tools"] = json!(DIRECT_ONLY);
-    let mut direct = server;
-    direct["enabled_tools"] = json!(DIRECT_ONLY);
-    direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
-    protocol::Config::from_iter([
-        ("mcp_servers.lithium".to_owned(), all),
-        ("mcp_servers.lithium-direct".to_owned(), direct),
-    ])
+/// Codex needs this again each time an app-server resumes the conversation. Its plan tool is off unless asked for, and
+/// without it Codex tells no list of its work. `lithium-direct` is kept out of the code Codex runs and out of the tools it
+/// holds back until asked for. Each server is set by its own path, so the user's own tool servers stay.
+fn config(tools: Option<&tools::Server>) -> protocol::Config {
+    let mut config = protocol::Config::from_iter([("tools.update_plan.enabled".to_owned(), json!(true))]);
+    if let Some(tools) = tools {
+        let env: serde_json::Map<_, _> =
+            tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
+        let server = json!({"command": tools.command, "args": tools.args, "env": env});
+        let mut all = server.clone();
+        all["disabled_tools"] = json!(DIRECT_ONLY);
+        let mut direct = server;
+        direct["enabled_tools"] = json!(DIRECT_ONLY);
+        direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
+        config.insert("mcp_servers.lithium".to_owned(), all);
+        config.insert("mcp_servers.lithium-direct".to_owned(), direct);
+    }
+    config
 }
 
 /// Keys are numbered since Codex gives the entries in the order of their keys. Sent with every turn, not as developer
@@ -1314,6 +1317,7 @@ impl Following<'_> {
             }
             Step::Settled(settings) => self.turn.settings(settings),
             Step::Context(context) => self.turn.context(context),
+            Step::Todos(todos) => self.turn.todos(todos),
             Step::Ended(outcome) => {
                 if let Some(translator) = &self.translator {
                     self.server.commands.left(translator.running_commands());

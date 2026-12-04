@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 /// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
-pub const SCHEMA_OF: &str = "codex-cli 0.173.0";
+pub const SCHEMA_OF: &str = "codex-cli 0.174.0";
 
 /// Codex gives it as a number or as text, and an answer gives it back as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -329,8 +329,7 @@ pub struct CollaborationSettings {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
     pub cwd: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<Config>,
+    pub config: Config,
 }
 
 #[derive(Debug, Serialize)]
@@ -339,8 +338,7 @@ pub struct ThreadResumeParams {
     pub thread_id: String,
     /// Otherwise the answer would hold the whole conversation.
     pub exclude_turns: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<Config>,
+    pub config: Config,
 }
 
 /// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
@@ -987,6 +985,7 @@ pub enum Telling {
     GoalUpdated,
     GoalCleared,
     TokenUsageUpdated,
+    PlanUpdated,
 }
 
 impl Telling {
@@ -1006,6 +1005,7 @@ impl Telling {
             "thread/goal/updated" => Self::GoalUpdated,
             "thread/goal/cleared" => Self::GoalCleared,
             "thread/tokenUsage/updated" => Self::TokenUsageUpdated,
+            "turn/plan/updated" => Self::PlanUpdated,
             _ => return None,
         })
     }
@@ -1037,6 +1037,7 @@ impl Telling {
             Self::GoalUpdated => Notification::GoalUpdated(message.read()?),
             Self::GoalCleared => Notification::GoalCleared,
             Self::TokenUsageUpdated => Notification::TokenUsageUpdated(message.read()?),
+            Self::PlanUpdated => Notification::PlanUpdated(message.read()?),
         })
     }
 }
@@ -1078,6 +1079,36 @@ pub enum Notification {
     GoalCleared,
     #[cfg_attr(test, serde(rename = "thread/tokenUsage/updated"))]
     TokenUsageUpdated(TokenUsageNotification),
+    /// The whole plan, each time it changes.
+    #[cfg_attr(test, serde(rename = "turn/plan/updated"))]
+    PlanUpdated(PlanNotification),
+}
+
+/// Definition `v2/TurnPlanUpdatedNotification`, but for its ids and its explanation.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct PlanNotification {
+    pub plan: Vec<PlanStep>,
+}
+
+/// Definition `v2/TurnPlanStep`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct PlanStep {
+    pub step: String,
+    pub status: PlanStepStatus,
+}
+
+/// Definition `v2/TurnPlanStepStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    #[serde(other)]
+    Other,
 }
 
 /// Definition `v2/ThreadTokenUsageUpdatedNotification`, but for its ids.
@@ -1697,12 +1728,11 @@ mod tests {
             ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true }),
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: Some(config()) }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: None }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: config() }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
                 exclude_turns: true,
-                config: Some(config()),
+                config: config(),
             }),
             ClientRequest::ThreadRevert(ThreadRevertParams { thread_id: thread(), before_turn_id: "turn".to_owned() }),
             ClientRequest::TurnSteer(TurnSteerParams {
@@ -2208,6 +2238,9 @@ mod tests {
             let token_usage = ThreadTokenUsage { last, model_context_window };
             notifications.push(value(Notification::TokenUsageUpdated(TokenUsageNotification { token_usage })));
         }
+        let statuses = [PlanStepStatus::Pending, PlanStepStatus::InProgress, PlanStepStatus::Completed];
+        let plan = statuses.map(|status| PlanStep { step: "Read".to_owned(), status }).into();
+        notifications.push(value(Notification::PlanUpdated(PlanNotification { plan })));
         read.extend(
             notifications
                 .into_iter()

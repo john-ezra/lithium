@@ -56,6 +56,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "thread/goal/updated",
             "thread/goal/cleared",
             "thread/tokenUsage/updated",
+            "turn/plan/updated",
         ],
     ),
 ];

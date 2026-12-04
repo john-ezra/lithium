@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 77;
+pub const PROTOCOL_VERSION: u32 = 78;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1067,6 +1067,13 @@ pub enum ThreadEvent {
         item: ItemId,
         input: Input,
     },
+    /// The item's [`Item::todos`] become `length` long, and each place `changed` names, counting from 0 and in order,
+    /// holds the todo given for it; the others stay as they were. [`ThreadEvent::todos_changed`] makes it.
+    TodosChanged {
+        item: ItemId,
+        length: u32,
+        changed: Vec<(u32, Todo)>,
+    },
     ItemCompleted {
         item: ItemId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1294,6 +1301,16 @@ pub enum ThreadEvent {
 }
 
 impl ThreadEvent {
+    /// The change that makes `was` into `is`, which names only the places that differ, or `None` where nothing does.
+    pub fn todos_changed(item: ItemId, was: &[Todo], is: &[Todo]) -> Option<Self> {
+        let mut changed = Vec::new();
+        for (at, todo) in is.iter().enumerate().filter(|(at, todo)| was.get(*at) != Some(*todo)) {
+            changed.push((u32::try_from(at).ok()?, todo.clone()));
+        }
+        let length = u32::try_from(is.len()).ok()?;
+        (was.len() != is.len() || !changed.is_empty()).then_some(Self::TodosChanged { item, length, changed })
+    }
+
     pub fn at_mut(&mut self) -> Option<&mut Option<u64>> {
         match self {
             Self::TurnStarted { at, .. }
@@ -2048,6 +2065,9 @@ pub struct Item {
     /// Only on a [`ItemKind::Question`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Questions>,
+    /// Only on a [`ItemKind::Todos`], in the agent's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<Todo>,
     /// Only on a [`ItemKind::UserMessage`], as it waited with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
@@ -2109,11 +2129,27 @@ impl Item {
             state,
             request: None,
             questions: None,
+            todos: Vec::new(),
             send_id: None,
             started: at,
             ended,
         }
     }
+}
+
+/// One entry of the list an agent keeps of its own work as it goes, such as Claude's todos or Codex's plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    pub text: String,
+    pub state: TodoState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoState {
+    Pending,
+    InProgress,
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2225,6 +2261,9 @@ pub enum ItemKind {
     /// In words for the user. Joins the conversation complete as the compaction ends, and fails where the compaction
     /// failed.
     Compaction,
+    /// Its text is empty; [`Item::todos`] holds the agent's list of its own work as the agent last said it in the turn,
+    /// which has one such item at most. It ends with its turn.
+    Todos,
 }
 
 impl ItemKind {
@@ -2448,6 +2487,18 @@ impl Thread {
             ThreadEvent::InputGiven { item, input } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.input = Some(input.clone());
+                }
+            }
+            ThreadEvent::TodosChanged { item, length, changed } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.todos.truncate(*length as usize);
+                    for (at, todo) in changed {
+                        match *at as usize {
+                            at if at < item.todos.len() => item.todos[at].clone_from(todo),
+                            at if at == item.todos.len() => item.todos.push(todo.clone()),
+                            _ => {}
+                        }
+                    }
                 }
             }
             ThreadEvent::ItemCompleted { item, at } => {
