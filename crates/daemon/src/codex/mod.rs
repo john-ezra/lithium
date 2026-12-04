@@ -18,7 +18,7 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::guidance::{Guidance, Tools};
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, Issued};
-use ask::{Allowed, Asked, Question};
+use ask::{Allowed, Asked, Put, Question};
 use commands::GoalCommand;
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
@@ -1245,16 +1245,20 @@ impl Following<'_> {
                 }
             }
             FromUser::Answer { request, answer } => {
-                let answered = self.asked.iter().find(|(_, (item, _))| item.id() == request).map(|(id, _)| id.clone());
-                if let Some((id, (_, asked))) = answered.and_then(|id| self.asked.remove_entry(&id)) {
+                if let Some((id, asked)) = self.take_asked(request) {
                     if answer == Answer::AllowForSession {
                         self.allowed.keep(&asked, self.turn.selection().mode);
                     }
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(&answer)));
                 }
             }
-            // Codex asks the user no questions, so none is replied to.
-            FromUser::Reply { .. } => {}
+            FromUser::Reply { questions, replies } => {
+                if let Some((id, asked)) = self.take_asked(questions)
+                    && let Some(result) = asked.replied(&replies)
+                {
+                    self.server.adapter.send(&protocol::answer(&id, &result));
+                }
+            }
             FromUser::Steer(message) => {
                 let turn = self.translator.as_ref()?.turn().to_owned();
                 if !self.interrupted
@@ -1276,6 +1280,11 @@ impl Following<'_> {
             }
         }
         None
+    }
+
+    fn take_asked(&mut self, item: ItemId) -> Option<(RequestId, Asked)> {
+        let id = self.asked.iter().find(|(_, (open, _))| open.id() == item).map(|(id, _)| id.clone())?;
+        self.asked.remove(&id).map(|(_, asked)| (id, asked))
     }
 
     async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
@@ -1358,12 +1367,16 @@ impl Following<'_> {
         if let Some(answer) = ask::unasked(&request, mode).or_else(|| self.allowed.unasked(kind, mode)) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
-        let Question { call, text, detail, asked } = ask::question(translator, &request);
-        let call = call.filter(|_| conversation == self.server.conversation);
-        let detail = detail.join("\n");
-        let call = call.and_then(|call| self.items.get(&call));
-        let input = (!detail.is_empty()).then_some(detail.as_str());
-        let item = self.turn.ask(&text, call, input, asked.takes()).await;
+        let (item, asked) = match ask::put(translator, &request) {
+            Put::Questions(questions, asked) => (self.turn.ask_questions(questions), asked),
+            Put::Request(Question { call, text, detail, asked }) => {
+                let call = call.filter(|_| conversation == self.server.conversation);
+                let detail = detail.join("\n");
+                let call = call.and_then(|call| self.items.get(&call));
+                let input = (!detail.is_empty()).then_some(detail.as_str());
+                (self.turn.ask(&text, call, input, asked.takes()).await, asked)
+            }
+        };
         self.asked.insert(id, (item, asked));
     }
 }

@@ -20,7 +20,7 @@ It adds one member of its own, `codex`, naming the version that printed the sche
 
 ## What was left out
 
-- Every definition of the bundle's 962 that the messages Lithium speaks do not refer to.
+- Every definition of the bundle's 971 that the messages Lithium speaks do not refer to.
 - Every branch of the four unions for a method Lithium does not speak.
 - The other files the generator writes beside the bundle: one schema for each message, and the `v1` and `v2` folders of them.
 

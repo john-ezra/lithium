@@ -2,12 +2,13 @@
 
 mod client;
 
-use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
+use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, OptionValue,
-    Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread, Todo, TodoState,
+    Answer, Attachment, Choice, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits,
+    OptionValue, Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
+    Todo, TodoState,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -97,11 +98,13 @@ fn expected(steps: &[Step]) -> Vec<Value> {
 }
 
 /// Capabilities Lithium does not offer compare equal whether said off or left out, and Lithium's guidance is dropped:
-/// its words are the daemon's, not these tests' to hold.
+/// its words are the daemon's, not these tests' to hold. Whether forms are offered is dropped too, since the recordings
+/// made before Lithium offered them hold none.
 fn normal(line: &Value) -> Value {
     let mut line = line.clone();
     if line["method"] == "initialize" {
-        let params: InitializeRequest = serde_json::from_value(line["params"].clone()).unwrap();
+        let mut params: InitializeRequest = serde_json::from_value(line["params"].clone()).unwrap();
+        params.client_capabilities.elicitation = None;
         line["params"] = serde_json::to_value(params).unwrap();
     }
     if let Some(params) = line.get_mut("params").and_then(Value::as_object_mut) {
@@ -416,6 +419,65 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
     };
     assert!(returned(1).contains("Command exited with code 0."), "{}", returned(1));
     assert!(returned(5).contains("user denied permission"), "{}", returned(5));
+}
+
+/// Words in reply to a question with choices go to the field `agy` keeps beside it for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_questions_asked_together_are_put_to_the_user_and_the_replies_reach_antigravity_in_its_form() {
+    let process = recorded("questions_answered.jsonl").remove(0);
+    let (prompts, expected) = (prompts(&process), expected(&process));
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+    client
+        .send(ClientMessage::Send {
+            steer: None,
+            thread: thread.id,
+            text: prompts[0].clone(),
+            send_id: SendId::new().unwrap(),
+            selection: supervised(),
+            attachments: Vec::new(),
+        })
+        .await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
+    let asked = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
+    for (question, reply) in
+        [Reply::Chose(vec![0]), Reply::Wrote("Teal, none of those".to_owned())].into_iter().enumerate()
+    {
+        let question = question as u32;
+        client.send(ClientMessage::Reply { thread: thread.id, item: asked, question, reply }).await;
+    }
+    client.settle(&mut thread).await;
+
+    let item = thread.items.iter().find(|item| item.kind == Question).unwrap();
+    let choice = |label: &str| Choice { label: label.to_owned(), description: String::new() };
+    let schemas = "Should the fixture prefer strict schemas or UI flexibility?";
+    let colors = "Which of red, green, and blue do you like?";
+    let questions = item.questions.as_ref().unwrap();
+    assert_eq!(
+        questions.asked,
+        [
+            lithium_protocol::Question {
+                header: "Question 1".to_owned(),
+                text: schemas.to_owned(),
+                choices: vec![choice("Strict schemas"), choice("UI flexibility")],
+                several: false,
+            },
+            lithium_protocol::Question {
+                header: "Question 2".to_owned(),
+                text: colors.to_owned(),
+                choices: vec![choice("Red"), choice("Green"), choice("Blue")],
+                several: true,
+            },
+        ]
+    );
+    assert_eq!(item.state, ItemState::Complete);
+    let replied = "For the first question you chose \"Strict schemas\", and for the second question you chose \"Teal, \
+                   none of those\".";
+    assert_eq!(conversation(&thread).last(), Some(&(AssistantText, replied, false)));
+    assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
 }
 
 #[tokio::test(flavor = "multi_thread")]

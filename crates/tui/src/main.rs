@@ -2,6 +2,7 @@ mod accounts;
 mod actions;
 mod agents;
 mod attach;
+mod blocks;
 mod branches;
 mod browse;
 mod catch_up;
@@ -20,6 +21,7 @@ mod find;
 mod fit;
 mod frame;
 mod group;
+mod highlight;
 mod input;
 mod interface;
 mod issues;
@@ -418,6 +420,7 @@ fn show(
         keys,
         interface,
         unix_now,
+        App::copy_to_clipboard,
         send,
         Box::new(links),
     );

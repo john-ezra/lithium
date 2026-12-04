@@ -710,6 +710,7 @@ pub enum Asking {
     FileChange,
     Permissions,
     Elicitation,
+    Questions,
 }
 
 impl Asking {
@@ -719,6 +720,7 @@ impl Asking {
             "item/fileChange/requestApproval" => Self::FileChange,
             "item/permissions/requestApproval" => Self::Permissions,
             "mcpServer/elicitation/request" => Self::Elicitation,
+            "item/tool/requestUserInput" => Self::Questions,
             _ => return None,
         })
     }
@@ -738,6 +740,7 @@ impl Asking {
             Self::FileChange => ServerRequest::FileChange(message.read()?),
             Self::Permissions => ServerRequest::Permissions(message.read()?),
             Self::Elicitation => ServerRequest::Elicitation(message.read()?),
+            Self::Questions => ServerRequest::Questions(message.read()?),
         })
     }
 }
@@ -754,6 +757,53 @@ pub enum ServerRequest {
     Permissions(PermissionsApprovalParams),
     #[cfg_attr(test, serde(rename = "mcpServer/elicitation/request"))]
     Elicitation(ElicitationParams),
+    #[cfg_attr(test, serde(rename = "item/tool/requestUserInput"))]
+    Questions(QuestionsParams),
+}
+
+/// Definition `ToolRequestUserInputParams`: questions the model puts to the user through its `request_user_input`
+/// tool, which Codex offers in Plan. Whether the request blocks, and when Codex would answer it itself, are Codex's to
+/// act on, and are not read.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionsParams {
+    pub questions: Vec<AskedQuestion>,
+}
+
+/// Definition `ToolRequestUserInputQuestion`. Codex's own interface offers an answer in the user's words where
+/// `isOther` says so, and hides what is typed where `isSecret` does; Lithium, as T3 Code, takes words for every question
+/// and shows them as typed.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct AskedQuestion {
+    /// The answer is given back under it.
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Option<Vec<AskedOption>>,
+}
+
+/// Definition `ToolRequestUserInputOption`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct AskedOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// Definition `ToolRequestUserInputResponse`: each question's answers by its id, a choice by its label. A question
+/// with no answer is one the user did not answer.
+#[derive(Debug, Serialize)]
+pub struct QuestionsResponse {
+    pub answers: BTreeMap<String, QuestionAnswer>,
+}
+
+/// Definition `ToolRequestUserInputAnswer`.
+#[derive(Debug, Serialize)]
+pub struct QuestionAnswer {
+    pub answers: Vec<String>,
 }
 
 /// Definition `McpServerElicitationRequestParams`: a tool server's request for the user's word, which Codex makes
@@ -1818,6 +1868,10 @@ mod tests {
             let response = value(ElicitationResponse { action, content, meta });
             written.push(("McpServerElicitationRequestResponse", response));
         }
+        let answered = QuestionAnswer { answers: vec!["Strict schemas".to_owned()] };
+        for answers in [BTreeMap::from([("schema".to_owned(), answered)]), BTreeMap::new()] {
+            written.push(("ToolRequestUserInputResponse", value(QuestionsResponse { answers })));
+        }
         let scopes = [Scope::Turn, Scope::Session];
         for (asked, scope) in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})]
             .into_iter()
@@ -2114,6 +2168,23 @@ mod tests {
                 meta: None,
             }),
         ]);
+        let option = |label: &str| AskedOption { label: label.to_owned(), description: "Why".to_owned() };
+        requests.push(ServerRequest::Questions(QuestionsParams {
+            questions: vec![
+                AskedQuestion {
+                    id: "schema".to_owned(),
+                    header: "Fixture".to_owned(),
+                    question: "Strict schemas or flexibility?".to_owned(),
+                    options: Some(vec![option("Strict schemas"), option("Flexibility")]),
+                },
+                AskedQuestion {
+                    id: "name".to_owned(),
+                    header: "Name".to_owned(),
+                    question: "What is it called?".to_owned(),
+                    options: None,
+                },
+            ],
+        }));
         for request in requests {
             let place = match request {
                 ServerRequest::Elicitation(_) => Place::Conversation,
