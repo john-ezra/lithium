@@ -37,7 +37,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Translator};
+use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
@@ -399,6 +399,7 @@ impl Claude {
             sent: 0,
             windows: HashMap::new(),
             used: None,
+            todos: Todos::default(),
         }
     }
 }
@@ -439,6 +440,8 @@ pub struct ClaudeAgent {
     windows: HashMap<String, u64>,
     /// The model of Claude's last request, and the tokens of its window that request filled.
     used: Option<(String, u64)>,
+    /// As this daemon has heard it said in the session.
+    todos: Todos,
 }
 
 struct Told {
@@ -1150,6 +1153,7 @@ impl ClaudeAgent {
                     if self.session.as_ref() != Some(&session) {
                         turn.keep(&session);
                         self.session = Some(session);
+                        self.todos = Todos::default();
                     }
                 }
                 Step::Cursor(message) => {
@@ -1192,6 +1196,11 @@ impl ClaudeAgent {
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
                 Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter"),
+                Step::Todos(listed) => {
+                    if let Some(todos) = self.todos.apply(listed) {
+                        turn.todos(todos);
+                    }
+                }
             }
         }
         Read::On
