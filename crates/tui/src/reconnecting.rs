@@ -803,7 +803,7 @@ fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
         let mut client = Client::join(places).await;
         client.send(ClientMessage::Open { thread }).await;
         match client.message().await {
-            DaemonMessage::Opened { thread } => thread.terminal,
+            DaemonMessage::Opened { thread } => !thread.terminals.is_empty(),
             other => panic!("the daemon did not open the thread: {other:?}"),
         }
     })

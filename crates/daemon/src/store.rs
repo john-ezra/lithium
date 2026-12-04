@@ -901,7 +901,7 @@ pub(crate) mod tests {
             running_turn: None,
             head: None,
             worktree: false,
-            terminal: false,
+            terminals: Vec::new(),
             settings: Default::default(),
             limits: lithium_protocol::Limits::NotYetKnown,
             ended: Some(ItemId(0)),

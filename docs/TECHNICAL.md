@@ -170,6 +170,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Split pane left and right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
 | Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
 | Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
+| New terminal | `terminal.new` | Alt+N | The terminal |
 | Close terminal | `terminal.close` | Alt+X | The terminal |
 | Scroll terminal up or down a page | `terminal.scrollPageUp`, `terminal.scrollPageDown` | Shift+PageUp, Shift+PageDown | The terminal, while it has history to show |
 | Scroll terminal to its start or its latest output | `terminal.scrollToTop`, `terminal.scrollToBottom` | Ctrl+Shift+Home, Ctrl+Shift+End | The terminal, while it has history to show |
@@ -314,7 +315,7 @@ What members send each other to keep the group alike is that list of machines an
 The repository is one Cargo workspace with five crates, and one adapter.
 
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
-- `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminal, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
+- `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
 - `crates/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It depends on the protocol crate and on nothing else of the daemon's.
 - `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.

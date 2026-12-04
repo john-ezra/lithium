@@ -5,15 +5,17 @@ use crate::frame;
 use crate::machine::ThreadAt;
 use crate::pull_request::PullRequestId;
 use crate::viewer::FileId;
+use lithium_protocol::TerminalNumber;
 use serde::{Deserialize, Serialize};
 
-/// Each shows in one pane at most, as the daemon keeps one terminal for a thread, so a pane is known by what it shows.
+/// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by
+/// what it shows.
 /// `Child` names a child's thread: where it is on screen, or, as kept, the number of its task in the thread shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Companion<Child = ThreadAt> {
     Changes,
-    Terminal,
+    Terminal(TerminalNumber),
     /// A new pane, which offers what it can show.
     Launcher,
     /// A thread delegated from the one shown, to read.
@@ -28,7 +30,7 @@ impl<Child> Companion<Child> {
     pub fn map_child<Other>(self, name: impl FnOnce(Child) -> Option<Other>) -> Option<Companion<Other>> {
         Some(match self {
             Companion::Changes => Companion::Changes,
-            Companion::Terminal => Companion::Terminal,
+            Companion::Terminal(number) => Companion::Terminal(number),
             Companion::Launcher => Companion::Launcher,
             Companion::Child(child) => Companion::Child(name(child)?),
             Companion::PullRequest(id) => Companion::PullRequest(id),

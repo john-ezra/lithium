@@ -27,8 +27,8 @@ use crate::writer::{Write, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
     GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectAction, ProjectId, ProjectRepository,
-    PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize,
-    ThreadEvent, ThreadId, ThreadSummary,
+    PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalNumber,
+    TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -394,12 +394,12 @@ fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
     })
 }
 
-/// Its terminal, if any, ends as it is dropped.
+/// Its terminals end as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
     origin: Origin,
-    terminal: Option<Terminal>,
+    terminals: BTreeMap<TerminalNumber, Terminal>,
     checkpoints: Checkpoints,
 }
 
@@ -436,7 +436,7 @@ impl Served {
             setting_up,
         ));
         crate::sync::follow(&thread, syncing);
-        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None, checkpoints }
+        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminals: BTreeMap::new(), checkpoints }
     }
 }
 
@@ -1340,32 +1340,42 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Opened> {
+    pub(crate) fn open_terminal(&self, id: ThreadId, number: TerminalNumber, size: TerminalSize) -> Option<Opened> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
-        served.terminal.take_if(|terminal| terminal.ended());
-        if let Some(terminal) = &served.terminal {
+        if served.terminals.get(&number).is_some_and(Terminal::ended) {
+            served.terminals.remove(&number);
+        }
+        if let Some(terminal) = served.terminals.get(&number) {
             let (following, feed) = terminal.open(size);
             return Some(Opened::Terminal(following, feed));
         }
         let folder = served.thread.folder();
         // Weak, so that the terminal does not keep a deleted thread.
         let thread = Arc::downgrade(&served.thread);
-        let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(running));
+        let told = move |running| {
+            thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(number, running));
+        };
         Some(match self.terminals.start(id, Path::new(&folder), size, told) {
             Ok(terminal) => {
-                let (following, feed) = served.terminal.insert(terminal).open(size);
+                let (following, feed) = served.terminals.entry(number).or_insert(terminal).open(size);
                 Opened::Terminal(following, feed)
             }
             Err(error) => Opened::Failed(format!("cannot start a shell in {folder}: {error}")),
         })
     }
 
-    /// Starts none. The daemon keeps only a thread's last terminal, until another is opened, and one it keeps nothing
-    /// of has ended.
-    pub(crate) fn follow_terminal(&self, id: ThreadId, terminal: TerminalId, size: TerminalSize) -> Option<Opened> {
+    /// Starts none. The daemon keeps of each number only the thread's last terminal, until another is opened, and one
+    /// it keeps nothing of has ended.
+    pub(crate) fn follow_terminal(
+        &self,
+        id: ThreadId,
+        number: TerminalNumber,
+        terminal: TerminalId,
+        size: TerminalSize,
+    ) -> Option<Opened> {
         let threads = self.lock();
-        let kept = threads.get(&id)?.terminal.as_ref().filter(|kept| kept.id() == terminal);
+        let kept = threads.get(&id)?.terminals.get(&number).filter(|kept| kept.id() == terminal);
         Some(match kept.filter(|kept| !kept.ended()) {
             Some(kept) => {
                 let (following, feed) = kept.follow(size);
@@ -1377,9 +1387,9 @@ impl Daemon {
 
     /// Dropped, the terminal begins to end. Its followers are told, and the thread once every process in the shell's
     /// session has ended.
-    pub(crate) fn close_terminal(&self, id: ThreadId) {
+    pub(crate) fn close_terminal(&self, id: ThreadId, number: TerminalNumber) {
         if let Some(served) = self.lock().get_mut(&id) {
-            served.terminal = None;
+            served.terminals.remove(&number);
         }
     }
 
@@ -1423,7 +1433,7 @@ impl Daemon {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
             (served.checkpoints.clone(), [Some(thread.folder()), repository])
         });
-        // Its terminal, if one runs, begins to end as it is dropped.
+        // Its terminals, if any run, begin to end as it is dropped.
         drop(served);
         let (terminals, git) = (self.terminals.clone(), self.git.clone());
         // Before its worktree is removed, so that nothing the thread started still writes there.

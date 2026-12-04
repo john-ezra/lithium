@@ -56,15 +56,15 @@ use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
     ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestAct,
     PullRequestActed, PullRequestDetail, PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode,
-    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Upload,
+    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
@@ -99,7 +99,7 @@ pub fn build(
     crate::highlight::register();
     let (width, height) = app.size();
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
-    let rooms = Rooms { changes: Room::new(0, height), terminal: Room::new(0, height), launcher: Room::new(0, height) };
+    let rooms = Rooms { changes: Room::new(0, height), launcher: Room::new(0, height) };
     let (threads, beside) = (Room::new(width, height), Room::new(0, height));
     let title = Text::new(app, "").wrap(WrapMode::None);
     let status = Text::new(app, "").wrap(WrapMode::None);
@@ -187,7 +187,6 @@ pub fn build(
     });
     let named = || KeysLine::new(&keys, &clicks);
     let changes = Changes::new(app, &rooms.changes, named(), &clicks);
-    let terminal = TerminalPage::new(app, &rooms.terminal, &clicks);
     let launcher = Launcher::new(app, &rooms.launcher, &clicks);
     let popup = Layer::new(app, &clicks, dialog::VIEW);
     let dialog = popup.room();
@@ -217,7 +216,7 @@ pub fn build(
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
     let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
     let main = View::new(app).row().grow(1.0).child(&rules).child(&page);
-    for companion in [&changes.view, &terminal.view, &launcher.view] {
+    for companion in [&changes.view, &launcher.view] {
         main.add(&companion.absolute());
     }
     main.add(&refused);
@@ -303,7 +302,8 @@ pub fn build(
         panes: Panes::default(),
         laid: frame::Laid::default(),
         changes,
-        terminal,
+        terminals: BTreeMap::new(),
+        terminals_followed: Rc::default(),
         launcher,
         child_panes: HashMap::new(),
         pull_request_panes: HashMap::new(),
@@ -510,7 +510,7 @@ pub fn build(
         let screen = screen.clone();
         move |_, typed: &Typed| {
             let mut screen = screen.borrow_mut();
-            if screen.reachable() && screen.terminal.takes(typed) {
+            if screen.reachable() && screen.terminals.get(&typed.number).is_some_and(|page| page.takes(typed)) {
                 let on = screen.on;
                 (screen.send)(on, typed.into());
             }
@@ -518,7 +518,7 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, TerminalFocused: &TerminalFocused| screen.borrow_mut().terminal_focused(cx.app())
+        move |cx, TerminalFocused(number): &TerminalFocused| screen.borrow_mut().terminal_focused(cx.app(), *number)
     });
     app.on_message({
         let screen = screen.clone();
@@ -596,7 +596,11 @@ pub fn build(
         move |cx, text| {
             let mut screen = screen.borrow_mut();
             match screen.keys_in() {
-                Some(Companion::Terminal) => screen.terminal.paste(text),
+                Some(Companion::Terminal(number)) => {
+                    if let Some(page) = screen.terminals.get_mut(&number) {
+                        page.paste(text);
+                    }
+                }
                 Some(Companion::File(id)) => {
                     if let Some(pane) = screen.file_panes.get_mut(&id) {
                         pane.paste(cx.app(), text);
@@ -1052,7 +1056,9 @@ struct Screen {
     panes: Panes,
     laid: frame::Laid,
     changes: Changes,
-    terminal: TerminalPage,
+    /// One for each terminal's pane open.
+    terminals: BTreeMap<TerminalNumber, TerminalPage>,
+    terminals_followed: Rc<Cell<u64>>,
     launcher: Launcher,
     /// One for each child's pane open.
     child_panes: HashMap<ThreadAt, ChildPane>,
@@ -1306,7 +1312,6 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
 
 struct Rooms {
     changes: Room,
-    terminal: Room,
     launcher: Room,
 }
 
@@ -1706,15 +1711,17 @@ impl Screen {
             DaemonMessage::NotChanged { thread, text, reason, .. } => {
                 self.not_changed(app, At::new(machine, *thread), text.as_deref(), reason);
             }
-            DaemonMessage::Terminal { thread, following, event }
-                if machine == self.on && self.terminal.thread() == Some(*thread) =>
-            {
-                self.terminal.take(app, *following, event);
-                // The terminal can take the keys only once the daemon has sent it something.
-                if self.keys_in() == Some(Companion::Terminal) {
-                    self.terminal.focus();
+            DaemonMessage::Terminal { thread, following, event } if machine == self.on => {
+                let keys = self.keys_in();
+                let mut pages = self.terminals.iter_mut();
+                if let Some((&number, page)) = pages.find(|(_, page)| page.follows(*thread, *following)) {
+                    page.take(app, event);
+                    // The terminal can take the keys only once the daemon has sent it something.
+                    if keys == Some(Companion::Terminal(number)) {
+                        page.focus();
+                    }
+                    self.draw_companions(app);
                 }
-                self.draw_companions(app);
             }
             DaemonMessage::Terminal { .. } => {}
             DaemonMessage::Models { agent, models } => {
@@ -2147,7 +2154,7 @@ impl Screen {
                     Some(Pointed::Marked)
                 }
                 Some(Companion::PullRequest(id)) => self.pull_request_panes.get_mut(&id)?.point(row),
-                Some(Companion::Terminal | Companion::File(_)) => None,
+                Some(Companion::Terminal(_) | Companion::File(_)) => None,
             },
             Some(Over::List | Over::Details) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
@@ -2233,26 +2240,28 @@ impl Screen {
     }
 
     fn companion_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
-        if companion == Companion::Terminal
-            && let Some(closes) = self.terminal.answer(key)
+        if let Companion::Terminal(number) = companion
+            && let Some(page) = self.terminals.get_mut(&number)
+            && let Some(closes) = page.answer(key)
         {
-            let thread = self.terminal.thread().filter(|_| closes);
-            match thread.is_some_and(|thread| (self.send)(self.on, ClientMessage::CloseTerminal { thread })) {
-                true => self.close_companion(app, Companion::Terminal),
-                false => self.draw_terminal(app),
+            let close = page.close().filter(|_| closes);
+            match close.is_some_and(|close| (self.send)(self.on, close)) {
+                true => self.close_one_terminal(app, number),
+                false => self.draw_terminal(app, number),
             }
             return true;
         }
         let opened_by = match companion {
             Companion::Changes => Some(Command::Changes),
-            Companion::Terminal => Some(Command::Terminal),
+            Companion::Terminal(_) => Some(Command::Terminal),
             Companion::PullRequest(_) => Some(Command::PullRequest),
             Companion::Launcher | Companion::Child(_) | Companion::File(_) => None,
         };
         let others: &[Command] = match companion {
             Companion::Changes => &[Command::Threads, Command::Terminal],
             Companion::PullRequest(_) => &[Command::Threads, Command::Changes, Command::Terminal],
-            Companion::Terminal => &[
+            Companion::Terminal(_) => &[
+                Command::TerminalNew,
                 Command::TerminalClose,
                 Command::TerminalScroll(Scroll::PageUp),
                 Command::TerminalScroll(Scroll::PageDown),
@@ -2279,8 +2288,8 @@ impl Screen {
         let back = opened_by.is_some_and(|opened_by| pressed == Pressed::Runs(opened_by));
         match pressed {
             // The terminal's escape is its shell's.
-            Pressed::Runs(_) if back && companion == Companion::Terminal => {
-                self.close_companion(app, Companion::Terminal);
+            Pressed::Runs(_) if back && matches!(companion, Companion::Terminal(_)) => {
+                self.hide_terminals(app);
                 return true;
             }
             Pressed::Runs(command) if !back => {
@@ -2293,7 +2302,7 @@ impl Screen {
         }
         match companion {
             Companion::Changes => self.changes_key(app, key, back) && !key.matches("ctrl+c"),
-            Companion::Terminal => self.terminal.key(key),
+            Companion::Terminal(number) => self.terminals.get_mut(&number).is_some_and(|page| page.key(key)),
             Companion::Launcher => {
                 let launched = self.launcher.key(key);
                 self.launch(app, launched);
@@ -2346,12 +2355,12 @@ impl Screen {
             Shown::Thread(conversation) => Some(conversation.borrow()),
             Shown::New(_) => None,
         };
-        let terminal_open = thread.as_ref().is_some_and(|conversation| conversation.thread().terminal);
+        let terminal_open = thread.as_ref().is_some_and(|conversation| !conversation.thread().terminals.is_empty());
         let turn = thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let composer = self.over.is_none() && self.keys_in().is_none() && self.message.is_focused();
         keys::Context {
-            terminal_focus: self.keys_in() == Some(Companion::Terminal),
+            terminal_focus: matches!(self.keys_in(), Some(Companion::Terminal(_))),
             terminal_open,
             composer,
             turn,
@@ -2375,7 +2384,7 @@ impl Screen {
             let (folder, agent, project) = self.here();
             return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
         }
-        let in_terminal = self.keys_in() == Some(Companion::Terminal);
+        let in_terminal = matches!(self.keys_in(), Some(Companion::Terminal(_)));
         match command {
             Command::Palette => !in_terminal && self.over != Some(Over::Search),
             Command::Keys => !in_terminal && self.over != Some(Over::Keys),
@@ -2387,15 +2396,16 @@ impl Screen {
             Command::Changes => self.has_changes(),
             Command::PullRequest => views && self.current_pull_request().is_some(),
             Command::Terminal => views,
+            Command::TerminalNew => in_terminal && reachable,
             Command::TerminalClose => in_terminal,
             // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
-            Command::TerminalScroll(_) => in_terminal && self.terminal.has_history(),
+            Command::TerminalScroll(_) => self.terminal_with_keys().is_some_and(TerminalPage::has_history),
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
             Command::SplitRight | Command::SplitDown => self.panes_have_the_screen() && views,
             // In the terminal its key closes the shell, and the thread's pane is never closed.
-            Command::ClosePane => self.keys_in().is_some_and(|companion| companion != Companion::Terminal),
+            Command::ClosePane => self.keys_in().is_some_and(|companion| !matches!(companion, Companion::Terminal(_))),
             // Only where the panes show side by side, zoomed or not.
             Command::ResizePane(_) => {
                 let (middle, height) = self.panes_room(app);
@@ -2492,7 +2502,7 @@ impl Screen {
     }
 
     fn starts_alone(&self) -> Option<Machine> {
-        if self.starting() || self.keys_in() == Some(Companion::Terminal) {
+        if self.starting() || matches!(self.keys_in(), Some(Companion::Terminal(_))) {
             return None;
         }
         let offers = |machine: &Machine| {
@@ -2556,16 +2566,15 @@ impl Screen {
             }
             Command::Kept => self.take_kept(app),
             Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
-            Command::Terminal if self.panes.shows(Companion::Terminal) => {
-                self.close_companion(app, Companion::Terminal);
-            }
+            Command::Terminal if !self.terminals.is_empty() => self.hide_terminals(app),
             Command::Changes => {
                 if self.shown_id().is_some() && self.reachable() {
                     self.engage(app, Companion::Changes);
                     self.open_companion(app, Companion::Changes);
                 }
             }
-            Command::Terminal => self.show_terminal(app),
+            Command::Terminal => self.show_terminals(app),
+            Command::TerminalNew => self.open_terminal(app, self.next_terminal()),
             Command::PullRequest => {
                 if let Some(id) = self.current_pull_request() {
                     match self.panes.shows(Companion::PullRequest(id)) {
@@ -2609,14 +2618,12 @@ impl Screen {
                 }
                 None => {}
             },
-            Command::TerminalClose if !self.terminal.may_run() => self.close_companion(app, Companion::Terminal),
-            Command::TerminalClose => {
-                if self.reachable() {
-                    self.terminal.ask_to_close(app);
-                    self.draw_terminal(app);
+            Command::TerminalClose => self.close_terminal(app),
+            Command::TerminalScroll(scroll) => {
+                if let Some(page) = self.terminal_with_keys() {
+                    page.scroll(scroll);
                 }
             }
-            Command::TerminalScroll(scroll) => self.terminal.scroll(scroll),
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Fork => self.cover(app, Over::Fork),
             Command::Agents => self.cover(app, Over::Agents),
@@ -2922,7 +2929,10 @@ impl Screen {
         };
         let alone = self.alone();
         let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
-        let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
+        let terminals = match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow().thread().terminals.len(),
+            Shown::New(_) => 0,
+        };
         let commands = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow().thread().commands_running(),
             Shown::New(_) => 0,
@@ -2945,7 +2955,11 @@ impl Screen {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
-                let terminal = terminal.then(|| "terminal open".to_owned());
+                let terminal = match terminals {
+                    0 => None,
+                    1 => Some("terminal open".to_owned()),
+                    terminals => Some(format!("{terminals} terminals open")),
+                };
                 [Some(state), running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
         };
@@ -3110,8 +3124,8 @@ impl Screen {
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
         self.lay_out(app, about.as_deref(), notice, cued, session);
-        if self.panes.shows(Companion::Terminal) {
-            self.draw_terminal(app);
+        for &number in self.terminals.keys() {
+            self.draw_terminal(app, number);
         }
     }
 
@@ -3154,16 +3168,16 @@ impl Screen {
     fn panes_said(&self) -> Vec<details::Opens> {
         let views = self.has_views();
         let rows = [
-            (Command::SplitRight, "New pane", Companion::Launcher, views),
-            (Command::Changes, "Changes", Companion::Changes, self.has_changes()),
-            (Command::Terminal, "Terminal", Companion::Terminal, views),
+            (Command::SplitRight, "New pane", self.panes.shows(Companion::Launcher), views),
+            (Command::Changes, "Changes", self.panes.shows(Companion::Changes), self.has_changes()),
+            (Command::Terminal, "Terminal", !self.terminals.is_empty(), views),
         ];
         let bindings = self.keys.borrow();
-        let said = rows.into_iter().filter(|row| row.3).map(|(command, name, companion, _)| details::Opens {
+        let said = rows.into_iter().filter(|row| row.3).map(|(command, name, open, _)| details::Opens {
             name,
             command,
             key: bindings.key_of(command, |other| other == command),
-            open: self.panes.shows(companion),
+            open,
         });
         said.collect()
     }
@@ -3882,9 +3896,11 @@ impl Screen {
         self.page.grow(0.0).width(thread.width).height(page_height);
         let children = self.child_panes.keys().map(|id| Companion::Child(*id));
         let pull_requests = self.pull_request_panes.keys().map(|id| Companion::PullRequest(*id));
+        let terminals = self.terminals.keys().map(|number| Companion::Terminal(*number));
         let files = self.file_panes.keys().map(|id| Companion::File(*id));
-        let views = [Companion::Changes, Companion::Terminal, Companion::Launcher].into_iter();
-        let companions: Vec<Companion> = views.chain(children).chain(pull_requests).chain(files).collect();
+        let views = [Companion::Changes, Companion::Launcher].into_iter();
+        let companions: Vec<Companion> =
+            views.chain(terminals).chain(children).chain(pull_requests).chain(files).collect();
         for companion in companions {
             let (view, room) = self.companion_view(companion);
             match self.laid.area(Pane::Companion(companion)) {
@@ -3935,7 +3951,10 @@ impl Screen {
     fn companion_view(&self, companion: Companion) -> (&View, &Room) {
         match companion {
             Companion::Changes => (&self.changes.view, &self.rooms.changes),
-            Companion::Terminal => (&self.terminal.view, &self.rooms.terminal),
+            Companion::Terminal(number) => {
+                let page = self.terminals.get(&number).expect("a terminal's pane is kept while it is open");
+                (&page.view, page.room())
+            }
             Companion::Launcher => (&self.launcher.view, &self.rooms.launcher),
             Companion::Child(id) => {
                 let pane = self.child_panes.get(&id).expect("a child's pane is kept while it is open");
@@ -4989,10 +5008,83 @@ impl Screen {
         }
     }
 
-    fn show_terminal(&mut self, app: &App) {
-        if self.shown_id().is_some() && self.reachable() {
-            self.open_companion(app, Companion::Terminal);
+    /// As T3 Code's drawer shows every terminal the thread has, or else starts its first.
+    fn show_terminals(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let running = conversation.borrow().thread().terminals.clone();
+        if !self.reachable() {
+            return;
         }
+        let numbers = if running.is_empty() { vec![TerminalNumber(1)] } else { running };
+        let shown: Vec<Companion> = numbers.into_iter().map(Companion::Terminal).collect();
+        for &companion in &shown {
+            self.engage(app, companion);
+        }
+        self.open_companions(app, shown);
+    }
+
+    /// They run on, as they do behind T3 Code's drawer hidden.
+    fn hide_terminals(&mut self, app: &App) {
+        let shown: Vec<Companion> = self.terminals.keys().map(|number| Companion::Terminal(*number)).collect();
+        self.close_companions(app, shown);
+    }
+
+    /// Opening a number that does not run starts a terminal of that number.
+    fn open_terminal(&mut self, app: &App, number: TerminalNumber) {
+        let companion = Companion::Terminal(number);
+        if self.panes.shows(companion) {
+            return self.keys_to(app, Pane::Companion(companion));
+        }
+        if self.shown_id().is_some() && self.reachable() {
+            self.engage(app, companion);
+            self.open_companion(app, companion);
+        }
+    }
+
+    /// As T3 Code numbers a new one: the least that neither runs nor shows.
+    fn next_terminal(&self) -> TerminalNumber {
+        let running = match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow().thread().terminals.clone(),
+            Shown::New(_) => Vec::new(),
+        };
+        let taken: BTreeSet<TerminalNumber> = running.into_iter().chain(self.terminals.keys().copied()).collect();
+        taken
+            .into_iter()
+            .fold(TerminalNumber(1), |next, number| if number == next { TerminalNumber(next.0 + 1) } else { next })
+    }
+
+    /// One that has ended closes at once, as T3 Code closes it once its shell exits.
+    fn close_terminal(&mut self, app: &App) {
+        let Some(Companion::Terminal(number)) = self.keys_in() else { return };
+        let reachable = self.reachable();
+        let Some(page) = self.terminals.get_mut(&number) else { return };
+        if !page.may_run() {
+            return self.close_one_terminal(app, number);
+        }
+        if reachable {
+            page.ask_to_close(app);
+            self.draw_terminal(app, number);
+        }
+    }
+
+    /// As T3 Code gives the keys to the terminal after it among those open, or else to the one before.
+    fn close_one_terminal(&mut self, app: &App, number: TerminalNumber) {
+        let terminal = |companion| match companion {
+            Companion::Terminal(number) => Some(number),
+            _ => None,
+        };
+        let open: Vec<TerminalNumber> = self.panes.companions().into_iter().filter_map(terminal).collect();
+        let at = open.iter().position(|open| *open == number);
+        let next = at.and_then(|at| open.get(at + 1).or_else(|| open.get(at.checked_sub(1)?)).copied());
+        self.close_companion(app, Companion::Terminal(number));
+        if let Some(next) = next {
+            self.keys_to(app, Pane::Companion(Companion::Terminal(next)));
+        }
+    }
+
+    fn terminal_with_keys(&self) -> Option<&TerminalPage> {
+        let Some(Companion::Terminal(number)) = self.keys_in() else { return None };
+        self.terminals.get(&number)
     }
 
     /// As T3 Code opens a subagent in its panel unless asked for its main view.
@@ -5007,7 +5099,7 @@ impl Screen {
     }
 
     /// What a companion needs, once among the panes, to show what it shows; [`Screen::release_companion`] undoes it.
-    /// The terminal opens as it is drawn with room.
+    /// A terminal opens as it is drawn with room.
     fn engage(&mut self, app: &App, companion: Companion) {
         let Some(thread) = self.shown_id() else { return };
         match companion {
@@ -5026,13 +5118,18 @@ impl Screen {
                 self.pull_request_panes.insert(id, pane);
                 self.read_pull_request_again(app, id);
             }
+            Companion::Terminal(number) => {
+                let page = TerminalPage::new(app, number, &self.terminals_followed, &self.clicks);
+                self.main.add(&page.view.absolute());
+                self.terminals.insert(number, page);
+            }
             Companion::File(id) => {
                 let pane = FilePane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks);
                 self.main.add(&pane.view.absolute());
                 self.file_panes.insert(id, pane);
                 self.read_file(app, id);
             }
-            Companion::Terminal | Companion::Launcher => {}
+            Companion::Launcher => {}
         }
     }
 
@@ -5413,9 +5510,9 @@ impl Screen {
         let Some(kept) = thread.started_by.and_then(|started_by| self.interface.panes(started_by)) else {
             return Panes::default();
         };
-        let (children, ended) = (self.children(), !thread.terminal && self.reachable());
+        let (children, reachable) = (self.children(), self.reachable());
         kept.map(|companion| match companion {
-            Companion::Terminal if ended => None,
+            Companion::Terminal(number) if reachable && !thread.terminals.contains(&number) => None,
             Companion::PullRequest(id) if id.in_thread(thread).is_none() => None,
             companion => companion.map_child(|task| {
                 let id = children.of(thread.tasks.iter().find(|named| named.id == task)?)?;
@@ -5489,15 +5586,29 @@ impl Screen {
     }
 
     fn open_companion(&mut self, app: &App, companion: Companion) {
+        self.open_companions(app, [companion]);
+    }
+
+    /// Laid out and drawn once all are placed, so that none is sized or opened for a layout between two of them.
+    fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
-        self.panes.open(companion, middle, height);
+        for companion in companions {
+            self.panes.open(companion, middle, height);
+        }
         self.reveal(app);
     }
 
     fn close_companion(&mut self, app: &App, companion: Companion) {
+        self.close_companions(app, [companion]);
+    }
+
+    /// As [`Screen::open_companions`], laid out and drawn once all are gone.
+    fn close_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
-        if self.panes.close(companion, middle, height) {
-            self.release_companion(companion);
+        for companion in companions {
+            if self.panes.close(companion, middle, height) {
+                self.release_companion(companion);
+            }
         }
         self.reveal(app);
     }
@@ -5505,9 +5616,12 @@ impl Screen {
     fn release_companion(&mut self, companion: Companion) {
         match companion {
             // It goes on in the daemon, which is told the interface no longer follows it.
-            Companion::Terminal => {
-                if let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on)) {
-                    (self.send)(self.on, leave);
+            Companion::Terminal(number) => {
+                if let Some(mut page) = self.terminals.remove(&number) {
+                    if let Some(leave) = page.leave().filter(|_| self.up(self.on)) {
+                        (self.send)(self.on, leave);
+                    }
+                    page.view.detach();
                 }
             }
             // Its thread stays followed, as every thread opened does.
@@ -5555,12 +5669,12 @@ impl Screen {
         self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
     }
 
-    /// After the views, the thread's pull requests in the order linked, then its children newest first, as the agents
-    /// dialog lists them. The pull request T3 Code's panel would open takes its letter.
+    /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
+    /// newest first, as the agents dialog lists them. The pull request T3 Code's panel would open takes its letter.
     fn offers(&self, app: &App) -> Vec<Offer> {
         let views = [
             (Companion::Changes, Command::Changes, "Changes", "c"),
-            (Companion::Terminal, Command::Terminal, "Terminal", "t"),
+            (Companion::Terminal(self.next_terminal()), Command::Terminal, "New terminal", "t"),
         ];
         let views = views.into_iter().filter(|(_, command, ..)| self.works(app, *command));
         let views = views.map(|(companion, _, name, letter)| Offer {
@@ -5572,6 +5686,12 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
+            if self.works(app, Command::Terminal) {
+                for &number in &thread.terminals {
+                    let (companion, name) = (Companion::Terminal(number), format!("Terminal {}", number.0));
+                    others.push(Offer { companion, name, aside: Aside::Kind("running") });
+                }
+            }
             let current = thread.current_pull_request().map(PullRequestId::of);
             for link in thread.shown_pull_requests() {
                 let title = link.snapshot.as_ref().map(|snapshot| one_line(app, &snapshot.title)).unwrap_or_default();
@@ -5600,7 +5720,7 @@ impl Screen {
         match launched {
             Some(Launched::Back) => self.close_companion(app, Companion::Launcher),
             Some(Launched::Chose(Companion::Changes)) => self.run(app, Command::Changes),
-            Some(Launched::Chose(Companion::Terminal)) => self.run(app, Command::Terminal),
+            Some(Launched::Chose(Companion::Terminal(number))) => self.open_terminal(app, number),
             Some(Launched::Chose(Companion::Child(id))) => self.open_beside(app, id),
             Some(Launched::Chose(Companion::PullRequest(id))) => self.open_pull_request(app, id),
             Some(Launched::Chose(Companion::File(id))) => self.open_file(app, id, None),
@@ -5637,9 +5757,9 @@ impl Screen {
         self.laid.alone && matches!(self.panes.keys(), Pane::Companion(_))
     }
 
-    fn terminal_focused(&mut self, app: &App) {
-        if self.panes.shows(Companion::Terminal) && self.terminal.has_focus() {
-            self.keys_to(app, Pane::Companion(Companion::Terminal));
+    fn terminal_focused(&mut self, app: &App, number: TerminalNumber) {
+        if self.terminals.get(&number).is_some_and(TerminalPage::has_focus) {
+            self.keys_to(app, Pane::Companion(Companion::Terminal(number)));
         }
     }
 
@@ -5731,20 +5851,22 @@ impl Screen {
                     drop(bindings);
                     self.changes.draw(app, down, self.reachable(), lit, others, &self.comments);
                 }
-                Companion::Terminal => {
+                Companion::Terminal(number) => {
                     // Only while the daemon can be told, so that a terminal it was not told of, or a new room, is
                     // asked for once it can be.
-                    if self.reachable() {
-                        let unopened = self.shown_id().filter(|shown| self.terminal.thread() != Some(shown.id));
-                        let asked = match unopened {
-                            Some(shown) => self.terminal.open(shown.id),
-                            None => self.terminal.resized(),
+                    if self.reachable()
+                        && let Some(shown) = self.shown_id()
+                        && let Some(page) = self.terminals.get_mut(&number)
+                    {
+                        let asked = match page.thread() == Some(shown.id) {
+                            true => page.resized(),
+                            false => page.open(shown.id),
                         };
                         if let Some(asked) = asked {
                             (self.send)(self.on, asked);
                         }
                     }
-                    self.draw_terminal(app);
+                    self.draw_terminal(app, number);
                 }
                 Companion::Launcher => {
                     let offers = self.offers(app);
@@ -5861,8 +5983,10 @@ impl Screen {
         }
     }
 
-    fn draw_terminal(&self, app: &App) {
-        if let Shown::Thread(conversation) = &self.shown {
+    fn draw_terminal(&self, app: &App, number: TerminalNumber) {
+        if let Shown::Thread(conversation) = &self.shown
+            && let Some(page) = self.terminals.get(&number)
+        {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
             let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
@@ -5875,10 +5999,11 @@ impl Screen {
             let keys = BarKeys {
                 back: bindings.key_of(Command::Terminal, works),
                 close: bindings.key_of(Command::TerminalClose, works),
+                several: self.terminals.len() > 1,
             };
             let down = self.disconnected.get(&self.on).map(down_word);
-            let lit = self.keys_in() == Some(Companion::Terminal);
-            self.terminal.draw(app, &folder, thread.state(), down, &keys, lit);
+            let lit = self.keys_in() == Some(Companion::Terminal(number));
+            page.draw(app, &folder, thread.state(), down, &keys, lit);
         }
     }
 
@@ -5907,10 +6032,12 @@ impl Screen {
                     pane.focus(app);
                 }
             }
-            Some(Companion::Terminal) => {
+            Some(Companion::Terminal(number)) => {
                 // While it opens the terminal has no widget to take the keyboard, so the screen keeps its keys.
                 app.blur();
-                self.terminal.focus();
+                if let Some(page) = self.terminals.get(&number) {
+                    page.focus();
+                }
             }
         }
         self.message_box.border_color(self.box_edge(&app.theme()));
@@ -6209,20 +6336,27 @@ impl Screen {
                     self.followed.insert(id, thread);
                     return self.refresh(app);
                 }
-                let ended = !thread.terminal;
+                let running = thread.terminals.clone();
                 self.install(app, machine, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
-                    if let Some(follow) = self.terminal.follow_again(id.id) {
-                        (self.send)(machine, follow);
+                    for page in self.terminals.values_mut() {
+                        if let Some(follow) = page.follow_again(id.id) {
+                            (self.send)(machine, follow);
+                        }
                     }
                 }
                 // A terminal pane kept while the link was down that never opened is gone with its shell, as one
                 // restored then would have been.
-                if ended && self.shown_id() == Some(id) && self.terminal.thread() != Some(id.id) {
+                if self.shown_id() == Some(id) {
+                    let pages = self.terminals.iter();
+                    let unopened = pages.filter(|(_, page)| page.thread() != Some(id.id)).map(|(number, _)| *number);
+                    let gone: Vec<TerminalNumber> = unopened.filter(|number| !running.contains(number)).collect();
                     let (middle, height) = self.panes_room(app);
-                    if self.panes.close(Companion::Terminal, middle, height) {
-                        self.release_companion(Companion::Terminal);
+                    for number in gone {
+                        if self.panes.close(Companion::Terminal(number), middle, height) {
+                            self.release_companion(Companion::Terminal(number));
+                        }
                     }
                 }
                 // The daemon takes each message once, however many times it comes.
@@ -6957,7 +7091,9 @@ impl Screen {
             if let Shown::Thread(conversation) = &self.shown {
                 conversation.borrow_mut().set_reachable(app, false);
             }
-            self.terminal.disconnected();
+            for page in self.terminals.values_mut() {
+                page.disconnected();
+            }
         }
         for (_, conversation) in self.children_shown().filter(|(id, _)| id.machine == machine) {
             conversation.borrow_mut().set_reachable(app, false);
@@ -7049,7 +7185,7 @@ impl Screen {
         let finding = self.over.is_none() && self.keys_in().is_none() && self.find.is_open();
         let (heading, hints) = match self.over {
             // The terminal's keys are its shell's.
-            None if self.keys_in() == Some(Companion::Terminal) => ("Here", Vec::new()),
+            None if matches!(self.keys_in(), Some(Companion::Terminal(_))) => ("Here", Vec::new()),
             None if self.keys_in() == Some(Companion::Changes) => ("Here, in the changes", self.changes.named.all()),
             None if self.keys_in() == Some(Companion::Launcher) => ("Here, in the new pane", Vec::new()),
             None if let Some(Companion::Child(id)) = self.keys_in() => (
@@ -7403,7 +7539,9 @@ impl Screen {
         for (_, conversation) in self.children_shown() {
             conversation.borrow_mut().retheme(app);
         }
-        self.terminal.retheme(app);
+        for page in self.terminals.values() {
+            page.retheme(app);
+        }
         self.redraw(app);
     }
 
