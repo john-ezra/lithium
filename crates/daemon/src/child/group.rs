@@ -167,6 +167,16 @@ impl Groups {
     }
 
     pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<Started> {
+        self.start_session_of(None, named, command)
+    }
+
+    /// With a thread, [`Self::end_all_of`] ends it with the thread's others.
+    pub(crate) fn start_session_of(
+        &self,
+        thread: Option<ThreadId>,
+        named: &'static str,
+        command: &mut Command,
+    ) -> io::Result<Started> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -175,7 +185,7 @@ impl Groups {
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
-        self.spawned(&mut state, command, None, named, Ends::Group)
+        self.spawned(&mut state, command, thread, named, Ends::Group)
     }
 
     /// `command`'s standard input must be a terminal, which becomes the controlling terminal of its session.

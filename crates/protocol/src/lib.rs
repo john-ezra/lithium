@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 79;
+pub const PROTOCOL_VERSION: u32 = 80;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +413,11 @@ pub enum ClientMessage {
     SetProjectDefaults {
         project: ProjectId,
         defaults: Defaults,
+    },
+    /// In place of the project's actions. Answered with [`DaemonMessage::Project`] or [`DaemonMessage::Refused`].
+    SetProjectActions {
+        project: ProjectId,
+        actions: Vec<ProjectAction>,
     },
     /// Applies in projects whose own defaults name no mode. Told to every list follower with
     /// [`DaemonMessage::NewThreads`]; there is no other answer.
@@ -903,6 +908,27 @@ pub struct Project {
     pub active: Option<u64>,
     #[serde(default, skip_serializing_if = "Defaults::is_empty")]
     pub defaults: Defaults,
+    /// In the order the user put them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ProjectAction>,
+}
+
+/// A command the user keeps with a project, run in a thread's folder. As T3 Code's project scripts, of which Lithium so
+/// far runs only the first set to run on a worktree's creation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAction {
+    /// Unique within the project, and kept as the action changes.
+    pub id: String,
+    pub name: String,
+    /// Run by the user's login shell.
+    pub command: String,
+    /// In each worktree the daemon makes for a thread of the project, as the thread starts, unless an agent that plans
+    /// or works below full access asked for the thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_on_worktree_create: bool,
+    /// For a run on a worktree's creation: the agent is given no message until the command has succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_waits: bool,
 }
 
 /// Each part that is set overrides what holds for every project.
@@ -933,6 +959,11 @@ pub struct DefaultModel {
 impl Project {
     pub fn activity(&self) -> Option<u64> {
         self.active.or(self.added)
+    }
+
+    /// The one run as a worktree of the project is made.
+    pub fn setup(&self) -> Option<&ProjectAction> {
+        self.actions.iter().find(|action| action.run_on_worktree_create)
     }
 }
 
@@ -1175,6 +1206,11 @@ pub enum ThreadEvent {
     Commands {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<BackgroundCommand>,
+    },
+    /// As [`Thread::setup_printed`] says, in place of those said before. Not recorded in the thread's file.
+    SetupPrinted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lines: Vec<String>,
     },
     /// Sent when the agent is handed a message to run on it, or when an agent launched the thread, with no message, to
     /// run on it.
@@ -1510,6 +1546,9 @@ pub struct Thread {
     /// an unended task does, until the agent has begun the turn its end wakes it to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<BackgroundCommand>,
+    /// The last lines the open [`ItemKind::Setup`] has printed, oldest first. Not kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_printed: Vec<String>,
     /// `None` for an agent that takes no such choice.
     #[serde(default)]
     pub selection: Option<Selection>,
@@ -2285,6 +2324,10 @@ pub enum ItemKind {
     /// Its text is empty; [`Item::todos`] holds the agent's list of its own work as the agent last said it in the turn,
     /// which has one such item at most. It ends with its turn.
     Todos,
+    /// The project's setup action, which the daemon runs in the worktree it made for the thread. Its text is the
+    /// action's name and its input the command. It joins the conversation open, outside any turn, and ends complete
+    /// where the command succeeded; its attachments are what the command printed and, where it failed, why.
+    Setup,
 }
 
 impl ItemKind {
@@ -2312,6 +2355,7 @@ impl Thread {
             context: None,
             starting: None,
             commands: Vec::new(),
+            setup_printed: Vec::new(),
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
@@ -2433,6 +2477,7 @@ impl Thread {
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
             ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
+            ThreadEvent::SetupPrinted { lines } => self.setup_printed.clone_from(lines),
             ThreadEvent::Selected { selection } => {
                 // A runtime mode the program said it moved into belongs to the previous choice, so a new mode or plan
                 // drops it until the program says again. Its words for its mode stay, since it may say them before the
@@ -2594,6 +2639,12 @@ impl Thread {
     /// The daemon's own wake messages are not the user's to change, remove, or send into a turn.
     pub fn users_waiting(&self, message: ItemId) -> bool {
         self.waiting.iter().any(|waiting| waiting.id == message) && !self.is_wake(message)
+    }
+
+    /// A child thread's first message, the task its parent's agent gave it. Its project's setup may come before it.
+    pub fn parent_task(&self) -> Option<ItemId> {
+        self.delegated_from.as_ref()?;
+        self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| item.id)
     }
 
     pub fn is_wake(&self, message: ItemId) -> bool {

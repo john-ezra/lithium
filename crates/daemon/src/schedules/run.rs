@@ -2,6 +2,7 @@ use super::{Schedules, time};
 use crate::child;
 use crate::daemon::{Daemon, Launch, Unlaunched, no_such_thread};
 use crate::projects::no_such_project;
+use crate::setup::AskedBy;
 use crate::thread::{Sent, Thread};
 use lithium_protocol::{
     Item, ItemKind, NewWorktree, RunStatus, Schedule, ScheduleId, ScheduledTask, SendId, Thread as Snapshot, ThreadId,
@@ -146,6 +147,9 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         worktree: worktree.as_ref(),
         message: Some((task.prompt.clone(), sent)),
         selection: task.selection.clone(),
+        // T3 Code asks of an agent's task what it asks of the thread the task runs in, and lets the user's run the
+        // setup. A task the user made here runs in full access, without planning, so its own modes answer for both.
+        asked_by: AskedBy::agent(&task.selection.clone().unwrap_or_default()),
     };
     match daemon.launch(launch).await {
         Ok(thread) => Ok(thread.id()),

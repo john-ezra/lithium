@@ -11,7 +11,7 @@ use crate::models::Catalog;
 use crate::notify;
 use crate::theme;
 use crate::window::Window;
-use lithium_protocol::{Account, DefaultModel, Defaults, RuntimeMode, Writer};
+use lithium_protocol::{Account, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -72,7 +72,7 @@ impl Section {
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
             Section::ScheduledTasks => "Prompts that run on a schedule",
-            Section::Projects => "What each project's new threads start on",
+            Section::Projects => "Defaults and setup command of each project",
             Section::SourceControl => "Linear",
             Section::Environments => "Machines linked with this one",
             Section::Archive => "Archived threads",
@@ -98,7 +98,9 @@ impl Section {
             ],
             Section::Threads => &["permissions", "mode", "default", "new threads", "supervised", "full access"],
             Section::ScheduledTasks => &["schedule", "scheduled", "tasks", "workflows"],
-            Section::Projects => &["defaults", "project settings", "model", "new thread"],
+            Section::Projects => {
+                &["defaults", "project settings", "model", "new thread", "setup", "script", "worktree", "command"]
+            }
             Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
             Section::Environments => &["machines", "connections", "pair", "link", "allow", "tailscale"],
             Section::Archive => &["archived", "unarchive"],
@@ -129,13 +131,14 @@ pub enum Act {
     Writer,
     Mode(RuntimeMode),
     Project(ProjectAt),
+    Setup(ProjectAt),
 }
 
 impl Act {
     fn does(self) -> &'static str {
         match self {
             Act::Theme(_) | Act::Notify(_) | Act::Mode(_) => "choose",
-            Act::Accounts | Act::Writer | Act::Project(_) => "open",
+            Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) => "open",
         }
     }
 }
@@ -158,7 +161,8 @@ pub struct Held {
     pub accounts: Vec<Account>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
-    pub projects: Vec<(ProjectAt, String, Defaults)>,
+    /// Each with its name as the list shows it.
+    pub projects: Vec<(ProjectAt, String, Project)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,9 +414,14 @@ impl Settings {
                 if held.projects.is_empty() {
                     lines.push(Line::Said("No projects yet.".to_owned()));
                 }
-                lines.extend(held.projects.iter().map(|(project, name, defaults)| {
-                    choice(Act::Project(*project), name, starts_on(app, held, project.machine, defaults), false)
-                }));
+                for (at, name, project) in &held.projects {
+                    lines.push(Line::Heading(name.clone()));
+                    let starts_on = starts_on(app, held, at.machine, &project.defaults);
+                    lines.push(choice(Act::Project(*at), "New threads", starts_on, false));
+                    let setup =
+                        project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
+                    lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
+                }
             }
             // Sections shown in a view apart never open here.
             Some(_) => {}
