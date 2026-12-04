@@ -374,7 +374,7 @@ const NO_PROJECT_KEYS: &[Named] = &[
 const SHUT_KEYS: &[Named] = &[
     Own("enter", "show settled"),
     Own("esc", "back"),
-    Run(Command::Archive),
+    Run(Command::ArchiveSettled),
     Run(Command::AddProject),
     Run(Command::Settings),
     Own("↑↓", "choose"),
@@ -383,7 +383,7 @@ const SHUT_KEYS: &[Named] = &[
 const OPEN_KEYS: &[Named] = &[
     Own("enter", "hide settled"),
     Own("esc", "back"),
-    Run(Command::Archive),
+    Run(Command::ArchiveSettled),
     Run(Command::AddProject),
     Run(Command::Settings),
     Own("↑↓", "choose"),
@@ -400,6 +400,7 @@ const THREAD_KEYS: &[Named] = &[
     Run(Command::Pin),
     Run(Command::Settle),
     Run(Command::Archive),
+    Run(Command::ArchiveSettled),
     Run(Command::Unread),
     Run(Command::TurnIntoProject),
     Run(Command::AddProject),
@@ -1320,7 +1321,7 @@ impl List {
             Command::Retitle => shown && thread.is_some_and(|thread| !thread.titling),
             Command::Pin | Command::Settle => shown && thread.is_some(),
             Command::Defaults => shown && project,
-            Command::Archive if chosen == Some(Spot::Settled) => shown,
+            Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
             Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
             Command::TurnIntoProject => {
                 shown && self.chosen_thread(app).is_some_and(|(at, thread)| self.alone(at) && !runs(thread.state))
@@ -1341,7 +1342,6 @@ impl List {
             Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
             Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
             Command::Delete if project => "Remove project",
-            Command::Archive if self.chosen(app) == Some(Spot::Settled) => "Archive settled threads",
             Command::Rename if project => "Rename project",
             Command::Rename => "Rename thread",
             command => entry_of(command).title,
@@ -1402,11 +1402,11 @@ impl List {
             (Command::Archive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Archive })
             }
-            (Command::Archive, Some(Spot::Settled)) if self.shelving.is_some() => {
+            (Command::ArchiveSettled, _) if self.shelving.is_some() => {
                 self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
                 None
             }
-            (Command::Archive, Some(Spot::Settled)) => {
+            (Command::ArchiveSettled, _) => {
                 let threads = self.on_shelf();
                 let left = threads.iter().filter_map(|at| Some((*at, self.threads.get(at)?.title.clone()))).collect();
                 self.shelving = Some(Shelving { left, ..Shelving::default() });
@@ -2251,7 +2251,6 @@ impl List {
             Command::Settle if place.settled.is_some() => "un-settle",
             Command::Retitle if titling => "regenerating…",
             Command::Delete if project => "remove",
-            Command::Archive if self.cursor == Some(Spot::Settled) => "archive all",
             command => entry_of(command).hint,
         };
         let bindings = self.bindings.borrow();
@@ -2548,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn archiving_the_settled_shelf_archives_every_settled_thread_and_no_other() {
+    fn archiving_the_settled_threads_archives_every_settled_thread_and_no_other_whatever_row_is_marked() {
         let mut threads = threads();
         let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
         threads.push(kept(5, PROJECT, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
@@ -2557,9 +2556,8 @@ mod tests {
         threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
         let (app, sent) = listing(100, 24, threads);
         app.press("alt+l");
-        mark(&app, "▸ Settled");
         sent.borrow_mut().clear();
-        app.press("e");
+        app.press("shift+e");
 
         let mut archived: Vec<u64> = (sent.borrow().iter())
             .filter_map(|message| match message {
