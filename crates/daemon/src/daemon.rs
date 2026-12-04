@@ -1,6 +1,6 @@
 use crate::account::Account;
 use crate::accounts::{Accounts, Launching, Provided, Provider};
-use crate::agent::{Agent, Asker, Commander, Constructor, ListFuture, Lister};
+use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, Fork, ListFuture, Lister};
 use crate::checkpoint::Checkpoints;
 use crate::files;
 use crate::git::{Git, Made, WorkTree};
@@ -21,7 +21,7 @@ use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, Said};
 use crate::sync::Syncing;
 use crate::terminal::{Feed, Following, Terminal, Terminals};
-use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
+use crate::thread::{ForkPoint, HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
@@ -80,7 +80,7 @@ impl Agents {
     pub fn register(
         mut self,
         name: impl Into<String>,
-        constructor: impl Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync + 'static,
+        constructor: impl Fn(&Path, Conversation) -> Box<dyn Agent> + Send + Sync + 'static,
     ) -> Self {
         let name = name.into();
         let registry = self.registry.get_mut().expect("the agents are consistent");
@@ -92,7 +92,7 @@ impl Agents {
     pub fn register_choosing(
         mut self,
         name: impl Into<String>,
-        constructor: impl Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync + 'static,
+        constructor: impl Fn(&Path, Conversation) -> Box<dyn Agent> + Send + Sync + 'static,
         lister: Lister,
     ) -> Self {
         let name = name.into();
@@ -325,6 +325,20 @@ pub(crate) enum Opened {
 struct Starting(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
 /// Dropped however the making ends, a panic included, so that the start is never left under way.
+enum Making<'a> {
+    Thread {
+        agent: Option<&'a str>,
+        folder: &'a str,
+        worktree: Option<&'a NewWorktree>,
+        first: Option<&'a str>,
+        asked_by: AskedBy,
+    },
+    Fork {
+        thread: ThreadId,
+        reply: ItemId,
+    },
+}
+
 struct Ending<'a> {
     daemon: &'a Daemon,
     send_id: SendId,
@@ -349,6 +363,10 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, under_way)) {
         starting.remove(&send_id);
     }
+}
+
+fn forked_conversation(point: &ForkPoint) -> Conversation {
+    Conversation::Forked(Fork { native: point.native.clone(), history: crate::handoff::history(point) })
 }
 
 const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This workspace may contain changes from \
@@ -458,18 +476,32 @@ impl Daemon {
         })?;
         place_in_projects(&projects, &mut stored, &git)
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
-        for mut stored in stored {
+        // A fork is newer than the thread it was forked from, which is served first.
+        stored.sort_unstable_by_key(|stored| stored.thread.id.0);
+        for stored in stored {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
+            let forked = stored.thread.forked_from.as_ref().and_then(|from| {
+                threads.get(&from.thread).and_then(|source: &Served| source.thread.fork_point_at(from.turn))
+            });
+            // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked.
+            let conversation = match (stored.kept.clone(), &forked) {
+                (kept, Some(point)) if kept.is_none() || stored.thread.turns.is_empty() => forked_conversation(point),
+                (kept, _) => Conversation::kept(kept),
+            };
             // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
             let agent: Box<dyn Agent> = match stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
                 true => Box::new(Relay::default()),
-                false => constructor(Path::new(&stored.thread.folder), stored.kept.take()),
+                false => constructor(Path::new(&stored.thread.folder), conversation),
             };
             let chooses = agents.chooses(&stored.thread.agent);
             let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
             let serving = Serving { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
-            threads.insert(id, Served::taken_up(stored, agent, chooses, account, serving, false));
+            let served = Served::taken_up(stored, agent, chooses, account, serving, false);
+            if let Some(point) = &forked {
+                served.thread.inherit(point);
+            }
+            threads.insert(id, served);
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         let machines = Arc::new(Machines::new(store.machines().to_owned()));
@@ -536,8 +568,19 @@ impl Daemon {
         first: Option<&str>,
         asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
+        self.once(send_id, Making::Thread { agent, folder, worktree, first, asked_by }).await
+    }
+
+    /// Starts a thread that carries on `thread`'s conversation through the end of the turn `reply` answered in, as
+    /// [`lithium_protocol::ClientMessage::Fork`] says, once for each `send_id` as a start is.
+    pub(crate) async fn fork(&self, send_id: SendId, thread: ThreadId, reply: ItemId) -> Result<Arc<Thread>, String> {
+        self.once(send_id, Making::Fork { thread, reply }).await
+    }
+
+    /// Makes the thread a start names, unless its `send_id` already started one the daemon still has or is starting.
+    async fn once(&self, send_id: SendId, making: Making<'_>) -> Result<Arc<Thread>, String> {
         loop {
-            let (under_way, making) = {
+            let (under_way, claimed) = {
                 let mut starting = self.starting();
                 let threads = self.lock();
                 // A thread being deleted stays in the table a moment after the list is told it left, and is passed
@@ -560,9 +603,14 @@ impl Daemon {
                 }
             };
             // Only the start that put its making among those under way makes it, and only while it is there.
-            if let Some(telling) = making {
+            if let Some(telling) = claimed {
                 let ending = Ending { daemon: self, send_id, under_way: &under_way, telling };
-                let outcome = self.make(send_id, &under_way, agent, folder, worktree, first, asked_by).await;
+                let outcome = match making {
+                    Making::Thread { agent, folder, worktree, first, asked_by } => {
+                        self.make(send_id, &under_way, agent, folder, worktree, first, asked_by).await
+                    }
+                    Making::Fork { thread, reply } => self.make_fork(send_id, &under_way, thread, reply).await,
+                };
                 ending.tell(&outcome);
                 return outcome;
             }
@@ -613,7 +661,7 @@ impl Daemon {
         origin.project = Some(project);
         let (store, name) = (self.store.clone(), agent.to_owned());
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
-        let agent = constructor(Path::new(&path), None);
+        let agent = constructor(Path::new(&path), Conversation::New);
         let created = tokio::task::spawn_blocking(move || store.create(&name, &path, &origin, send_id)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
@@ -650,6 +698,51 @@ impl Daemon {
         Ok(thread)
     }
 
+    /// The fork stops being under way in the moment it joins the table. It works in the folder of the thread it was
+    /// forked from, as T3 Code's fork works in its source's worktree, and made no worktree, so deleting it removes none.
+    async fn make_fork(
+        &self,
+        send_id: SendId,
+        under_way: &Arc<Starting>,
+        thread: ThreadId,
+        reply: ItemId,
+    ) -> Result<Arc<Thread>, String> {
+        let source = self.thread(thread).ok_or_else(|| no_such_thread(thread))?;
+        let mut point = source.fork_point(reply)?;
+        let Some(constructor) = self.agents.constructor(&point.agent) else {
+            return Err(format!("this daemon has no agent named \"{}\"", point.agent));
+        };
+        let (chooses, launching) = (self.agents.chooses(&point.agent), self.agents.launching(&point.agent));
+        let (folder, mut origin, _) = self.place(point.folder.clone(), None).await?;
+        origin.project = Some(point.project);
+        let agent = constructor(Path::new(&folder), forked_conversation(&point));
+        let (store, name, from, first) =
+            (self.store.clone(), point.agent.clone(), point.from.clone(), point.first_item());
+        let created =
+            tokio::task::spawn_blocking(move || store.create_fork(&name, &folder, &origin, send_id, &from, first))
+                .await;
+        let stored = match created.map_err(io::Error::other).flatten() {
+            Ok(stored) => stored,
+            Err(error) => return Err(format!("the daemon cannot keep a new thread: {error}")),
+        };
+        let id = stored.thread.id;
+        let mut starting = self.starting();
+        let mut threads = self.lock();
+        let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
+        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), false);
+        served.thread.inherit(&point);
+        if let Some(selection) = point.selection.take() {
+            served.thread.select(selection);
+        }
+        served.head.read();
+        let thread = served.thread.clone();
+        threads.insert(id, served);
+        forget(&mut starting, send_id, under_way);
+        drop((threads, starting));
+        self.touch(point.project);
+        Ok(thread)
+    }
+
     /// With no message, the thread holds the launch's selection until one comes.
     pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, Unlaunched> {
         let Launch { start, agent, folder, worktree, message, selection, asked_by } = launch;
@@ -681,7 +774,8 @@ impl Daemon {
         let Some(constructor) = self.agents.constructor(&task.agent) else {
             return Err(format!("this daemon has no agent named \"{}\"", task.agent));
         };
-        self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), None)).await
+        self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), Conversation::New))
+            .await
     }
 
     pub(crate) async fn start_subagent(
@@ -1007,10 +1101,26 @@ impl Daemon {
             match threads.get(&id) {
                 None => Err(no_such_thread(id)),
                 Some(_) if files && !restorable(&threads, id) => Err(SHARED_WORKSPACE.to_owned()),
-                Some(served) => Ok(served.thread.clone()),
+                Some(served) => Ok((served.thread.clone(), self.refork(&threads, &served.thread, message))),
             }
         };
-        async move { thread?.rewind(message, files).await }
+        async move {
+            let (thread, refork) = thread?;
+            thread.rewind(message, files, refork).await
+        }
+    }
+
+    /// A fork rewound to its first turn of its own is again a fork yet to be sent a message, and carries on from where
+    /// it was forked as one does, natively or not, rather than from a conversation of its own cut back to nothing. `None`
+    /// otherwise, and once the thread forked from is gone, when it starts afresh.
+    fn refork(&self, threads: &HashMap<ThreadId, Served>, thread: &Thread, message: ItemId) -> Option<Box<dyn Agent>> {
+        let first = |snapshot: &lithium_protocol::Thread| snapshot.turns.first() == Some(&message);
+        let (from, agent, folder) = thread.read(|snapshot| {
+            first(snapshot).then(|| (snapshot.forked_from.clone(), snapshot.agent.clone(), snapshot.folder.clone()))
+        })??;
+        let from = from?;
+        let point = threads.get(&from.thread)?.thread.fork_point_at(from.turn)?;
+        Some(self.agents.constructor(&agent)?(Path::new(&folder), forked_conversation(&point)))
     }
 
     pub(crate) fn stop_subagent(

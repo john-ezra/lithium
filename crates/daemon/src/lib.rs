@@ -20,6 +20,7 @@ mod git;
 mod git_actions;
 mod github;
 mod guidance;
+mod handoff;
 mod head;
 mod jsonrpc;
 mod limits;
@@ -48,8 +49,8 @@ mod writer;
 
 pub use accounts::{Launching, Provided, Provider, Setup};
 pub use agent::{
-    Agent, Background, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister,
-    NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, Given,
+    ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;

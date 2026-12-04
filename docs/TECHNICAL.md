@@ -155,6 +155,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show changes | `diff.toggle` | Alt+C | The page and the list |
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
+| Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
 | Show agents | `thread.agents` | Alt+A | The page and the list |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
 | Choose model | `modelPicker.toggle` | Alt+M | The page and the list |

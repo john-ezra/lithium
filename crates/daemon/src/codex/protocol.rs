@@ -180,6 +180,8 @@ pub enum ClientRequest {
     ThreadStart(ThreadStartParams),
     #[serde(rename = "thread/resume")]
     ThreadResume(ThreadResumeParams),
+    #[serde(rename = "thread/fork")]
+    ThreadFork(ThreadForkParams),
     #[serde(rename = "thread/revert")]
     ThreadRevert(ThreadRevertParams),
     #[serde(rename = "turn/start")]
@@ -337,6 +339,18 @@ pub struct ThreadStartParams {
 pub struct ThreadResumeParams {
     pub thread_id: String,
     /// Otherwise the answer would hold the whole conversation.
+    pub exclude_turns: bool,
+    pub config: Config,
+}
+
+/// In the folder of the thread forked from.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkParams {
+    pub thread_id: String,
+    /// The turns after it are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<String>,
     pub exclude_turns: bool,
     pub config: Config,
 }
@@ -615,8 +629,9 @@ impl AccountResponse {
     }
 }
 
-/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Lithium reads. What the
-/// conversation runs on is only shown, so it is read leniently, and one Lithium cannot read is none.
+/// Definitions `v2/ThreadStartResponse`, `v2/ThreadResumeResponse`, and `v2/ThreadForkResponse`, which agree in what
+/// Lithium reads. What the conversation runs on is only shown, so it is read leniently, and one Lithium cannot read is
+/// none.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1784,6 +1799,18 @@ mod tests {
                 exclude_turns: true,
                 config: config(),
             }),
+            ClientRequest::ThreadFork(ThreadForkParams {
+                thread_id: thread(),
+                last_turn_id: Some("turn".to_owned()),
+                exclude_turns: true,
+                config: config(),
+            }),
+            ClientRequest::ThreadFork(ThreadForkParams {
+                thread_id: thread(),
+                last_turn_id: None,
+                exclude_turns: true,
+                config: config(),
+            }),
             ClientRequest::ThreadRevert(ThreadRevertParams { thread_id: thread(), before_turn_id: "turn".to_owned() }),
             ClientRequest::TurnSteer(TurnSteerParams {
                 thread_id: thread(),
@@ -2084,7 +2111,7 @@ mod tests {
         for (policy, kind) in policies.into_iter().zip(sandboxes) {
             let policy = || Some(serde_json::from_value(value(&policy)).unwrap());
             let sandbox = || Some(Sandbox { kind: serde_json::from_value(value(&kind)).unwrap() });
-            for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse"] {
+            for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse", "v2/ThreadForkResponse"] {
                 let response = ThreadResponse {
                     thread: ThreadRef { id: "thread".to_owned() },
                     model: Some("gpt-6.2-sol".to_owned()),

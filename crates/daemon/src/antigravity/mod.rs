@@ -12,11 +12,13 @@ mod write;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Asker, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Asker, Commander, Conversation, EndedFuture, Fork, FromUser, Lister, OpenItem, Start, Turn, TurnFailed,
+    TurnFuture, WakeFuture,
 };
 use crate::child::group::{Groups, Kept};
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::guidance::{Guidance, Tools};
+use crate::handoff;
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
@@ -348,13 +350,15 @@ impl Antigravity {
         self.groups.kill_all();
     }
 
-    pub fn agent(&self, folder: &Path, kept: Option<String>) -> AntigravityAgent {
-        AntigravityAgent {
-            antigravity: self.clone(),
-            folder: folder.to_owned(),
-            session: kept.filter(|session| !session.is_empty()),
-            connection: None,
-        }
+    /// Antigravity offers no fork of its own, so a fork's agent opens a session of its own and is given the
+    /// conversation in words.
+    pub fn agent(&self, folder: &Path, conversation: Conversation) -> AntigravityAgent {
+        let (session, history) = match conversation {
+            Conversation::New => (None, None),
+            Conversation::Kept(session) => (Some(session).filter(|session| !session.is_empty()), None),
+            Conversation::Forked(Fork { history, .. }) => (None, Some(history)),
+        };
+        AntigravityAgent { antigravity: self.clone(), folder: folder.to_owned(), session, history, connection: None }
     }
 }
 
@@ -364,6 +368,8 @@ pub struct AntigravityAgent {
     antigravity: Antigravity,
     folder: PathBuf,
     session: Option<String>,
+    /// A fork's conversation in words, given ahead of the first message until a prompt carries it.
+    history: Option<String>,
     /// Kept only when the last turn ended as Antigravity said it did, and read between turns until it ends.
     connection: Option<Connection>,
 }
@@ -1030,7 +1036,9 @@ impl Agent for AntigravityAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            let (connection, prompt) = self.deliver(text, turn).await?;
+            let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
+            let (connection, prompt) = self.deliver(carried.as_deref().unwrap_or(text), turn).await?;
+            self.history = None;
             self.follow(connection, prompt, turn).await
         })
     }
@@ -1076,7 +1084,7 @@ mod tests {
 
     fn agy(script: Script, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
         let launch = playing("Antigravity's agy", vec![script], Arc::clone(sent), Arc::clone(let_go));
-        Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
+        Antigravity::new(move |_| launch()).agent(Path::new("/"), Conversation::New)
     }
 
     async fn answered_noting(
@@ -1135,7 +1143,7 @@ mod tests {
 
     fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
         let launch = deaf_after("Antigravity's agy", writes, Arc::clone(let_go));
-        Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
+        Antigravity::new(move |_| launch()).agent(Path::new("/"), Conversation::New)
     }
 
     async fn let_go_of(let_go: &AtomicUsize) {

@@ -37,6 +37,7 @@ pub enum Command {
     /// To the pane or the column on that side.
     Focus(Toward),
     Rewind,
+    Fork,
     Model,
     Effort,
     Mode,
@@ -150,6 +151,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Changes, "diff.toggle", &["alt+c"], Place::PageOrList, "changes", "Show changes", &["diff", "changes", "files"]),
     entry(Command::PullRequest, "pullRequest.toggle", &["alt+p"], Place::PageOrList, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]),
     entry(Command::Rewind, "thread.rewind", &["alt+e"], Place::PageOrList, "edit from here", "Edit from here", &["rewind", "revert", "undo"]),
+    entry(Command::Fork, "thread.fork", &["ctrl+alt+e"], Place::PageOrList, "fork", "Fork from a reply", &["fork", "branch", "copy", "conversation"]),
     entry(Command::Agents, "thread.agents", &["alt+a"], Place::PageOrList, "agents", "Show agents", &["agents", "tasks", "delegated"]),
     entry(Command::PreviousAgents, "thread.previousAgents", &[], Place::PageOrList, "previous agents", "Show previous agents", &["previous agents", "ended", "finished", "subagents", "details"]),
     entry(Command::Model, "modelPicker.toggle", &["alt+m"], Place::PageOrList, "model", "Choose model", &["model", "provider", "options", "fast"]),
