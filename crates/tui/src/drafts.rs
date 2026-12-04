@@ -1,7 +1,9 @@
 //! Drafts are kept on the machine the interface runs on, whichever machine the thread's daemon runs on, each in a file
-//! named by the identifier of the start that made its thread. The folder and each file are the user's alone. A draft is
-//! written nowhere else and never logged.
+//! named by the identifier of the start that made its thread, and its comments, where it has any, in a file of that
+//! name with `.comments` after it. The folder and each file are the user's alone. A draft is written nowhere else and
+//! never logged.
 
+use crate::comments::Comment;
 use lithium_protocol::SendId;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -18,14 +20,23 @@ const PAUSE: Duration = Duration::from_millis(300);
 /// Starts the name of a draft still being written, which is never read as a draft.
 const INCOMING: &str = ".incoming-";
 
+const COMMENTS: &str = ".comments";
+
+/// What a thread's box holds that outlasts the interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    pub text: String,
+    pub comments: Vec<Comment>,
+}
+
 /// Clones share them.
 #[derive(Clone)]
 pub struct Drafts(Rc<Inner>);
 
 struct Inner {
     folder: Option<PathBuf>,
-    known: RefCell<HashMap<SendId, String>>,
-    due: RefCell<Option<(SendId, String)>>,
+    known: RefCell<HashMap<SendId, Written>>,
+    due: RefCell<Option<(SendId, Written)>>,
     /// Counts each pause begun, so that only the latest writes.
     pauses: Cell<u64>,
     /// Names the draft's file while it is written.
@@ -52,27 +63,36 @@ impl Drafts {
         }))
     }
 
-    pub fn read(&self, thread: SendId) -> String {
-        if let Some((due, text)) = &*self.0.due.borrow()
+    /// Comments that cannot be read are none.
+    pub fn read(&self, thread: SendId) -> Written {
+        if let Some((due, typed)) = &*self.0.due.borrow()
             && *due == thread
         {
-            return text.clone();
+            return typed.clone();
         }
-        let path = self.0.folder.as_ref().map(|folder| folder.join(thread.to_string()));
-        let text = path.and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
-        self.0.known.borrow_mut().insert(thread, text.clone());
-        text
+        let read = |suffix: &str| {
+            let path = self.0.folder.as_ref()?.join(format!("{thread}{suffix}"));
+            std::fs::read_to_string(path).ok()
+        };
+        let text = read("").unwrap_or_default();
+        let comments = read(COMMENTS).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let typed = Written { text, comments };
+        self.0.known.borrow_mut().insert(thread, typed.clone());
+        typed
     }
 
-    pub fn keep(&self, app: &App, thread: SendId, text: &str) {
-        if self.0.known.borrow().get(&thread).map(String::as_str) == Some(text) {
+    pub fn keep(&self, app: &App, thread: SendId, text: &str, comments: &[Comment]) {
+        let known =
+            self.0.known.borrow().get(&thread).is_some_and(|known| known.text == text && known.comments == comments);
+        if known {
             return;
         }
-        self.0.known.borrow_mut().insert(thread, text.to_owned());
-        if let Some((other, text)) = self.0.due.replace(Some((thread, text.to_owned())))
+        let typed = Written { text: text.to_owned(), comments: comments.to_vec() };
+        self.0.known.borrow_mut().insert(thread, typed.clone());
+        if let Some((other, typed)) = self.0.due.replace(Some((thread, typed)))
             && other != thread
         {
-            self.0.write(other, &text);
+            self.0.write(other, &typed);
         }
         let pause = self.0.pauses.get() + 1;
         self.0.pauses.set(pause);
@@ -84,12 +104,12 @@ impl Drafts {
         });
     }
 
-    pub fn keep_now(&self, thread: SendId, text: &str) {
-        self.0.known.borrow_mut().insert(thread, text.to_owned());
+    pub fn keep_now(&self, thread: SendId, typed: Written) {
         if self.0.due.borrow().as_ref().is_some_and(|(due, _)| *due == thread) {
             self.0.due.replace(None);
         }
-        self.0.write(thread, text);
+        self.0.write(thread, &typed);
+        self.0.known.borrow_mut().insert(thread, typed);
     }
 
     /// Called before the interface ends.
@@ -98,22 +118,32 @@ impl Drafts {
     }
 
     pub fn forget(&self, thread: SendId) {
-        self.keep_now(thread, "");
+        self.keep_now(thread, Written::default());
         self.0.known.borrow_mut().remove(&thread);
     }
 }
 
 impl Inner {
     fn write_due(&self) {
-        if let Some((thread, text)) = self.due.replace(None) {
-            self.write(thread, &text);
+        if let Some((thread, typed)) = self.due.replace(None) {
+            self.write(thread, &typed);
         }
     }
 
-    /// An empty `text` keeps none. A draft the disk will not take is not kept, and the box still holds it.
-    fn write(&self, thread: SendId, text: &str) {
+    /// A draft the disk will not take is not kept, and the box still holds it.
+    fn write(&self, thread: SendId, Written { text, comments }: &Written) {
+        let comments = match comments.is_empty() {
+            true => String::new(),
+            false => serde_json::to_string(comments).expect("comments are written as JSON"),
+        };
+        self.write_file(&thread.to_string(), text);
+        self.write_file(&format!("{thread}{COMMENTS}"), &comments);
+    }
+
+    /// An empty `text` keeps none.
+    fn write_file(&self, name: &str, text: &str) {
         let Some(folder) = &self.folder else { return };
-        let path = folder.join(thread.to_string());
+        let path = folder.join(name);
         if text.is_empty() {
             let _ = std::fs::remove_file(path);
             return;

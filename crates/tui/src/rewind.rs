@@ -86,7 +86,13 @@ impl Rewind {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && thread.woken_by(item.id).next().is_none()
         };
         let opened = |item: &&lithium_protocol::Item| thread.turns.contains(&item.id);
-        thread.items.iter().filter(users).filter(opened).map(|item| (item.id, item.text.clone())).collect()
+        thread
+            .items
+            .iter()
+            .filter(users)
+            .filter(opened)
+            .map(|item| (item.id, crate::comments::typed(&item.text).to_owned()))
+            .collect()
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {
