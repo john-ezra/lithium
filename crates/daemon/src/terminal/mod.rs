@@ -1,18 +1,20 @@
-//! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log or its disk.
-//! What a terminal showed is kept, in memory, only while it runs, and then only until each follower present at its end
-//! has been handed its last screen or has left. A follower that falls behind is sent the screen and its history as they
-//! stand instead of what it missed, so the history's bounds and the screen's size bound what it is sent however much
-//! was written.
+//! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log. Its history
+//! is kept on disk as T3 Code keeps it, readable by the user alone, so that a terminal started again after the daemon
+//! restarts shows what the last one of its number did, until it is closed, its shell exits, or its thread is archived or
+//! deleted. A follower that falls behind is sent the screen and its history as they stand instead of what it missed, so
+//! the history's bounds and the screen's size bound what it is sent however much was written.
 
+mod kept;
 mod pty;
 mod screen;
 mod shell;
 
+pub(crate) use kept::{Histories, Kept};
 pub(crate) use shell::{Shell, login_shell};
 
 use crate::child::group::Groups;
 use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
-use pty::{Ready, Wake};
+use pty::Wake;
 use screen::Screen;
 use std::ffi::OsString;
 use std::fs::File;
@@ -21,6 +23,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 
 const READ_AT_ONCE: usize = 16 * 1024;
@@ -70,25 +73,16 @@ impl Terminals {
         self.groups.end_all_of(thread).await
     }
 
-    /// `told` is called holding nothing of the terminal, so its `false` may come after another terminal started in its
-    /// place has told `true`. Must be called inside a Tokio runtime.
+    /// Takes up the history `kept` holds, and keeps its own there. `told` is called holding nothing of the terminal, so
+    /// its `false` may come after another terminal started in its place has told `true`. Must be called inside a Tokio
+    /// runtime.
     pub(crate) fn start(
         &self,
         thread: ThreadId,
         folder: &Path,
         size: TerminalSize,
+        kept: Kept,
         told: impl Fn(bool) + Send + 'static,
-    ) -> io::Result<Terminal> {
-        self.start_waiting(thread, folder, size, told, pty::wait)
-    }
-
-    fn start_waiting(
-        &self,
-        thread: ThreadId,
-        folder: &Path,
-        size: TerminalSize,
-        told: impl Fn(bool) + Send + 'static,
-        wait: impl FnMut(Option<&File>, bool, &Wake) -> io::Result<Ready> + Send + 'static,
     ) -> io::Result<Terminal> {
         let size = screen::fitted(size);
         let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
@@ -111,7 +105,7 @@ impl Terminals {
             wake: wake.clone(),
         };
         let state = State { stage: Stage::Running(live), followers: Vec::new(), next_follower: 0, ends: Some(ends) };
-        let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new() });
+        let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new(), kept });
         let ending = shared.clone();
         // How the shell exited is the user's to see, in the terminal, so it is not logged.
         tokio::spawn(async move {
@@ -122,10 +116,10 @@ impl Terminals {
             }
             ending.close();
         });
-        let relaying = shared.clone();
+        let (relaying, groups) = (shared.clone(), self.groups.clone());
         let relayed = std::thread::Builder::new()
             .name("lithiumd-terminal".to_owned())
-            .spawn(move || relay(&relaying, pty.master, &wake, told, wait));
+            .spawn(move || relay(&relaying, pty.master, &wake, told, size, &groups));
         if let Err(error) = relayed {
             shared.lock().ends = None;
             return Err(error);
@@ -146,6 +140,11 @@ impl Terminal {
 
     pub(crate) fn ended(&self) -> bool {
         matches!(self.shared.lock().stage, Stage::Ended)
+    }
+
+    /// Removes its history from disk, and writes none after.
+    pub(crate) fn forget(&self) {
+        self.shared.kept.remove();
     }
 
     pub(crate) fn open(&self, size: TerminalSize) -> (Following, Feed) {
@@ -277,6 +276,7 @@ struct Shared {
     state: Mutex<State>,
     /// Told when every process in the shell's session has ended.
     closed: Condvar,
+    kept: Kept,
 }
 
 struct State {
@@ -362,14 +362,10 @@ impl Shared {
 
 /// A wait that fails ends the shell's session first, as only a terminal whose session has ended has ended. The master
 /// closes as this returns, which hangs up the terminal on any process that left the session but kept it.
-fn relay(
-    shared: &Shared,
-    master: File,
-    wake: &Wake,
-    told: impl Fn(bool),
-    mut wait: impl FnMut(Option<&File>, bool, &Wake) -> io::Result<Ready>,
-) {
+fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
     told(true);
+    take_up(shared, size);
+    let mut keeping = Keeping { unwritten: Vec::new(), in_file: None, due: None };
     let mut buffer = vec![0; READ_AT_ONCE];
     // Once every process holding the terminal has closed it, the master says no more.
     let mut open = true;
@@ -378,11 +374,11 @@ fn relay(
             let mut state = shared.lock();
             let Stage::Running(live) = &mut state.stage else { break };
             if let Some(size) = live.asked.take() {
-                resize(live, &master, size);
+                resize(live, &master, size, &mut keeping);
             }
             open && !live.typed.is_empty()
         };
-        let ready = match wait(open.then_some(&master), writing, wake) {
+        let ready = match pty::wait(open.then_some(&master), writing, wake, keeping.within()) {
             Ok(ready) => ready,
             Err(error) => {
                 eprintln!("lithiumd: a terminal could not be waited on, so it was ended: {error}");
@@ -393,20 +389,27 @@ fn relay(
             }
         };
         if ready.read {
-            open = read(shared, &master, &mut buffer) != Taken::Closed;
+            open = read(shared, &master, &mut buffer, &mut keeping) != Taken::Closed;
         }
         if ready.write
             && let Stage::Running(live) = &mut shared.lock().stage
         {
             write(&mut live.typed, &master);
         }
+        keeping.write(shared, false);
     }
     // What was written as the session ended, which the terminal holds a bounded amount of, unless a process that left
     // the session goes on writing.
     for _ in 0..OUTPUT_BACKLOG {
-        if !open || read(shared, &master, &mut buffer) != Taken::Some {
+        if !open || read(shared, &master, &mut buffer, &mut keeping) != Taken::Some {
             break;
         }
+    }
+    // As T3 Code's client closes a terminal whose shell exited, which deletes its history; one the daemon ended as it
+    // stopped keeps it, to be taken up once the daemon starts again.
+    match groups.stopping() {
+        true => keeping.write(shared, true),
+        false => shared.kept.remove(),
     }
     let mut state = shared.lock();
     let Stage::Closing(live) = std::mem::replace(&mut state.stage, Stage::Ended) else {
@@ -423,6 +426,75 @@ fn relay(
     told(false);
 }
 
+/// At the size the terminal started at, before the shell's first output is read, so that what it writes follows the
+/// history. Read and drawn holding nothing of the terminal; a follower that came meanwhile is sent the screen again.
+fn take_up(shared: &Shared, size: TerminalSize) {
+    let Some((at, written)) = shared.kept.read() else { return };
+    let screen = Screen::taken_up(&written, at.unwrap_or(size), size);
+    let mut state = shared.lock();
+    let Stage::Running(live) = &mut state.stage else { return };
+    live.screen = screen;
+    let _ = live.events.send(live.now(shared.id));
+}
+
+/// What the terminal printed that is yet to reach its history's file, kept only by the relay, which alone writes it.
+struct Keeping {
+    unwritten: Vec<u8>,
+    /// Of the file since it was last written afresh; `None` once it is to be written afresh, as at first.
+    in_file: Option<usize>,
+    /// When the file is next written, if anything is to be.
+    due: Option<Instant>,
+}
+
+impl Keeping {
+    fn took(&mut self, printed: &[u8]) {
+        match self.in_file {
+            Some(in_file) if in_file + self.unwritten.len() + printed.len() <= kept::FILE_BYTES => {
+                self.unwritten.extend_from_slice(printed);
+            }
+            _ => self.afresh(),
+        }
+        self.due.get_or_insert_with(|| Instant::now() + kept::EVERY);
+    }
+
+    fn resized(&mut self) {
+        self.afresh();
+        self.due.get_or_insert_with(|| Instant::now() + kept::EVERY);
+    }
+
+    /// What is unwritten is drawn in the screen and its history, which are then written whole.
+    fn afresh(&mut self) {
+        self.in_file = None;
+        self.unwritten = Vec::new();
+    }
+
+    fn within(&self) -> Option<Duration> {
+        self.due.map(|due| due.saturating_duration_since(Instant::now()))
+    }
+
+    /// Only once due, but at once where `now`, as when the terminal ends.
+    fn write(&mut self, shared: &Shared, now: bool) {
+        if !self.due.is_some_and(|due| now || due <= Instant::now()) {
+            return;
+        }
+        self.due = None;
+        let written = match self.in_file {
+            Some(in_file) => shared.kept.append(&self.unwritten).map(|()| in_file + self.unwritten.len()),
+            None => {
+                let drawn = match &shared.lock().stage {
+                    Stage::Running(live) | Stage::Closing(live) => (live.screen.size(), live.screen.snapshot()),
+                    Stage::Ended => return,
+                };
+                shared.kept.rewrite(drawn.0, &drawn.1)
+            }
+        };
+        self.unwritten.clear();
+        // An append may have written part of what it was given, so the file is written afresh rather than after it.
+        self.in_file =
+            written.inspect_err(|error| eprintln!("lithiumd: a terminal's history could not be written: {error}")).ok();
+    }
+}
+
 /// Random for each run of the daemon, so that the names one run gives are, but by a chance too small to matter, none
 /// another run on the same state gives.
 fn first_name() -> u64 {
@@ -437,7 +509,7 @@ enum Taken {
     Closed,
 }
 
-fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
+fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut Keeping) -> Taken {
     let (mut filled, mut closed) = (0, false);
     while filled < buffer.len() {
         match master.read(&mut buffer[filled..]) {
@@ -462,6 +534,8 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
         && let Stage::Running(live) | Stage::Closing(live) = &mut shared.lock().stage
     {
         let handed = live.screen.feed(&buffer[..filled]);
+        // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
+        keeping.took(&handed);
         if !handed.is_empty() {
             let _ = live.events.send(TerminalEvent::Output { bytes: Bytes(handed) });
         }
@@ -485,12 +559,13 @@ fn write(typed: &mut Vec<u8>, mut master: &File) {
     }
 }
 
-fn resize(live: &mut Live, master: &File, size: TerminalSize) {
+fn resize(live: &mut Live, master: &File, size: TerminalSize, keeping: &mut Keeping) {
     if let Err(error) = pty::set_size(master, size) {
         eprintln!("lithiumd: a terminal could not be resized: {error}");
         return;
     }
     live.screen.resize(size);
+    keeping.resized();
     let _ = live.events.send(TerminalEvent::Resized { size });
 }
 

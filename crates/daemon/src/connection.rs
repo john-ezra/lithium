@@ -338,10 +338,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::Organize { thread: id, change } => {
-                        let organized = daemon.thread(id).map_or_else(|| Err(no_such_thread(id)), |thread| {
-                            thread.organize(change)
-                        });
-                        let answer = match organized {
+                        let answer = match daemon.organize(id, change) {
                             Ok(()) => DaemonMessage::Organized { thread: id },
                             Err(reason) => DaemonMessage::Refused { reason },
                         };
