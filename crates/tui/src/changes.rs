@@ -109,15 +109,15 @@ impl Changes {
         self.diff.unanswered(app, why);
     }
 
+    /// Whether a comment is written where it can be seen, which a pane not shown is not.
     pub fn writes(&self) -> bool {
-        self.writing.is_visible()
+        self.writing.is_shown()
     }
 
-    fn stop_writing(&mut self) {
-        if self.writes() {
-            self.writing.visible(false);
-            self.comment.set_text("");
-        }
+    /// The comment being written, if any, is discarded.
+    pub fn stop_writing(&mut self) {
+        self.writing.visible(false);
+        self.comment.set_text("");
         self.diff.leave_below(0);
     }
 

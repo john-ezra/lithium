@@ -577,10 +577,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, key| {
             let mut screen = screen.borrow_mut();
-            // Tab moves the keyboard to the next widget shown, which while a comment is written is the other of it and
-            // the message box, whichever pane has the keys.
-            let moves = key.matches("tab") || key.matches("shift+tab");
-            if screen.key(cx.app(), key) || moves && screen.changes.writes() {
+            if screen.key(cx.app(), key) || screen.holds_tab(key) {
                 cx.stop_propagation();
             }
         }
@@ -1755,6 +1752,16 @@ impl Screen {
             self.draw_over(app);
         }
         self.visit();
+    }
+
+    /// Tab moves the keyboard to the next widget shown, which from the comment being written or the message box beside
+    /// it is the other of the two, while the keys stay with the pane they were in.
+    fn holds_tab(&self, key: &KeyEvent) -> bool {
+        let in_a_box = match self.keys_in() {
+            Some(companion) => companion == Companion::Changes,
+            None => self.message.is_focused(),
+        };
+        (key.matches("tab") || key.matches("shift+tab")) && in_a_box && self.changes.writes()
     }
 
     /// Says whether it took the key, which the message box then does not see.
@@ -5123,7 +5130,9 @@ impl Screen {
                     pane.view.detach();
                 }
             }
-            Companion::Changes | Companion::Launcher => {}
+            // As closing it with its own key does.
+            Companion::Changes => self.changes.stop_writing(),
+            Companion::Launcher => {}
         }
     }
 
