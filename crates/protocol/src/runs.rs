@@ -108,7 +108,7 @@ impl Thread {
 
     pub fn listed(&self) -> Value {
         let selection = self.selection.as_ref();
-        let model = selection.and_then(|selection| selection.model.as_ref()).map(|model| model.id.as_str());
+        let model = selection.and_then(|selection| selection.model.as_deref());
         json!({
             "threadId": self.id.0,
             "projectId": self.project.0,

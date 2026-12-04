@@ -207,7 +207,7 @@ pub(crate) async fn delegate(
     };
     // The parent's options go with its model, which they were chosen for.
     let (model, options) = match asked.model {
-        Some(id) => (Some(super::model(None, id)), Options::new()),
+        Some(id) => (Some(id), Options::new()),
         None if agent == parent_agent => (held.model, held.options),
         None => (None, Options::new()),
     };
@@ -361,7 +361,7 @@ pub(crate) async fn follow(
     let (machine, (status, text)) = loop {
         let Some(held) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
         let (Some(machine), agent) = (held.machine, held.agent) else { return };
-        let requested = held.selection.and_then(|selection| selection.model).map(|model| model.id);
+        let requested = held.selection.and_then(|selection| selection.model);
         let following = match live.take() {
             Some(live) => Ok(Some(live)),
             None => match connect(&machines, &machine).await {

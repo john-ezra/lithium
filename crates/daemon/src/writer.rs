@@ -115,7 +115,7 @@ impl Writer {
             schema: asked.schema(),
             images: asked.images.clone(),
             apart: asked.apart,
-            model: self.chosen.model.as_ref().map(|model| model.id.clone()),
+            model: self.chosen.model.clone(),
             options: self.chosen.options.clone(),
             models: Arc::clone(&self.models),
         };

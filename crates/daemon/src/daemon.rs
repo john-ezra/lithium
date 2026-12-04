@@ -1282,23 +1282,11 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn model_named(&self, agent: &str, id: String) -> Model {
-        crate::delegation::model(self.held_models(agent), id)
-    }
-
     /// A provider may report a dated id for an alias, as Claude does for `haiku`. The model listed under the alias is
     /// meant, but never the default, which names no model of its own.
-    pub(crate) fn reported_model(&self, agent: &str, id: String) -> Model {
+    pub(crate) fn reported_model(&self, agent: &str, id: String) -> String {
         let models = self.models.lock().expect("the models are consistent");
-        let Some(ModelList::Listed { models, resolved, default, .. }) = models.get(agent) else {
-            return crate::delegation::model(None, id);
-        };
-        let named = |model: &&Model| {
-            let stands_for = || resolved.get(&model.id).is_some_and(|ids| ids.contains(&id));
-            Some(&model.id) != default.as_ref() && stands_for()
-        };
-        let found = models.iter().find(|model| model.id == id).or_else(|| models.iter().find(named));
-        found.cloned().unwrap_or_else(|| crate::delegation::model(None, id))
+        models.get(agent).and_then(|listed| listed.model(&id)).map_or(id, |model| model.id.clone())
     }
 
     pub(crate) fn store(&self) -> &Store {

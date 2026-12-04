@@ -31,6 +31,7 @@ use crate::list::{Chosen, Here, List, SPIN_EVERY, branch_shown, organizing, runn
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
+use crate::models::Catalog;
 use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::panes::{Axis, Companion, Pane, Panes, Toward};
@@ -221,6 +222,7 @@ pub fn build(
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
     let mut following = HashSet::new();
+    let models = Catalog::default();
     let homing = matches!(start, Start::Home { .. });
     let shown = match start {
         Start::Thread(thread) => {
@@ -230,7 +232,7 @@ pub fn build(
                 &room,
                 *thread,
                 true,
-                Children::new(on, machines.clone()),
+                Children::new(on, machines.clone(), models.clone()),
                 &clicks,
                 now.clone(),
             ))
@@ -270,6 +272,7 @@ pub fn build(
         notes: Vec::new(),
         kept: Vec::new(),
         offered: HashMap::new(),
+        models,
         defaults_of: None,
         list,
         panes: Panes::default(),
@@ -444,11 +447,11 @@ pub fn build(
 
     app.on_message({
         let screen = screen.clone();
-        move |cx, message: &DaemonMessage| screen.borrow_mut().heard(cx.app(), Machine::HERE, message)
+        move |cx, message: &DaemonMessage| screen.borrow_mut().said(cx.app(), Machine::HERE, message)
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, On { machine, said }: &On<DaemonMessage>| screen.borrow_mut().heard(cx.app(), *machine, said)
+        move |cx, On { machine, said }: &On<DaemonMessage>| screen.borrow_mut().said(cx.app(), *machine, said)
     });
     app.set_interval(PULL_REQUESTS_EVERY, {
         let screen = Rc::downgrade(&screen);
@@ -872,8 +875,6 @@ struct Offered {
     writer: Option<(lithium_protocol::Writer, Vec<String>)>,
     /// Threads without a project are known by starting in it.
     scratch: Option<String>,
-    /// `None` for an agent whose models are asked for and not yet answered.
-    models: BTreeMap<String, Option<ModelList>>,
 }
 
 impl Offered {
@@ -969,6 +970,7 @@ struct Screen {
     /// before it started.
     kept: Vec<Kept>,
     offered: HashMap<Machine, Offered>,
+    models: Catalog,
     defaults_of: Option<ProjectAt>,
     list: List,
     panes: Panes,
@@ -1368,6 +1370,11 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 }
 
 impl Screen {
+    fn said(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
+        self.heard(app, machine, message);
+        self.ask_models();
+    }
+
     fn heard(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
         // Sent by a link that ended when its machine was forgotten.
         if !self.machines.has(machine) {
@@ -1437,7 +1444,6 @@ impl Screen {
                 offered.agent_names.clone_from(agents);
                 offered.choosing.clone_from(choosing);
                 offered.remembered.clone_from(remembered);
-                self.ask_shown_models();
                 // What was asked on a connection that ended is not answered on this one.
                 self.branches_asked.retain(|(asked, _)| *asked != machine);
                 if self.switching.as_ref().is_some_and(|(switching, ..)| *switching == machine) {
@@ -1494,7 +1500,6 @@ impl Screen {
                 let offered = self.offered.entry(machine).or_default();
                 offered.agent_names.clone_from(agents);
                 offered.choosing.clone_from(choosing);
-                self.ask_shown_models();
                 self.accounts_listed(app, machine, accounts);
                 self.refresh(app);
             }
@@ -1604,8 +1609,9 @@ impl Screen {
             }
             DaemonMessage::Terminal { .. } => {}
             DaemonMessage::Models { agent, models } => {
-                self.offered.entry(machine).or_default().models.insert(agent.clone(), Some(models.clone()));
+                self.models.listed(machine, agent.clone(), models.clone());
                 self.refresh(app);
+                self.name_models(app);
                 if machine == self.chooser_on() && self.over == Some(Over::Chooser) {
                     self.chooser.listed(app, agent, models.clone());
                 }
@@ -2885,8 +2891,8 @@ impl Screen {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
             let model = thread.selection.as_ref().and_then(|selection| selection.model.as_ref());
-            let lead =
-                format!("{} · {}", one_line(app, model.map_or("default model", |model| &model.name)), ran(thread));
+            let model = model.map(|model| self.models.name(self.on, &thread.agent, model));
+            let lead = format!("{} · {}", one_line(app, model.as_deref().unwrap_or("default model")), ran(thread));
             // The box's border and margins, and a gap before the words at the row's end.
             let room = width.saturating_sub(5 + columns(app, RUNS_ALONE));
             self.subagent_lead.set_text(cut_end(app, &lead, room));
@@ -2984,19 +2990,22 @@ impl Screen {
     /// The footer, the strip, and the details all take it from here, so they cannot differ.
     fn runs_on(&self, app: &App) -> Option<RunsOn> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
-        let listed = self.shown_agent().and_then(|agent| self.offered(self.on)?.models.get(&agent)?.as_ref());
+        let listed = self.shown_agent().and_then(|agent| self.models.list(self.on, &agent));
+        let listed = listed.as_deref();
         let default = || match listed? {
             ModelList::Listed { models, default, .. } => {
                 models.iter().find(|model| Some(&model.id) == default.as_ref()).map(|model| model.name.as_str())
             }
             ModelList::Unavailable { .. } => None,
         };
+        fn name<'a>(listed: Option<&'a ModelList>, id: &'a str) -> &'a str {
+            listed.and_then(|listed| listed.model(id)).map_or(id, |model| &model.name)
+        }
         let chosen = |Selection { model, mode, plan, options }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
-            let id = model.as_ref().map(|model| model.id.as_str()).or(reported);
-            let name = model.as_ref().map(|model| model.name.as_str()).or(reported);
-            let model = shown(name).or_else(|| shown(default())).unwrap_or_default();
+            let id = model.as_deref().or(reported);
+            let model = shown(id.map(|id| name(listed, id))).or_else(|| shown(default())).unwrap_or_default();
             // Until the model's options are listed, only options chosen otherwise than their default can be named.
             let values: Vec<&OptionValue> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
                 [] => options.values().filter(|value| !value.default).collect(),
@@ -3032,7 +3041,10 @@ impl Screen {
                     }
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
-                        let (model, mode) = (shown(model).unwrap_or_default(), shown(mode).unwrap_or_default());
+                        let (model, mode) = (
+                            shown(model.map(|id| name(listed, id))).unwrap_or_default(),
+                            shown(mode).unwrap_or_default(),
+                        );
                         RunsOn { model, options: Vec::new(), mode }
                     }
                 })
@@ -3295,7 +3307,7 @@ impl Screen {
         // The menu's commands are the old daemon's, offered in its folder.
         self.menu.forget();
         self.on = machine;
-        self.ask_shown_models();
+        self.ask_models();
         self.ask_head();
         self.redraw(app);
     }
@@ -3559,7 +3571,7 @@ impl Screen {
 
     fn show_thread(&mut self, app: &App, machine: Machine, thread: Thread) {
         let reachable = self.following.contains(&At::new(machine, thread.id));
-        let children = Children::new(machine, self.machines.clone());
+        let children = self.children_on(machine);
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here early.
         let conversation =
@@ -3809,6 +3821,7 @@ impl Screen {
             let here = self.list_here(&folder, agent.as_deref(), project);
             self.list.show(&here);
         }
+        self.ask_models();
         self.frame(app);
         self.draw_threads(app);
         self.refresh(app);
@@ -3962,6 +3975,8 @@ impl Screen {
             })
         });
         settings::Held {
+            on: self.on,
+            models: self.models.clone(),
             machine: self.machine_named(app, self.on),
             theme: self.look.choice(),
             themes: self.look.offered(),
@@ -4026,7 +4041,7 @@ impl Screen {
             conversation.borrow_mut().set_children(app, self.children());
         }
         for (id, conversation) in self.children_shown() {
-            conversation.borrow_mut().set_children(app, Children::new(id.machine, self.machines.clone()));
+            conversation.borrow_mut().set_children(app, self.children_on(id.machine));
         }
         let refused = self.machines.all().filter(|machine| {
             *machine != Machine::HERE && self.disconnected.get(machine).is_some_and(|down| !down.retrying)
@@ -4070,6 +4085,7 @@ impl Screen {
         }
         self.disconnected.remove(&machine);
         self.offered.remove(&machine);
+        self.models.forget(machine);
         self.opening.remove(&machine);
         self.schedules_of.remove(&machine);
         self.wanted.take_if(|id| id.machine == machine);
@@ -4249,16 +4265,51 @@ impl Screen {
         self.offered.get(&machine)
     }
 
-    /// Only the agent shown is asked, since a provider may start its program to list its models.
-    fn ask_shown_models(&mut self) {
-        let Some(agent) = self.shown_agent() else { return };
-        let Some(offered) = self.offered.get_mut(&self.on) else { return };
-        if !offered.choosing.contains(&agent) || offered.models.contains_key(&agent) {
-            return;
+    /// Only the agents whose models the screen names are asked, since a provider may start its program to list them.
+    fn ask_models(&mut self) {
+        let mut named: Vec<(Machine, String)> = self.shown_agent().map(|agent| (self.on, agent)).into_iter().collect();
+        let shown = match &self.shown {
+            Shown::Thread(conversation) => Some((self.on, conversation)),
+            Shown::New(_) => None,
+        };
+        for (machine, conversation) in
+            shown.into_iter().chain(self.children_shown().map(|(id, pane)| (id.machine, pane)))
+        {
+            let (children, conversation) = (self.children_on(machine), conversation.borrow());
+            let chose = |task: &&Task| task.selection.as_ref().is_some_and(|selection| selection.model.is_some());
+            let tasks = conversation.thread().tasks.iter().filter(chose);
+            named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
         }
-        if (self.send)(self.on, ClientMessage::Models { agent: agent.clone() }) {
-            offered.models.insert(agent, None);
+        if self.over == Some(Over::Settings) {
+            let writer = self.offered(self.on).and_then(|offered| offered.writer.as_ref());
+            named.extend(writer.map(|(writer, _)| (self.on, writer.agent.clone())));
+            let projects = self.machines.all().flat_map(|machine| {
+                let defaults =
+                    self.list.on(machine).projects().into_iter().filter_map(|project| project.defaults.model);
+                defaults.map(move |model| (machine, model.agent))
+            });
+            named.extend(projects);
         }
+        for (machine, agent) in named {
+            let chooses = self.offered(machine).is_some_and(|offered| offered.choosing.contains(&agent));
+            if chooses
+                && !self.models.asked(machine, &agent)
+                && (self.send)(machine, ClientMessage::Models { agent: agent.clone() })
+            {
+                self.models.ask(machine, agent);
+            }
+        }
+    }
+
+    /// Draws again what names a model, once the list that names it is in.
+    fn name_models(&mut self, app: &App) {
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().set_children(app, self.children());
+        }
+        for (id, conversation) in self.children_shown() {
+            conversation.borrow_mut().set_children(app, self.children_on(id.machine));
+        }
+        self.draw_over(app);
     }
 
     fn new_agent(&self, machine: Machine, new: &New) -> Option<String> {
@@ -4582,8 +4633,8 @@ impl Screen {
                 (None, Some(_)) => ("running", true),
                 (None, None) => ("starting", true),
             };
-            let model = task.selection.as_ref().and_then(|selection| selection.model.as_ref());
-            let mut runs_on = format!("{} · {}", task.agent, model.map_or("default", |model| model.name.as_str()));
+            let model = reached.model(task);
+            let mut runs_on = format!("{} · {}", task.agent, model.as_deref().unwrap_or("default"));
             if let Some(machine) = &task.machine {
                 runs_on = format!("{runs_on} · on {machine}");
             }
@@ -4594,7 +4645,11 @@ impl Screen {
     }
 
     fn children(&self) -> Children {
-        Children::new(self.on, self.machines.clone())
+        self.children_on(self.on)
+    }
+
+    fn children_on(&self, machine: Machine) -> Children {
+        Children::new(machine, self.machines.clone(), self.models.clone())
     }
 
     fn subagent_parent(&self) -> Option<ThreadAt> {
@@ -4909,7 +4964,8 @@ impl Screen {
                 conversation.set_reachable(app, reachable);
             }
             None => {
-                let (children, now) = (Children::new(id.machine, self.machines.clone()), self.now.clone());
+                let children = Children::new(id.machine, self.machines.clone(), self.models.clone());
+                let now = self.now.clone();
                 let shown = Conversation::new(app, pane.room(), thread.clone(), reachable, children, &self.clicks, now);
                 pane.show(shown);
             }
@@ -5092,7 +5148,7 @@ impl Screen {
             self.menu.forget();
         }
         self.on = machine;
-        self.ask_shown_models();
+        self.ask_models();
         self.find.close();
         self.visited = None;
         self.moved_to_page();
@@ -5560,7 +5616,7 @@ impl Screen {
             Some(Opening::Start) => {
                 self.choice.reset();
                 let agent = thread.agent.clone();
-                let children = Children::new(machine, self.machines.clone());
+                let children = self.children_on(machine);
                 let conversation =
                     Conversation::new(app, &self.room, thread, true, children, &self.clicks, self.now.clone());
                 self.body.add(&conversation.borrow().view);

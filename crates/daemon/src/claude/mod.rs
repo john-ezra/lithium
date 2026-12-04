@@ -124,7 +124,8 @@ struct On {
 
 impl On {
     fn of(selection: Selection) -> Self {
-        let options::Compiled { model, effort, fast } = options::compile(selection.model.as_ref(), &selection.options);
+        let options::Compiled { model, effort, fast } =
+            options::compile(selection.model.as_deref(), &selection.options);
         Self { mode: permission_mode(&selection), model, effort, fast }
     }
 

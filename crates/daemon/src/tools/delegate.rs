@@ -253,7 +253,7 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
         "status": status,
         "workState": work,
         "agent": task.agent,
-        "model": selection.and_then(|selection| selection.model.as_ref()).map(|model| &model.id),
+        "model": selection.and_then(|selection| selection.model.as_ref()),
         "executedModel": child.as_ref().and_then(|child| child.settings.model.as_deref()),
         "runtimeMode": selection.map(|selection| mode_name(selection.mode)),
         "interactionMode": selection.map(|selection| if selection.plan { "plan" } else { "default" }),

@@ -6,8 +6,8 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
-    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
+    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, OptionValue,
+    Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -844,7 +844,7 @@ async fn the_model_mode_and_thinking_a_message_is_sent_on_are_set_on_the_session
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
+    let model = "gemini-b".to_owned();
     let high =
         OptionValue { id: "high".to_owned(), label: "high".to_owned(), description: String::new(), default: false };
     let options = Options::from([("thinking".to_owned(), high)]);
@@ -893,7 +893,7 @@ async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
+    let model = "gemini-b".to_owned();
     let selection =
         Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;

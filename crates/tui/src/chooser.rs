@@ -260,7 +260,7 @@ impl Chooser {
         if self.agents.iter().any(|offered| offered == agent) {
             self.models.insert(agent.to_owned(), models);
             if let Some((agent, model)) = self.current().filter(|_| !self.placed) {
-                let listed = self.listed_models(&agent).iter().find(|listed| listed.id == model.id).cloned();
+                let listed = self.listed_models(&agent).iter().find(|listed| listed.id == model).cloned();
                 let reasoning = self.effort.then(|| self.reasoning()).flatten();
                 if let Some(choice) = reasoning.or_else(|| Some(Choice::Model(agent, listed?))) {
                     (self.cursor, self.placed) = (Some(choice), true);
@@ -302,15 +302,13 @@ impl Chooser {
         let current = self.current();
         match choice {
             // The same model keeps its own options; another brings those last chosen with it.
-            Choice::Model(agent, model)
-                if current.as_ref().is_some_and(|(of, on)| of == agent && on.id == model.id) =>
-            {
-                self.selection.model = Some(model.clone());
+            Choice::Model(agent, model) if current.as_ref().is_some_and(|(of, on)| of == agent && *on == model.id) => {
+                self.selection.model = Some(model.id.clone());
             }
             Choice::Model(agent, model) => {
                 let remembered = self.remembered.get(agent).map(|remembered| remembered.options_of(&model.id));
                 self.selection.options = if self.defaults() { Options::new() } else { remembered.unwrap_or_default() };
-                (self.agent, self.selection.model) = (Some(agent.clone()), Some(model.clone()));
+                (self.agent, self.selection.model) = (Some(agent.clone()), Some(model.id.clone()));
             }
             Choice::Value(option, value) => {
                 // An option is the model's, so choosing one chooses the model it is shown beside.
@@ -348,13 +346,13 @@ impl Chooser {
         Some(Chose::Defaults(Defaults { model, mode: *own }))
     }
 
-    fn current(&self) -> Option<(String, Model)> {
+    fn current(&self) -> Option<(String, String)> {
         let agent = self.agent.clone()?;
         if let Some(model) = &self.selection.model {
             return Some((agent, model.clone()));
         }
         let Some(ModelList::Listed { models, default, .. }) = self.models.get(&agent) else { return None };
-        let id = |id: Option<&String>| models.iter().find(|model| Some(&model.id) == id).cloned();
+        let id = |id: Option<&String>| id.filter(|id| models.iter().any(|model| model.id == **id)).cloned();
         let model = (!self.defaults()).then(|| id(self.reported.as_ref()).or_else(|| id(default.as_ref())));
         Some((agent, model.flatten()?))
     }
@@ -373,7 +371,7 @@ impl Chooser {
     fn offered(&self) -> &[ModelOption] {
         let Some((agent, model)) = self.current() else { return &[] };
         match self.models.get(&agent) {
-            Some(ModelList::Listed { options, .. }) => options.get(&model.id).map_or(&[], Vec::as_slice),
+            Some(ModelList::Listed { options, .. }) => options.get(&model).map_or(&[], Vec::as_slice),
             _ => &[],
         }
     }
@@ -451,7 +449,7 @@ impl Chooser {
 
     fn chosen(&self, choice: &Choice) -> bool {
         match choice {
-            Choice::Model(agent, model) => self.current().is_some_and(|(of, on)| of == *agent && on.id == model.id),
+            Choice::Model(agent, model) => self.current().is_some_and(|(of, on)| of == *agent && on == model.id),
             // An option with no value chosen holds its default.
             Choice::Value(option, value) => match self.selection.options.get(option) {
                 Some(chosen) => chosen.id == value.id,
@@ -772,7 +770,7 @@ mod tests {
     fn a_new_thread_starts_on_what_is_remembered_and_its_first_message_carries_the_options_chosen() {
         let (app, sent) = starting(100, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
         let (agents, threads) = (vec!["test".to_owned()], Vec::new());
-        let remembered = Remembered { model: Some(model("first")), options: BTreeMap::new() };
+        let remembered = Remembered { model: Some("first".to_owned()), options: BTreeMap::new() };
         let remembered = BTreeMap::from([("test".to_owned(), remembered)]);
         app.proxy()
             .send(DaemonMessage::List {
@@ -797,7 +795,7 @@ mod tests {
         assert!(before.contains("first") && before.contains(mode_name(RuntimeMode::FullAccess)), "{before}");
         assert!(row.contains("first · High"), "{row}");
         let options = Options::from([("effort".to_owned(), reasoning("High", false))]);
-        let chosen = Selection { model: Some(model("first")), options, ..Selection::default() };
+        let chosen = Selection { model: Some("first".to_owned()), options, ..Selection::default() };
         assert_eq!(carried(&sent.borrow()), [Some(chosen)]);
     }
 
@@ -822,7 +820,7 @@ mod tests {
     #[test]
     fn a_new_thread_starts_on_its_projects_own_default_model_and_mode() {
         let (app, sent) = starting(100, 20, Start::New { agent: None, folder: PROJECT.to_owned() });
-        let own = DefaultModel { agent: "other".to_owned(), model: model("third"), options: Options::new() };
+        let own = DefaultModel { agent: "other".to_owned(), model: "third".to_owned(), options: Options::new() };
         let defaults = Defaults { model: Some(own), mode: Some(RuntimeMode::ApprovalRequired) };
         app.proxy().send(list(&["test", "other"], PROJECT, defaults)).unwrap();
         let last = Some("test".to_owned());
@@ -832,7 +830,7 @@ mod tests {
         start_on(&app, "Go", "other");
 
         let supervised =
-            Selection { model: Some(model("third")), mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+            Selection { model: Some("third".to_owned()), mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
         assert_eq!(started(&sent.borrow()), (vec![Some("other".to_owned())], vec![Some(supervised)]));
     }
 
@@ -860,9 +858,11 @@ mod tests {
             runs.push(started(&sent.borrow()));
         }
 
-        let auto = |model: Option<Model>| Some(Selection { model, mode: RuntimeMode::Auto, ..Selection::default() });
+        let auto = |model: Option<&str>| {
+            Some(Selection { model: model.map(str::to_owned), mode: RuntimeMode::Auto, ..Selection::default() })
+        };
         assert_eq!(runs[0], (vec![Some("other".to_owned())], vec![auto(None)]));
-        assert_eq!(runs[1], (vec![Some("test".to_owned())], vec![auto(Some(model("second")))]));
+        assert_eq!(runs[1], (vec![Some("test".to_owned())], vec![auto(Some("second"))]));
     }
 
     #[test]

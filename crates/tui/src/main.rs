@@ -32,6 +32,7 @@ mod machine;
 mod machines;
 mod machines_page;
 mod menu;
+mod models;
 mod notify;
 mod page;
 mod panes;
