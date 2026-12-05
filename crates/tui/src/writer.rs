@@ -7,12 +7,15 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::daemons::Offers;
 use lithium_client::machine::Machine;
-use lithium_protocol::{Account, ClientMessage, Model, ModelList, OptionValue, Options, Writer};
+use lithium_client::models::Catalog;
+use lithium_protocol::{Account, ClientMessage, Model, ModelList, ModelOption, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::HashMap;
+use std::cell::Ref;
+use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriterChoice {
@@ -38,8 +41,10 @@ pub struct WriterPage {
     pub named: KeysLine,
     writer: Option<Writer>,
     writers: Vec<String>,
-    models: HashMap<String, ModelList>,
-    accounts: Vec<Account>,
+    models: Catalog,
+    /// The agents whose models were listed since the page showed, which it asks for afresh each time.
+    heard: BTreeSet<String>,
+    offers: Offers,
     machine: Option<String>,
     cursor: Option<Choice>,
     window: Window<usize>,
@@ -59,15 +64,14 @@ fn provider_default(provider: &str, agent: &str) -> Writer {
 }
 
 impl WriterPage {
-    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, offers: Offers, models: Catalog) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, None, &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        let (writer, writers, models, cursor) = (None, Vec::new(), HashMap::new(), None);
-        let (accounts, machine) = (Vec::new(), None);
+        let (writer, writers, heard, cursor, machine) = (None, Vec::new(), BTreeSet::new(), None, None);
         Self {
             view,
             title,
@@ -77,7 +81,8 @@ impl WriterPage {
             writer,
             writers,
             models,
-            accounts,
+            heard,
+            offers,
             machine,
             cursor,
             window,
@@ -94,17 +99,10 @@ impl WriterPage {
         self.writer.as_ref().map(|writer| writer.agent.clone())
     }
 
-    fn show(
-        &mut self,
-        app: &App,
-        told: Option<(Writer, Vec<String>)>,
-        accounts: Vec<Account>,
-        machine: Option<String>,
-    ) {
+    fn show(&mut self, app: &App, told: Option<(Writer, Vec<String>)>, machine: Option<String>) {
         let (writer, writers) = told.unzip();
-        (self.writer, self.writers, self.accounts, self.machine) =
-            (writer, writers.unwrap_or_default(), accounts, machine);
-        self.models.clear();
+        (self.writer, self.writers, self.machine) = (writer, writers.unwrap_or_default(), machine);
+        self.heard.clear();
         self.cursor = self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone()));
         self.window.to_first();
         self.view.visible(true);
@@ -115,20 +113,21 @@ impl WriterPage {
         (self.writer, self.writers) = (Some(writer), writers);
     }
 
-    pub fn accounts(&mut self, accounts: Vec<Account>) {
-        self.accounts = accounts;
+    fn name(&self, agent: &str) -> String {
+        self.account(agent).map_or_else(|| agent.to_owned(), |account| account.name)
     }
 
-    fn name<'a>(&'a self, agent: &'a str) -> &'a str {
-        self.account(agent).map_or(agent, |account| account.name.as_str())
+    fn account(&self, agent: &str) -> Option<Account> {
+        self.offers.accounts(self.on).into_iter().find(|account| account.id == agent)
     }
 
-    fn account(&self, agent: &str) -> Option<&Account> {
-        self.accounts.iter().find(|account| account.id == agent)
+    pub fn listed(&mut self, agent: &str) {
+        self.heard.insert(agent.to_owned());
     }
 
-    pub fn listed(&mut self, agent: &str, models: ModelList) {
-        self.models.insert(agent.to_owned(), models);
+    /// `None` until the agent's models are listed since the page showed.
+    fn list(&self, agent: &str) -> Option<Ref<'_, ModelList>> {
+        self.heard.contains(agent).then(|| self.models.list(self.on, agent)).flatten()
     }
 
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<WriterChoice> {
@@ -160,7 +159,8 @@ impl WriterPage {
         match choice {
             Choice::Agent(agent) if *agent == writer.agent => return None,
             Choice::Agent(agent) => {
-                writer = provider_default(self.account(agent).map_or(agent, |account| &account.provider), agent);
+                let account = self.account(agent);
+                writer = provider_default(account.as_ref().map_or(agent, |account| &account.provider), agent);
             }
             Choice::Model(model) if writer.model.as_ref() == Some(&model.id) => return None,
             Choice::Model(model) => (writer.model, writer.options) = (Some(model.id.clone()), Options::new()),
@@ -171,25 +171,25 @@ impl WriterPage {
         Some(writer)
     }
 
-    fn listing(&self) -> (&[Model], Option<&str>, &[lithium_protocol::ModelOption]) {
-        let Some(writer) = &self.writer else { return (&[], None, &[]) };
-        match self.models.get(&writer.agent) {
+    fn listing(&self) -> (Vec<Model>, Option<String>, Vec<ModelOption>) {
+        let Some(writer) = &self.writer else { return Default::default() };
+        match self.list(&writer.agent).as_deref() {
             Some(ModelList::Listed { models, options, default, .. }) => {
-                let current = writer.model.as_deref().or(default.as_deref());
-                let offered = current.and_then(|id| options.get(id));
-                (models, current, offered.map_or(&[], Vec::as_slice))
+                let current = writer.model.clone().or_else(|| default.clone());
+                let offered = current.as_ref().and_then(|id| options.get(id)).cloned();
+                (models.clone(), current, offered.unwrap_or_default())
             }
-            _ => (&[], None, &[]),
+            _ => Default::default(),
         }
     }
 
     fn choices(&self) -> Vec<Choice> {
         let (models, _, options) = self.listing();
         let agents = self.writers.iter().cloned().map(Choice::Agent);
-        let models = models.iter().cloned().map(Choice::Model);
+        let models = models.into_iter().map(Choice::Model);
         let values = options
-            .iter()
-            .flat_map(|option| option.values.iter().map(move |value| Choice::Value(option.id.clone(), value.clone())));
+            .into_iter()
+            .flat_map(|option| option.values.into_iter().map(move |value| Choice::Value(option.id.clone(), value)));
         agents.chain(models).chain(values).collect()
     }
 
@@ -219,11 +219,11 @@ impl WriterPage {
         let mut lines = vec![ChooserLine::Heading("Provider".to_owned())];
         for agent in &self.writers {
             let chosen = *agent == writer.agent;
-            let name = one_line(app, self.name(agent));
+            let name = one_line(app, &self.name(agent));
             lines.push(choice(Choice::Agent(agent.clone()), name, String::new(), chosen));
         }
         lines.push(ChooserLine::Heading("Model".to_owned()));
-        let said = match self.models.get(&writer.agent) {
+        let said = match self.list(&writer.agent).as_deref() {
             None => Some("Asking the provider which models it offers.".to_owned()),
             Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
             Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The provider lists none.".to_owned()),
@@ -231,9 +231,9 @@ impl WriterPage {
         lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(ChooserLine::Said));
         let (models, current, options) = self.listing();
         for model in models {
-            let chosen = current == Some(model.id.as_str());
+            let chosen = current.as_ref() == Some(&model.id);
             let (name, description) = (one_line(app, &model.name), one_line(app, &model.description));
-            lines.push(choice(Choice::Model(model.clone()), name, description, chosen));
+            lines.push(choice(Choice::Model(model), name, description, chosen));
         }
         for option in options {
             lines.push(ChooserLine::Heading(one_line(app, &option.label)));
@@ -259,14 +259,14 @@ impl Dialog for WriterPage {
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = around.on();
-        let (told, accounts) = (around.writer(self.on), around.accounts(self.on));
+        let told = around.writer(self.on);
         if let Some((writer, _)) = &told
             && around.up(self.on)
         {
             around.send(self.on, ClientMessage::Models { agent: writer.agent.clone() });
         }
         let machine = around.machine_named(app, self.on);
-        self.show(app, told, accounts, machine);
+        self.show(app, told, machine);
     }
 
     fn hide(&mut self) {

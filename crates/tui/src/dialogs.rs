@@ -22,10 +22,11 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
+use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_protocol::machines::MachinesRequest;
-use lithium_protocol::{Account, BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
+use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
@@ -116,7 +117,6 @@ pub trait DialogSurroundings {
     fn branches(&self) -> Option<&BranchList>;
     /// The title of the thread shown, and the agents related to it.
     fn agents(&self) -> Option<(String, Lineage)>;
-    fn accounts(&self, machine: Machine) -> Vec<Account>;
     /// The writer the daemon uses, and those it offers.
     fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)>;
     fn held(&self, app: &App) -> SettingsValues;
@@ -231,14 +231,15 @@ impl Dialogs {
         clicks: &Clicks,
         now: Rc<dyn Fn() -> u64>,
         home: Option<String>,
+        daemons: &Daemons,
     ) -> Self {
-        let room = layer.room();
+        let (room, offers, models) = (layer.room(), daemons.offers(), daemons.models());
         fn mounted<D: Dialog>(layer: &Layer, dialog: D) -> D {
             layer.add(dialog.view());
             dialog
         }
         // Mounted in this order, each as it is made, so that none can be made and left out of the layer.
-        let chooser = mounted(layer, Chooser::new(app, room, named(), clicks));
+        let chooser = mounted(layer, Chooser::new(app, room, named(), clicks, models.clone()));
         let branches = mounted(layer, BranchPicker::new(app, room, named(), clicks));
         let projects = mounted(layer, ProjectPicker::new(app, room, named(), clicks));
         let agents = mounted(layer, Agents::new(app, room, named(), clicks));
@@ -247,9 +248,10 @@ impl Dialogs {
         let fork = mounted(layer, Fork::new(app, room, named(), clicks));
         let search = mounted(layer, Search::new(app, room, named(), clicks, home));
         let issues = mounted(layer, Issues::new(app, room, named(), clicks));
-        let accounts = mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now())));
+        let accounts =
+            mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now()), offers.clone()));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
-        let writer = mounted(layer, WriterPage::new(app, room, named(), clicks));
+        let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));

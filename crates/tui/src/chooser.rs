@@ -7,6 +7,7 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::models::Catalog;
 use lithium_protocol::{
     ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
     RuntimeMode, Selection,
@@ -14,7 +15,8 @@ use lithium_protocol::{
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::BTreeMap;
+use std::cell::Ref;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChooserChoice {
@@ -155,7 +157,11 @@ pub struct Chooser {
     /// By id, as the thread's program reports it.
     reported: Option<String>,
     shows: ChooserList,
-    models: BTreeMap<String, ModelList>,
+    models: Catalog,
+    /// The agents whose models were listed since the chooser showed, which it asks for afresh each time.
+    heard: BTreeSet<String>,
+    /// The machine whose models it lists.
+    on: Machine,
     /// For the options last chosen with each model.
     remembered: BTreeMap<String, RememberedChoice>,
     /// By the agent's name.
@@ -172,7 +178,7 @@ pub struct Chooser {
 }
 
 impl Chooser {
-    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, models: Catalog) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
@@ -190,7 +196,9 @@ impl Chooser {
             selection: Selection::default(),
             reported: None,
             shows: ChooserList::Model,
-            models: BTreeMap::new(),
+            models,
+            heard: BTreeSet::new(),
+            on: Machine::HERE,
             remembered: BTreeMap::new(),
             names: BTreeMap::new(),
             cursor: None,
@@ -202,15 +210,18 @@ impl Chooser {
         }
     }
 
+    /// `on` is the machine whose models it lists.
     pub fn show(
         &mut self,
         app: &App,
+        on: Machine,
         defaults: Option<ProjectAt>,
         choosing: ChooserSubject,
         remembered: BTreeMap<String, RememberedChoice>,
         names: BTreeMap<String, String>,
     ) {
-        (self.models, self.remembered, self.names) = (BTreeMap::new(), remembered, names);
+        self.heard.clear();
+        (self.on, self.remembered, self.names) = (on, remembered, names);
         self.defaults = defaults;
         self.window.to_first();
         match choosing {
@@ -247,20 +258,19 @@ impl Chooser {
         self.draw(app);
     }
 
-    /// The machine whose models it lists, where the page is on `page`.
-    pub fn on(&self, page: Machine) -> Machine {
-        self.defaults.map_or(page, |project| project.machine)
+    pub fn on(&self) -> Machine {
+        self.on
     }
 
     pub fn agents(&self) -> &[String] {
         &self.agents
     }
 
-    pub fn listed(&mut self, app: &App, agent: &str, models: ModelList) {
+    pub fn listed(&mut self, app: &App, agent: &str) {
         if self.agents.iter().any(|offered| offered == agent) {
-            self.models.insert(agent.to_owned(), models);
+            self.heard.insert(agent.to_owned());
             if let Some((agent, model)) = self.current().filter(|_| !self.placed) {
-                let listed = self.listed_models(&agent).iter().find(|listed| listed.id == model).cloned();
+                let listed = self.listed_models(&agent).into_iter().find(|listed| listed.id == model);
                 let reasoning = self.effort.then(|| self.reasoning()).flatten();
                 if let Some(choice) = reasoning.or_else(|| Some(Choice::Model(agent, listed?))) {
                     (self.cursor, self.placed) = (Some(choice), true);
@@ -345,7 +355,8 @@ impl Chooser {
         if let Some(model) = &self.selection.model {
             return Some((agent, model.clone()));
         }
-        let Some(ModelList::Listed { models, default, .. }) = self.models.get(&agent) else { return None };
+        let list = self.list(&agent);
+        let Some(ModelList::Listed { models, default, .. }) = list.as_deref() else { return None };
         let id = |id: Option<&String>| id.filter(|id| models.iter().any(|model| model.id == **id)).cloned();
         let model = (!self.defaults()).then(|| id(self.reported.as_ref()).or_else(|| id(default.as_ref())));
         Some((agent, model.flatten()?))
@@ -355,24 +366,30 @@ impl Chooser {
         matches!(self.shows, ChooserList::Defaults { .. })
     }
 
-    fn listed_models(&self, agent: &str) -> &[Model] {
-        match self.models.get(agent) {
-            Some(ModelList::Listed { models, .. }) => models,
-            _ => &[],
+    /// `None` until the agent's models are listed since the chooser showed.
+    fn list(&self, agent: &str) -> Option<Ref<'_, ModelList>> {
+        self.heard.contains(agent).then(|| self.models.list(self.on, agent)).flatten()
+    }
+
+    fn listed_models(&self, agent: &str) -> Vec<Model> {
+        match self.list(agent).as_deref() {
+            Some(ModelList::Listed { models, .. }) => models.clone(),
+            _ => Vec::new(),
         }
     }
 
-    fn offered(&self) -> &[ModelOption] {
-        let Some((agent, model)) = self.current() else { return &[] };
-        match self.models.get(&agent) {
-            Some(ModelList::Listed { options, .. }) => options.get(&model).map_or(&[], Vec::as_slice),
-            _ => &[],
+    fn offered(&self) -> Vec<ModelOption> {
+        let Some((agent, model)) = self.current() else { return Vec::new() };
+        match self.list(&agent).as_deref() {
+            Some(ModelList::Listed { options, .. }) => options.get(&model).cloned().unwrap_or_default(),
+            _ => Vec::new(),
         }
     }
 
     /// The first option is how hard the model reasons, which its provider lists first.
     fn reasoning(&self) -> Option<Choice> {
-        let option = self.offered().first()?;
+        let offered = self.offered();
+        let option = offered.first()?;
         let values: Vec<Choice> =
             option.values.iter().map(|value| Choice::Value(option.id.clone(), value.clone())).collect();
         values.iter().find(|choice| self.chosen(choice)).or(values.first()).cloned()
@@ -420,7 +437,7 @@ impl Chooser {
         }
         let several = self.agents.len() > 1;
         for agent in &self.agents {
-            let said = match self.models.get(agent) {
+            let said = match self.list(agent).as_deref() {
                 None => Some("Asking the agent which models it offers.".to_owned()),
                 Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
                 Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The agent lists none.".to_owned()),
@@ -430,8 +447,8 @@ impl Chooser {
                 lines.push(Line::Heading(format!("  {}", one_line(app, name))));
             }
             lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
-            let models = self.listed_models(agent).iter();
-            lines.extend(models.map(|model| Line::Choice(Choice::Model(agent.clone(), model.clone()))));
+            let models = self.listed_models(agent).into_iter();
+            lines.extend(models.map(|model| Line::Choice(Choice::Model(agent.clone(), model))));
         }
     }
 

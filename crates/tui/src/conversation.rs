@@ -313,10 +313,10 @@ impl Conversation {
         let (line, glanced, named, choices) = match &asking.answering {
             RequestKind::Request => {
                 let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
-                (request_line(&*item), glanced, request_hints(&*item), 0)
+                (request_line(&item), glanced, request_hints(&item), 0)
             }
             RequestKind::Question(_) => {
-                let (at, question, count) = shown_question(&*item)?;
+                let (at, question, count) = shown_question(&item)?;
                 (question_line(question, at, count), 0, QUESTION_HINTS, choice_rows(question).len())
             }
         };
@@ -921,7 +921,7 @@ impl Conversation {
         let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) = (self.items.get(&id), self.item_at(id)) else {
             return;
         };
-        let shows = self.gathered.get(&id).map_or(body.shows(&*item), |head| *head == id);
+        let shows = self.gathered.get(&id).map_or(body.shows(&item), |head| *head == id);
         column.visible(shows && !self.hidden(id) && !self.delegations.contains_key(&id));
     }
 
@@ -1321,9 +1321,9 @@ impl Conversation {
         panel.choices.clear();
         panel.rows.afresh();
         let (line, attachments, hints) = match &asking.answering {
-            RequestKind::Request => (request_line(&*item), &item.attachments[..], request_hints(&*item)),
+            RequestKind::Request => (request_line(&item), &item.attachments[..], request_hints(&item)),
             RequestKind::Question(choosing) => {
-                let Some((at, question, count)) = shown_question(&*item) else {
+                let Some((at, question, count)) = shown_question(&item) else {
                     panel.view.visible(false);
                     return;
                 };

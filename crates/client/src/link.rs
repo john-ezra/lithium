@@ -68,7 +68,7 @@ pub struct MachinesReply {
 /// What is heard of a machine's daemon, in the order it happened.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Heard {
-    Said(DaemonMessage),
+    Said(Box<DaemonMessage>),
     Dropped(Disconnected),
     Reconnected,
     /// The answer to [`Transport::ask_machines`], always of this machine's daemon.
@@ -463,7 +463,7 @@ impl Link {
         let told = Told { machine, listener };
         for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
-            told.listener.hear(machine, Heard::Said(held));
+            told.listener.hear(machine, Heard::Said(Box::new(held)));
         }
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox::new(connection);
@@ -611,7 +611,7 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
             Ok(None) => return Some("the daemon closed the connection".to_owned()),
             Err(error) => return Some(format!("the connection to the daemon failed: {error}")),
         };
-        match told.listener.hear(told.machine, Heard::Said(message)) {
+        match told.listener.hear(told.machine, Heard::Said(Box::new(message))) {
             Hearing::Taken => {}
             Hearing::Ended => return None,
             // Dropping one message would leave the conversation silently wrong; a new connection catches up instead.

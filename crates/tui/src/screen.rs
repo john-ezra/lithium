@@ -60,10 +60,10 @@ use lithium_client::machine::{ChildLocator, Machine, Machines, MachinesChange, P
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
-    Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
-    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice,
-    Reply, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Upload, Writer,
+    Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head, ItemId,
+    ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice, Reply,
+    Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, WrapMode};
@@ -219,7 +219,9 @@ pub fn build(
     let named = || KeysLine::new(&keys, &clicks);
     let mut companions = Companions::new(app, height, &keys, &clicks);
     let popup = Layer::new(app, &clicks, dialog::VIEW);
-    let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone());
+    let mut daemons = Daemons::new(transport, machines.clone());
+    let models = daemons.models().clone();
+    let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
     let page_keys = named();
     page_keys.clicked_in(&cue);
     let aside_keys = named();
@@ -238,8 +240,6 @@ pub fn build(
     // Added last, over everything, as they ask only while it has the keyboard.
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
-    let mut daemons = Daemons::new(transport, machines.clone());
-    let models = daemons.models().clone();
     let homing = matches!(start, StartPage::Home { .. });
     let shown = match start {
         StartPage::Thread(thread) => {
@@ -1218,11 +1218,11 @@ impl Screen {
                     self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
                 }
             }
-            DaemonMessage::List { accounts, projects, threads, .. } => {
+            DaemonMessage::List { projects, threads, .. } => {
                 if machine == self.on {
                     self.ask_head();
                 }
-                self.accounts_listed(app, machine, accounts);
+                self.accounts_listed(app, machine);
                 let shown = self.shown_id();
                 self.list.replace(machine, projects.clone(), threads.clone(), shown);
                 self.daemons.send(machine, self.list.ask_repositories(machine));
@@ -1246,7 +1246,7 @@ impl Screen {
                 self.list.remove_project(ProjectAt::new(machine, *project));
                 self.list_changed(app);
             }
-            DaemonMessage::Accounts { accounts, .. } => self.accounts_listed(app, machine, accounts),
+            DaemonMessage::Accounts { .. } => self.accounts_listed(app, machine),
             DaemonMessage::Retitled { retitled, .. } => {
                 self.list.retitled(app, retitled);
                 self.list_changed(app);
@@ -1324,14 +1324,14 @@ impl Screen {
             DaemonMessage::NotChanged { thread, text, reason, .. } => {
                 self.not_changed(app, ThreadAt::new(machine, *thread), text.as_deref(), reason);
             }
-            DaemonMessage::Models { agent, models } => {
+            DaemonMessage::Models { agent, .. } => {
                 self.name_models(app);
                 let mut dialogs = self.dialogs.borrow_mut();
-                if machine == dialogs.chooser.on(self.on) && self.over.dialog == Some(DialogKind::Chooser) {
-                    dialogs.chooser.listed(app, agent, models.clone());
+                if machine == dialogs.chooser.on() && self.over.dialog == Some(DialogKind::Chooser) {
+                    dialogs.chooser.listed(app, agent);
                 }
                 if machine == dialogs.writer.on() && self.over.dialog == Some(DialogKind::Writer) {
-                    dialogs.writer.listed(agent, models.clone());
+                    dialogs.writer.listed(agent);
                     dialogs.writer.draw(app);
                 }
             }
@@ -3943,7 +3943,7 @@ impl Screen {
         let names = offered.map(DaemonOffer::names).unwrap_or_default();
         let agents = {
             let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.chooser.show(app, defaults, choosing, remembered, names);
+            dialogs.chooser.show(app, on, defaults, choosing, remembered, names);
             dialogs.chooser.agents().to_vec()
         };
         for agent in agents {
@@ -4084,17 +4084,14 @@ impl Screen {
         self.list.project_in(machine, folder).map(|project| project.defaults.clone()).unwrap_or_default()
     }
 
-    fn accounts_listed(&mut self, app: &App, machine: Machine, accounts: &[Account]) {
+    fn accounts_listed(&mut self, app: &App, machine: Machine) {
         let writes = self.over.dialog == Some(DialogKind::Writer);
         let mut dialogs = self.dialogs.borrow_mut();
         if machine == dialogs.accounts.on() {
-            dialogs.accounts.listed(app, accounts.to_vec());
+            dialogs.accounts.listed(app);
         }
-        if machine == dialogs.writer.on() {
-            dialogs.writer.accounts(accounts.to_vec());
-            if writes {
-                dialogs.writer.draw(app);
-            }
+        if machine == dialogs.writer.on() && writes {
+            dialogs.writer.draw(app);
         }
     }
 
@@ -6485,10 +6482,6 @@ impl DialogSurroundings for Screen {
 
     fn agents(&self) -> Option<(String, Lineage)> {
         self.agents_of()
-    }
-
-    fn accounts(&self, machine: Machine) -> Vec<Account> {
-        self.offered(machine).map(|offered| offered.accounts.clone()).unwrap_or_default()
     }
 
     fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)> {

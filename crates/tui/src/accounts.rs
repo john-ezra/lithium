@@ -9,6 +9,7 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
+use lithium_client::daemons::Offers;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{Account, AccountChange, ClientMessage, SignIn};
@@ -23,20 +24,20 @@ pub enum AccountsChoice {
     Back,
 }
 
-/// Each holds its account's index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Each holds its account's id, so that the cursor stays on its account as the daemon lists them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    Account(usize),
-    /// The account's index, then the variable's among the account's.
-    Variable(usize, usize),
-    Arguments(usize),
-    SignIn(usize),
+    Account(String),
+    /// The account's id, then the variable's index among the account's.
+    Variable(String, usize),
+    Arguments(String),
+    SignIn(String),
 }
 
 impl Row {
-    fn account(self) -> usize {
+    fn account(&self) -> &str {
         match self {
-            Self::Account(at) | Self::Variable(at, _) | Self::Arguments(at) | Self::SignIn(at) => at,
+            Self::Account(id) | Self::Variable(id, _) | Self::Arguments(id) | Self::SignIn(id) => id,
         }
     }
 }
@@ -99,10 +100,11 @@ pub struct Accounts {
     notice: Text,
     keys: Text,
     pub named: KeysLine,
-    accounts: Vec<Account>,
+    offers: Offers,
     /// `None` where the interface links to only one machine.
     machine: Option<String>,
-    cursor: Row,
+    /// `None` while there are no accounts.
+    cursor: Option<Row>,
     window: Window<Row>,
     /// What is asked, and what has been typed.
     asking: Option<(AccountPrompt, String)>,
@@ -114,7 +116,14 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, now: Box<dyn Fn() -> u64>) -> Self {
+    pub fn new(
+        app: &App,
+        room: &Room,
+        named: KeysLine,
+        clicks: &Clicks,
+        now: Box<dyn Fn() -> u64>,
+        offers: Offers,
+    ) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
@@ -124,7 +133,7 @@ impl Accounts {
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
+        let (cursor, asking) = (None, None);
         Self {
             view,
             title,
@@ -133,7 +142,7 @@ impl Accounts {
             notice,
             keys,
             named,
-            accounts,
+            offers,
             machine: None,
             cursor,
             window,
@@ -148,30 +157,42 @@ impl Accounts {
         self.on
     }
 
-    pub fn show(&mut self, app: &App, accounts: Vec<Account>, machine: Option<String>) {
-        (self.accounts, self.machine, self.cursor, self.asking) =
-            (by_provider(accounts), machine, Row::Account(0), None);
+    /// In the order shown, as the daemon last listed them.
+    fn accounts(&self) -> Vec<Account> {
+        by_provider(self.offers.accounts(self.on))
+    }
+
+    fn first(&self) -> Option<Row> {
+        Some(Row::Account(self.accounts().first()?.id.clone()))
+    }
+
+    fn account_on_cursor(&self) -> Option<Account> {
+        let on = self.cursor.as_ref()?.account();
+        self.accounts().into_iter().find(|account| account.id == on)
+    }
+
+    pub fn show(&mut self, app: &App, machine: Option<String>) {
+        (self.machine, self.asking) = (machine, None);
+        self.cursor = self.first();
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
     }
 
-    pub fn listed(&mut self, app: &App, accounts: Vec<Account>) {
-        let on = self.accounts.get(self.cursor.account()).map(|account| account.id.clone());
-        self.accounts = by_provider(accounts);
-        let at = on.and_then(|id| self.accounts.iter().position(|account| account.id == id));
-        self.cursor = match (at, self.cursor) {
-            (Some(at), Row::Variable(_, variable)) => Row::Variable(at, variable),
-            (Some(at), Row::Arguments(_)) => Row::Arguments(at),
-            (Some(at), Row::SignIn(_)) => Row::SignIn(at),
-            (Some(at), Row::Account(_)) => Row::Account(at),
-            (None, _) => Row::Account(0),
-        };
+    /// The cursor stays on its account, and on the account's own line where its row has gone; on the first where the
+    /// account has gone.
+    pub fn listed(&mut self, app: &App) {
         let rows = self.cursor_rows();
-        if !rows.contains(&self.cursor) {
-            self.cursor = Row::Account(self.cursor.account().min(self.accounts.len().saturating_sub(1)));
-        }
+        self.cursor = match self.cursor.take() {
+            Some(row) if rows.contains(&row) => Some(row),
+            Some(row) if self.has(row.account()) => Some(Row::Account(row.account().to_owned())),
+            _ => self.first(),
+        };
         self.draw(app);
+    }
+
+    fn has(&self, account: &str) -> bool {
+        self.accounts().iter().any(|listed| listed.id == account)
     }
 
     pub fn tell(&mut self, app: &App, reason: &str) {
@@ -189,15 +210,15 @@ impl Accounts {
             return chosen;
         }
         let rows = self.cursor_rows();
-        let at = rows.iter().position(|row| *row == self.cursor).unwrap_or(0);
-        let Some(account) = self.accounts.get(self.cursor.account()).cloned() else {
+        let at = rows.iter().position(|row| Some(row) == self.cursor.as_ref()).unwrap_or(0);
+        let (Some(account), Some(cursor)) = (self.account_on_cursor(), self.cursor.clone()) else {
             return (key.matches("escape") || back).then_some(AccountsChoice::Back);
         };
         let id = account.id.clone();
-        match self.cursor {
+        match cursor {
             _ if key.matches("escape") || back => return Some(AccountsChoice::Back),
-            _ if key.matches("up") => self.cursor = rows[at.saturating_sub(1)],
-            _ if key.matches("down") => self.cursor = rows[(at + 1).min(rows.len() - 1)],
+            _ if key.matches("up") => self.cursor = Some(rows[at.saturating_sub(1)].clone()),
+            _ if key.matches("down") => self.cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
             Row::Account(_) if key.matches("a") => self.ask(AccountPrompt::NewName(account.provider.clone()), ""),
             Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
             Row::Account(_) if key.matches("d") && !account.is_first() => {
@@ -229,7 +250,7 @@ impl Accounts {
     fn typed(&mut self, key: &KeyEvent) -> Option<AccountsChoice> {
         let (asking, typed) = self.asking.as_mut()?;
         if let AccountPrompt::Remove(..) = asking {
-            let account = self.accounts.get(self.cursor.account())?.id.clone();
+            let account = self.account_on_cursor()?.id;
             self.asking = None;
             return key.matches("ctrl+y").then_some(AccountsChoice::Change(AccountChange::Remove { account }));
         }
@@ -268,14 +289,12 @@ impl Accounts {
 
     fn cursor_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        for (at, account) in self.accounts.iter().enumerate() {
-            rows.push(Row::Account(at));
-            rows.extend((0..account.variables.len()).map(|variable| Row::Variable(at, variable)));
-            rows.extend(account.arguments.as_ref().map(|_| Row::Arguments(at)));
-            rows.extend(account.sign_in.map(|_| Row::SignIn(at)));
-        }
-        if rows.is_empty() {
-            rows.push(Row::Account(0));
+        for account in self.accounts() {
+            let id = || account.id.clone();
+            rows.push(Row::Account(id()));
+            rows.extend((0..account.variables.len()).map(|variable| Row::Variable(id(), variable)));
+            rows.extend(account.arguments.as_ref().map(|_| Row::Arguments(id())));
+            rows.extend(account.sign_in.map(|_| Row::SignIn(id())));
         }
         rows
     }
@@ -295,21 +314,21 @@ impl Accounts {
             }
             None => Vec::new(),
         };
-        let account = self.accounts.get(self.cursor.account());
-        match self.cursor {
-            Row::Account(_) => {
+        let account = self.account_on_cursor();
+        match &self.cursor {
+            None | Some(Row::Account(_)) => {
                 keys.extend([Hint::own("a", "add account"), Hint::own("r", "rename")]);
                 if account.is_some_and(|account| !account.is_first()) {
                     keys.push(Hint::own("d", "remove"));
                 }
                 keys.push(Hint::own("v", "add variable"));
             }
-            Row::Variable(..) => keys.extend([Hint::own("enter", "set value"), Hint::own("d", "unset")]),
-            Row::Arguments(_) => keys.push(Hint::own("enter", "edit")),
-            Row::SignIn(_) if account.and_then(|account| account.sign_in) == Some(SignIn::ApiKey) => {
+            Some(Row::Variable(..)) => keys.extend([Hint::own("enter", "set value"), Hint::own("d", "unset")]),
+            Some(Row::Arguments(_)) => keys.push(Hint::own("enter", "edit")),
+            Some(Row::SignIn(_)) if account.and_then(|account| account.sign_in) == Some(SignIn::ApiKey) => {
                 keys.extend([Hint::own("enter", "use Google account"), Hint::own("k", "replace key")]);
             }
-            Row::SignIn(_) => keys.push(Hint::own("enter", "use API key")),
+            Some(Row::SignIn(_)) => keys.push(Hint::own("enter", "use API key")),
         }
         keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         keys
@@ -317,7 +336,8 @@ impl Accounts {
 
     fn asked(&self, app: &App) -> Option<String> {
         let (asking, typed) = self.asking.as_ref()?;
-        let name = |id: &str| self.accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
+        let accounts = self.accounts();
+        let name = |id: &str| accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
             AccountPrompt::NewName(provider) => format!("Name of the new {} account: ", provider_name(provider)),
             AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
@@ -352,7 +372,9 @@ impl Accounts {
         self.rows.clear();
         let mut lines: Vec<(Option<Row>, View)> = Vec::new();
         let mut provider = None;
-        for (at, account) in self.accounts.iter().enumerate() {
+        let accounts = self.accounts();
+        for account in &accounts {
+            let at = || account.id.clone();
             if provider != Some(&account.provider) {
                 if provider.is_some() {
                     lines.push((None, View::new(app).height(1)));
@@ -361,21 +383,25 @@ impl Accounts {
                 let heading = cut_end(app, provider_name(&account.provider), inside);
                 lines.push((None, View::new(app).row().padding_x(1).child(&Text::new(app, heading).bold())));
             }
-            lines.push((Some(Row::Account(at)), self.account_line(app, account, Row::Account(at), inside)));
+            lines.push((Some(Row::Account(at())), self.account_line(app, account, &Row::Account(at()), inside)));
             for (variable, name) in account.variables.iter().enumerate() {
-                let row = Row::Variable(at, variable);
-                lines.push((Some(row), self.detail(app, row, "Variable", &format!("{} set", one_line(app, name)))));
+                let row = Row::Variable(at(), variable);
+                let line = self.detail(app, &row, "Variable", &format!("{} set", one_line(app, name)));
+                lines.push((Some(row), line));
             }
             if let Some(arguments) = &account.arguments {
                 let said = if arguments.is_empty() { "none".to_owned() } else { one_line(app, arguments) };
-                lines.push((Some(Row::Arguments(at)), self.detail(app, Row::Arguments(at), "Launch arguments", &said)));
+                lines.push((
+                    Some(Row::Arguments(at())),
+                    self.detail(app, &Row::Arguments(at()), "Launch arguments", &said),
+                ));
             }
             if let Some(sign_in) = account.sign_in {
                 let said = match sign_in {
                     SignIn::Login => sign_in_name(sign_in).to_owned(),
                     SignIn::ApiKey => format!("{}, set", sign_in_name(sign_in)),
                 };
-                lines.push((Some(Row::SignIn(at)), self.detail(app, Row::SignIn(at), "Sign-in", &said)));
+                lines.push((Some(Row::SignIn(at())), self.detail(app, &Row::SignIn(at()), "Sign-in", &said)));
             }
         }
         if lines.is_empty() {
@@ -383,17 +409,17 @@ impl Accounts {
             lines.push((None, View::new(app).row().padding_x(1).child(&none)));
         }
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(asked.is_some()));
-        let at = lines.iter().position(|(row, _)| *row == Some(self.cursor)).unwrap_or(0);
-        let shown = self.window.show(lines.len(), room, Some((self.cursor, at..at + 1)));
+        let at = lines.iter().position(|(row, _)| row.is_some() && *row == self.cursor).unwrap_or(0);
+        let shown = self.window.show(lines.len(), room, self.cursor.clone().map(|cursor| (cursor, at..at + 1)));
         for (row, line) in &lines[shown] {
             if let Some(row) = row {
-                self.window.row(line, *row);
+                self.window.row(line, row.clone());
             }
             self.rows.add(line);
         }
     }
 
-    fn account_line(&self, app: &App, account: &Account, row: Row, inside: usize) -> View {
+    fn account_line(&self, app: &App, account: &Account, row: &Row, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
         let said = limits::text(&account.limits, (self.now)(), &theme);
@@ -408,7 +434,7 @@ impl Accounts {
         view
     }
 
-    fn detail(&self, app: &App, row: Row, label: &str, said: &str) -> View {
+    fn detail(&self, app: &App, row: &Row, label: &str, said: &str) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
         let label = format!("    {label}  ");
@@ -418,10 +444,10 @@ impl Accounts {
         view
     }
 
-    fn line(&self, app: &App, row: Row) -> View {
+    fn line(&self, app: &App, row: &Row) -> View {
         let theme = app.theme();
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-        let chosen = row == self.cursor;
+        let chosen = Some(row) == self.cursor.as_ref();
         if chosen {
             view.bg(theme.highlight_bg);
         }
@@ -442,7 +468,7 @@ impl Dialog for Accounts {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = around.on();
         let machine = around.machine_named(app, self.on);
-        self.show(app, around.accounts(self.on), machine);
+        self.show(app, machine);
     }
 
     fn hide(&mut self) {
@@ -468,7 +494,7 @@ impl Dialog for Accounts {
 
     /// Does nothing while the view asks for something, which enter would answer.
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        self.cursor = Some(self.window.pointed(row).filter(|_| self.asking.is_none())?);
         Some(PointerAction::enter())
     }
 

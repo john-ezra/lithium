@@ -26,7 +26,7 @@ impl AppListener {
 impl Listener for AppListener {
     fn hear(&self, machine: Machine, heard: Heard) -> Hearing {
         let sent = match heard {
-            Heard::Said(message) => self.send(machine, message),
+            Heard::Said(message) => self.send(machine, *message),
             Heard::Dropped(disconnected) => self.send(machine, disconnected),
             Heard::Reconnected => self.send(machine, Reconnected),
             Heard::Machines(reply) => self.0.send(reply),
