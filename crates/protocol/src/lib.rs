@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 87;
+pub const PROTOCOL_VERSION: u32 = 88;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,6 +663,11 @@ pub enum DaemonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
     },
+    /// Sent to list followers after the [`DaemonMessage::List`] that answers them: the threads the daemon has on disk
+    /// and does not list, which stay so while it runs.
+    NotLoaded {
+        threads: Vec<ThreadNotLoaded>,
+    },
     /// Sent to list followers after the [`DaemonMessage::List`] that answers them. A project with this folder holds the
     /// threads without a project, whatever its title, and a start in it starts such a thread. Without a folder the
     /// daemon offers no such threads, and a client offers no way to start one.
@@ -1078,6 +1083,27 @@ pub struct ThreadSummary {
     /// and for a thread whose file keeps neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<u64>,
+}
+
+/// A thread file the daemon found as it started and did not load, which it leaves as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadNotLoaded {
+    /// Absolute on the daemon's machine. Every thread's file is in the same folder.
+    pub file: String,
+    pub why: Unloadable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unloadable {
+    /// Written in a later thread format than the daemon reads.
+    Newer,
+    /// Written in an earlier thread format than the daemon reads.
+    Older,
+    /// Damaged, or the daemon could not read it from the disk.
+    Unreadable,
+    /// Of an agent the daemon does not have, as one whose account was removed.
+    NoAgent,
 }
 
 /// That machine's daemon keeps it as an ordinary thread of its own, with no parent.

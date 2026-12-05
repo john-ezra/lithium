@@ -261,6 +261,10 @@ impl Client {
             other => panic!("the daemon did not say where threads without a project are kept: {other:?}"),
         }
         match self.message().await {
+            Some(DaemonMessage::NotLoaded { .. }) => {}
+            other => panic!("the daemon did not say which threads it did not load: {other:?}"),
+        }
+        match self.message().await {
             Some(DaemonMessage::Machines { .. }) => {}
             other => panic!("the daemon did not say which machines it reaches: {other:?}"),
         }
