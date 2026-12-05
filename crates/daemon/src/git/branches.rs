@@ -1,13 +1,75 @@
 //! Listing reads only what the repository holds and reaches no remote. A move runs the user's own `git checkout`.
 
-use super::{BRANCHES_PRINTED, Git, PRINTED, Purpose};
-use lithium_protocol::Branch;
+use super::{BRANCHES_PRINTED, Git, PRINTED, Purpose, WorkTree};
+use lithium_protocol::{Branch, BranchList, GitStanding};
 use std::cmp::Reverse;
 use std::path::Path;
 
 const ORIGIN: &str = "origin";
 
 impl Git {
+    /// A relative path names no folder for the user, so nothing is said of it.
+    pub(crate) async fn standing(&self, folder: &Path) -> GitStanding {
+        if !folder.is_absolute() {
+            return GitStanding::Unsaid;
+        }
+        match self.work_tree(folder).await {
+            WorkTree::Inside(_) => self.head(folder).await.map_or(GitStanding::Unsaid, GitStanding::At),
+            WorkTree::Outside => GitStanding::Outside,
+            WorkTree::Unsaid => GitStanding::Unsaid,
+        }
+    }
+
+    pub(crate) async fn branch_list(&self, folder: &Path) -> BranchList {
+        let listed = match folder.is_absolute() {
+            true => self.branches(folder).await,
+            false => Err(format!("{} is not an absolute path", folder.display())),
+        };
+        match listed {
+            Ok(branches) => BranchList::Listed { branches },
+            Err(reason) => BranchList::Unsaid { reason },
+        }
+    }
+
+    /// Refused while any of `at_work`, the titles and folders of the threads at work, works in the folder's checkout.
+    /// Returns where the folder stands afterwards, moved or not.
+    pub(crate) async fn switch_unless_at_work(
+        &self,
+        folder: &Path,
+        branch: &str,
+        create: bool,
+        at_work: Vec<(String, String)>,
+    ) -> (Result<(), String>, GitStanding) {
+        if !folder.is_absolute() {
+            return (Err(format!("{} is not an absolute path", folder.display())), GitStanding::Unsaid);
+        }
+        let switched = match self.at_work_in(folder, at_work).await {
+            Some(busy) => Err(busy),
+            None => self.switch(folder, branch, create).await,
+        };
+        (switched, self.standing(folder).await)
+    }
+
+    async fn at_work_in(&self, folder: &Path, at_work: Vec<(String, String)>) -> Option<String> {
+        let top = self.top(folder).await?;
+        let mut titles = Vec::new();
+        for (title, thread_folder) in at_work {
+            if self.top(Path::new(&thread_folder)).await.as_ref() == Some(&top) {
+                titles.push(format!("'{title}'"));
+            }
+        }
+        let names = match &titles[..] {
+            [] => return None,
+            [one] => one.clone(),
+            [one, other] => format!("{one} and {other}"),
+            [one, other, rest @ ..] => format!("{one}, {other} and {} more", rest.len()),
+        };
+        let (is, it) = if titles.len() == 1 { ("is", "it") } else { ("are", "them") };
+        Some(format!(
+            "{names} {is} still working in this checkout. Wait for {it} to finish, or use a worktree for a separate branch."
+        ))
+    }
+
     pub(crate) async fn branches(&self, folder: &Path) -> Result<Vec<Branch>, String> {
         let _reading = self.reading.acquire().await.expect("the reads are never closed");
         let listing =

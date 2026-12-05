@@ -2,34 +2,29 @@ use crate::account::Account;
 use crate::accounts::{Accounts, LaunchSetup, Provider, ProviderParts};
 use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
 use crate::checkpoint::Checkpoints;
-use crate::files;
-use crate::git::{CreatedWorktree, Git, WorkTree};
+use crate::git::{CreatedWorktree, Git};
 use crate::git_actions::ActionContext;
-use crate::github::{Target, pulls};
 use crate::head::Heads;
 use crate::limits::LimitsPoller;
 use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::naming::BranchNaming;
-use crate::projects::{Projects, home_of, no_such_project};
+use crate::projects::{Projects, home_of, no_such_project, resolve_folder};
 use crate::remembered::{DefaultMode, RememberedChoices, RememberedWriter};
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
-use crate::search::{SearchResults, ThreadSearch};
 use crate::setup::AskedBy;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, SubagentEvent};
 use crate::sync::SyncQueue;
-use crate::terminal::{Feed, Histories, Terminal, TerminalFollower, Terminals};
+use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChange, ListSender, Remake, SentMessage, Thread};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
 use lithium_protocol::{
-    BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, ItemKind, Model, ModelList, NewWorktree, NotLoadedReason, OrganizeAction, Project,
-    ProjectAction, ProjectId, ProjectRepository, PullRequestDetail, RememberedChoice, RemovableWorktree, RuntimeMode,
-    Selection, SendId, Task, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadNotLoaded,
-    ThreadSummary,
+    CommandList, DaemonMessage, DelegatedFrom, ItemId, ItemKind, Model, ModelList, NewWorktree, NotLoadedReason,
+    OrganizeAction, Project, ProjectAction, ProjectId, RememberedChoice, RemovableWorktree, RuntimeMode, Selection,
+    SendId, Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -241,7 +236,7 @@ pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
     git: Git,
-    terminals: Terminals,
+    terminals: ThreadTerminals,
     pub(crate) machines: Arc<Machines>,
     /// Held while a thread joins it and while the list is taken, so that a client taking the list is told of every
     /// thread, as it stands or as it joins.
@@ -317,12 +312,6 @@ impl AccountLimits {
 
 pub(crate) fn no_such_thread(id: ThreadId) -> String {
     format!("this daemon has no thread {}", id.0)
-}
-
-pub(crate) enum TerminalOpening {
-    Terminal(TerminalFollower, Feed),
-    Ended,
-    Failed(String),
 }
 
 /// Closes without an outcome when its making ends without one, as on a panic.
@@ -427,13 +416,14 @@ fn within(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> Vec<Thread
     found.split_off(1)
 }
 
-/// Its terminals end as it is dropped.
-struct ServedThread {
-    thread: Arc<Thread>,
-    head: Heads,
-    origin: Origin,
-    terminals: BTreeMap<TerminalNumber, Terminal>,
-    checkpoints: Checkpoints,
+/// A thread as the daemon serves it, with what it keeps beside it.
+#[derive(Clone)]
+pub(crate) struct ServedThread {
+    pub(crate) thread: Arc<Thread>,
+    /// Follows where the thread's folder stands.
+    pub(crate) head: Heads,
+    pub(crate) origin: Origin,
+    pub(crate) checkpoints: Checkpoints,
 }
 
 struct ThreadServices<'a> {
@@ -471,7 +461,7 @@ impl ServedThread {
             setting_up,
         ));
         crate::sync::follow(&thread, syncing);
-        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminals: BTreeMap::new(), checkpoints }
+        Self { head: Heads::follow(&thread, git.clone()), thread, origin, checkpoints }
     }
 }
 
@@ -549,6 +539,7 @@ impl Daemon {
         crate::delegation::resume(&store, &machines, &loaded, &listing);
         let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
         let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
+        let terminals = ThreadTerminals::new(terminals, Histories::in_userdata(&store.home().userdata()));
         Ok(Self {
             linear,
             agents,
@@ -693,7 +684,10 @@ impl Daemon {
         };
         let alone = scratch.is_some_and(|scratch| scratch == folder);
         let (project, folder, worktree) = match alone {
-            true => (self.no_project().await?.id, own_folder(folder, first.unwrap_or_default(), send_id).await?, None),
+            true => {
+                let project = self.scratch.project(&self.git, &self.projects).await?.id;
+                (project, own_folder(folder, first.unwrap_or_default(), send_id).await?, None)
+            }
             false => (self.project_of(folder.clone()).await?, folder, worktree),
         };
         let own = alone.then(|| folder.clone());
@@ -734,7 +728,7 @@ impl Daemon {
         forget(&mut starting, send_id, under_way);
         drop((threads, starting));
         self.set_up(&thread, setup);
-        self.touch(project);
+        self.projects.touch(project);
         Ok(thread)
     }
 
@@ -780,7 +774,7 @@ impl Daemon {
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
         drop((threads, starting));
-        self.touch(point.project);
+        self.projects.touch(point.project);
         Ok(thread)
     }
 
@@ -950,39 +944,6 @@ impl Daemon {
         }
     }
 
-    /// Written in place, as what is remembered is, so that nothing writes the state after its caller is done.
-    pub(crate) fn touch(&self, id: ProjectId) {
-        self.projects.touch(id);
-    }
-
-    pub(crate) async fn add_project(&self, folder: String) -> Result<Project, String> {
-        let projects = self.projects.clone();
-        let added = tokio::task::spawn_blocking(move || {
-            let folder = made_folder(&folder)?;
-            let found = projects.of_folders([folder.as_str()]);
-            found
-                .map(|mut found| found.remove(0))
-                .map_err(|error| format!("the daemon cannot keep the project: {error}"))
-        });
-        added.await.unwrap_or_else(|_| Err("the daemon failed in adding the project".to_owned()))
-    }
-
-    pub(crate) async fn no_project(&self) -> Result<Project, String> {
-        let folder = self.scratch.folder(&self.git).await?;
-        let projects = self.projects.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&folder)
-                .map_err(|error| format!("cannot make the folder for threads without a project: {error}"))?;
-            let found = projects.of_folder_titled(&resolve_folder(&folder)?, scratch::TITLE);
-            found.map_err(|error| format!("the daemon cannot keep the project: {error}"))
-        });
-        found.await.unwrap_or_else(|_| Err("the daemon failed in making the project".to_owned()))
-    }
-
-    pub(crate) async fn scratch_folder(&self) -> Option<String> {
-        self.scratch.folder(&self.git).await.ok()
-    }
-
     /// A thread whose project already has that folder was left partly moved by an earlier turning, which this ends.
     /// Threads moved before an error stay moved.
     pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<Project, String> {
@@ -1032,28 +993,6 @@ impl Daemon {
         Ok(project)
     }
 
-    pub(crate) async fn rename_project(&self, id: ProjectId, title: String) -> Result<Project, String> {
-        let projects = self.projects.clone();
-        let renamed = tokio::task::spawn_blocking(move || projects.rename(id, &title)).await;
-        renamed.unwrap_or_else(|_| Err("the daemon failed in renaming the project".to_owned()))
-    }
-
-    pub(crate) async fn set_project_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
-        let projects = self.projects.clone();
-        let set = tokio::task::spawn_blocking(move || projects.set_defaults(id, defaults)).await;
-        set.unwrap_or_else(|_| Err("the daemon failed in setting the project's defaults".to_owned()))
-    }
-
-    pub(crate) async fn set_project_actions(
-        &self,
-        id: ProjectId,
-        actions: Vec<ProjectAction>,
-    ) -> Result<Project, String> {
-        let projects = self.projects.clone();
-        let set = tokio::task::spawn_blocking(move || projects.set_actions(id, actions)).await;
-        set.unwrap_or_else(|_| Err("the daemon failed in setting the project's actions".to_owned()))
-    }
-
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
         if self.default_mode.set(mode) {
             // Fails only where no one follows the list.
@@ -1086,9 +1025,7 @@ impl Daemon {
                 Ok(_) => {}
             }
         }
-        let projects = self.projects.clone();
-        let removed = tokio::task::spawn_blocking(move || projects.remove(id)).await;
-        removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
+        self.projects.remove(id).await
     }
 
     pub(crate) fn schedules(&self) -> &Schedules {
@@ -1108,32 +1045,22 @@ impl Daemon {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
 
+    pub(crate) fn served(&self, id: ThreadId) -> Option<ServedThread> {
+        self.lock().get(&id).cloned()
+    }
+
+    /// The title and folder of each thread at work.
+    pub(crate) fn at_work(&self) -> Vec<(String, String)> {
+        let threads = self.lock();
+        let working = threads.values().filter(|served| served.thread.working());
+        working.map(|served| (served.thread.title(), served.thread.folder())).collect()
+    }
+
     pub(crate) fn open_thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         let threads = self.lock();
         let served = threads.get(&id)?;
         served.head.read();
         Some(served.thread.clone())
-    }
-
-    /// Since the commit the folder was at when the thread started, or else the one it is at now; given `turn`, what
-    /// that turn changed, once it has ended.
-    pub(crate) fn diff(
-        &self,
-        id: ThreadId,
-        turn: Option<ItemId>,
-    ) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
-        let threads = self.lock();
-        let served = threads.get(&id)?;
-        let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.origin.started_at.clone());
-        let (checkpoints, number) = (served.checkpoints.clone(), turn.map(|turn| served.thread.ended_turn(turn)));
-        Some(async move {
-            let folder = Path::new(&folder);
-            match (turn, number) {
-                (Some(turn), Some(Some(number))) => checkpoints.diff(folder, number, turn).await,
-                (Some(_), _) => Err("that turn has not ended, or is no longer in the conversation".to_owned()),
-                (None, _) => git.diff(folder, started_at.as_deref()).await,
-            }
-        })
     }
 
     pub(crate) fn rewind(
@@ -1153,74 +1080,25 @@ impl Daemon {
         async move { thread?.rewind(message, files).await }
     }
 
-    pub(crate) fn stop_subagent(
-        &self,
-        thread: ThreadId,
-        task: u32,
-    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
-        let natives = self.natives.clone();
-        async move { natives.stop(thread, task).await }
-    }
-
-    pub(crate) fn git_status<F: Future<Output = ()> + Send + 'static>(
-        &self,
-        id: ThreadId,
-        tell: impl Fn(Result<GitStatus, String>) -> F + Send + Sync + 'static,
-    ) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let folder = self.lock().get(&id)?.thread.folder();
-        let (git, syncing) = (self.git.clone(), self.syncing.clone());
-        Some(async move { crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await })
-    }
-
-    /// What it reads of the pull request's state goes to every thread that links it, as the agent's own reads do.
-    pub(crate) fn pull_request(
-        self: &Arc<Self>,
-        id: ThreadId,
-        host: &str,
-        repository: &str,
-        number: u64,
-    ) -> Option<impl Future<Output = Result<PullRequestDetail, String>> + Send + 'static> {
-        let folder = self.lock().get(&id)?.thread.folder();
-        let (daemon, target) = (self.clone(), Target::of(host, repository, number));
-        let unnamed = format!("{repository} names no repository on GitHub.");
-        Some(async move {
-            let target = target.ok_or(unnamed)?;
-            let detail = pulls::detail(&daemon.git, Path::new(&folder), &target).await?;
-            crate::sync::record(&daemon, &target, &detail.snapshot());
-            Ok(detail.shown())
-        })
-    }
-
-    pub(crate) fn pull_request_diff(
-        &self,
-        id: ThreadId,
-        host: &str,
-        repository: &str,
-        number: u64,
-        page: Option<u32>,
-    ) -> Option<impl Future<Output = Result<(Diff, Option<u32>), String>> + Send + 'static> {
-        let folder = self.lock().get(&id)?.thread.folder();
-        let (git, target) = (self.git.clone(), Target::of(host, repository, number));
-        let unnamed = format!("{repository} names no repository on GitHub.");
-        Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?, page).await })
-    }
-
-    pub(crate) fn file(
-        &self,
-        id: ThreadId,
-        path: String,
-    ) -> Option<impl Future<Output = Result<String, String>> + Send + 'static> {
-        let folder = self.lock().get(&id)?.thread.folder();
-        Some(crate::viewer::read(folder, path, self.store.home().userdata()))
-    }
-
     /// Also runs the user's own programs for a thread, such as `gh`.
     pub(crate) fn git(&self) -> &Git {
         &self.git
     }
 
-    pub(crate) fn syncing(&self) -> &SyncQueue {
+    pub(crate) fn syncing(&self) -> &Arc<SyncQueue> {
         &self.syncing
+    }
+
+    pub(crate) fn projects(&self) -> &Arc<Projects> {
+        &self.projects
+    }
+
+    pub(crate) fn scratch(&self) -> &Scratch {
+        &self.scratch
+    }
+
+    pub(crate) fn terminals(&self) -> &ThreadTerminals {
+        &self.terminals
     }
 
     fn serving(&self) -> ThreadServices<'_> {
@@ -1270,18 +1148,6 @@ impl Daemon {
         Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing)
     }
 
-    pub(crate) fn content(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
-        let store = self.store.clone();
-        async move {
-            match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
-                Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
-                Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
-                Err(_) => Err("the daemon failed in reading it".to_owned()),
-            }
-        }
-    }
-
     /// Those listed before are held while the daemon runs, but for an agent whose provider learns them as it goes,
     /// which lists them anew each time.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
@@ -1295,157 +1161,6 @@ impl Daemon {
             match commander {
                 Some(commander) if folder.is_absolute() => commander(&folder).await,
                 _ => CommandList::Listed { commands: Vec::new(), skills: Vec::new() },
-            }
-        }
-    }
-
-    pub(crate) fn files(
-        &self,
-        folder: &str,
-        query: String,
-    ) -> impl Future<Output = (Vec<FileEntry>, bool)> + Send + 'static {
-        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
-        async move {
-            if !folder.is_absolute() {
-                return (Vec::new(), false);
-            }
-            files::find(&git, &folder, &query).await
-        }
-    }
-
-    pub(crate) fn standing(&self, folder: &str) -> impl Future<Output = GitStanding> + Send + 'static {
-        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
-        async move { standing(&git, &folder).await }
-    }
-
-    pub(crate) fn branches(&self, folder: &str) -> impl Future<Output = BranchList> + Send + 'static {
-        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
-        async move {
-            let listed = match folder.is_absolute() {
-                true => git.branches(&folder).await,
-                false => Err(format!("{} is not an absolute path", folder.display())),
-            };
-            match listed {
-                Ok(branches) => BranchList::Listed { branches },
-                Err(reason) => BranchList::Unsaid { reason },
-            }
-        }
-    }
-
-    /// Returns where the folder stands afterwards, moved or not.
-    pub(crate) fn switch(
-        &self,
-        folder: &str,
-        branch: String,
-        create: bool,
-    ) -> impl Future<Output = (Result<(), String>, GitStanding)> + Send + 'static {
-        let at_work: Vec<(String, String)> = self
-            .lock()
-            .values()
-            .filter(|served| served.thread.working())
-            .map(|served| (served.thread.title(), served.thread.folder()))
-            .collect();
-        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
-        async move {
-            if !folder.is_absolute() {
-                return (Err(format!("{} is not an absolute path", folder.display())), GitStanding::Unsaid);
-            }
-            let switched = match at_work_in(&git, &folder, at_work).await {
-                Some(busy) => Err(busy),
-                None => git.switch(&folder, &branch, create).await,
-            };
-            (switched, standing(&git, &folder).await)
-        }
-    }
-
-    pub(crate) fn search(&self, query: String) -> impl Future<Output = SearchResults> + Send + 'static {
-        let mut threads: Vec<(ThreadId, Arc<Thread>)> =
-            self.lock().iter().map(|(id, served)| (*id, served.thread.clone())).collect();
-        threads.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.0));
-        let (projects, ()) = self.projects.listed(|| ());
-        let titles: HashMap<ProjectId, String> =
-            projects.into_iter().map(|project| (project.id, project.title)).collect();
-        async move {
-            let searched = tokio::task::spawn_blocking(move || {
-                let mut searching = ThreadSearch::new(&query);
-                for (_, thread) in &threads {
-                    // A conversation set aside is read back only for a thread whose messages are searched.
-                    let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
-                    let read = |held: &lithium_protocol::Thread| {
-                        searching.read(held, titles.get(&held.project).map(String::as_str));
-                    };
-                    match whole {
-                        true => thread.read(read),
-                        false => thread.glance(read),
-                    };
-                }
-                searching.found()
-            });
-            searched.await.unwrap_or_default()
-        }
-    }
-
-    /// One started where none of the number is kept takes up the history of the last, as after the daemon restarts;
-    /// one started in place of one that ended starts with none, as T3 Code clears an exited terminal's history.
-    pub(crate) fn open_terminal(
-        &self,
-        id: ThreadId,
-        number: TerminalNumber,
-        size: TerminalSize,
-    ) -> Option<TerminalOpening> {
-        let mut threads = self.lock();
-        let served = threads.get_mut(&id)?;
-        if served.terminals.get(&number).is_some_and(Terminal::ended)
-            && let Some(ended) = served.terminals.remove(&number)
-        {
-            ended.forget();
-        }
-        if let Some(terminal) = served.terminals.get(&number) {
-            let (following, feed) = terminal.open(size);
-            return Some(TerminalOpening::Terminal(following, feed));
-        }
-        let folder = served.thread.folder();
-        // Weak, so that the terminal does not keep a deleted thread.
-        let thread = Arc::downgrade(&served.thread);
-        let told = move |running| {
-            thread.upgrade().into_iter().for_each(|thread| thread.terminals().running(number, running));
-        };
-        Some(match self.terminals.start(id, Path::new(&folder), size, self.histories().of(id, number), told) {
-            Ok(terminal) => {
-                let (following, feed) = served.terminals.entry(number).or_insert(terminal).open(size);
-                TerminalOpening::Terminal(following, feed)
-            }
-            Err(error) => TerminalOpening::Failed(format!("cannot start a shell in {folder}: {error}")),
-        })
-    }
-
-    /// Starts none. The daemon keeps of each number only the thread's last terminal, until another is opened, and one
-    /// it keeps nothing of has ended.
-    pub(crate) fn follow_terminal(
-        &self,
-        id: ThreadId,
-        number: TerminalNumber,
-        terminal: TerminalId,
-        size: TerminalSize,
-    ) -> Option<TerminalOpening> {
-        let threads = self.lock();
-        let kept = threads.get(&id)?.terminals.get(&number).filter(|kept| kept.id() == terminal);
-        Some(match kept.filter(|kept| !kept.ended()) {
-            Some(kept) => {
-                let (following, feed) = kept.follow(size);
-                TerminalOpening::Terminal(following, feed)
-            }
-            None => TerminalOpening::Ended,
-        })
-    }
-
-    /// Dropped, the terminal begins to end. Its followers are told, and the thread once every process in the shell's
-    /// session has ended. Its history goes from disk, kept by a terminal that ran or by one before the daemon restarted.
-    pub(crate) fn close_terminal(&self, id: ThreadId, number: TerminalNumber) {
-        if let Some(served) = self.lock().get_mut(&id) {
-            match served.terminals.remove(&number) {
-                Some(terminal) => terminal.forget(),
-                None => self.histories().of(id, number).remove(),
             }
         }
     }
@@ -1476,21 +1191,10 @@ impl Daemon {
         let archiving = change == OrganizeAction::Archive;
         thread.organize(change)?;
         let id = thread.id();
-        if archiving && let Some(served) = self.lock().get_mut(&id) {
-            std::mem::take(&mut served.terminals).values().for_each(Terminal::forget);
-            self.histories().remove_thread(id);
+        if archiving && self.lock().contains_key(&id) {
+            self.terminals.forget_thread(id);
         }
         Ok(())
-    }
-
-    fn histories(&self) -> Histories {
-        Histories::in_userdata(&self.store.home().userdata())
-    }
-
-    pub(crate) fn look(&self, id: ThreadId) {
-        if let Some(served) = self.lock().get(&id) {
-            served.head.read();
-        }
     }
 
     pub(crate) fn read_heads(&self) {
@@ -1560,13 +1264,12 @@ impl Daemon {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
             (served.checkpoints.clone(), [Some(thread.folder()), repository])
         });
-        // Its terminals, if any run, begin to end as it is dropped, and write no more history.
-        served.iter().flat_map(|served| served.terminals.values()).for_each(Terminal::forget);
         drop(served);
-        self.histories().remove_thread(id);
-        let (terminals, git) = (self.terminals.clone(), self.git.clone());
+        // Its terminals, if any run, begin to end, and write no more history.
+        self.terminals.forget_thread(id);
+        let (terminals, git) = (self.terminals.end_all_of(id), self.git.clone());
         Ok(tokio::spawn(async move {
-            tokio::join!(thread.stop(), terminals.end_all_of(id), git.end_all_of(id));
+            tokio::join!(thread.stop(), terminals, git.end_all_of(id));
             if let Some((checkpoints, places)) = forgetting {
                 let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
                 checkpoints.forget_all(&places).await;
@@ -1704,19 +1407,6 @@ impl Daemon {
         self.projects.get(id)
     }
 
-    pub(crate) fn repositories(&self) -> impl Future<Output = Vec<ProjectRepository>> + Send + 'static {
-        let (projects, ()) = self.projects.listed(|| ());
-        let git = self.git.clone();
-        async move {
-            let mut repositories = Vec::with_capacity(projects.len());
-            for project in projects {
-                let repository = git.repository(Path::new(&project.folder)).await;
-                repositories.push(ProjectRepository { project: project.id, repository });
-            }
-            repositories
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, ServedThread>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
@@ -1726,37 +1416,6 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
-}
-
-async fn standing(git: &Git, folder: &Path) -> GitStanding {
-    if !folder.is_absolute() {
-        return GitStanding::Unsaid;
-    }
-    match git.work_tree(folder).await {
-        WorkTree::Inside(_) => git.head(folder).await.map_or(GitStanding::Unsaid, GitStanding::At),
-        WorkTree::Outside => GitStanding::Outside,
-        WorkTree::Unsaid => GitStanding::Unsaid,
-    }
-}
-
-async fn at_work_in(git: &Git, folder: &Path, at_work: Vec<(String, String)>) -> Option<String> {
-    let top = git.top(folder).await?;
-    let mut titles = Vec::new();
-    for (title, thread_folder) in at_work {
-        if git.top(Path::new(&thread_folder)).await.as_ref() == Some(&top) {
-            titles.push(format!("'{title}'"));
-        }
-    }
-    let names = match &titles[..] {
-        [] => return None,
-        [one] => one.clone(),
-        [one, other] => format!("{one} and {other}"),
-        [one, other, rest @ ..] => format!("{one}, {other} and {} more", rest.len()),
-    };
-    let (is, it) = if titles.len() == 1 { ("is", "it") } else { ("are", "them") };
-    Some(format!(
-        "{names} {is} still working in this checkout. Wait for {it} to finish, or use a worktree for a separate branch."
-    ))
 }
 
 fn listing(
@@ -1828,45 +1487,12 @@ fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git
     Ok(())
 }
 
-/// Made, with those above it, if it is not there. `~` names the home directory.
-fn made_folder(typed: &str) -> Result<String, String> {
-    let typed = typed.trim();
-    let home = || std::env::var("HOME").ok().filter(|home| !home.is_empty());
-    let path = match typed.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            let home = home().ok_or("the daemon does not know its home directory, which ~ names")?;
-            format!("{home}{rest}")
-        }
-        _ => typed.to_owned(),
-    };
-    if !Path::new(&path).is_absolute() {
-        return Err(format!("the folder \"{typed}\" is not an absolute path"));
-    }
-    if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-        std::fs::create_dir_all(&path).map_err(|error| format!("cannot make the folder {path}: {error}"))?;
-    }
-    resolve_folder(&path)
-}
-
 async fn own_folder(scratch: String, first: &str, start: SendId) -> Result<String, String> {
     let (first, now) = (first.to_owned(), i64::try_from(crate::projects::now() / 1000).unwrap_or(i64::MAX));
     let claimed = tokio::task::spawn_blocking(move || scratch::claim(Path::new(&scratch), now, &first, start)).await;
     let cannot = |error: io::Error| format!("the daemon cannot make the thread a folder of its own: {error}");
     let folder = claimed.map_err(io::Error::other).flatten().map_err(cannot)?;
     folder.into_os_string().into_string().map_err(|_| cannot(io::Error::other("its name is not UTF-8")))
-}
-
-/// So that a thread names its folder the same way however a client reached it.
-fn resolve_folder(folder: &str) -> Result<String, String> {
-    let path = Path::new(folder);
-    if !path.is_absolute() {
-        return Err(format!("the folder \"{folder}\" is not an absolute path"));
-    }
-    let resolved = std::fs::canonicalize(path).map_err(|error| format!("cannot open the folder {folder}: {error}"))?;
-    if !resolved.is_dir() {
-        return Err(format!("{folder} is not a folder"));
-    }
-    resolved.into_os_string().into_string().map_err(|_| format!("the folder {folder} has a name that is not UTF-8"))
 }
 
 #[cfg(test)]
@@ -2208,7 +1834,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let (daemon, _store, _) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
-            let scratch = runtime.block_on(daemon.no_project()).unwrap().folder;
+            let scratch = runtime.block_on(daemon.scratch().project(daemon.git(), daemon.projects())).unwrap().folder;
             let alone = |text: &str| {
                 let start = SendId::new().unwrap();
                 let thread = runtime.block_on(daemon.start(start, None, &scratch, None, Some(text))).unwrap();
@@ -2582,7 +2208,9 @@ mod tests {
         let started = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None);
         let thread = runtime.block_on(started).unwrap().id();
 
-        let read = daemon.pull_request(thread, "github.com", "owner/repo", 7).unwrap();
+        let folder = daemon.thread(thread).unwrap().folder();
+        let read =
+            crate::pull_requests::detail(daemon.clone(), folder, "github.com".to_owned(), "owner/repo".to_owned(), 7);
         let read = runtime.block_on(read).unwrap();
 
         let stands: BTreeMap<&str, (Option<Verdict>, bool)> = read
