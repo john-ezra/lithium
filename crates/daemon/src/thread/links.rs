@@ -5,7 +5,7 @@ use super::log::Log;
 use super::turn;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, PullRequestLink, PullRequestSnapshot,
+    Action, Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, PullRequestLink, PullRequestSnapshot,
     PullRequestWatch, ThreadEvent,
 };
 
@@ -66,8 +66,8 @@ impl PullRequests<'_> {
         snapshot: Option<PullRequestSnapshot>,
     ) -> Result<(), &'static str> {
         let mut state = self.0.record.peek();
-        if state.log.thread().place.settled.is_some() || state.log.thread().place.archived.is_some() {
-            return Err("This thread is settled or archived, so it cannot watch pull requests.");
+        if let Some(refused) = state.log.thread().refuses(Action::Watch) {
+            return Err(refused);
         }
         let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
         let linked = state.log.thread().pull_requests.iter().any(|held| held.names(&host, &repository, number));

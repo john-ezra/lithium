@@ -7,8 +7,8 @@ use crate::agent::{self, FromUser, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, BackgroundCommand, ContextUsage, Item, ItemId, ItemKind, ItemState, Question,
-    Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
+    AcceptedAnswers, Action, Answer, Attachment, BackgroundCommand, ContextUsage, Item, ItemId, ItemKind, ItemState,
+    Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -148,9 +148,10 @@ impl TurnState {
             return Err(INTERRUPT_FIRST.to_owned());
         }
         let thread = log.thread();
-        let users = thread.items.iter().any(|item| {
-            item.id == message && item.kind == ItemKind::UserMessage && thread.woken_by(message).next().is_none()
-        });
+        if let Some(refused) = thread.refuses(Action::Rewind) {
+            return Err(refused.to_owned());
+        }
+        let users = thread.rewind_points().any(|item| item.id == message);
         let kept = thread.turns.iter().position(|turn| *turn == message).filter(|_| users);
         let kept = kept.ok_or_else(|| "That message did not open a turn of this conversation.".to_owned())?;
         Ok((kept, thread.turns.len()))

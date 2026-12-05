@@ -16,6 +16,7 @@
 //! never by what it held.
 
 mod account;
+mod allows;
 mod attachment;
 mod browse;
 mod choice;
@@ -39,6 +40,7 @@ mod terminal;
 pub mod tools;
 
 pub use account::{Account, AccountChange, SignIn};
+pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
 pub use choice::{ModelOption, OptionValue, Options, RememberedChoice, Writer};
@@ -74,7 +76,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 88;
+pub const PROTOCOL_VERSION: u32 = 89;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +222,8 @@ pub enum ClientMessage {
         thread: ThreadId,
         remove_worktree: bool,
     },
-    /// Only when no turn runs and the provider can rewind; otherwise [`DaemonMessage::NotRewound`] says why. Told as
+    /// Only where the thread [allows](Thread::allows) it and `message` is one of [`Thread::rewind_points`]; otherwise
+    /// [`DaemonMessage::NotRewound`] says why. Told as
     /// [`ThreadEvent::Rewound`]. With `files`, the folder is restored from the checkpoint before that turn, which only
     /// a thread alone in its worktree may ask; an idle side chat that has run no tool does not count against it.
     Rewind {
@@ -474,7 +477,7 @@ pub enum ClientMessage {
         thread: ThreadId,
         turn: ItemId,
     },
-    /// Only if one of its turns has ended. Told as [`ThreadEvent::Seen`] with no turn.
+    /// Only where the thread [allows](Thread::allows) it. Told as [`ThreadEvent::Seen`] with no turn.
     MarkUnread {
         thread: ThreadId,
     },
@@ -1084,6 +1087,9 @@ pub struct ThreadSummary {
     /// and for a thread whose file keeps neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<u64>,
+    /// Of [`Action::LISTED`], those [`Thread::allows`], in that order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed: Vec<Action>,
 }
 
 /// A thread file the daemon found as it started and did not load, which it leaves as it is.
@@ -1708,6 +1714,10 @@ pub struct Thread {
     /// In the order they came.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_wakes: Vec<WatchWake>,
+    /// Its agent can take the conversation back to before one of its turns. Not kept: the daemon says so as it serves
+    /// the thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewinds: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2498,6 +2508,7 @@ impl Thread {
             pull_requests: Vec::new(),
             branch_pull_request: None,
             watch_wakes: Vec::new(),
+            rewinds: false,
         }
     }
 
@@ -2955,6 +2966,7 @@ impl Thread {
                 .map(|(machine, thread)| RemoteChild { machine: machine.to_owned(), thread })
                 .collect(),
             active: None,
+            allowed: self.listed_allows(),
         }
     }
 }
