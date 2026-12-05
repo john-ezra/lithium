@@ -8,7 +8,7 @@ mod checkpoint;
 pub(crate) mod diff;
 mod upstream;
 
-use crate::child::group::{Groups, Kept, Written};
+use crate::child::group::{CapturedOutput, Groups, OutputLimits};
 use crate::store::Worktree;
 use lithium_protocol::{Head, Uncommitted};
 use std::collections::{HashMap, HashSet};
@@ -153,38 +153,38 @@ impl Default for Git {
     }
 }
 
-pub(crate) struct Starting(Arc<watch::Sender<usize>>);
+pub(crate) struct InFlightStart(Arc<watch::Sender<usize>>);
 
-impl Made {
+impl CreatedWorktree {
     pub(crate) fn commit(&self) -> &str {
         &self.made.commit
     }
 }
 
-impl Starting {
+impl InFlightStart {
     fn new(starts: &Arc<watch::Sender<usize>>) -> Self {
         starts.send_modify(|starts| *starts += 1);
         Self(starts.clone())
     }
 }
 
-impl Drop for Starting {
+impl Drop for InFlightStart {
     fn drop(&mut self) {
         self.0.send_modify(|starts| *starts -= 1);
     }
 }
 
-pub(crate) struct Made {
+pub(crate) struct CreatedWorktree {
     /// May be below the worktree's top, where the folder the thread started in is below its repository's.
     pub folder: String,
     pub worktree: Worktree,
-    made: Making,
+    made: WorktreeRollback,
     /// Held until the start is done with the worktree.
-    _starting: Starting,
+    _starting: InFlightStart,
 }
 
 /// All a failed start may take away: a folder and a branch that did not exist before it.
-struct Making {
+struct WorktreeRollback {
     /// The Git directory all its worktrees share.
     repository: PathBuf,
     directory: PathBuf,
@@ -210,7 +210,7 @@ pub(crate) enum WorkTree {
 
 const NOT_INSTALLED: &str = "git is not installed, or not on the daemon's PATH";
 
-struct Ran {
+struct CommandOutput {
     /// None when a signal ended it.
     code: Option<i32>,
     stdout: String,
@@ -239,7 +239,7 @@ impl Git {
     }
 
     #[cfg(test)]
-    pub(crate) fn given(mut self, variables: &[(&str, &OsStr)]) -> Self {
+    pub(crate) fn with_variables(mut self, variables: &[(&str, &OsStr)]) -> Self {
         let environment = self.environment.as_mut().expect("only a test's git, with an environment of its own");
         environment.extend(variables.iter().map(|(name, value)| (name.into(), value.into())));
         self
@@ -311,8 +311,8 @@ impl Git {
         branch: Option<&str>,
         base: Option<&str>,
         worktrees: &Path,
-    ) -> Result<Made, String> {
-        let starting = Starting::new(&self.starts);
+    ) -> Result<CreatedWorktree, String> {
+        let starting = InFlightStart::new(&self.starts);
         // Else read as an option; Git refuses every other name it would not give a branch.
         if branch.into_iter().chain(base).any(|name| name.starts_with('-')) {
             return Err("a branch's name cannot start with -".to_owned());
@@ -341,7 +341,7 @@ impl Git {
         let Some(path) = directory.to_str().map(str::to_owned) else {
             return Err("the folder the daemon makes worktrees in has a name that is not UTF-8".to_owned());
         };
-        let made = Making { repository: PathBuf::from(&repository), directory, branch, commit };
+        let made = WorktreeRollback { repository: PathBuf::from(&repository), directory, branch, commit };
         let worktree = Worktree { path, branch: made.branch.clone(), repository };
         let working = if prefix.is_empty() { made.directory.clone() } else { made.directory.join(&prefix) };
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
@@ -356,7 +356,7 @@ impl Git {
         }
         let folder =
             working.to_str().expect("a folder in a UTF-8 folder, named in UTF-8, is named in UTF-8").to_owned();
-        Ok(Made { folder, worktree, made, _starting: starting })
+        Ok(CreatedWorktree { folder, worktree, made, _starting: starting })
     }
 
     pub(crate) async fn rename_branch(&self, folder: &Path, old: &str, wanted: &str) -> Result<String, String> {
@@ -419,11 +419,11 @@ impl Git {
         making.entry(repository.to_owned()).or_default().clone()
     }
 
-    pub(crate) async fn undone(&self, made: &Made, why: String) -> String {
+    pub(crate) async fn undone(&self, made: &CreatedWorktree, why: String) -> String {
         self.take_away(&made.made, why).await
     }
 
-    async fn take_away(&self, made: &Making, why: String) -> String {
+    async fn take_away(&self, made: &WorktreeRollback, why: String) -> String {
         let repository = made.repository.as_path();
         let mut left = Vec::new();
         let worktree =
@@ -505,13 +505,13 @@ impl Git {
         purpose: Purpose,
         printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> Result<Ran, String> {
+    ) -> Result<CommandOutput, String> {
         let written = self.output(folder, purpose, printed, args).await?;
         if written.cut {
             return Err("Git printed more than the daemon reads of it, so the daemon ended it".to_owned());
         }
         let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) })
+        Ok(CommandOutput { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) })
     }
 
     async fn output(
@@ -520,7 +520,7 @@ impl Git {
         purpose: Purpose,
         printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> Result<Written, String> {
+    ) -> Result<CapturedOutput, String> {
         self.output_given(folder, purpose, printed, args, &[]).await
     }
 
@@ -531,7 +531,7 @@ impl Git {
         printed: usize,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         given: &[(&str, &OsStr)],
-    ) -> Result<Written, String> {
+    ) -> Result<CapturedOutput, String> {
         self.output_fed(folder, purpose, printed, args, given, None).await
     }
 
@@ -543,7 +543,7 @@ impl Git {
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         given: &[(&str, &OsStr)],
         input: Option<std::fs::File>,
-    ) -> Result<Written, String> {
+    ) -> Result<CapturedOutput, String> {
         let groups = if matches!(purpose, Purpose::Undo) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
@@ -598,7 +598,7 @@ impl Git {
             }
             ended.store(true, Ordering::Relaxed);
         };
-        let written = git.output_when(limit, Kept { stdout: printed, stderr: SAID }).await;
+        let written = git.output_when(limit, OutputLimits { stdout: printed, stderr: SAID }).await;
         if ended.load(Ordering::Relaxed) {
             return Err(overran());
         }
@@ -647,7 +647,7 @@ impl Git {
     }
 }
 
-impl Ran {
+impl CommandOutput {
     fn value(&self) -> &str {
         self.stdout.strip_suffix('\n').unwrap_or(&self.stdout)
     }
@@ -996,7 +996,7 @@ pub(crate) mod tests {
         git(&partial, &["config", "remote.origin.url", &format!("http://{address}/x.git")]);
         let program = asks.as_os_str();
         let given = [("GIT_ASKPASS", program), ("SSH_ASKPASS", program), ("SSH_ASKPASS_REQUIRE", OsStr::new("force"))];
-        let git_runs = Git::with_settings("/dev/null").given(&given);
+        let git_runs = Git::with_settings("/dev/null").with_variables(&given);
         let worktrees = beside.join("worktrees");
 
         let made = tokio::time::timeout(HUNG, git_runs.make_worktree(&partial, None, None, &worktrees)).await;
@@ -1041,7 +1041,7 @@ pub(crate) mod tests {
             ("error: HEAD@{1} is not test@example.com: a:b@", "HEAD@{1} is not test@example.com: a:b@"),
         ];
         for (said, read) in cases {
-            let ran = Ran { code: Some(128), stdout: String::new(), stderr: format!("{said}\n") };
+            let ran = CommandOutput { code: Some(128), stdout: String::new(), stderr: format!("{said}\n") };
 
             assert_eq!(ran.refused("Git would not"), format!("Git would not: {read}"));
         }

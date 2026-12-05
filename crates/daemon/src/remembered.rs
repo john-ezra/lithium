@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Held {
+struct RememberedFile {
     agents: BTreeMap<String, Remembered>,
     /// The agent of the last message the user sent with a choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -17,22 +17,22 @@ struct Held {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Read {
-    Held(Held),
+    Held(RememberedFile),
     Agents(BTreeMap<String, Remembered>),
 }
 
-pub(crate) struct Remembering {
+pub(crate) struct RememberedChoices {
     path: PathBuf,
-    held: Mutex<Held>,
+    held: Mutex<RememberedFile>,
 }
 
-impl Remembering {
+impl RememberedChoices {
     /// A file that cannot be read is taken as remembering nothing, and the next choice sent replaces it.
     pub(crate) fn open(path: PathBuf) -> Self {
         let held = match read(&path, "the choices remembered for new threads") {
             Some(Read::Held(held)) => held,
-            Some(Read::Agents(agents)) => Held { agents, last: None },
-            None => Held::default(),
+            Some(Read::Agents(agents)) => RememberedFile { agents, last: None },
+            None => RememberedFile::default(),
         };
         Self { path, held: Mutex::new(held) }
     }
@@ -59,7 +59,7 @@ impl Remembering {
         held.agents.get(agent).cloned()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RememberedFile> {
         self.held.lock().expect("what is remembered is consistent")
     }
 }
@@ -113,12 +113,12 @@ fn read<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
     }
 }
 
-pub(crate) struct Writing {
+pub(crate) struct RememberedWriter {
     path: PathBuf,
     writer: Mutex<Writer>,
 }
 
-impl Writing {
+impl RememberedWriter {
     /// A file that cannot be read is replaced by the next choice.
     pub(crate) fn open(path: PathBuf) -> Self {
         let writer = read(&path, "who writes text for the user").unwrap_or_default();

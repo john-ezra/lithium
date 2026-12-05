@@ -9,7 +9,7 @@ use lithium_protocol::{
     ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Removable, SendId, Thread, ThreadId, ThreadSummary,
     Uncommitted, Writer,
 };
-use lithiumd::{Agent, Agents, Start, Turn, TurnFuture, Write, Writing};
+use lithiumd::{Agent, Agents, Start, Turn, TurnFuture, WriteFn, WriteInput};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -138,7 +138,7 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     let path = SocketPath::new();
     let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let writing = written.clone();
-    let write: Write = std::sync::Arc::new(move |asked: Writing| {
+    let write: WriteFn = std::sync::Arc::new(move |asked: WriteInput| {
         // Each thread is titled too, which is answered at once, so that only the names written count.
         let naming = asked.prompt.starts_with("You generate concise git branch names.");
         let first = naming && writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;

@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// When is in milliseconds since the Unix epoch.
-type Given = Arc<Mutex<Vec<(String, u64)>>>;
+type Prompts = Arc<Mutex<Vec<(String, u64)>>>;
 
 struct Noting {
-    given: Given,
+    given: Prompts,
 }
 
 impl Agent for Noting {
@@ -28,7 +28,7 @@ impl Agent for Noting {
     }
 }
 
-fn noting(given: &Given) -> Agents {
+fn noting(given: &Prompts) -> Agents {
     let given = given.clone();
     Agents::new().register("noting", move |_, _| Box::new(Noting { given: given.clone() }))
 }
@@ -75,7 +75,7 @@ async fn schedules(client: &mut Client) -> Vec<ScheduledTask> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
-    let (path, given) = (SocketPath::new(), Given::default());
+    let (path, given) = (SocketPath::new(), Prompts::default());
     client::start_daemon(&path, noting(&given));
     let mut client = Client::join(&path.0).await;
     let project = project(&mut client, &path).await;
@@ -99,7 +99,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
 
 #[test]
 fn a_task_is_kept_across_a_restart() {
-    let (path, given) = (SocketPath::new(), Given::default());
+    let (path, given) = (SocketPath::new(), Prompts::default());
     let run = Run::start(&path, noting(&given));
     let added = run.block_on(async {
         let mut client = Client::join(&path.0).await;

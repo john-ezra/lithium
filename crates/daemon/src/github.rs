@@ -5,7 +5,7 @@
 pub(crate) mod pulls;
 pub(crate) mod watch;
 
-use crate::child::group::Written;
+use crate::child::group::CapturedOutput;
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::{PullRequestAt, PullRequestSnapshot, PullRequestState};
@@ -36,7 +36,7 @@ pub(crate) struct PullRequest {
     pub(crate) is_draft: bool,
 }
 
-pub(crate) struct Printed {
+pub(crate) struct GhOutput {
     pub(crate) text: String,
     pub(crate) cut: bool,
 }
@@ -51,15 +51,21 @@ async fn gh_given(
     args: &[&str],
     input: Option<&[u8]>,
     kept: usize,
-) -> Result<Printed, String> {
+) -> Result<GhOutput, String> {
     let ran = gh_ran(git, folder, args, input, kept).await?;
     if ran.status.success() || ran.cut {
-        return Ok(Printed { text: String::from_utf8_lossy(&ran.stdout).into_owned(), cut: ran.cut });
+        return Ok(GhOutput { text: String::from_utf8_lossy(&ran.stdout).into_owned(), cut: ran.cut });
     }
     Err(failed(&ran))
 }
 
-async fn gh_ran(git: &Git, folder: &Path, args: &[&str], input: Option<&[u8]>, kept: usize) -> Result<Written, String> {
+async fn gh_ran(
+    git: &Git,
+    folder: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    kept: usize,
+) -> Result<CapturedOutput, String> {
     let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
     let scratch = match input {
@@ -77,7 +83,7 @@ async fn gh_ran(git: &Git, folder: &Path, args: &[&str], input: Option<&[u8]>, k
     git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await
 }
 
-fn failed(ran: &Written) -> String {
+fn failed(ran: &CapturedOutput) -> String {
     let said = String::from_utf8_lossy(&ran.stderr);
     match said.trim() {
         "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),
@@ -130,7 +136,7 @@ pub(crate) async fn rest(
     path: &str,
     body: Option<&Value>,
     kept: usize,
-) -> Result<Printed, String> {
+) -> Result<GhOutput, String> {
     let mut args = vec!["api", "--hostname", host, "--method", method, path];
     let body = body.map(|body| serde_json::to_vec(body).expect("JSON writes"));
     if body.is_some() {
@@ -141,7 +147,7 @@ pub(crate) async fn rest(
 
 /// A job's log holds the colour codes its job wrote, which `gh` prints only when told to, and an older `gh`, which
 /// prints them untold, does not know the flag that tells it.
-pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: usize) -> Result<Printed, String> {
+pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: usize) -> Result<GhOutput, String> {
     const FLAG: &str = "--allow-escape-sequences";
     let told = ["api", "--hostname", host, "--method", "GET", FLAG, path];
     match gh_given(git, folder, &told, None, kept).await {
@@ -152,7 +158,7 @@ pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: 
     }
 }
 
-pub(crate) enum Revalidated {
+pub(crate) enum Revalidation {
     /// GitHub answers this without counting it against the user's rate limit.
     Unchanged,
     /// Also when no validator was sent.
@@ -165,7 +171,7 @@ pub(crate) async fn revalidate(
     host: &str,
     path: &str,
     etag: Option<&str>,
-) -> Result<Revalidated, String> {
+) -> Result<Revalidation, String> {
     let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     let validator = etag.map(|etag| format!("If-None-Match: {etag}"));
     let mut args = vec!["api", "--hostname", host, "--include", path];
@@ -179,13 +185,13 @@ pub(crate) async fn revalidate(
     let mut lines = head.lines();
     let status = lines.next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default();
     match status {
-        "304" if etag.is_some() => Ok(Revalidated::Unchanged),
+        "304" if etag.is_some() => Ok(Revalidation::Unchanged),
         "200" if ran.status.success() && !ran.cut => {
             let etag = lines.find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.trim().eq_ignore_ascii_case("etag").then(|| value.trim().to_owned())
             });
-            Ok(Revalidated::Changed { etag, body: body.to_owned() })
+            Ok(Revalidation::Changed { etag, body: body.to_owned() })
         }
         _ => Err(match String::from_utf8_lossy(&ran.stderr).trim() {
             "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),

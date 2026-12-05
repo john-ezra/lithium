@@ -2,12 +2,12 @@
 //! agent's call comes to a machine. A task delegated there before the link went off is this daemon's own work, so
 //! following and stopping it reach the machine all the same.
 
-use super::{Asked, Refusal, inline, kept, result, title};
+use super::{DelegationRequest, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
 use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
-use crate::thread::{Begun, Thread};
+use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ModelList, Options, Organize, Project, ProjectId, ProjectRepository,
     Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
@@ -29,29 +29,29 @@ const TOLD_WITHIN: Duration = Duration::from_secs(5);
 
 const MODELS_WITHIN: Duration = Duration::from_secs(10);
 
-pub(crate) struct Far {
+pub(crate) struct RemoteDaemon {
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
 }
 
 /// `lasting` where trying again cannot help: the machine left the group, or its daemon speaks another protocol.
-pub(crate) struct Unreached {
+pub(crate) struct ReachFailure {
     /// Names the machine and says nothing of where it is, since an agent reads it.
     pub reason: String,
     pub lasting: bool,
 }
 
-impl Unreached {
+impl ReachFailure {
     pub(crate) fn refusal(self) -> Refusal {
         Refusal::new(if self.lasting { "capability_denied" } else { "orchestration_error" }, self.reason)
     }
 }
 
-pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<Far, Unreached> {
+pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
     match machines.agent_link(machine) {
-        Ok(Some(false)) => return Err(Unreached { reason: not_linked(machine), lasting: true }),
+        Ok(Some(false)) => return Err(ReachFailure { reason: not_linked(machine), lasting: true }),
         Ok(_) => {}
-        Err(reason) => return Err(Unreached { reason, lasting: false }),
+        Err(reason) => return Err(ReachFailure { reason, lasting: false }),
     }
     connect(machines, machine).await
 }
@@ -64,25 +64,25 @@ fn not_linked(machine: &str) -> String {
 }
 
 /// Whatever the agent link says; an agent's call goes through [`reach`].
-async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<Far, Unreached> {
-    let unlinked = |none: NoLink| Unreached { reason: none.for_agent(), lasting: none.lasting() };
+async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
+    let unlinked = |none: NoLink| ReachFailure { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
     let (here, far) = tokio::io::duplex(BETWEEN);
     let (reader, writer) = tokio::io::split(here);
     // Ends once the connection is dropped, or the link fails, which ends the connection.
     tokio::spawn(async move { carry(channel, reader, writer).await });
     let (reader, writer) = tokio::io::split(far);
-    let mut far = Far { lines: Lines::new(reader), writer: Writer::new(writer) };
-    let dropped = || Unreached { reason: format!("the link to {machine} dropped"), lasting: false };
+    let mut far = RemoteDaemon { lines: Lines::new(reader), writer: Writer::new(writer) };
+    let dropped = || ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
     let hello = far.lines.next_line().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
     if !decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible()) {
-        return Err(Unreached { reason: format!("the daemon of {machine} speaks another protocol"), lasting: true });
+        return Err(ReachFailure { reason: format!("the daemon of {machine} speaks another protocol"), lasting: true });
     }
     far.writer.send(&Hello::current()).await.map_err(|_| dropped())?;
     Ok(far)
 }
 
-impl Far {
+impl RemoteDaemon {
     pub(crate) async fn send(&mut self, message: &ClientMessage) -> io::Result<()> {
         self.writer.send(message).await
     }
@@ -146,13 +146,17 @@ impl Far {
     }
 }
 
-async fn opened(mut far: Far, machine: &str, thread: ThreadId) -> Result<Option<(Far, Snapshot)>, Unreached> {
-    let dropped = |_| Unreached { reason: format!("the link to {machine} dropped"), lasting: false };
+async fn opened(
+    mut far: RemoteDaemon,
+    machine: &str,
+    thread: ThreadId,
+) -> Result<Option<(RemoteDaemon, Snapshot)>, ReachFailure> {
+    let dropped = |_| ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
     Ok(far.open(thread).await.map_err(dropped)?.map(|snapshot| (far, snapshot)))
 }
 
 pub(crate) async fn read(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
-    let far = reach(machines, machine).await.map_err(Unreached::refusal)?;
+    let far = reach(machines, machine).await.map_err(ReachFailure::refusal)?;
     match opened(far, machine, thread).await {
         Ok(Some((_, snapshot))) => Ok(snapshot),
         Ok(None) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0))),
@@ -166,7 +170,7 @@ pub(crate) async fn delegate(
     parent: Arc<Thread>,
     machine: String,
     project: Option<ProjectId>,
-    asked: Asked,
+    asked: DelegationRequest,
 ) -> Result<Task, Refusal> {
     if asked.worktree {
         let message = "A task on another machine runs in that machine's project folder; isolation \"worktree\" is not \
@@ -186,7 +190,7 @@ pub(crate) async fn delegate(
     let (mode, plan) = (asked.mode.unwrap_or(held.mode), asked.plan.unwrap_or(held.plan));
     super::within(&held, mode, plan)?;
 
-    let mut far = reach(&daemon.machines, &machine).await.map_err(Unreached::refusal)?;
+    let mut far = reach(&daemon.machines, &machine).await.map_err(ReachFailure::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
     let (agents, choosing, projects) = far.list().await.map_err(dropped)?;
     if !agents.contains(&agent) {
@@ -280,8 +284,8 @@ pub(crate) async fn delegate(
         started: None,
     });
     let task = match begun {
-        Ok(Begun::New(task)) => task,
-        Ok(Begun::Again(task)) => return Ok(task),
+        Ok(TaskStart::New(task)) => task,
+        Ok(TaskStart::Again(task)) => return Ok(task),
         Err(why) => {
             // Nothing here follows a thread no task was recorded for, so it is stopped there.
             let _ = far.send(&ClientMessage::Stop { thread: id }).await;
@@ -296,7 +300,7 @@ pub(crate) async fn delegate(
 async fn matching(
     daemon: &Daemon,
     parent: &Thread,
-    far: &mut Far,
+    far: &mut RemoteDaemon,
     machine: &str,
     projects: &[Project],
 ) -> Result<String, Refusal> {
@@ -344,7 +348,7 @@ fn named(projects: &[Project]) -> String {
 }
 
 enum Followed {
-    Settled(Box<(Far, Snapshot)>),
+    Settled(Box<(RemoteDaemon, Snapshot)>),
     Gone,
     EndedHere,
     Dropped,
@@ -355,7 +359,7 @@ pub(crate) async fn follow(
     store: Store,
     parent: Arc<Thread>,
     task: u32,
-    mut live: Option<(Far, Snapshot)>,
+    mut live: Option<(RemoteDaemon, Snapshot)>,
 ) {
     let mut wait = FIRST_RETRY;
     let (machine, (status, text)) = loop {
@@ -385,8 +389,8 @@ pub(crate) async fn follow(
                 }
             }
             Ok(None) => break (machine.clone(), gone(&machine, held.child)),
-            Err(Unreached { reason, lasting: true }) => break (machine, (TaskStatus::Failed, reason)),
-            Err(Unreached { lasting: false, .. }) => {}
+            Err(ReachFailure { reason, lasting: true }) => break (machine, (TaskStatus::Failed, reason)),
+            Err(ReachFailure { lasting: false, .. }) => {}
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LONGEST_RETRY);
@@ -406,7 +410,7 @@ fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
 }
 
 /// Stops the thread there first if the task was cancelled here while no link carried the stop.
-async fn watch(mut far: Far, mut thread: Snapshot, parent: &Thread, task: u32) -> Followed {
+async fn watch(mut far: RemoteDaemon, mut thread: Snapshot, parent: &Thread, task: u32) -> Followed {
     let Some(mut events) = parent.events() else { return Followed::EndedHere };
     if parent.disposed(task) && far.send(&ClientMessage::Stop { thread: thread.id }).await.is_err() {
         return Followed::Dropped;

@@ -6,7 +6,7 @@ use lithium_protocol::{
     ThreadSummary, decode, encode,
 };
 use lithium_testing::TestFolder;
-use lithiumd::{Agents, Git, Listen, LocalSocket, Store, Terminals, serve};
+use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -124,7 +124,7 @@ impl Run {
         Self::start_serving(path, agents, git, Vec::new())
     }
 
-    fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<Listen>) -> Self {
+    fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<ListenAddress>) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.home()).expect("open the state");
         let socket = {

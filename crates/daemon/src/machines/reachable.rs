@@ -3,7 +3,7 @@
 //! until a listener runs again. Where members found this machine is theirs to write, and nothing here takes it away.
 
 use super::roster::Roster;
-use super::{Bound, Listen, Machines, files, lock};
+use super::{Bound, ListenAddress, Machines, files, lock};
 use crate::tailscale;
 use lithium_protocol::machines::{MachinesAnswer, ReachableBy, SHARED_PORT};
 use std::net::SocketAddr;
@@ -19,18 +19,18 @@ const NOWHERE: &str = "this machine has nowhere to listen for other machines: LI
 
 const NOT_SERVING: &str = "the daemon does not serve other machines";
 
-type Asked = (ReachableBy, oneshot::Sender<Result<MachinesAnswer, String>>);
+type ReachableRequest = (ReachableBy, oneshot::Sender<Result<MachinesAnswer, String>>);
 
-pub(super) struct Setting {
+pub(super) struct ReachableSetting {
     /// Told at each change to it, and to where the daemon listens.
     by: watch::Sender<ReachableBy>,
-    asks: mpsc::UnboundedSender<Asked>,
-    asked: Mutex<Option<mpsc::UnboundedReceiver<Asked>>>,
+    asks: mpsc::UnboundedSender<ReachableRequest>,
+    asked: Mutex<Option<mpsc::UnboundedReceiver<ReachableRequest>>>,
     /// Before this is set, `by` says nothing of how this machine is reached.
     in_force: AtomicBool,
 }
 
-impl Default for Setting {
+impl Default for ReachableSetting {
     fn default() -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
         let by = watch::channel(ReachableBy::Nobody).0;
@@ -40,7 +40,7 @@ impl Default for Setting {
 
 /// Owned by the task that runs them, so that none outlives it.
 struct Listeners {
-    named: Vec<Listen>,
+    named: Vec<ListenAddress>,
     serve: mpsc::UnboundedSender<DuplexStream>,
     running: JoinSet<()>,
     /// Dropping one stops its listener.
@@ -48,11 +48,11 @@ struct Listeners {
 }
 
 impl Listeners {
-    fn places(&self) -> Result<Vec<Listen>, String> {
+    fn places(&self) -> Result<Vec<ListenAddress>, String> {
         if !self.named.is_empty() {
             Ok(self.named.clone())
         } else if tailscale::installed() {
-            Ok(vec![Listen::Tailscale { port: SHARED_PORT }])
+            Ok(vec![ListenAddress::Tailscale { port: SHARED_PORT }])
         } else {
             Err(NOWHERE.to_owned())
         }
@@ -69,7 +69,7 @@ impl Machines {
     /// [`ReachableBy::Nobody`]. Every listener ends with the returned future.
     pub(crate) fn keep_listening(
         self: &Arc<Self>,
-        named: Vec<Listen>,
+        named: Vec<ListenAddress>,
         serve: mpsc::UnboundedSender<DuplexStream>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let by = match files::read_reachable(&self.directory) {
@@ -191,7 +191,7 @@ impl Machines {
     }
 
     /// Tells of nothing: [`Self::put_in_force`] tells of the change once.
-    async fn open(self: &Arc<Self>, listeners: &mut Listeners, places: Vec<Listen>) {
+    async fn open(self: &Arc<Self>, listeners: &mut Listeners, places: Vec<ListenAddress>) {
         for place in places {
             let first: Bound = place.bind().await;
             if let Ok((_, bound)) = &first {

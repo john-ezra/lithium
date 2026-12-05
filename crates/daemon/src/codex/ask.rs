@@ -1,7 +1,8 @@
 use super::protocol::{
-    Access, Asking, CommandApprovalParams, Decision, DecisionResponse, ElicitationAction, ElicitationParams,
+    Access, CommandApprovalParams, Decision, DecisionResponse, ElicitationAction, ElicitationParams,
     ElicitationResponse, FileChangeApprovalParams, FileSystemPath, PermissionProfile, PermissionsApprovalParams,
-    PermissionsResponse, QuestionAnswer, QuestionsParams, QuestionsResponse, Scope, ServerRequest, SpecialPath,
+    PermissionsResponse, QuestionAnswer, QuestionsParams, QuestionsResponse, RequestMethod, Scope, ServerRequest,
+    SpecialPath,
 };
 use super::translate::{Translator, first_line};
 use lithium_protocol::{Answer, Reply, RuntimeMode, Takes};
@@ -15,11 +16,11 @@ pub struct Question {
     /// One line; `detail` gives the request whole.
     pub text: String,
     pub detail: Vec<String>,
-    pub asked: Asked,
+    pub asked: RequestKind,
 }
 
-pub enum Asked {
-    Decision(Asking),
+pub enum RequestKind {
+    Decision(RequestMethod),
     Permissions(Value),
     /// Allowing gives `once` as the answer, and allowing for the session gives `session`, where the server offers that.
     Elicitation {
@@ -30,7 +31,7 @@ pub enum Asked {
     Questions(Vec<(String, Vec<String>)>),
 }
 
-impl Asked {
+impl RequestKind {
     /// Codex offers allowing for the session for every request but a tool server's, and a tool server only where it
     /// says so.
     pub fn takes(&self) -> Takes {
@@ -75,7 +76,7 @@ impl Asked {
         Some(json!(QuestionsResponse { answers: asked.iter().zip(replies).map(answer).collect() }))
     }
 
-    pub fn kept_for_session(&self) -> Option<Asking> {
+    pub fn kept_for_session(&self) -> Option<RequestMethod> {
         match self {
             Self::Decision(kind) => Some(*kind),
             Self::Permissions(_) | Self::Elicitation { .. } | Self::Questions(_) => None,
@@ -85,18 +86,18 @@ impl Asked {
 
 /// Allowed in `mode`, and forgotten when the mode changes.
 #[derive(Default)]
-pub struct Allowed {
+pub struct SessionAllowance {
     mode: Option<RuntimeMode>,
-    kinds: Vec<Asking>,
+    kinds: Vec<RequestMethod>,
 }
 
-impl Allowed {
-    pub fn unasked(&mut self, kind: Asking, mode: RuntimeMode) -> Option<Value> {
+impl SessionAllowance {
+    pub fn unasked(&mut self, kind: RequestMethod, mode: RuntimeMode) -> Option<Value> {
         self.take_mode(mode);
-        self.kinds.contains(&kind).then(|| Asked::Decision(kind).result(&Answer::AllowForSession))
+        self.kinds.contains(&kind).then(|| RequestKind::Decision(kind).result(&Answer::AllowForSession))
     }
 
-    pub fn keep(&mut self, asked: &Asked, mode: RuntimeMode) {
+    pub fn keep(&mut self, asked: &RequestKind, mode: RuntimeMode) {
         self.take_mode(mode);
         if let Some(kind) = asked.kept_for_session().filter(|kind| !self.kinds.contains(kind)) {
             self.kinds.push(kind);
@@ -115,12 +116,12 @@ fn elicited(action: ElicitationAction, content: Option<Value>, meta: Option<Valu
 }
 
 /// A tool server's is cancelled, as nobody refused it.
-pub fn denial(kind: Asking) -> Value {
+pub fn denial(kind: RequestMethod) -> Value {
     let asked = match kind {
-        Asking::Command | Asking::FileChange => Asked::Decision(kind),
-        Asking::Permissions => Asked::Permissions(Value::Null),
-        Asking::Elicitation => return elicited(ElicitationAction::Cancel, None, None),
-        Asking::Questions => Asked::Questions(Vec::new()),
+        RequestMethod::Command | RequestMethod::FileChange => RequestKind::Decision(kind),
+        RequestMethod::Permissions => RequestKind::Permissions(Value::Null),
+        RequestMethod::Elicitation => return elicited(ElicitationAction::Cancel, None, None),
+        RequestMethod::Questions => RequestKind::Questions(Vec::new()),
     };
     asked.result(&Answer::Deny)
 }
@@ -146,23 +147,23 @@ pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
 }
 
 /// What the user is asked: to allow or deny a request, or to answer questions.
-pub enum Put {
+pub enum UserPrompt {
     Request(Question),
-    Questions(Vec<lithium_protocol::Question>, Asked),
+    Questions(Vec<lithium_protocol::Question>, RequestKind),
 }
 
-pub fn put(translator: Option<&Translator>, request: &ServerRequest) -> Put {
+pub fn put(translator: Option<&Translator>, request: &ServerRequest) -> UserPrompt {
     match request {
-        ServerRequest::Command(asked) => Put::Request(command(translator, asked)),
-        ServerRequest::FileChange(asked) => Put::Request(file_change(translator, asked)),
-        ServerRequest::Permissions(asked) => Put::Request(permissions(asked)),
-        ServerRequest::Elicitation(asked) => Put::Request(elicitation(asked)),
+        ServerRequest::Command(asked) => UserPrompt::Request(command(translator, asked)),
+        ServerRequest::FileChange(asked) => UserPrompt::Request(file_change(translator, asked)),
+        ServerRequest::Permissions(asked) => UserPrompt::Request(permissions(asked)),
+        ServerRequest::Elicitation(asked) => UserPrompt::Request(elicitation(asked)),
         ServerRequest::Questions(asked) => questions(asked),
     }
 }
 
 /// Each with its choices, none of which may be chosen with another.
-fn questions(asked: &QuestionsParams) -> Put {
+fn questions(asked: &QuestionsParams) -> UserPrompt {
     let questions = asked.questions.iter().map(|asked| lithium_protocol::Question {
         header: asked.header.clone(),
         text: asked.question.clone(),
@@ -178,7 +179,7 @@ fn questions(asked: &QuestionsParams) -> Put {
         let labels = asked.options.iter().flatten().map(|option| option.label.clone()).collect();
         (asked.id.clone(), labels)
     });
-    Put::Questions(questions.collect(), Asked::Questions(labels.collect()))
+    UserPrompt::Questions(questions.collect(), RequestKind::Questions(labels.collect()))
 }
 
 fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Question {
@@ -195,7 +196,7 @@ fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Qu
     let mut detail = lines(&[("command", asked.command.as_deref()), ("cwd", asked.cwd.as_deref())]);
     detail.extend(network.map(|network| format!("network: {network}")));
     detail.extend(because(asked.reason.as_deref()));
-    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision(Asking::Command) }
+    Question { call: Some(asked.item_id.clone()), text, detail, asked: RequestKind::Decision(RequestMethod::Command) }
 }
 
 fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams) -> Question {
@@ -205,7 +206,12 @@ fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams
     };
     detail.extend(lines(&[("grant root", asked.grant_root.as_deref())]));
     detail.extend(because(asked.reason.as_deref()));
-    Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision(Asking::FileChange) }
+    Question {
+        call: Some(asked.item_id.clone()),
+        text,
+        detail,
+        asked: RequestKind::Decision(RequestMethod::FileChange),
+    }
 }
 
 fn permissions(asked: &PermissionsApprovalParams) -> Question {
@@ -216,7 +222,7 @@ fn permissions(asked: &PermissionsApprovalParams) -> Question {
     detail.extend(lines(&[("cwd", asked.cwd.as_deref())]));
     detail.extend(because(asked.reason.as_deref()));
     let text = "Let Codex have more access for this turn".to_owned();
-    let asked_for = Asked::Permissions(asked.permissions.clone());
+    let asked_for = RequestKind::Permissions(asked.permissions.clone());
     Question { call: Some(asked.item_id.clone()), text, detail, asked: asked_for }
 }
 
@@ -229,7 +235,7 @@ fn elicitation(asked: &ElicitationParams) -> Question {
         None => format!("Allow the tool server {}", asked.server_name),
     };
     let detail = lines(&[("server", Some(&asked.server_name)), ("message", asked.message.as_deref())]);
-    Question { call: None, text, detail, asked: Asked::Elicitation { once, session } }
+    Question { call: None, text, detail, asked: RequestKind::Elicitation { once, session } }
 }
 
 fn offers_session(asked: &ElicitationParams) -> bool {

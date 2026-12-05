@@ -18,7 +18,7 @@ const LISTED_OMITTED: usize = 20;
 
 /// The conversation through the turn the fork was made at.
 pub(crate) fn history(point: &ForkPoint) -> String {
-    let said: Vec<Said> = point.items.iter().filter_map(Said::of).collect();
+    let said: Vec<HandoffItem> = point.items.iter().filter_map(HandoffItem::of).collect();
     let mut chosen = vec![false; said.len()];
     let mut room = BUDGET - COVERAGE;
     let mut choose = |at: Option<usize>, chosen: &mut Vec<bool>| {
@@ -29,7 +29,7 @@ pub(crate) fn history(point: &ForkPoint) -> String {
             room -= cost;
         }
     };
-    let user = |said: &Said| said.user;
+    let user = |said: &HandoffItem| said.user;
     choose(said.iter().rposition(user), &mut chosen);
     choose(said.iter().rposition(|said| !said.user), &mut chosen);
     choose(said.iter().position(user), &mut chosen);
@@ -132,13 +132,13 @@ fn compact(text: &str) -> String {
     }
 }
 
-struct Said {
+struct HandoffItem {
     item: u64,
     user: bool,
     block: String,
 }
 
-impl Said {
+impl HandoffItem {
     fn of(item: &Item) -> Option<Self> {
         let (user, kind) = match item.kind {
             ItemKind::UserMessage => (true, "message"),

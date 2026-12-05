@@ -3,7 +3,7 @@
 
 use super::follow;
 use crate::daemon::Daemon;
-use crate::thread::{Begun, Sent, Thread};
+use crate::thread::{SentMessage, TaskStart, Thread};
 use lithium_protocol::{Selection, Task, ThreadId};
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ const TAKES_NO_MESSAGES: &str = "This subagent runs on its own and takes no mess
 pub(crate) fn send(
     daemon: &Daemon,
     thread: &Arc<Thread>,
-    sent: Sent,
+    sent: SentMessage,
     sender: Option<ThreadId>,
 ) -> Result<Option<Option<u32>>, String> {
     if thread.delegated_from().is_some_and(|from| from.native) {
@@ -58,7 +58,7 @@ fn task_of(
         started: None,
     });
     let task = match begun {
-        Ok(Begun::New(task) | Begun::Again(task)) => task,
+        Ok(TaskStart::New(task) | TaskStart::Again(task)) => task,
         Err(_) => {
             eprintln!("lithiumd: a follow-up task of thread {} could not be kept", parent.id().0);
             return None;

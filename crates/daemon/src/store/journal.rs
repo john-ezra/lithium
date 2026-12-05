@@ -1,4 +1,4 @@
-use super::{Activity, Change, HandedOver, Kept};
+use super::{Activity, AgentSessionState, Change, HandedOver};
 use lithium_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -14,12 +14,12 @@ pub(crate) const COMBINE_FOR: Duration = Duration::from_secs(1);
 /// and about 140 KB on the device on btrfs, so syncing each turn would write many times what a short turn keeps.
 /// Between closes the kernel's writeback brings the file to disk, within 30 seconds by default on Linux. The file is
 /// opened for each write and closed after it, so the daemon holds no thread's file open between writes.
-pub(crate) struct Journal(Arc<Mutex<Open>>);
+pub(crate) struct Journal(Arc<Mutex<OpenJournal>>);
 
 /// Only grows, but for being cut back to its whole lines. Tests stand a failing file in for it.
 pub(super) trait Target: Send + Sync {
     fn cut(&self, path: &Path, length: u64) -> io::Result<()>;
-    fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), Unwritten>;
+    fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), PartialWrite>;
     fn sync(&self, path: &Path) -> io::Result<()>;
 }
 
@@ -33,13 +33,13 @@ pub(super) struct ThreadFile {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Unrecorded {
+pub(crate) enum RecordFailure {
     Closed,
     /// In words for the user.
     Failed(String),
 }
 
-pub(super) struct Unwritten {
+pub(super) struct PartialWrite {
     pub landed: usize,
     pub error: io::Error,
 }
@@ -55,15 +55,15 @@ impl Target for OnDisk {
         Self::open(path)?.set_len(length)
     }
 
-    fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), Unwritten> {
-        let mut file = Self::open(path).map_err(|error| Unwritten { landed: 0, error })?;
+    fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), PartialWrite> {
+        let mut file = Self::open(path).map_err(|error| PartialWrite { landed: 0, error })?;
         let mut landed = 0;
         while landed < bytes.len() {
             match file.write(&bytes[landed..]) {
-                Ok(0) => return Err(Unwritten { landed, error: io::ErrorKind::WriteZero.into() }),
+                Ok(0) => return Err(PartialWrite { landed, error: io::ErrorKind::WriteZero.into() }),
                 Ok(count) => landed += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(Unwritten { landed, error }),
+                Err(error) => return Err(PartialWrite { landed, error }),
             }
         }
         Ok(())
@@ -76,9 +76,9 @@ impl Target for OnDisk {
 
 /// Lasts until the store closes, so that closing writes and syncs every thread's file, whether or not anything still
 /// holds the thread.
-pub(super) struct Shared(Arc<Mutex<Open>>);
+pub(super) struct Shared(Arc<Mutex<OpenJournal>>);
 
-struct Open {
+struct OpenJournal {
     path: PathBuf,
     target: Arc<dyn Target>,
     length: u64,
@@ -117,7 +117,7 @@ impl WholeLines {
 impl Journal {
     pub(super) fn new(file: ThreadFile) -> (Self, Shared) {
         let ThreadFile { path, target, length, whole } = file;
-        let open = Open {
+        let open = OpenJournal {
             path,
             target,
             length,
@@ -171,7 +171,7 @@ impl Journal {
             return false;
         }
         open.end_run();
-        open.pending.extend(encode(&Change::Kept(Kept { kept: kept.to_owned() })));
+        open.pending.extend(encode(&Change::Kept(AgentSessionState { kept: kept.to_owned() })));
         let _ = open.catch_up();
         true
     }
@@ -190,21 +190,21 @@ impl Journal {
     /// Must be called inside a Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
         self.write_whole(&Change::HandedOver(HandedOver { message })).map_err(|unrecorded| match unrecorded {
-            Unrecorded::Closed => "the daemon is stopping".to_owned(),
-            Unrecorded::Failed(why) => why,
+            RecordFailure::Closed => "the daemon is stopping".to_owned(),
+            RecordFailure::Failed(why) => why,
         })
     }
 
     /// Unless the file has `event` whole, nothing of it is recorded, now or later. Must be called inside a Tokio
     /// runtime.
-    pub(crate) fn record_whole(&self, event: &ThreadEvent) -> Result<(), Unrecorded> {
+    pub(crate) fn record_whole(&self, event: &ThreadEvent) -> Result<(), RecordFailure> {
         self.write_whole(&Change::Thread(event.clone()))
     }
 
-    fn write_whole(&self, change: &Change) -> Result<(), Unrecorded> {
+    fn write_whole(&self, change: &Change) -> Result<(), RecordFailure> {
         let mut open = lock(&self.0);
         if open.closed {
-            return Err(Unrecorded::Closed);
+            return Err(RecordFailure::Closed);
         }
         open.end_run();
         let line = encode(change);
@@ -213,7 +213,7 @@ impl Journal {
         // Still whole in what is pending, and last, since only lines that landed whole leave it.
         let unwritten = open.pending.len() - line.len();
         open.pending.truncate(unwritten);
-        Err(Unrecorded::Failed(why))
+        Err(RecordFailure::Failed(why))
     }
 
     pub(crate) fn closed(&self) -> bool {
@@ -275,7 +275,7 @@ impl Shared {
     }
 }
 
-impl Open {
+impl OpenJournal {
     fn end_run(&mut self) {
         if let Some(Run { item, text }) = self.run.take() {
             self.pending.extend(encode(&Change::Thread(ThreadEvent::TextAppended { item, text })));
@@ -294,7 +294,7 @@ impl Open {
         }
         let (landed, failure) = match self.target.append(&self.path, &self.pending) {
             Ok(()) => (self.pending.len(), None),
-            Err(Unwritten { landed, error }) => (landed, Some(error)),
+            Err(PartialWrite { landed, error }) => (landed, Some(error)),
         };
         self.length += landed as u64;
         self.unsynced |= landed > 0;
@@ -313,7 +313,7 @@ impl Open {
     }
 }
 
-fn later(journal: Weak<Mutex<Open>>, delay: Duration, then: impl FnOnce(&mut Open) + Send + 'static) {
+fn later(journal: Weak<Mutex<OpenJournal>>, delay: Duration, then: impl FnOnce(&mut OpenJournal) + Send + 'static) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         if let Some(open) = journal.upgrade() {
@@ -322,14 +322,14 @@ fn later(journal: Weak<Mutex<Open>>, delay: Duration, then: impl FnOnce(&mut Ope
     });
 }
 
-fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
+fn lock(open: &Mutex<OpenJournal>) -> MutexGuard<'_, OpenJournal> {
     // Nothing panics while the lock is held except on a bug that already broke the journal.
     open.lock().expect("the journal is consistent")
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{COMBINE_FOR, Journal, OnDisk, Target, ThreadFile, Unwritten};
+    use super::{COMBINE_FOR, Journal, OnDisk, PartialWrite, Target, ThreadFile};
     use crate::store::tests::{TestDirectory, header};
     use crate::store::{Activity, LoadedThread, Origin, Store, StoredThread, VERSION};
     use lithium_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
@@ -359,16 +359,16 @@ pub(super) mod tests {
             OnDisk.cut(path, length)
         }
 
-        fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), Unwritten> {
+        fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), PartialWrite> {
             let full = || io::Error::other("no space left");
             let fault = self.faults.lock().unwrap().pop_front();
             match fault {
                 None | Some(Fault::Succeeds) => OnDisk.append(path, bytes),
-                Some(Fault::Refused) => Err(Unwritten { landed: 0, error: full() }),
+                Some(Fault::Refused) => Err(PartialWrite { landed: 0, error: full() }),
                 Some(Fault::CutShort(landed)) => {
                     let landed = landed.min(bytes.len());
                     OnDisk.append(path, &bytes[..landed])?;
-                    Err(Unwritten { landed, error: full() })
+                    Err(PartialWrite { landed, error: full() })
                 }
             }
         }

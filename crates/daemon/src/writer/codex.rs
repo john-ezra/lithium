@@ -1,5 +1,5 @@
-use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
-use crate::accounts::Launching;
+use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text, variable_pairs, variables};
+use crate::accounts::LaunchSetup;
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::ModelList;
@@ -17,7 +17,7 @@ const NO_PLUGINS: [&str; 6] =
 
 const EFFORT: &str = "low";
 
-pub fn codex(git: &Git, launching: Launching) -> Write {
+pub fn codex(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
         let setup = launching.now();
@@ -32,8 +32,8 @@ struct Account {
     arguments: Vec<String>,
 }
 
-async fn write(git: &Git, account: &Account, writing: Writing) -> Result<Value, String> {
-    let Writing { folder, prompt, schema, images, model, options, models, .. } = writing;
+async fn write(git: &Git, account: &Account, writing: WriteInput) -> Result<Value, String> {
+    let WriteInput { folder, prompt, schema, images, model, options, models, .. } = writing;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
     let (schema_file, answer, prompt_file) =
         (scratch.0.join("schema.json"), scratch.0.join("answer.json"), scratch.0.join("prompt.txt"));
@@ -85,9 +85,10 @@ async fn write(git: &Git, account: &Account, writing: Writing) -> Result<Value, 
     }
     args.push("-".into());
     let input = std::fs::File::open(&prompt_file).map_err(cannot)?;
-    let ran = git.program("codex", &folder, &args, Some(input), &given(&account.variables), WRITING_LIMIT).await?;
+    let ran =
+        git.program("codex", &folder, &args, Some(input), &variable_pairs(&account.variables), WRITING_LIMIT).await?;
     if !ran.status.success() {
-        let said = said(&ran.stderr, &ran.stdout);
+        let said = printed_text(&ran.stderr, &ran.stdout);
         return Err(match said.is_empty() {
             true => format!("Codex CLI command failed with code {}.", ran.status.code().unwrap_or(-1)),
             false => format!("Codex CLI command failed: {said}"),
@@ -100,7 +101,9 @@ async fn write(git: &Git, account: &Account, writing: Writing) -> Result<Value, 
 async fn enabled_servers(git: &Git, account: &Account, folder: &Path) -> Vec<String> {
     let mut args = shared(&account.arguments, &LISTING);
     args.extend(NO_PLUGINS.iter().copied().chain(["mcp", "list", "--json"]).map(String::from));
-    let Ok(listed) = git.program("codex", folder, &args, None, &given(&account.variables), LISTING_LIMIT).await else {
+    let Ok(listed) =
+        git.program("codex", folder, &args, None, &variable_pairs(&account.variables), LISTING_LIMIT).await
+    else {
         return Vec::new();
     };
     let listed: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap_or_default();

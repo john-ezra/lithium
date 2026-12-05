@@ -2,7 +2,7 @@
 
 use super::Caller;
 use super::arguments::{count, invalid, item, needed, number, object, one_of, text, thread};
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use super::threads::questions_of;
 use crate::thread::Thread;
 use lithium_protocol::runs::RunStatus;
@@ -100,7 +100,7 @@ fn entry(id: ItemId, text: &str, chars: usize) -> Value {
     json!({"queuedRunId": id.0, "text": text.chars().take(chars).collect::<String>(), "truncated": truncated})
 }
 
-fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn queue(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", QUEUE_ACTIONS)?, "action")?;
         let target = target(&caller, &arguments, !matches!(action, "list" | "read"))?;
@@ -189,7 +189,7 @@ fn reply(question: &Question, answer: &Value) -> Result<Reply, Failure> {
     Ok(chose.filter(|chose| chose.fits(question)).unwrap_or_else(|| Reply::Wrote(labels.join(", "))))
 }
 
-fn pending_request(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", REQUEST_ACTIONS)?, "action")?;
         let target = target(&caller, &arguments, action == "respond")?;

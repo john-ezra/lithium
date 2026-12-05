@@ -4,7 +4,7 @@
 
 use super::attach::Prompts;
 use super::subagents::{self, Launch};
-use crate::agent::Given;
+use crate::agent::ItemInput;
 use lithium_protocol::{
     Command, Context, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting, Settings,
     Todo, TodoState,
@@ -33,7 +33,7 @@ pub(crate) enum Step {
     /// Whole, in place of what was said of it before.
     Input {
         key: Key,
-        given: Given,
+        given: ItemInput,
     },
     Complete {
         key: Key,
@@ -70,7 +70,7 @@ impl Step {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Asked {
+pub(crate) struct PermissionPrompt {
     /// In one line.
     pub text: String,
     /// Field by field, or else [`UNSAID`].
@@ -87,7 +87,7 @@ pub(crate) struct Asked {
 /// Fed each update and request, in order.
 pub(crate) struct Translator {
     session: String,
-    streaming: Option<Shown>,
+    streaming: Option<TextBlock>,
     /// Kept until the turn ends, so that a request about one that has ended still shows what was known of it.
     calls: HashMap<String, Call>,
     /// With whether they failed.
@@ -103,14 +103,14 @@ struct Call {
     input: Option<Input>,
     kind: Option<String>,
     paths: Vec<String>,
-    given: Option<Given>,
+    given: Option<ItemInput>,
     /// Each update that carries content replaces it.
     content: Vec<(String, Vec<u8>)>,
     ended: bool,
 }
 
 /// It becomes an item only once it holds more than whitespace.
-struct Shown {
+struct TextBlock {
     kind: ItemKind,
     text: String,
     item: Option<Key>,
@@ -189,7 +189,7 @@ impl Translator {
         if self.streaming.as_ref().is_some_and(|shown| shown.kind != kind) {
             self.end_streaming(steps);
         }
-        let shown = self.streaming.get_or_insert_with(|| Shown { kind, text: String::new(), item: None });
+        let shown = self.streaming.get_or_insert_with(|| TextBlock { kind, text: String::new(), item: None });
         if text.is_empty() {
             return;
         }
@@ -207,7 +207,7 @@ impl Translator {
     }
 
     fn end_streaming(&mut self, steps: &mut Vec<Step>) {
-        if let Some(Shown { item: Some(key), .. }) = self.streaming.take() {
+        if let Some(TextBlock { item: Some(key), .. }) = self.streaming.take() {
             steps.push(Step::Complete { key });
         }
     }
@@ -348,7 +348,7 @@ impl Translator {
         true
     }
 
-    pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {
+    pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<PermissionPrompt, String> {
         let unreadable = || "a permission request that is not of the expected shape".to_owned();
         let params_text = params.ok_or_else(unreadable)?.get();
         let params: PermissionParams = serde_json::from_str(params_text).map_err(|_| unreadable())?;
@@ -373,7 +373,7 @@ impl Translator {
         let naming = serde_json::from_str::<Naming>(params_text);
         let (call, kind) = (call.map(|call| call.key), params.tool_call.kind);
         let own_read = naming.is_ok_and(|naming| naming.tool_call.own_read());
-        Ok(Asked { text, detail, call, kind, own_read, allow_once, allow_always, reject_once })
+        Ok(PermissionPrompt { text, detail, call, kind, own_read, allow_once, allow_always, reject_once })
     }
 
     /// So that what streams next, which answers the message, comes after it.
@@ -399,12 +399,14 @@ impl Translator {
 }
 
 impl Call {
-    fn given(&self) -> Option<Given> {
+    fn given(&self) -> Option<ItemInput> {
         let command = self.input.as_ref().and_then(|input| runs(self.kind.as_deref(), input));
         match (self.kind.as_deref(), command) {
-            (_, Some(command)) => Some(Given::Command(command)),
-            (Some("edit" | "delete" | "move"), _) if !self.paths.is_empty() => Some(Given::Edit(self.paths.clone())),
-            _ => self.input.as_ref().map(|input| Given::Tool(input.json.clone())),
+            (_, Some(command)) => Some(ItemInput::Command(command)),
+            (Some("edit" | "delete" | "move"), _) if !self.paths.is_empty() => {
+                Some(ItemInput::Edit(self.paths.clone()))
+            }
+            _ => self.input.as_ref().map(|input| ItemInput::Tool(input.json.clone())),
         }
     }
 }
@@ -454,7 +456,7 @@ fn parts(content: Each<ToolContent>, exit: Option<i64>, steps: &mut Vec<Step>) -
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Agreed {
+pub(crate) struct ServerCapabilities {
     pub version: u64,
     /// Resumes a session without replaying it; else `load` loads one, replaying it.
     pub resume: bool,
@@ -466,7 +468,7 @@ pub(crate) struct Agreed {
     pub appends: bool,
 }
 
-pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
+pub(crate) fn initialized(result: &RawValue) -> Option<ServerCapabilities> {
     let answer: InitializeAnswer = serde_json::from_str(result.get()).ok()?;
     let capabilities = answer.agent_capabilities.unwrap_or_default();
     let resume = capabilities.session_capabilities.and_then(|session| session.resume);
@@ -479,7 +481,7 @@ pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
     };
     let steers = answer.agent_info.and_then(|info| info.version).is_some_and(|version| steers(&version));
     let appends = capabilities.meta.as_ref().and_then(|meta| meta.pointer("/antigravity/systemPrompt/append"));
-    Some(Agreed {
+    Some(ServerCapabilities {
         version: answer.protocol_version,
         resume,
         load: capabilities.load_session.unwrap_or(false),
@@ -517,7 +519,7 @@ pub(crate) struct Configurable {
     pub model: Option<String>,
     /// Until they are taken.
     pub commands: Option<Vec<Command>>,
-    pub thinking: Option<Thinking>,
+    pub thinking: Option<ThoughtLevel>,
     /// Shared by every session of the daemon's Antigravity.
     pub levels: Levels,
 }
@@ -528,7 +530,7 @@ pub(crate) type Levels = Arc<Mutex<HashMap<String, Option<ModelOption>>>>;
 
 /// Of the protocol's `thought_level` category.
 #[derive(Clone, Debug)]
-pub(crate) struct Thinking {
+pub(crate) struct ThoughtLevel {
     pub option: ModelOption,
     pub current: Option<String>,
 }
@@ -640,7 +642,7 @@ impl Configurable {
                         })
                         .collect();
                     let label = name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "Thinking".to_owned());
-                    thinking = Some(Thinking { option: ModelOption { id, label, values }, current: current_value });
+                    thinking = Some(ThoughtLevel { option: ModelOption { id, label, values }, current: current_value });
                 }
                 _ => {}
             }
@@ -818,7 +820,7 @@ struct Choice {
     description: Option<String>,
 }
 
-fn offered(available: Each<Offered>) -> Vec<Command> {
+fn offered(available: Each<AvailableCommand>) -> Vec<Command> {
     let mut named = HashSet::new();
     let text = |text: Option<String>| text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
     available
@@ -842,23 +844,23 @@ enum Configured {
     #[serde(rename_all = "camelCase")]
     ConfigOptionUpdate { config_options: Each<ConfigOption> },
     #[serde(rename_all = "camelCase")]
-    AvailableCommandsUpdate { available_commands: Each<Offered> },
+    AvailableCommandsUpdate { available_commands: Each<AvailableCommand> },
     #[serde(other)]
     Other,
 }
 
 /// Runs where a prompt starts with `/` and its name.
 #[derive(Deserialize)]
-struct Offered {
+struct AvailableCommand {
     name: String,
     #[serde(default, deserialize_with = "lenient")]
     description: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
-    input: Option<Hinted>,
+    input: Option<AvailableCommandInput>,
 }
 
 #[derive(Deserialize)]
-struct Hinted {
+struct AvailableCommandInput {
     #[serde(default, deserialize_with = "lenient")]
     hint: Option<String>,
 }
@@ -1032,12 +1034,12 @@ struct NamedCall {
     #[serde(default, deserialize_with = "lenient")]
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
-    raw_input: Option<Named>,
+    raw_input: Option<CallNames>,
 }
 
 /// The server and tool of a call through Antigravity's `call_mcp_tool`, or the command a call runs.
 #[derive(Deserialize)]
-struct Named {
+struct CallNames {
     #[serde(default, rename = "ServerName", deserialize_with = "lenient")]
     server: Option<String>,
     #[serde(default, rename = "ToolName", deserialize_with = "lenient")]
@@ -1277,11 +1279,11 @@ mod tests {
         assert_eq!(
             given,
             [
-                input(1, Given::Command("touch a".to_owned())),
+                input(1, ItemInput::Command("touch a".to_owned())),
                 vec![],
-                input(2, Given::Edit(vec!["/work/a.txt".to_owned()])),
-                input(3, Given::Tool(r#"{"Prompt":"tick","DurationSeconds":30}"#.to_owned())),
-                input(3, Given::Tool(r#"{"Prompt":"tock"}"#.to_owned())),
+                input(2, ItemInput::Edit(vec!["/work/a.txt".to_owned()])),
+                input(3, ItemInput::Tool(r#"{"Prompt":"tick","DurationSeconds":30}"#.to_owned())),
+                input(3, ItemInput::Tool(r#"{"Prompt":"tock"}"#.to_owned())),
             ]
         );
     }
@@ -1424,7 +1426,7 @@ mod tests {
 
         assert_eq!(
             asked,
-            Asked {
+            PermissionPrompt {
                 text: "touch a".to_owned(),
                 detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
                 call: Some(Key(1)),
@@ -1539,13 +1541,25 @@ mod tests {
 
         let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
             "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
-        assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true, ..Agreed::default() }));
+        assert_eq!(
+            read(resumes),
+            Some(ServerCapabilities { version: 1, resume: true, load: true, ..ServerCapabilities::default() })
+        );
         let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
-        assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false, ..Agreed::default() }));
+        assert_eq!(
+            read(odd),
+            Some(ServerCapabilities { version: 2, resume: false, load: false, ..ServerCapabilities::default() })
+        );
         let turned_off = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": false}}});
-        assert_eq!(read(turned_off), Some(Agreed { version: 1, resume: false, load: false, ..Agreed::default() }));
+        assert_eq!(
+            read(turned_off),
+            Some(ServerCapabilities { version: 1, resume: false, load: false, ..ServerCapabilities::default() })
+        );
         let null = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": null}}});
-        assert_eq!(read(null), Some(Agreed { version: 1, resume: false, load: false, ..Agreed::default() }));
+        assert_eq!(
+            read(null),
+            Some(ServerCapabilities { version: 1, resume: false, load: false, ..ServerCapabilities::default() })
+        );
         let steers = |version: &str| {
             let answer = json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": version}});
             read(answer).is_some_and(|agreed| agreed.steers)

@@ -64,7 +64,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
-    use crate::thread::Sent;
+    use crate::thread::SentMessage;
     use lithium_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -100,7 +100,7 @@ mod tests {
         }
 
         for text in ["One", "Two", "Three"] {
-            thread.send(Sent::typed(text.to_owned())).unwrap();
+            thread.send(SentMessage::typed(text.to_owned())).unwrap();
             while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
             heads.read();
         }

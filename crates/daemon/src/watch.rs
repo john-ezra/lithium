@@ -4,7 +4,7 @@
 use crate::daemon::Daemon;
 use crate::github::Target;
 use crate::github::pulls::Check;
-use crate::github::watch::{Read, Remark, Validators, read};
+use crate::github::watch::{PullRequestDetails, Remark, Validators, read};
 use crate::thread::Thread;
 use lithium_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
 use std::collections::HashMap;
@@ -82,7 +82,7 @@ pub(crate) fn begin(
 }
 
 /// A change is told once. What was already on the pull request as the watch began is recorded, not told.
-fn evaluate(watch: &PullRequestWatch, read: &Read, now: u64) -> Report {
+fn evaluate(watch: &PullRequestWatch, read: &PullRequestDetails, now: u64) -> Report {
     let mut changes = Vec::new();
     let names = |checks: &[&Check]| checks.iter().map(|check| check.name.clone()).collect::<Vec<_>>();
     // A read without a head says nothing about pushes, so it keeps the last one known.
@@ -256,17 +256,17 @@ fn evaluate(watch: &PullRequestWatch, read: &Read, now: u64) -> Report {
 
 pub(crate) fn weigh(
     watch: &PullRequestWatch,
-    read: &Read,
+    read: &PullRequestDetails,
     number: u64,
     url: &str,
     now: u64,
-) -> (PullRequestWatch, Option<News>) {
+) -> (PullRequestWatch, Option<WatchNotice>) {
     let report = evaluate(watch, read, now);
     let news = (!report.changes.is_empty()).then(|| told(number, url, &read.base_branch, &report));
     (PullRequestWatch { ended: report.exhausted, ..report.next }, news)
 }
 
-pub(crate) struct News {
+pub(crate) struct WatchNotice {
     text: String,
     summary: String,
     watching: bool,
@@ -280,7 +280,7 @@ pub(crate) struct WatchRead {
     pub(crate) started: u64,
     pub(crate) watch: PullRequestWatch,
     pub(crate) snapshot: Option<PullRequestSnapshot>,
-    pub(crate) news: Option<News>,
+    pub(crate) news: Option<WatchNotice>,
 }
 
 const WATCHING_CLOSING: &str = "Look into each item and act on it as your task requires. This PR stays linked and \
@@ -292,7 +292,7 @@ const WATCHING_CLOSING_PLURAL: &str = "Look into each item and act on it as your
     done, and Lithium wakes you on the next change. When you hand the work back to the user, call \
     unwatch_pull_request for each first so the thread no longer shows as working.";
 
-pub(crate) fn wake(news: Vec<News>) -> Option<(String, String)> {
+pub(crate) fn wake(news: Vec<WatchNotice>) -> Option<(String, String)> {
     let watching = news.iter().filter(|news| news.watching).count();
     let summary = news.iter().map(|news| news.summary.as_str()).collect::<Vec<_>>().join("; ");
     let closing = match (news.len(), watching) {
@@ -305,7 +305,7 @@ pub(crate) fn wake(news: Vec<News>) -> Option<(String, String)> {
     Some((sections.collect::<Vec<_>>().join("\n\n"), summary))
 }
 
-fn told(number: u64, url: &str, base: &str, report: &Report) -> News {
+fn told(number: u64, url: &str, base: &str, report: &Report) -> WatchNotice {
     let commit = report.next.head.as_ref().map_or(String::new(), |head| format!(" on {}", &head[..head.len().min(7)]));
     let mut lines = vec![format!("Update on pull request #{number} ({url}), which Lithium is watching for you:")];
     for change in &report.changes {
@@ -322,7 +322,11 @@ fn told(number: u64, url: &str, base: &str, report: &Report) -> News {
     if report.exhausted {
         summary.push("stopped watching");
     }
-    News { text: lines.join("\n"), summary: format!("#{number}: {}", summary.join(", ")), watching: !report.exhausted }
+    WatchNotice {
+        text: lines.join("\n"),
+        summary: format!("#{number}: {}", summary.join(", ")),
+        watching: !report.exhausted,
+    }
 }
 
 fn summary_of(change: &Change) -> &'static str {
@@ -496,7 +500,7 @@ fn tag_length(text: &str) -> Option<usize> {
     (text.as_bytes()[end] == b'>').then_some(end + 1)
 }
 
-fn ended(number: u64, url: &str, read: &Read) -> News {
+fn ended(number: u64, url: &str, read: &PullRequestDetails) -> WatchNotice {
     let merged = read.state == PullRequestState::Merged;
     let how = match merged {
         true => format!(
@@ -510,15 +514,15 @@ fn ended(number: u64, url: &str, read: &Read) -> News {
         false => "was closed without merging".to_owned(),
     };
     let again = if merged { "" } else { " If it is reopened, call watch_pull_request to watch it again." };
-    News {
+    WatchNotice {
         text: format!("Pull request #{number} ({url}) {how}, so Lithium stopped watching it.{again}"),
         summary: format!("#{number}: {}, stopped watching", if merged { "merged" } else { "closed" }),
         watching: false,
     }
 }
 
-fn gave_up(number: u64, url: &str) -> News {
-    News {
+fn gave_up(number: u64, url: &str) -> WatchNotice {
+    WatchNotice {
         text: format!(
             "Lithium stopped watching pull request #{number} ({url}) because it failed to read it from GitHub \
              {READ_FAILURE_LIMIT} times in a row. Check it yourself, and call watch_pull_request only if it is still \
@@ -529,7 +533,7 @@ fn gave_up(number: u64, url: &str) -> News {
     }
 }
 
-fn closing_calls(member: &Watched) -> Vec<ItemId> {
+fn closing_calls(member: &ActiveWatch) -> Vec<ItemId> {
     let commands = member.thread.commands_since(member.watch.since).into_iter();
     commands.filter(|(_, call)| closes(call, member.link.number)).map(|(item, _)| item).collect()
 }
@@ -617,10 +621,10 @@ pub(crate) fn target_of(link: &PullRequestLink) -> Option<Target> {
 }
 
 #[derive(Default)]
-pub(crate) struct Memory(HashMap<String, Kept>);
+pub(crate) struct Memory(HashMap<String, WatchedPullRequest>);
 
 #[derive(Default)]
-struct Kept {
+struct WatchedPullRequest {
     validators: Validators,
     /// `None` where it is to be read on the next look.
     read_at: Option<u64>,
@@ -630,7 +634,7 @@ struct Kept {
     failures: u32,
 }
 
-struct Watched {
+struct ActiveWatch {
     thread: Arc<Thread>,
     link: PullRequestLink,
     watch: PullRequestWatch,
@@ -647,7 +651,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
 }
 
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
-    let mut groups: Vec<(String, Target, Vec<Watched>)> = Vec::new();
+    let mut groups: Vec<(String, Target, Vec<ActiveWatch>)> = Vec::new();
     for thread in daemon.threads() {
         for link in thread.pull_requests() {
             let Some(watch) = link.watching().cloned() else { continue };
@@ -657,7 +661,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
             }
             let Some(target) = target_of(&link) else { continue };
             let key = format!("{}/{}#{}", link.host, link.repository, link.number);
-            let watched = Watched { thread: thread.clone(), link, watch };
+            let watched = ActiveWatch { thread: thread.clone(), link, watch };
             match groups.iter_mut().find(|(held, ..)| *held == key) {
                 Some((.., members)) => members.push(watched),
                 None => groups.push((key, target, vec![watched])),
@@ -667,7 +671,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     memory.0.retain(|key, _| groups.iter().any(|(held, ..)| held == key));
     // Each thread is woken once a pass, with the news of every pull request it watches.
     let mut found: Vec<(Arc<Thread>, Vec<WatchRead>)> = Vec::new();
-    let mut tell = |member: &Watched, watch: PullRequestWatch, snapshot: Option<PullRequestSnapshot>, news| {
+    let mut tell = |member: &ActiveWatch, watch: PullRequestWatch, snapshot: Option<PullRequestSnapshot>, news| {
         let read = WatchRead {
             host: member.link.host.clone(),
             repository: member.link.repository.clone(),

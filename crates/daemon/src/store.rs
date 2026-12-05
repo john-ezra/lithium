@@ -5,7 +5,7 @@
 mod content;
 mod journal;
 
-pub(crate) use journal::{Journal, Unrecorded, WholeLines};
+pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
@@ -218,7 +218,7 @@ struct Identity {
 #[serde(untagged)]
 pub(crate) enum Change {
     Thread(ThreadEvent),
-    Kept(Kept),
+    Kept(AgentSessionState),
     HandedOver(HandedOver),
     Activity(Activity),
 }
@@ -226,7 +226,7 @@ pub(crate) enum Change {
 /// Only the daemon reads it. Each replaces the one before.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename = "agent_kept")]
-pub(crate) struct Kept {
+pub(crate) struct AgentSessionState {
     pub kept: String,
 }
 
@@ -589,7 +589,7 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
-        let Replayed { thread, next_item, kept, origin, handed, activity, whole } =
+        let ReplayedThread { thread, next_item, kept, origin, handed, activity, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
@@ -753,7 +753,7 @@ pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
     replay(id, contents).map(|replayed| replayed.thread).map_err(|refusal| refusal.to_string())
 }
 
-struct Replayed {
+struct ReplayedThread {
     thread: Thread,
     /// Counts items rewound since, so that no id is given again.
     next_item: u64,
@@ -764,7 +764,7 @@ struct Replayed {
     whole: usize,
 }
 
-fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, Refusal> {
+fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
     let text = std::str::from_utf8(&contents[..whole]).map_err(|_| "it is not UTF-8 text".to_owned())?;
     let mut lines = text.lines();
@@ -829,7 +829,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, Refusal> {
                 visited |= matches!(event, ThreadEvent::Seen { .. });
                 thread.apply(&event);
             }
-            Change::Kept(Kept { kept: value }) => kept = Some(value),
+            Change::Kept(AgentSessionState { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
             Change::Activity(held) => activity = Activity { made: activity.made, ..held },
         }
@@ -838,7 +838,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, Refusal> {
         thread.seen = thread.ended;
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, next_item, kept, origin, handed, activity, whole })
+    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, whole })
 }
 
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {

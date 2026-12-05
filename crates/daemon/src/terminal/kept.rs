@@ -32,10 +32,10 @@ impl Histories {
         Self { directory: userdata.join("terminals") }
     }
 
-    pub(crate) fn of(&self, thread: ThreadId, number: TerminalNumber) -> Kept {
+    pub(crate) fn of(&self, thread: ThreadId, number: TerminalNumber) -> HistoryFile {
         let thread = self.directory.join(thread.0.to_string());
         let path = thread.join(number.0.to_string());
-        Kept { directory: self.directory.clone(), thread, path, removed: Mutex::new(false) }
+        HistoryFile { directory: self.directory.clone(), thread, path, removed: Mutex::new(false) }
     }
 
     /// Only once each of the thread's terminals is forgotten, as one that runs may write again.
@@ -49,7 +49,7 @@ impl Histories {
     }
 }
 
-pub(crate) struct Kept {
+pub(crate) struct HistoryFile {
     directory: PathBuf,
     thread: PathBuf,
     path: PathBuf,
@@ -57,7 +57,7 @@ pub(crate) struct Kept {
     removed: Mutex<bool>,
 }
 
-impl Kept {
+impl HistoryFile {
     /// The size it was written at, and what it holds, the first absent where nothing names it.
     pub(crate) fn read(&self) -> Option<(Option<TerminalSize>, Vec<u8>)> {
         // Left by a daemon that ended as it wrote the file afresh, which leaves the file as it was.
@@ -93,7 +93,7 @@ impl Kept {
         Ok(written.len())
     }
 
-    /// Unlike [`Kept::rewrite`], makes no file, so that one gone since is written afresh rather than in part.
+    /// Unlike [`HistoryFile::rewrite`], makes no file, so that one gone since is written afresh rather than in part.
     pub(crate) fn append(&self, printed: &[u8]) -> io::Result<()> {
         let removed = self.removed.lock().expect("whether the history was removed is consistent");
         if *removed || printed.is_empty() {

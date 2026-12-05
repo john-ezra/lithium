@@ -70,11 +70,11 @@ impl Tools {
         Ok(launch)
     }
 
-    fn issue(&self, thread: ThreadId) -> io::Result<(ToolsToken, Issued)> {
+    fn issue(&self, thread: ThreadId) -> io::Result<(ToolsToken, ToolToken)> {
         let token = ToolsToken::new()?;
         let key = key(&token);
         self.grants().insert(key, thread);
-        Ok((token, Issued { tools: self.clone(), key }))
+        Ok((token, ToolToken { tools: self.clone(), key }))
     }
 
     fn thread(&self, key: &[u8; 32]) -> Option<ThreadId> {
@@ -88,12 +88,12 @@ fn key(token: &ToolsToken) -> [u8; 32] {
 }
 
 /// The token is revoked as this is dropped.
-pub(crate) struct Issued {
+pub(crate) struct ToolToken {
     tools: Tools,
     key: [u8; 32],
 }
 
-impl Drop for Issued {
+impl Drop for ToolToken {
     fn drop(&mut self) {
         self.tools.grants().remove(&self.key);
     }
@@ -121,7 +121,7 @@ impl Bridge {
         Ok(Self { tools, program, socket })
     }
 
-    pub(crate) fn issue(&self, thread: ThreadId) -> io::Result<(Server, Issued)> {
+    pub(crate) fn issue(&self, thread: ThreadId) -> io::Result<(Server, ToolToken)> {
         let (token, issued) = self.tools.issue(thread)?;
         let env = vec![(SOCKET, self.socket.clone()), (TOKEN, token.to_string())];
         Ok((Server { command: self.program.clone(), args: vec![MODE], env }, issued))

@@ -1176,12 +1176,12 @@ async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
 const LINEAR_KEY: &str = "lin_api_stand-in-key-7Q";
 
 /// Each request's `authorization` header and its GraphQL body.
-type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+type LinearRequests = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
-async fn linear_stand_in() -> (String, Asked) {
+async fn linear_stand_in() -> (String, LinearRequests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/graphql", listener.local_addr().unwrap());
-    let asked: Asked = Arc::default();
+    let asked: LinearRequests = Arc::default();
     let recording = asked.clone();
     tokio::spawn(async move {
         loop {

@@ -5,10 +5,10 @@ use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, T
 use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
 use std::sync::{Arc, Mutex};
 
-type Given = Arc<Mutex<Vec<String>>>;
+type Prompts = Arc<Mutex<Vec<String>>>;
 
 struct Noting {
-    given: Given,
+    given: Prompts,
 }
 
 impl Agent for Noting {
@@ -49,7 +49,7 @@ impl Agent for Streaming {
     }
 }
 
-fn noting(given: &Given) -> Agents {
+fn noting(given: &Prompts) -> Agents {
     let given = given.clone();
     Agents::new().register("noting", move |_, _| Box::new(Noting { given: given.clone() }))
 }
@@ -90,7 +90,7 @@ fn answered(send_id: SendId) -> impl Fn(&Thread) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_sent_again_on_another_connection_is_taken_once_and_given_to_the_agent_once() {
     let path = SocketPath::new();
-    let given = Given::default();
+    let given = Prompts::default();
     client::start_daemon(&path, noting(&given));
     let (mut first, mut thread) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
     let mut second = Client::join(&path.0).await;
@@ -114,7 +114,7 @@ async fn a_message_sent_again_on_another_connection_is_taken_once_and_given_to_t
 #[test]
 fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
     let path = SocketPath::new();
-    let given = Given::default();
+    let given = Prompts::default();
     let [replied, waited, last] = [(); 3].map(|()| SendId::new().unwrap());
     let daemon = Run::start(&path, noting(&given));
     let id = daemon.block_on(async {
@@ -160,7 +160,7 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeat_whose_text_differs_changes_nothing_and_an_identifier_names_a_message_only_in_its_thread() {
     let path = SocketPath::new();
-    let given = Given::default();
+    let given = Prompts::default();
     client::start_daemon(&path, noting(&given));
     let (mut client, mut one) = Client::with_thread(&path.0, "noting", &temp_folder()).await;
     let mut other = client.start("noting", &temp_folder()).await;
@@ -181,7 +181,7 @@ async fn a_repeat_whose_text_differs_changes_nothing_and_an_identifier_names_a_m
 #[test]
 fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does() {
     let path = SocketPath::new();
-    let given = Given::default();
+    let given = Prompts::default();
     let threads = path.state().join("threads");
     std::fs::create_dir_all(&threads).unwrap();
     let folder = temp_folder();
@@ -224,7 +224,7 @@ async fn opened(client: &mut Client) -> Result<Thread, String> {
 #[test]
 fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_more() {
     let path = SocketPath::new();
-    let given = Given::default();
+    let given = Prompts::default();
     let (started, other) = (SendId::new().unwrap(), SendId::new().unwrap());
     let folder = temp_folder();
     let daemon = Run::start(&path, noting(&given));
@@ -260,7 +260,7 @@ fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_sent_again() {
     let path = SocketPath::new();
-    let given = Given::default();
+    let given = Prompts::default();
     client::start_daemon(&path, noting(&given));
     let later = path.0.parent().unwrap().join("later");
     let later = later.to_str().unwrap().to_owned();

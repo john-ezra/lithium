@@ -3,7 +3,7 @@
 //! came to know each machine.
 
 use super::noise::{PrivateKey, PublicKey};
-use super::roster::{Kept, Local};
+use super::roster::{Local, StoredMember};
 use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
@@ -37,7 +37,7 @@ struct KeyFile {
 struct GroupFile {
     format: String,
     version: u32,
-    members: Vec<Kept>,
+    members: Vec<StoredMember>,
 }
 
 /// `None` if it is not there; an error if it is of another format or version.
@@ -69,14 +69,14 @@ pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
 }
 
 /// Where none is kept yet, what the lists of an earlier Lithium make of it.
-pub(super) fn read_group(directory: &Path) -> io::Result<Vec<Kept>> {
+pub(super) fn read_group(directory: &Path) -> io::Result<Vec<StoredMember>> {
     match read::<GroupFile>(directory, GROUP, "lithium-group")? {
         Some(file) => Ok(file.members),
         None => read_before(directory),
     }
 }
 
-pub(super) fn write_group(directory: &Path, members: &[Kept]) -> io::Result<()> {
+pub(super) fn write_group(directory: &Path, members: &[StoredMember]) -> io::Result<()> {
     let file = GroupFile { format: "lithium-group".to_owned(), version: VERSION, members: members.to_vec() };
     crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
@@ -129,7 +129,7 @@ struct ListFile<T> {
 }
 
 /// A name two machines had, one in each list, is taken by the one reached. Neither list is changed.
-fn read_before(directory: &Path) -> io::Result<Vec<Kept>> {
+fn read_before(directory: &Path) -> io::Result<Vec<StoredMember>> {
     let reached =
         read::<ListFile<Reached>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines);
     let mut allowed =

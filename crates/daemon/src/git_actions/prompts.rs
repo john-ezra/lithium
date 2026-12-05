@@ -1,4 +1,4 @@
-use crate::writer::{Asked, Kind, limited};
+use crate::writer::{Kind, WriteRequest, limited};
 use serde_json::json;
 use std::path::Path;
 
@@ -28,7 +28,7 @@ pub(crate) struct CommitAsked<'a> {
     pub(crate) style: &'a Style,
 }
 
-pub(crate) fn commit_message(asked: &CommitAsked) -> Asked {
+pub(crate) fn commit_message(asked: &CommitAsked) -> WriteRequest {
     let keys: &'static [(&'static str, Kind)] = match asked.with_branch {
         true => &[("subject", Kind::Text), ("body", Kind::Text), ("branch", Kind::Text)],
         false => &[("subject", Kind::Text), ("body", Kind::Text)],
@@ -60,7 +60,7 @@ pub(crate) fn commit_message(asked: &CommitAsked) -> Asked {
         "Staged patch:".to_owned(),
         limited(asked.patch, 40_000),
     ]);
-    Asked::texts(lines.join("\n"), keys)
+    WriteRequest::texts(lines.join("\n"), keys)
 }
 
 pub(crate) struct PrAsked<'a> {
@@ -76,7 +76,7 @@ pub(crate) struct PrAsked<'a> {
     pub(crate) style: &'a Style,
 }
 
-pub(crate) fn pull_request(asked: &PrAsked) -> Asked {
+pub(crate) fn pull_request(asked: &PrAsked) -> WriteRequest {
     let mut lines: Vec<String> = [
         "You write source control change request content.",
         "This is a new writing task, not a continuation of the supplied conversation.",
@@ -143,7 +143,7 @@ pub(crate) fn pull_request(asked: &PrAsked) -> Asked {
          not the subject of the title or body."
             .to_owned(),
     ]);
-    Asked::texts(lines.join("\n"), &[("title", Kind::Text), ("body", Kind::Text)])
+    WriteRequest::texts(lines.join("\n"), &[("title", Kind::Text), ("body", Kind::Text)])
 }
 
 /// Only a file within the repository once its path is resolved.

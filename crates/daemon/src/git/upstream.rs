@@ -26,7 +26,7 @@ const FETCHES_AT_ONCE: usize = 4;
 
 /// Keyed by the repository's Git directory, which all its worktrees share, and the remote's name.
 pub(super) struct Refreshes {
-    held: Mutex<HashMap<(String, String), Held>>,
+    held: Mutex<HashMap<(String, String), RemoteRefresh>>,
     fetching: Arc<Semaphore>,
 }
 
@@ -37,7 +37,7 @@ impl Default for Refreshes {
 }
 
 #[derive(Default)]
-struct Held {
+struct RemoteRefresh {
     /// `None` until it ends, then whether it worked.
     running: Option<watch::Receiver<Option<bool>>>,
     not_before: Option<Instant>,
@@ -58,9 +58,9 @@ impl Refreshes {
     }
 }
 
-pub(crate) struct Refreshing(watch::Receiver<Option<bool>>);
+pub(crate) struct PendingRefresh(watch::Receiver<Option<bool>>);
 
-impl Refreshing {
+impl PendingRefresh {
     pub(crate) async fn landed(mut self) -> bool {
         let ended = tokio::time::timeout(AWAITED, self.0.wait_for(Option::is_some)).await;
         ended.is_ok_and(|ended| ended.is_ok_and(|fetched| *fetched == Some(true)))
@@ -70,9 +70,9 @@ impl Refreshing {
 impl Git {
     /// `None` where no fetch is under way, as for a remote fetched from too lately. Must be called inside a Tokio
     /// runtime.
-    pub(crate) async fn refresh_upstream(&self, folder: &Path) -> Option<Refreshing> {
+    pub(crate) async fn refresh_upstream(&self, folder: &Path) -> Option<PendingRefresh> {
         let read = |args: &'static [&'static str]| self.run(folder, Purpose::Read, PRINTED, args);
-        let said = |ran: super::Ran| (ran.code == Some(0)).then(|| ran.value().to_owned());
+        let said = |ran: super::CommandOutput| (ran.code == Some(0)).then(|| ran.value().to_owned());
         let branch = said(read(&["symbolic-ref", "--quiet", "HEAD"]).await.ok()?)?;
         let tracked = ["for-each-ref", "--format=%(upstream:remotename)", &branch];
         let remote = said(self.run(folder, Purpose::Read, PRINTED, tracked).await.ok()?)?;
@@ -85,11 +85,11 @@ impl Git {
         let (ended, running) = {
             let mut all = self.refreshes.held.lock().expect("the fetches are consistent");
             let now = Instant::now();
-            let waits = |held: &Held| held.not_before.is_some_and(|at| at > now);
+            let waits = |held: &RemoteRefresh| held.not_before.is_some_and(|at| at > now);
             all.retain(|_, held| held.running.is_some() || held.failures > 0 || waits(held));
             let held = all.entry(key.clone()).or_default();
             if let Some(running) = &held.running {
-                return Some(Refreshing(running.clone()));
+                return Some(PendingRefresh(running.clone()));
             }
             if waits(held) {
                 return None;
@@ -105,7 +105,7 @@ impl Git {
             // No one may be waiting on it any longer.
             let _ = ended.send(Some(fetched));
         });
-        Some(Refreshing(running))
+        Some(PendingRefresh(running))
     }
 
     async fn fetch(&self, folder: &Path, remote: &str) -> bool {

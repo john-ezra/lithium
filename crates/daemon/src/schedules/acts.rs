@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const MADE_TITLE_LIMIT: usize = 80;
 
-pub(crate) struct Asked {
+pub(crate) struct ScheduleRequest {
     pub title: Option<String>,
     pub prompt: String,
     pub schedule: Schedule,
@@ -25,7 +25,7 @@ pub(crate) struct Asked {
 
 /// A task that starts its threads in a worktree, of a project that [`holds_worktrees`] says holds none, starts them
 /// without one instead.
-pub(crate) async fn add(daemon: &Daemon, asked: Asked) -> Result<ScheduledTask, String> {
+pub(crate) async fn add(daemon: &Daemon, asked: ScheduleRequest) -> Result<ScheduledTask, String> {
     if let Some(made) = asked.request.as_deref().and_then(|request| daemon.schedules().made_by(request)) {
         return Ok(made);
     }
@@ -130,7 +130,7 @@ fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTas
     })
 }
 
-fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<Asked, String> {
+fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, String> {
     let agents = daemon.agents();
     let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;
     let own = project.defaults.model.filter(|own| agents.contains(&own.agent));
@@ -147,7 +147,7 @@ fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<Asked, String> {
         None => daemon.remembered().get(&agent).map(Remembered::selection).unwrap_or_default(),
     };
     let selection = daemon.chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
-    Ok(Asked {
+    Ok(ScheduleRequest {
         title: new.title,
         prompt: new.prompt,
         schedule: new.schedule,

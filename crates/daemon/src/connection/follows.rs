@@ -1,5 +1,5 @@
 use super::Connection;
-use crate::daemon::{Daemon, Opened, no_such_thread};
+use crate::daemon::{Daemon, TerminalOpening, no_such_thread};
 use crate::terminal::Feed;
 use crate::thread::ListChange;
 use lithium_protocol::machines::ReachableBy;
@@ -61,16 +61,16 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         &mut self,
         (thread, number): (ThreadId, TerminalNumber),
         following: u64,
-        opened: Option<Opened>,
+        opened: Option<TerminalOpening>,
     ) -> io::Result<()> {
         let event = match opened {
-            Some(Opened::Terminal(terminal, feed)) => {
+            Some(TerminalOpening::Terminal(terminal, feed)) => {
                 let task = self.follow(follow_terminal(thread, following, feed, self.outbox.clone()));
                 self.terminals.insert((thread, number), (terminal, task));
                 return Ok(());
             }
-            Some(Opened::Ended) => TerminalEvent::Ended,
-            Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
+            Some(TerminalOpening::Ended) => TerminalEvent::Ended,
+            Some(TerminalOpening::Failed(reason)) => TerminalEvent::Failed { reason },
             None => TerminalEvent::Failed { reason: no_such_thread(thread) },
         };
         self.writer.send(&DaemonMessage::Terminal { thread, following, event }).await

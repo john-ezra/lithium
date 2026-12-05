@@ -2,10 +2,10 @@
 //! branch.
 
 use super::Caller;
-use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
-use crate::git_actions::{self, Given};
+use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use crate::git_actions::{self, NewPullRequest};
 use crate::github::Target;
-use crate::github::pulls::{self, Check, Detail, Listing, Unlocated};
+use crate::github::pulls::{self, Check, Detail, LocateFailure, PullRequestQuery};
 use crate::pull_requests::{self as acting, Update};
 use crate::sync;
 use crate::thread::Thread;
@@ -253,12 +253,12 @@ fn thread_of(caller: &Caller) -> Result<(Arc<Thread>, PathBuf), Failure> {
 }
 
 #[derive(Clone, Copy)]
-struct Named<'a> {
+struct PullRequestRef<'a> {
     number: Option<u64>,
     repository: Option<&'a str>,
 }
 
-async fn locate(caller: &Caller, named: Named<'_>) -> Result<(PathBuf, Target), Failure> {
+async fn locate(caller: &Caller, named: PullRequestRef<'_>) -> Result<(PathBuf, Target), Failure> {
     let (_, folder) = thread_of(caller)?;
     let git = caller.daemon.git();
     let branch = match named.number {
@@ -267,12 +267,12 @@ async fn locate(caller: &Caller, named: Named<'_>) -> Result<(PathBuf, Target), 
     };
     match pulls::locate(git, &folder, named.number, named.repository, branch.as_deref()).await {
         Ok(target) => Ok((folder, target)),
-        Err(Unlocated::BranchHasNone) => Err(Failure {
+        Err(LocateFailure::BranchHasNone) => Err(Failure {
             code: "no_pull_request",
             message: "This thread's branch has no known PR. Pass number, or open one with pull_request_create."
                 .to_owned(),
         }),
-        Err(Unlocated::Failed(why)) => Err(failed(why)),
+        Err(LocateFailure::Failed(why)) => Err(failed(why)),
     }
 }
 
@@ -338,7 +338,7 @@ impl Cursor {
     }
 }
 
-fn read(caller: Caller, given: Map<String, Value>) -> Calling {
+fn read(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: ReadAsked = arguments(given)?;
         let cursor = match &asked.cursor {
@@ -361,7 +361,7 @@ fn read(caller: Caller, given: Map<String, Value>) -> Calling {
             Some(Cursor::Conversation { include_resolved, .. }) => *include_resolved,
             _ => asked.include_resolved,
         };
-        let named = Named { number: asked.number, repository: asked.repository.as_deref() };
+        let named = PullRequestRef { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
         let git = caller.daemon.git();
         let detail = pulls::detail(git, &folder, &target).await.map_err(failed)?;
@@ -502,7 +502,7 @@ struct ListAsked {
     cursor: Option<String>,
 }
 
-fn list(caller: Caller, given: Map<String, Value>) -> Calling {
+fn list(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: ListAsked = arguments(given)?;
         let state = asked.state.as_deref().unwrap_or("open");
@@ -520,7 +520,7 @@ fn list(caller: Caller, given: Map<String, Value>) -> Calling {
             None => 0,
         };
         let (_, folder) = thread_of(&caller)?;
-        let listing = Listing { state, involvement, query: asked.query.as_deref(), most: from + limit + 1 };
+        let listing = PullRequestQuery { state, involvement, query: asked.query.as_deref(), most: from + limit + 1 };
         let listed = pulls::list(caller.daemon.git(), &folder, &listing).await.map_err(failed)?;
         let more = listed.len() > from + limit;
         let page: Vec<_> = listed.into_iter().skip(from).take(limit).collect();
@@ -540,7 +540,7 @@ struct CreateAsked {
     private: bool,
 }
 
-fn create(caller: Caller, given: Map<String, Value>) -> Calling {
+fn create(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: CreateAsked = arguments(given)?;
         if asked.title.trim().is_empty() {
@@ -557,8 +557,12 @@ fn create(caller: Caller, given: Map<String, Value>) -> Calling {
             code: NOT_ACTIVE,
             message: "The thread this call comes from is gone.".to_owned(),
         })?;
-        let given =
-            Given { title: asked.title.trim(), body: &asked.body, base: asked.base.as_deref(), draft: asked.draft };
+        let given = NewPullRequest {
+            title: asked.title.trim(),
+            body: &asked.body,
+            base: asked.base.as_deref(),
+            draft: asked.draft,
+        };
         let opened = git_actions::open_given(acting, given).await.map_err(failed)?;
         let target = opened.url.as_deref().and_then(Target::parse).ok_or_else(|| {
             failed("The host accepted the PR but does not list it yet. Find it with pull_request_list.".to_owned())
@@ -586,7 +590,7 @@ struct UpdateAsked {
     request_reviewers: Option<Vec<String>>,
 }
 
-fn update(caller: Caller, given: Map<String, Value>) -> Calling {
+fn update(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: UpdateAsked = arguments(given)?;
         let changes = asked.title.is_some()
@@ -606,7 +610,7 @@ fn update(caller: Caller, given: Map<String, Value>) -> Calling {
             Some(_) => return Err(invalid("`state` must be open or closed.")),
         };
         let (folder, target) =
-            locate(&caller, Named { number: asked.number, repository: asked.repository.as_deref() }).await?;
+            locate(&caller, PullRequestRef { number: asked.number, repository: asked.repository.as_deref() }).await?;
         let update = Update {
             title: asked.title,
             body: asked.body,
@@ -631,7 +635,7 @@ struct RespondAsked {
     resolved: Option<bool>,
 }
 
-fn respond(caller: Caller, given: Map<String, Value>) -> Calling {
+fn respond(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: RespondAsked = arguments(given)?;
         let body = asked.body.as_deref().filter(|body| !body.trim().is_empty());
@@ -641,7 +645,7 @@ fn respond(caller: Caller, given: Map<String, Value>) -> Calling {
         if asked.review_thread_id.is_none() && asked.resolved.is_some() {
             return Err(nothing("resolved needs reviewThreadId."));
         }
-        let named = Named { number: asked.number, repository: asked.repository.as_deref() };
+        let named = PullRequestRef { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
         let review_thread = asked.review_thread_id.as_deref();
         acting::respond(&caller.daemon, &folder, &target, review_thread, body, asked.resolved).await.map_err(failed)?;
@@ -674,7 +678,7 @@ struct LineComment {
     body: String,
 }
 
-fn review(caller: Caller, given: Map<String, Value>) -> Calling {
+fn review(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: ReviewAsked = arguments(given)?;
         let event = match asked.verdict.as_str() {
@@ -708,7 +712,7 @@ fn review(caller: Caller, given: Map<String, Value>) -> Calling {
             }
             comments.push(placed);
         }
-        let named = Named { number: asked.number, repository: asked.repository.as_deref() };
+        let named = PullRequestRef { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
         let git = caller.daemon.git();
         let mut submitted = json!({"event": event, "body": body, "comments": comments});
@@ -733,7 +737,7 @@ struct MergeAsked {
     stack: bool,
 }
 
-fn merge(caller: Caller, given: Map<String, Value>) -> Calling {
+fn merge(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: MergeAsked = arguments(given)?;
         let method = match asked.method.as_deref() {
@@ -745,7 +749,7 @@ fn merge(caller: Caller, given: Map<String, Value>) -> Calling {
             }
             Some(_) => return Err(invalid("`method` must be merge, squash, rebase, or fast-forward.")),
         };
-        let named = Named { number: asked.number, repository: asked.repository.as_deref() };
+        let named = PullRequestRef { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
         if asked.stack {
             let why = format!("PR #{} is not in a stack this host can merge. Merge it without stack.", target.number);
@@ -769,11 +773,11 @@ struct ChecksAsked {
     tail_lines: Option<usize>,
 }
 
-fn logs(caller: Caller, given: Map<String, Value>) -> Calling {
+fn logs(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: ChecksAsked = arguments(given)?;
         let lines = asked.tail_lines.unwrap_or(TAIL_LINES).clamp(1, MOST_TAIL_LINES);
-        let named = Named { number: asked.number, repository: asked.repository.as_deref() };
+        let named = PullRequestRef { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
         let git = caller.daemon.git();
         let checks = pulls::chosen_checks(git, &folder, &target, asked.check.as_deref()).await.map_err(failed)?;
@@ -792,10 +796,10 @@ struct RerunAsked {
     check: Option<String>,
 }
 
-fn rerun(caller: Caller, given: Map<String, Value>) -> Calling {
+fn rerun(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: RerunAsked = arguments(given)?;
-        let named = Named { number: asked.number, repository: asked.repository.as_deref() };
+        let named = PullRequestRef { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
         let reruns = acting::rerun(&caller.daemon, &folder, &target, asked.check.as_deref()).await.map_err(failed)?;
         let mut said = identity(&target);
@@ -858,7 +862,7 @@ esac
         std::fs::write(bin.join("gh"), GH).unwrap();
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
         let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());

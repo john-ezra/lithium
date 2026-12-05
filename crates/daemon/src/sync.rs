@@ -39,20 +39,20 @@ const LOOKUPS_KEPT: usize = 2048;
 type Key = (String, String, u64);
 
 #[derive(Default)]
-pub(crate) struct Syncing {
-    asked: Mutex<Asked>,
+pub(crate) struct SyncQueue {
+    asked: Mutex<SyncRequests>,
     waking: Notify,
 }
 
 #[derive(Default)]
-struct Asked {
+struct SyncRequests {
     wanted: HashSet<Key>,
     /// Its state, and whether it is a draft.
     looked_up: HashMap<Key, (PullRequestState, bool)>,
     branches: HashSet<ThreadId>,
 }
 
-impl Syncing {
+impl SyncQueue {
     pub(crate) fn request(&self, host: &str, repository: &str, number: u64) {
         self.asked().wanted.insert((host.to_owned(), repository.to_owned(), number));
         self.waking.notify_one();
@@ -90,7 +90,7 @@ impl Syncing {
         }
     }
 
-    fn asked(&self) -> std::sync::MutexGuard<'_, Asked> {
+    fn asked(&self) -> std::sync::MutexGuard<'_, SyncRequests> {
         self.asked.lock().expect("what was asked is consistent")
     }
 }
@@ -102,10 +102,10 @@ pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSna
 }
 
 /// Must be called inside a Tokio runtime.
-pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<Syncing>) {
+pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<SyncQueue>) {
     let (seeing, seen) = mpsc::unbounded_channel();
     thread.watch(move |event| {
-        if let Some(seen) = Seen::of(event) {
+        if let Some(seen) = ResyncCause::of(event) {
             // The follower ends only with the thread.
             let _ = seeing.send(seen);
         }
@@ -115,7 +115,7 @@ pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<Syncing>) {
 
 /// What of a thread's changes its pull requests are read again for. Small, since each thread's channel of them
 /// allocates room for several at once.
-enum Seen {
+enum ResyncCause {
     /// A link yet to be read.
     Linked(Box<PullRequestLink>),
     ItemEnded(ItemId),
@@ -124,7 +124,7 @@ enum Seen {
     Resumed,
 }
 
-impl Seen {
+impl ResyncCause {
     fn of(event: &ThreadEvent) -> Option<Self> {
         Some(match event {
             ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => Self::Linked(Box::new(link.clone())),
@@ -137,39 +137,39 @@ impl Seen {
     }
 }
 
-async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Seen>, syncing: Arc<Syncing>) {
+async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<ResyncCause>, syncing: Arc<SyncQueue>) {
     // Whether a command of the turn under way had `gh` merge or close a pull request.
     let mut closing = false;
     while let Some(seen) = seen.recv().await {
         let Some(thread) = thread.upgrade() else { return };
         match seen {
-            Seen::Linked(link) => syncing.request(&link.host, &link.repository, link.number),
-            Seen::ItemEnded(item) => {
+            ResyncCause::Linked(link) => syncing.request(&link.host, &link.repository, link.number),
+            ResyncCause::ItemEnded(item) => {
                 if thread.command(item).is_some_and(|command| closes_any(&command)) {
                     closing = true;
                     syncing.request_unmerged(&thread);
                 }
             }
-            Seen::TurnEnded => {
+            ResyncCause::TurnEnded => {
                 if std::mem::take(&mut closing) {
                     syncing.request_unmerged(&thread);
                 }
                 syncing.request_branch(thread.id());
             }
-            Seen::Settled => syncing.request_unmerged(&thread),
-            Seen::Resumed => syncing.request_branch(thread.id()),
+            ResyncCause::Settled => syncing.request_unmerged(&thread),
+            ResyncCause::Resumed => syncing.request_branch(thread.id()),
         }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Memory {
-    links: HashMap<Key, Kept>,
+    links: HashMap<Key, SyncedPullRequest>,
     branches: branch::Memory,
 }
 
 #[derive(Default)]
-struct Kept {
+struct SyncedPullRequest {
     requested: bool,
     read_at: Option<u64>,
     /// Whether GitHub has no such pull request, or nothing here can read one.
@@ -214,7 +214,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     );
 }
 
-async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, Kept>, scope: Scope, now: u64) {
+async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, SyncedPullRequest>, scope: Scope, now: u64) {
     let mut groups: HashMap<Key, Group> = HashMap::new();
     for thread in daemon.threads() {
         let Some((place, links)) = thread.glance(|held| (held.place, held.pull_requests.clone())) else { continue };
@@ -260,11 +260,11 @@ async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, Kept>, scope: Sco
         let (Some(kept), Some(group)) = (memory.get_mut(&key), groups.get(&key)) else { continue };
         match found {
             Ok(found) => {
-                *kept = Kept {
+                *kept = SyncedPullRequest {
                     read_at: Some(now),
                     updated_at: found.updated_at,
                     closed_at: found.closed_at,
-                    ..Kept::default()
+                    ..SyncedPullRequest::default()
                 };
                 record(daemon, &group.target, &found.snapshot);
             }
@@ -284,7 +284,7 @@ async fn summarised(git: Git, folder: PathBuf, target: Target, key: Key) -> (Key
     (key, pulls::summary(&git, &folder, &target).await)
 }
 
-fn due(kept: &Kept, group: &Group, now: u64) -> bool {
+fn due(kept: &SyncedPullRequest, group: &Group, now: u64) -> bool {
     if kept.failed.is_some_and(|(retry_at, _)| retry_at > now) {
         return false;
     }
@@ -353,7 +353,7 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         std::fs::write(&gh, GH).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
         let daemon = Daemon::open(store.clone(), agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();

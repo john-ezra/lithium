@@ -1,8 +1,8 @@
 //! Only [`Git::push`] and [`Git::pull`] reach a remote; every other `git` here reaches none. A draft is staged in an
 //! index and object store of the daemon's own, so that reading it changes nothing of the repository.
 
-use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED};
-use crate::child::group::{Kept, Started, Written};
+use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED};
+use crate::child::group::{CapturedOutput, OutputLimits, RunningGroup};
 use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
 use std::ffi::OsStr;
 use std::io;
@@ -21,7 +21,7 @@ const PROGRAM_PRINTED: usize = 1024 * 1024;
 pub(crate) const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
 
 /// `patch` is empty unless asked for.
-pub(crate) struct Staged {
+pub(crate) struct StagedChanges {
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) summary: String,
     pub(crate) patch: String,
@@ -33,7 +33,7 @@ pub(crate) struct Range {
     pub(crate) patch: String,
 }
 
-pub(crate) enum Pushed {
+pub(crate) enum PushOutcome {
     /// As `origin/feature`.
     Pushed {
         upstream: String,
@@ -41,7 +41,7 @@ pub(crate) enum Pushed {
     UpToDate,
 }
 
-pub(crate) struct Pulled {
+pub(crate) struct PullOutcome {
     pub(crate) moved: bool,
     pub(crate) branch: String,
     pub(crate) upstream: String,
@@ -126,7 +126,7 @@ impl Git {
         folder: &Path,
         files: Option<&[String]>,
         patch: bool,
-    ) -> Result<Option<Staged>, String> {
+    ) -> Result<Option<StagedChanges>, String> {
         let objects = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
         let objects = self.run(folder, Purpose::Read, PRINTED, objects).await?;
         let objects = objects.succeeded("Git cannot find the repository's objects")?.value().to_owned();
@@ -163,7 +163,7 @@ impl Git {
         let summary = vec!["-c", "diff.relative=false", "diff", "--cached", "--name-status"];
         let summary = ran(self.output_given(folder, Purpose::Draft, STATUS_PRINTED, summary, &given).await?)
             .succeeded("Git cannot list the changes")?;
-        let mut staged = Staged { files, summary: summary.value().to_owned(), patch: String::new() };
+        let mut staged = StagedChanges { files, summary: summary.value().to_owned(), patch: String::new() };
         if patch {
             let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--cached", "--patch", "--minimal"];
             let args: Vec<&str> = ["-c", "diff.relative=false"].into_iter().chain(args).collect();
@@ -345,7 +345,7 @@ impl Git {
 
     /// Where the branch takes a new upstream, the one it tracked before is recorded as its pull request base under
     /// `gh-merge-base`, the setting `gh` reads.
-    pub(crate) async fn push(&self, folder: &Path, branch: &str) -> Result<Pushed, String> {
+    pub(crate) async fn push(&self, folder: &Path, branch: &str) -> Result<PushOutcome, String> {
         let status = self.branch_state(folder).await?;
         let remote = self.setting(folder, &format!("branch.{branch}.remote")).await;
         let merge = self.setting(folder, &format!("branch.{branch}.merge")).await;
@@ -353,7 +353,7 @@ impl Git {
         let (remote, target, base) = match (status.upstream.is_some(), remote, merge) {
             (true, Some(remote), Some(merge)) if remote != "." && branch == merge => {
                 if status.ahead == 0 && status.behind == 0 && self.pushes_only_to_fetch_url(folder, &remote).await {
-                    return Ok(Pushed::UpToDate);
+                    return Ok(PushOutcome::UpToDate);
                 }
                 (remote, merge, None)
             }
@@ -366,7 +366,7 @@ impl Git {
                 if self.contains_head(folder, &format!("refs/remotes/{remote}/{branch}")).await
                     && self.pushes_only_to_fetch_url(folder, &remote).await
                 {
-                    return Ok(Pushed::UpToDate);
+                    return Ok(PushOutcome::UpToDate);
                 }
                 (remote, branch.to_owned(), base)
             }
@@ -387,7 +387,7 @@ impl Git {
         pushing.extend(["--", remote.as_str(), destination.as_str()]);
         let pushed = self.output(folder, Purpose::Reach, PRINTED, pushing).await?;
         ran(pushed).succeeded("Git would not push")?;
-        Ok(Pushed::Pushed { upstream: format!("{remote}/{target}") })
+        Ok(PushOutcome::Pushed { upstream: format!("{remote}/{target}") })
     }
 
     /// A fetch reads the remote's first URL, where a push writes to each of its push URLs, or else each of its URLs, so
@@ -409,7 +409,7 @@ impl Git {
         self.run(folder, Purpose::Read, PRINTED, contains).await.is_ok_and(|ran| ran.code == Some(0))
     }
 
-    pub(crate) async fn pull(&self, folder: &Path) -> Result<Pulled, String> {
+    pub(crate) async fn pull(&self, folder: &Path) -> Result<PullOutcome, String> {
         let status = self.branch_state(folder).await?;
         let Some(branch) = status.branch else { return Err("Cannot pull from detached HEAD.".to_owned()) };
         let Some(upstream) = status.upstream else {
@@ -421,7 +421,7 @@ impl Git {
             self.output(folder, Purpose::Reach, PRINTED, ["pull", "--ff-only", "--no-stat", "--quiet"]).await?;
         ran(pulled).succeeded("git pull failed")?;
         let after = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "HEAD"]).await?.value().to_owned();
-        Ok(Pulled { moved: before != after, branch, upstream })
+        Ok(PullOutcome { moved: before != after, branch, upstream })
     }
 }
 
@@ -446,7 +446,7 @@ impl Git {
         thread: ThreadId,
         named: &'static str,
         command: &mut tokio::process::Command,
-    ) -> io::Result<Started> {
+    ) -> io::Result<RunningGroup> {
         self.groups.start_session_of(Some(thread), named, command)
     }
 
@@ -462,7 +462,7 @@ impl Git {
         input: Option<std::fs::File>,
         given: &[(&str, &OsStr)],
         limit: Duration,
-    ) -> Result<Written, String> {
+    ) -> Result<CapturedOutput, String> {
         self.program_keeping(program, folder, args, input, given, limit, PROGRAM_PRINTED).await
     }
 
@@ -476,7 +476,7 @@ impl Git {
         given: &[(&str, &OsStr)],
         limit: Duration,
         kept: usize,
-    ) -> Result<Written, String> {
+    ) -> Result<CapturedOutput, String> {
         let mut command = self.own_program(program);
         command.current_dir(folder).args(args);
         command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
@@ -491,7 +491,7 @@ impl Git {
             tokio::time::sleep(limit).await;
             ended.store(true, Ordering::Relaxed);
         };
-        let written = started.output_when(limit, Kept { stdout: kept, stderr: super::SAID }).await;
+        let written = started.output_when(limit, OutputLimits { stdout: kept, stderr: super::SAID }).await;
         if ended.load(Ordering::Relaxed) {
             return Err(format!("{program} did not finish within {seconds} seconds, so the daemon ended it"));
         }
@@ -540,12 +540,12 @@ fn repository_of(url: &str) -> Option<String> {
     (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}").to_lowercase())
 }
 
-pub(super) fn ran(written: Written) -> Ran {
+pub(super) fn ran(written: CapturedOutput) -> CommandOutput {
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) }
+    CommandOutput { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) }
 }
 
-fn cut(written: Written) -> Result<String, String> {
+fn cut(written: CapturedOutput) -> Result<String, String> {
     let was_cut = written.cut;
     let read = ran(written);
     if !was_cut {

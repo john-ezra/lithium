@@ -5,7 +5,7 @@
 use crate::agent::{Asker, Commander, Constructor, Lister};
 use crate::daemon::Agents;
 use crate::store::replace;
-use crate::writer::Write;
+use crate::writer::WriteFn;
 use lithium_protocol::{Account, AccountChange, Limits, SignIn};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -34,10 +34,10 @@ pub struct Provider {
     pub hears_limits: bool,
     pub takes_arguments: bool,
     pub takes_key: bool,
-    pub agent: Arc<dyn Fn(Launching) -> Provided + Send + Sync>,
+    pub agent: Arc<dyn Fn(LaunchSetup) -> ProviderParts + Send + Sync>,
 }
 
-pub struct Provided {
+pub struct ProviderParts {
     pub constructor: Constructor,
     pub lister: Lister,
     pub commander: Commander,
@@ -46,14 +46,14 @@ pub struct Provided {
     pub changed: Option<broadcast::Receiver<PathBuf>>,
     /// Its provider learns the models it offers as it goes, so they are listed anew each time.
     pub live: bool,
-    pub writer: Option<Write>,
+    pub writer: Option<WriteFn>,
 }
 
 /// Read as each program starts, so that a change applies to the programs started after it.
 #[derive(Clone, Default)]
-pub struct Launching(Arc<Mutex<Setup>>);
+pub struct LaunchSetup(Arc<Mutex<Setup>>);
 
-impl Launching {
+impl LaunchSetup {
     pub fn now(&self) -> Setup {
         self.lock().clone()
     }
@@ -162,7 +162,7 @@ pub fn words(arguments: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Stored {
+struct StoredAccount {
     id: String,
     provider: String,
     name: String,
@@ -183,15 +183,15 @@ struct Variable {
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
-    accounts: Vec<Stored>,
+    accounts: Vec<StoredAccount>,
 }
 
-struct Held {
-    stored: Stored,
-    launching: Launching,
+struct LoadedAccount {
+    stored: StoredAccount,
+    launching: LaunchSetup,
 }
 
-impl Held {
+impl LoadedAccount {
     fn launch(&self, profiles: &Path) {
         let variables = self.stored.variables.iter().map(|kept| (kept.name.clone(), kept.value.clone())).collect();
         let (arguments, key) = (words(&self.stored.arguments), self.stored.key.clone());
@@ -203,7 +203,7 @@ impl Held {
 pub(crate) struct Accounts {
     path: PathBuf,
     profiles: PathBuf,
-    held: Mutex<Vec<Held>>,
+    held: Mutex<Vec<LoadedAccount>>,
 }
 
 impl Accounts {
@@ -228,7 +228,7 @@ impl Accounts {
         };
         for (kind, provider, _) in agents.providers() {
             if !stored.iter().any(|account| account.id == kind) {
-                let first = Stored {
+                let first = StoredAccount {
                     id: kind.to_owned(),
                     provider: kind.to_owned(),
                     name: provider.name.clone(),
@@ -240,15 +240,15 @@ impl Accounts {
                 stored.insert(at, first);
             }
         }
-        let held: Vec<Held> = stored
+        let held: Vec<LoadedAccount> = stored
             .into_iter()
             .map(|stored| {
                 // The first account's agent is already registered with the provider, and is started as it says.
                 let launching = match agents.providers().find(|(kind, ..)| *kind == stored.id) {
                     Some((.., first)) => first.clone(),
-                    None => Launching::default(),
+                    None => LaunchSetup::default(),
                 };
-                Held { stored, launching }
+                LoadedAccount { stored, launching }
             })
             .collect();
         for account in &held {
@@ -295,7 +295,7 @@ impl Accounts {
                 let name = named(name)?;
                 let taken = |id: &str| held.iter().any(|account| account.stored.id == id);
                 let id = available_id(kind, &name, taken).ok_or("an account's name needs a letter or a digit")?;
-                let stored = Stored {
+                let stored = StoredAccount {
                     id,
                     provider: kind.to_owned(),
                     name,
@@ -357,7 +357,7 @@ impl Accounts {
             }
         }
         let id = stored.id.clone();
-        let mut accounts: Vec<Stored> = held.iter().map(|held| held.stored.clone()).collect();
+        let mut accounts: Vec<StoredAccount> = held.iter().map(|held| held.stored.clone()).collect();
         match (index, removed) {
             (Some(index), true) => drop(accounts.remove(index)),
             (Some(index), false) => accounts[index] = stored.clone(),
@@ -376,7 +376,7 @@ impl Accounts {
                 held[index].launch(&self.profiles);
             }
             (None, _) => {
-                let account = Held { stored, launching: Launching::default() };
+                let account = LoadedAccount { stored, launching: LaunchSetup::default() };
                 account.launch(&self.profiles);
                 agents.add(&id, &account.stored.provider, account.launching.clone());
                 held.push(account);
@@ -385,7 +385,7 @@ impl Accounts {
         Ok(id)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<Held>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<LoadedAccount>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the accounts are consistent")
     }

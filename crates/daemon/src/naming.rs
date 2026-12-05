@@ -5,7 +5,7 @@ use crate::git_actions::branch_fragment;
 use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
-use crate::writer::{Asked, Kind, Writer, limited};
+use crate::writer::{Kind, WriteRequest, Writer, limited};
 use lithium_protocol::{Attachment, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
@@ -35,17 +35,17 @@ const BRANCH_LIMIT: Duration = Duration::from_secs(20);
 const BRANCH_PREFIX: &str = "lithium";
 
 /// Numbered so that a later request, or a title the user gives meanwhile, sends what this one comes to nowhere.
-pub(crate) struct Titling {
+pub(crate) struct TitleRequest {
     pub(crate) request: u64,
     pub(crate) from: TitledFrom,
 }
 
 pub(crate) enum TitledFrom {
     First { text: String, attachments: Vec<Attachment> },
-    Conversation(Vec<Said>),
+    Conversation(Vec<ConversationMessage>),
 }
 
-pub(crate) struct Said {
+pub(crate) struct ConversationMessage {
     pub(crate) user: bool,
     pub(crate) text: String,
     pub(crate) attachments: Vec<Attachment>,
@@ -68,7 +68,7 @@ pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> Opt
 }
 
 /// `None` where the thread asked for another title since, or the user titled it.
-async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Titling) -> Option<Retitled> {
+async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: TitleRequest) -> Option<Retitled> {
     let retries = match titling.from {
         TitledFrom::First { .. } => TITLE_RETRIES,
         TitledFrom::Conversation(_) => 0,
@@ -112,7 +112,7 @@ async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &Title
     let attached = attachments.iter().filter_map(|attachment| Attached::of(daemon.store(), attachment));
     let attached: Vec<Attached> = attached.collect();
     let prompt = title_prompt(&message, &project.title, previous.as_deref(), &attached);
-    let asked = Asked { prompt, keys: TITLE_KEYS, images: attached, apart: true };
+    let asked = WriteRequest { prompt, keys: TITLE_KEYS, images: attached, apart: true };
     let written = writer.write(Path::new(&folder), &asked).await?;
     let title = sanitized(written["title"].as_str().unwrap_or_default());
     // Some models answer with the schema's key in place of a title.
@@ -245,9 +245,9 @@ fn with_its_end(message: &str) -> String {
     format!("{OMITTED}{end}")
 }
 
-fn context(messages: &[Said]) -> (String, Vec<Attachment>) {
+fn context(messages: &[ConversationMessage]) -> (String, Vec<Attachment>) {
     struct Section<'a> {
-        said: &'a Said,
+        said: &'a ConversationMessage,
         prefix: &'static str,
         contents: String,
     }
@@ -389,7 +389,8 @@ pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
 async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Result<String, String> {
     let attached = attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
     let attached: Vec<Attached> = attached.collect();
-    let asked = Asked { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached, apart: false };
+    let asked =
+        WriteRequest { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached, apart: false };
     let writing = naming.writer.write(Path::new(&naming.project), &asked);
     let written = tokio::time::timeout(BRANCH_LIMIT, writing)
         .await

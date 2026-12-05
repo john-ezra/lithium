@@ -5,7 +5,7 @@ mod acts;
 mod run;
 pub(crate) mod time;
 
-pub(crate) use acts::{Asked, act, add, check, future_once, holds_worktrees};
+pub(crate) use acts::{ScheduleRequest, act, add, check, future_once, holds_worktrees};
 pub(crate) use run::{Trigger, keep, run};
 
 use crate::store::replace;
@@ -24,23 +24,23 @@ const INTERRUPTED: &str = "Run was interrupted by a daemon restart.";
 
 pub(crate) struct Schedules {
     path: PathBuf,
-    held: Mutex<Held>,
+    held: Mutex<SchedulesFile>,
     changed: watch::Sender<()>,
     running: Mutex<HashSet<ScheduleId>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Held {
+struct SchedulesFile {
     version: u32,
     /// Above every task's there has been.
     next: u64,
     /// In increasing order of id.
-    tasks: Vec<Kept>,
+    tasks: Vec<StoredTask>,
 }
 
 /// With what the daemon keeps of it that no client is shown.
 #[derive(Clone, Serialize, Deserialize)]
-struct Kept {
+struct StoredTask {
     #[serde(flatten)]
     task: ScheduledTask,
     /// What the agent that made it named the call by, so that the call made again makes no second task.
@@ -57,12 +57,12 @@ pub(crate) struct Draft {
 }
 
 /// Dropping it ends the hold.
-pub(crate) struct Reserved<'a> {
+pub(crate) struct Reservation<'a> {
     schedules: &'a Schedules,
     id: ScheduleId,
 }
 
-impl Drop for Reserved<'_> {
+impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.schedules.running().remove(&self.id);
     }
@@ -73,14 +73,15 @@ impl Schedules {
     pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
         let held = match std::fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Held { version: VERSION, next: 1, ..Held::default() }
+                SchedulesFile { version: VERSION, next: 1, ..SchedulesFile::default() }
             }
             Err(error) => return Err(error),
             Ok(bytes) => {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("schedules.json cannot be read: {why}"))
                 };
-                let held: Held = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+                let held: SchedulesFile =
+                    serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
                 if held.version != VERSION {
                     let why =
                         format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
@@ -91,7 +92,7 @@ impl Schedules {
         };
         let schedules = Self { path, held: Mutex::new(held), changed: watch::channel(()).0, running: Mutex::default() };
         let now = time::now();
-        let interrupted = |kept: &Kept| kept.task.last_run_status == RunStatus::Running;
+        let interrupted = |kept: &StoredTask| kept.task.last_run_status == RunStatus::Running;
         if schedules.lock().tasks.iter().any(interrupted) {
             let recovered = schedules.change(|held| {
                 for kept in held.tasks.iter_mut().filter(|kept| interrupted(kept)) {
@@ -162,7 +163,7 @@ impl Schedules {
             let mut task = draft.task;
             task.id = ScheduleId(held.next);
             held.next += 1;
-            held.tasks.push(Kept { task: task.clone(), request: draft.request, sent: None });
+            held.tasks.push(StoredTask { task: task.clone(), request: draft.request, sent: None });
             Ok(task)
         })
     }
@@ -214,12 +215,12 @@ impl Schedules {
         })
     }
 
-    pub(crate) fn reserve(&self, id: ScheduleId) -> Option<Reserved<'_>> {
-        self.running().insert(id).then(|| Reserved { schedules: self, id })
+    pub(crate) fn reserve(&self, id: ScheduleId) -> Option<Reservation<'_>> {
+        self.running().insert(id).then(|| Reservation { schedules: self, id })
     }
 
     /// Where `change` refuses or the file cannot keep the tasks, nothing changes.
-    fn change<T>(&self, change: impl FnOnce(&mut Held) -> Result<T, String>) -> Result<T, String> {
+    fn change<T>(&self, change: impl FnOnce(&mut SchedulesFile) -> Result<T, String>) -> Result<T, String> {
         let mut held = self.lock();
         let mut changed = held.clone();
         let outcome = change(&mut changed)?;
@@ -230,17 +231,17 @@ impl Schedules {
         Ok(outcome)
     }
 
-    fn change_kept(&self, id: ScheduleId, change: impl FnOnce(&mut Kept) -> bool) -> Result<bool, String> {
+    fn change_kept(&self, id: ScheduleId, change: impl FnOnce(&mut StoredTask) -> bool) -> Result<bool, String> {
         self.change(|held| Ok(held.tasks.iter_mut().find(|kept| kept.task.id == id).is_some_and(change)))
     }
 
-    fn write(&self, held: &Held) -> io::Result<()> {
+    fn write(&self, held: &SchedulesFile) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
         bytes.push(b'\n');
         replace(&self.path, &bytes)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Held> {
+    fn lock(&self) -> MutexGuard<'_, SchedulesFile> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the scheduled tasks are consistent")
     }

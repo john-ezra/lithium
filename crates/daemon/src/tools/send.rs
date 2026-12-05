@@ -1,8 +1,8 @@
 use super::Caller;
 use super::delegate::NEXT;
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation;
-use crate::thread::Sent;
+use crate::thread::SentMessage;
 use lithium_protocol::{SendId, ThreadId};
 use serde_json::{Map, Value, json};
 
@@ -33,7 +33,7 @@ pub(super) const TOOL: Tool = Tool {
     call: send,
 };
 
-fn send(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn send(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let invalid = |message: &str| Failure { code: "invalid_request", message: message.to_owned() };
         let id = arguments.get("threadId").and_then(Value::as_u64).map(ThreadId);
@@ -50,8 +50,14 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> Calling {
             message: format!("Lithium could not keep the message: {why}"),
         };
         let send_id = SendId::new().map_err(|error| not_kept(error.to_string()))?;
-        let sent =
-            Sent { text: message, send_id, selection: None, steer: None, attachments: Vec::new(), unattended: true };
+        let sent = SentMessage {
+            text: message,
+            send_id,
+            selection: None,
+            steer: None,
+            attachments: Vec::new(),
+            unattended: true,
+        };
         let task = delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?.flatten();
         let mut said = json!({"threadId": id.0, "taskId": task});
         if task.is_some() {

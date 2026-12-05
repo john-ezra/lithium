@@ -92,14 +92,14 @@ impl Local {
 
 /// `here` is held for each member but this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Kept {
+pub(super) struct StoredMember {
     #[serde(flatten)]
     pub entry: Entry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub here: Option<Local>,
 }
 
-pub(super) enum Naming {
+pub(super) enum MemberName {
     /// Refused where another member has that name.
     Typed(String),
     /// Numbered where another member has that name.
@@ -110,18 +110,18 @@ pub(super) const TAKEN: &str =
     "another machine of this machine's group has that name: choose another, or remove that one first";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Roster(Vec<Kept>);
+pub(super) struct Roster(Vec<StoredMember>);
 
 impl Roster {
-    pub fn new(kept: Vec<Kept>) -> Self {
+    pub fn new(kept: Vec<StoredMember>) -> Self {
         Self(kept)
     }
 
-    pub fn into_kept(self) -> Vec<Kept> {
+    pub fn into_kept(self) -> Vec<StoredMember> {
         self.0
     }
 
-    pub fn kept(&self) -> &[Kept] {
+    pub fn kept(&self) -> &[StoredMember] {
         &self.0
     }
 
@@ -141,7 +141,7 @@ impl Roster {
         self.0.len() == entries.len() && self.0.iter().all(|kept| entries.contains(&kept.entry))
     }
 
-    pub fn of(&self, key: &PublicKey) -> Option<&Kept> {
+    pub fn of(&self, key: &PublicKey) -> Option<&StoredMember> {
         self.0.iter().find(|kept| kept.entry.key == *key)
     }
 
@@ -189,7 +189,7 @@ impl Roster {
             None => {
                 let (found, listens) = (Addresses::default(), Addresses::default());
                 let entry = Entry { key, name: String::new(), joining: 0, removed: false, found, listens };
-                self.0.push(Kept { entry, here: None });
+                self.0.push(StoredMember { entry, here: None });
                 self.0.len() - 1
             }
         };
@@ -200,15 +200,15 @@ impl Roster {
     pub fn join(
         &mut self,
         key: PublicKey,
-        naming: Naming,
+        naming: MemberName,
         address: Option<SocketAddr>,
     ) -> Result<String, &'static str> {
         let local = match self.of(&key).and_then(|kept| kept.here.clone()) {
             Some(local) => local,
             None => Local::new(match naming {
-                Naming::Typed(name) if self.taken(&name, &key) => return Err(TAKEN),
-                Naming::Typed(name) => name,
-                Naming::Found(name) => self.named_after(&name),
+                MemberName::Typed(name) if self.taken(&name, &key) => return Err(TAKEN),
+                MemberName::Typed(name) => name,
+                MemberName::Found(name) => self.named_after(&name),
             }),
         };
         let name = local.name.clone();
@@ -241,12 +241,12 @@ impl Roster {
     }
 
     /// Where this machine's own entry comes to be removed, it lets go of every entry, keeping a group of itself alone.
-    pub fn merge(&mut self, theirs: Vec<Entry>, own: &PublicKey) -> Removed {
+    pub fn merge(&mut self, theirs: Vec<Entry>, own: &PublicKey) -> Removal {
         for entry in theirs {
             let key = entry.key;
             match self.0.iter_mut().find(|kept| kept.entry.key == key) {
                 Some(kept) => kept.entry.take(entry),
-                None => self.0.push(Kept { entry, here: None }),
+                None => self.0.push(StoredMember { entry, here: None }),
             }
             let kept = self.of(&key).expect("just held");
             let local = match (&kept.here, kept.entry.removed) {
@@ -259,9 +259,9 @@ impl Roster {
         }
         if self.of(own).is_some_and(|kept| kept.entry.removed) {
             self.0.clear();
-            return Removed::Here;
+            return Removal::Here;
         }
-        Removed::NotHere
+        Removal::NotHere
     }
 
     /// For a machine an earlier Lithium kept. Its joining and where it was found are of stamp 1, below every pairing's.
@@ -269,12 +269,12 @@ impl Roster {
         let name = self.named_after(&local.name);
         let (found, listens) = (Addresses { at: addresses, stamp: 1 }, Addresses::default());
         let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens };
-        self.0.push(Kept { entry, here: Some(Local { name, ..local }) });
+        self.0.push(StoredMember { entry, here: Some(Local { name, ..local }) });
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Removed {
+pub(super) enum Removal {
     Here,
     NotHere,
 }
@@ -308,11 +308,11 @@ mod tests {
         let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
         for order in orders {
             let (mut on_a, mut on_b, mut on_c) = (Roster::default(), Roster::default(), Roster::default());
-            on_a.join(b, Naming::Typed("B".to_owned()), Some(at(2))).unwrap();
-            on_b.join(a, Naming::Found("A".to_owned()), None).unwrap();
+            on_a.join(b, MemberName::Typed("B".to_owned()), Some(at(2))).unwrap();
+            on_b.join(a, MemberName::Found("A".to_owned()), None).unwrap();
             exchange((&mut on_a, a), (&mut on_b, b));
-            on_a.join(c, Naming::Typed("C".to_owned()), Some(at(3))).unwrap();
-            on_c.join(a, Naming::Found("A".to_owned()), None).unwrap();
+            on_a.join(c, MemberName::Typed("C".to_owned()), Some(at(3))).unwrap();
+            on_c.join(a, MemberName::Found("A".to_owned()), None).unwrap();
             exchange((&mut on_a, a), (&mut on_c, c));
             exchange((&mut on_a, a), (&mut on_b, b));
             let before = [members(&on_a), members(&on_b), members(&on_c)];
@@ -321,7 +321,7 @@ mod tests {
             on_b.listens_at(b, vec![at(7)]);
             on_b.listens_at(b, vec![at(8)]);
             on_a.remove(b);
-            on_c.join(d, Naming::Typed("D".to_owned()), Some(at(4))).unwrap();
+            on_c.join(d, MemberName::Typed("D".to_owned()), Some(at(4))).unwrap();
             for step in order.iter().chain(&order) {
                 match step {
                     0 => exchange((&mut on_b, b), (&mut on_c, c)),

@@ -1,7 +1,7 @@
 //! A link's making waits for nothing of GitHub: [`crate::sync`] reads a newly linked pull request once it is linked.
 
 use super::Caller;
-use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
 use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
 use crate::github::Target;
 use crate::pull_requests::agent_link;
@@ -124,7 +124,7 @@ pub(super) fn target_input() -> Value {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Named {
+pub(super) struct LinkArguments {
     thread_id: Option<u64>,
     url: Option<String>,
     repository: Option<String>,
@@ -132,7 +132,7 @@ pub(super) struct Named {
     host: Option<String>,
 }
 
-impl Named {
+impl LinkArguments {
     pub(super) fn thread(&self, caller: &Caller) -> Result<Arc<Thread>, Failure> {
         thread_of(caller, self.thread_id)
     }
@@ -146,7 +146,7 @@ fn thread_of(caller: &Caller, id: Option<u64>) -> Result<Arc<Thread>, Failure> {
     })
 }
 
-pub(super) async fn target(caller: &Caller, thread: &Thread, named: &Named) -> Result<Target, Failure> {
+pub(super) async fn target(caller: &Caller, thread: &Thread, named: &LinkArguments) -> Result<Target, Failure> {
     if let Some(url) = &named.url {
         return Target::parse(url)
             .ok_or_else(|| invalid("This is not a recognised pull request URL. Pass repository and number instead."));
@@ -180,9 +180,9 @@ fn next_for(thread: &Thread, said: &mut Value) {
     }
 }
 
-fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Calling {
+fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let named: Named = arguments(arguments_given)?;
+        let named: LinkArguments = arguments(arguments_given)?;
         let thread = thread_of(&caller, named.thread_id)?;
         let target = target(&caller, &thread, &named).await?;
         let already = thread.link_pull_request(agent_link(&target)).map_err(kept_not)?;
@@ -200,7 +200,7 @@ struct Many {
     urls: Vec<String>,
 }
 
-fn link_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Calling {
+fn link_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let many: Many = arguments(arguments_given)?;
         let thread = thread_of(&caller, many.thread_id)?;
@@ -249,9 +249,9 @@ fn by_repository(targets: &[&Target]) -> Vec<Value> {
     groups.into_iter().map(group).collect()
 }
 
-fn unlink(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Calling {
+fn unlink(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let named: Named = arguments(arguments_given)?;
+        let named: LinkArguments = arguments(arguments_given)?;
         let thread = thread_of(&caller, named.thread_id)?;
         let target = target(&caller, &thread, &named).await?;
         let was = thread.unlink_pull_request(&target.host, &target.repository(), target.number).map_err(kept_not)?;
@@ -266,7 +266,7 @@ struct ByState {
     states: Vec<PullRequestState>,
 }
 
-fn unlink_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Calling {
+fn unlink_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let by_state: ByState = arguments(arguments_given)?;
         let thread = thread_of(&caller, by_state.thread_id)?;
@@ -303,15 +303,15 @@ pub(super) fn kept_not(why: &str) -> Failure {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Listing {
+struct ListArguments {
     thread_id: Option<u64>,
     states: Option<Vec<PullRequestState>>,
     cursor: Option<String>,
 }
 
-fn list(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Calling {
+fn list(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let listing: Listing = arguments(arguments_given)?;
+        let listing: ListArguments = arguments(arguments_given)?;
         let thread = thread_of(&caller, listing.thread_id)?;
         let from = match &listing.cursor {
             Some(cursor) => cursor

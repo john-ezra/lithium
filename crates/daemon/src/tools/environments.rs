@@ -1,5 +1,5 @@
 use super::Caller;
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::remote;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
@@ -19,7 +19,7 @@ pub(super) const TOOL: Tool = Tool {
 const NOT_LISTED: &str = "Not listed: not linked for agents here yet. The user adds a machine to the group with `lithium \
                           pair`, and turns on its agent link under Agent links on the machines page.";
 
-fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
+fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let machines = caller.daemon.machines.clone();
         let reaches: Vec<_> = match machines.members() {

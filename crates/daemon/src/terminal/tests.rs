@@ -25,7 +25,7 @@ impl Scratch {
         Self { directory, folder }
     }
 
-    fn kept(&self) -> Kept {
+    fn kept(&self) -> HistoryFile {
         Histories::in_userdata(&self.directory.0.join("userdata")).of(THREAD, lithium_protocol::TerminalNumber(1))
     }
 

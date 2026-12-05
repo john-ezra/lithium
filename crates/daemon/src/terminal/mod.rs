@@ -9,12 +9,12 @@ mod pty;
 mod screen;
 mod shell;
 
-pub(crate) use kept::{Histories, Kept};
+pub(crate) use kept::{Histories, HistoryFile};
 pub(crate) use shell::{Shell, login_shell};
 
 use crate::child::group::Groups;
 use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
-use pty::Wake;
+use pty::WakePipe;
 use screen::Screen;
 use std::ffi::OsString;
 use std::fs::File;
@@ -81,13 +81,13 @@ impl Terminals {
         thread: ThreadId,
         folder: &Path,
         size: TerminalSize,
-        kept: Kept,
+        kept: HistoryFile,
         told: impl Fn(bool) + Send + 'static,
     ) -> io::Result<Terminal> {
         let size = screen::fitted(size);
         let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
         let pty = pty::open(size)?;
-        let wake = Arc::new(Wake::new()?);
+        let wake = Arc::new(WakePipe::new()?);
         let mut command = self.shell.command(folder);
         command
             .stdin(Stdio::from(pty.terminal.try_clone()?))
@@ -147,22 +147,22 @@ impl Terminal {
         self.shared.kept.remove();
     }
 
-    pub(crate) fn open(&self, size: TerminalSize) -> (Following, Feed) {
+    pub(crate) fn open(&self, size: TerminalSize) -> (TerminalFollower, Feed) {
         self.join(size, |followers, follower| followers.push(follower))
     }
 
-    pub(crate) fn follow(&self, size: TerminalSize) -> (Following, Feed) {
+    pub(crate) fn follow(&self, size: TerminalSize) -> (TerminalFollower, Feed) {
         self.join(size, |followers, follower| followers.insert(0, follower))
     }
 
-    fn join(&self, size: TerminalSize, place: impl FnOnce(&mut Vec<Follower>, Follower)) -> (Following, Feed) {
+    fn join(&self, size: TerminalSize, place: impl FnOnce(&mut Vec<Follower>, Follower)) -> (TerminalFollower, Feed) {
         let mut state = self.shared.lock();
         let id = state.next_follower;
         state.next_follower += 1;
         place(&mut state.followers, Follower { id, size: screen::fitted(size), last: None });
         state.fit();
         let feed = Feed { shared: self.shared.clone(), id, now: Now::Starting };
-        (Following { shared: self.shared.clone(), id }, feed)
+        (TerminalFollower { shared: self.shared.clone(), id }, feed)
     }
 }
 
@@ -174,12 +174,12 @@ impl Drop for Terminal {
 
 /// The follower that last opened or typed into the terminal drives it: the terminal takes its size, and only its
 /// replies to what the programs ask of a terminal reach them.
-pub(crate) struct Following {
+pub(crate) struct TerminalFollower {
     shared: Arc<Shared>,
     id: u64,
 }
 
-impl Following {
+impl TerminalFollower {
     /// Typing makes this follower the driver; a `reply` reaches the programs only from the driver.
     pub(crate) fn type_in(&self, bytes: &[u8], reply: bool) {
         let mut state = self.shared.lock();
@@ -205,7 +205,7 @@ impl Following {
     }
 }
 
-impl Drop for Following {
+impl Drop for TerminalFollower {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.followers.retain(|follower| follower.id != self.id);
@@ -276,7 +276,7 @@ struct Shared {
     state: Mutex<State>,
     /// Told when every process in the shell's session has ended.
     closed: Condvar,
-    kept: Kept,
+    kept: HistoryFile,
 }
 
 struct State {
@@ -310,7 +310,7 @@ struct Live {
     events: broadcast::Sender<TerminalEvent>,
     typed: Vec<u8>,
     asked: Option<TerminalSize>,
-    wake: Arc<Wake>,
+    wake: Arc<WakePipe>,
 }
 
 impl Live {
@@ -362,10 +362,10 @@ impl Shared {
 
 /// A wait that fails ends the shell's session first, as only a terminal whose session has ended has ended. The master
 /// closes as this returns, which hangs up the terminal on any process that left the session but kept it.
-fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
+fn relay(shared: &Shared, master: File, wake: &WakePipe, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
     told(true);
     take_up(shared, size);
-    let mut keeping = Keeping { unwritten: Vec::new(), in_file: None, due: None };
+    let mut keeping = HistoryBuffer { unwritten: Vec::new(), in_file: None, due: None };
     let mut buffer = vec![0; READ_AT_ONCE];
     // Once every process holding the terminal has closed it, the master says no more.
     let mut open = true;
@@ -389,7 +389,7 @@ fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: 
             }
         };
         if ready.read {
-            open = read(shared, &master, &mut buffer, &mut keeping) != Taken::Closed;
+            open = read(shared, &master, &mut buffer, &mut keeping) != ReadOutcome::Closed;
         }
         if ready.write
             && let Stage::Running(live) = &mut shared.lock().stage
@@ -401,7 +401,7 @@ fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: 
     // What was written as the session ended, which the terminal holds a bounded amount of, unless a process that left
     // the session goes on writing.
     for _ in 0..OUTPUT_BACKLOG {
-        if !open || read(shared, &master, &mut buffer, &mut keeping) != Taken::Some {
+        if !open || read(shared, &master, &mut buffer, &mut keeping) != ReadOutcome::Some {
             break;
         }
     }
@@ -438,7 +438,7 @@ fn take_up(shared: &Shared, size: TerminalSize) {
 }
 
 /// What the terminal printed that is yet to reach its history's file, kept only by the relay, which alone writes it.
-struct Keeping {
+struct HistoryBuffer {
     unwritten: Vec<u8>,
     /// Of the file since it was last written afresh; `None` once it is to be written afresh, as at first.
     in_file: Option<usize>,
@@ -446,7 +446,7 @@ struct Keeping {
     due: Option<Instant>,
 }
 
-impl Keeping {
+impl HistoryBuffer {
     fn took(&mut self, printed: &[u8]) {
         match self.in_file {
             Some(in_file) if in_file + self.unwritten.len() + printed.len() <= kept::FILE_BYTES => {
@@ -503,13 +503,13 @@ fn first_name() -> u64 {
 }
 
 #[derive(PartialEq, Eq)]
-enum Taken {
+enum ReadOutcome {
     Some,
     None,
     Closed,
 }
 
-fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut Keeping) -> Taken {
+fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut HistoryBuffer) -> ReadOutcome {
     let (mut filled, mut closed) = (0, false);
     while filled < buffer.len() {
         match master.read(&mut buffer[filled..]) {
@@ -541,9 +541,9 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut Kee
         }
     }
     match (filled, closed) {
-        (_, true) => Taken::Closed,
-        (0, false) => Taken::None,
-        _ => Taken::Some,
+        (_, true) => ReadOutcome::Closed,
+        (0, false) => ReadOutcome::None,
+        _ => ReadOutcome::Some,
     }
 }
 
@@ -559,7 +559,7 @@ fn write(typed: &mut Vec<u8>, mut master: &File) {
     }
 }
 
-fn resize(live: &mut Live, master: &File, size: TerminalSize, keeping: &mut Keeping) {
+fn resize(live: &mut Live, master: &File, size: TerminalSize, keeping: &mut HistoryBuffer) {
     if let Err(error) = pty::set_size(master, size) {
         eprintln!("lithiumd: a terminal could not be resized: {error}");
         return;

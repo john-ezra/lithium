@@ -1,12 +1,12 @@
 mod prompts;
 
 use crate::git::Git;
-use crate::git::actions::{DEFAULT_BRANCHES, Pushed, Scratch};
+use crate::git::actions::{DEFAULT_BRANCHES, PushOutcome, Scratch};
 use crate::github::{self, pulls};
 use crate::head::Heads;
-use crate::sync::Syncing;
+use crate::sync::SyncQueue;
 use crate::thread::Thread;
-use crate::writer::{Asked, Writer};
+use crate::writer::{WriteRequest, Writer};
 use lithium_protocol::{
     GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState, Thread as Snapshot,
 };
@@ -14,14 +14,14 @@ use prompts::{CommitAsked, PrAsked, Style};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) struct Acting {
+pub(crate) struct ActionContext {
     pub(crate) git: Git,
     pub(crate) thread: Arc<Thread>,
     pub(crate) heads: Heads,
     pub(crate) writer: Writer,
 }
 
-pub(crate) struct Failed {
+pub(crate) struct ActionFailure {
     pub(crate) title: &'static str,
     pub(crate) reason: String,
 }
@@ -31,15 +31,15 @@ const SHOWN: usize = 72;
 /// In bytes; the latest part is the one kept.
 const THREAD_GIVEN: usize = 16_000;
 
-pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, Failed> {
-    let Acting { git, thread, heads, writer } = acting;
+pub(crate) async fn act(acting: ActionContext, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, ActionFailure> {
+    let ActionContext { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
     let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
     let done = match act {
-        GitAct::Pull => action.pull().await.map_err(|reason| Failed { title: "Pull failed", reason }),
+        GitAct::Pull => action.pull().await.map_err(|reason| ActionFailure { title: "Pull failed", reason }),
         GitAct::Run { action: run, message, feature_branch, files } => {
             let asked = Run { action: run, message: message.as_deref(), feature_branch, files: files.as_deref() };
-            action.run(asked, &progress).await.map_err(|reason| Failed { title: "Action failed", reason })
+            action.run(asked, &progress).await.map_err(|reason| ActionFailure { title: "Action failed", reason })
         }
     };
     heads.read();
@@ -51,7 +51,7 @@ pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) ->
 pub(crate) async fn tell_status<F: Future<Output = ()>>(
     git: &Git,
     folder: &Path,
-    syncing: &Syncing,
+    syncing: &SyncQueue,
     tell: impl Fn(Result<GitStatus, String>) -> F,
 ) {
     let refreshing = git.refresh_upstream(folder).await;
@@ -69,7 +69,7 @@ pub(crate) async fn tell_status<F: Future<Output = ()>>(
 /// A branch whose commit is the head of a pull request merged into the default branch counts nothing ahead of it, since
 /// a squash or a rebase merge never makes the commit part of the default branch. GitHub not answering leaves the pull
 /// request unknown.
-async fn status(git: &Git, folder: &Path, syncing: &Syncing) -> Result<GitStatus, String> {
+async fn status(git: &Git, folder: &Path, syncing: &SyncQueue) -> Result<GitStatus, String> {
     let mut status = git.action_status(folder).await?;
     let (Some(branch), Some(remote)) = (status.branch.clone(), git.primary_remote(folder).await) else {
         return Ok(status);
@@ -105,7 +105,7 @@ struct Run<'a> {
     files: Option<&'a [String]>,
 }
 
-pub(crate) struct Given<'a> {
+pub(crate) struct NewPullRequest<'a> {
     pub(crate) title: &'a str,
     pub(crate) body: &'a str,
     /// `None` for the branch's own base.
@@ -114,8 +114,8 @@ pub(crate) struct Given<'a> {
 }
 
 /// The error is read by the agent.
-pub(crate) async fn open_given(acting: Acting, given: Given<'_>) -> Result<Opened, String> {
-    let Acting { git, thread, heads, writer } = acting;
+pub(crate) async fn open_given(acting: ActionContext, given: NewPullRequest<'_>) -> Result<CreatedPullRequest, String> {
+    let ActionContext { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
     let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
     let opened = action.push_and_open(given).await;
@@ -215,7 +215,7 @@ impl Action<'_> {
         if pushes {
             progress("Pushing...");
             let Some(branch) = &branch else { return Err("Cannot push from detached HEAD.".to_owned()) };
-            if let Pushed::Pushed { upstream } = self.git.push(self.folder, branch).await? {
+            if let PushOutcome::Pushed { upstream } = self.git.push(self.folder, branch).await? {
                 pushed = Some(upstream);
             }
         }
@@ -267,7 +267,7 @@ impl Action<'_> {
         Err(format!("{base} is the base branch. Check out a feature branch to create a PR."))
     }
 
-    async fn push_and_open(&mut self, given: Given<'_>) -> Result<Opened, String> {
+    async fn push_and_open(&mut self, given: NewPullRequest<'_>) -> Result<CreatedPullRequest, String> {
         let status = self.git.branch_state(self.folder).await?;
         let Some(branch) = &status.branch else {
             return Err("Cannot create a pull request from detached HEAD.".to_owned());
@@ -282,8 +282,8 @@ impl Action<'_> {
     async fn open_pull_request(
         &mut self,
         progress: &impl Fn(&str),
-        given: Option<Given<'_>>,
-    ) -> Result<Opened, String> {
+        given: Option<NewPullRequest<'_>>,
+    ) -> Result<CreatedPullRequest, String> {
         let opened = self.find_or_open(progress, given).await?;
         if let Some(mut link) = opened.url.as_deref().and_then(|url| link_to(url, LinkSource::Created)) {
             // A failed read leaves the link unread, to be read later as any unread link is.
@@ -302,7 +302,11 @@ impl Action<'_> {
         Ok(opened)
     }
 
-    async fn find_or_open(&mut self, progress: &impl Fn(&str), given: Option<Given<'_>>) -> Result<Opened, String> {
+    async fn find_or_open(
+        &mut self,
+        progress: &impl Fn(&str),
+        given: Option<NewPullRequest<'_>>,
+    ) -> Result<CreatedPullRequest, String> {
         let status = self.git.branch_state(self.folder).await?;
         let Some(branch) = status.branch else {
             return Err("Cannot create a pull request from detached HEAD.".to_owned());
@@ -316,7 +320,12 @@ impl Action<'_> {
                     .await
                     .map_err(|why| format!("Opened the pull request, but could not make it a draft: {why}"))?;
             }
-            return Ok(Opened { created: false, number: Some(open.number), url: Some(open.url), title: open.title });
+            return Ok(CreatedPullRequest {
+                created: false,
+                number: Some(open.number),
+                url: Some(open.url),
+                title: open.title,
+            });
         }
         if status.ahead > 0 {
             let plural = if status.ahead == 1 { "" } else { "s" };
@@ -350,7 +359,7 @@ impl Action<'_> {
             made_by: made_by.as_ref().map(|(model, harness)| (model.as_str(), *harness)),
             style,
         };
-        let asked: Asked = prompts::pull_request(&asked);
+        let asked: WriteRequest = prompts::pull_request(&asked);
         let written = self.writer.write(self.folder, &asked).await?;
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().trim().to_owned();
         let (title, body) = (said("title"), said("body"));
@@ -366,7 +375,7 @@ impl Action<'_> {
         title: &str,
         body: &str,
         draft: bool,
-    ) -> Result<Opened, String> {
+    ) -> Result<CreatedPullRequest, String> {
         let scratch = Scratch::new().map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
         let body_file = scratch.0.join("body.md");
         std::fs::write(&body_file, body).map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
@@ -375,8 +384,10 @@ impl Action<'_> {
         // The pull request is open by now, so a failed lookup loses only its number.
         let open = github::open_pull_request(self.git, self.folder, branch).await.ok().flatten();
         Ok(match open {
-            Some(open) => Opened { created: true, number: Some(open.number), url: Some(open.url), title: open.title },
-            None => Opened { created: true, number: None, url: None, title: title.to_owned() },
+            Some(open) => {
+                CreatedPullRequest { created: true, number: Some(open.number), url: Some(open.url), title: open.title }
+            }
+            None => CreatedPullRequest { created: true, number: None, url: None, title: title.to_owned() },
         })
     }
 
@@ -425,7 +436,7 @@ impl Action<'_> {
     }
 }
 
-pub(crate) struct Opened {
+pub(crate) struct CreatedPullRequest {
     pub(crate) created: bool,
     number: Option<u64>,
     pub(crate) url: Option<String>,
@@ -451,7 +462,7 @@ fn summary(
     branch: Option<String>,
     committed: Option<(String, String)>,
     pushed: Option<String>,
-    opened: Option<Opened>,
+    opened: Option<CreatedPullRequest>,
 ) -> GitDone {
     let short = |commit: &str| commit.chars().take(7).collect::<String>();
     let (title, description, pull_request) = if let Some(opened) = opened {
@@ -644,7 +655,7 @@ mod tests {
             ),
         );
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let git_runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let git_runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
         let (list, _) = broadcast::channel(16);
         let stored = store.create("test", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();
@@ -657,10 +668,10 @@ mod tests {
         let writer = Writer::new(
             lithium_protocol::Writer::default(),
             "Codex".to_owned(),
-            Some(crate::writer::codex(&git_runs, crate::accounts::Launching::default())),
+            Some(crate::writer::codex(&git_runs, crate::accounts::LaunchSetup::default())),
             unlisted,
         );
-        let acting = Acting { git: git_runs, thread, heads, writer };
+        let acting = ActionContext { git: git_runs, thread, heads, writer };
 
         let run = GitAct::Run {
             action: GitAction::CommitPushPr,

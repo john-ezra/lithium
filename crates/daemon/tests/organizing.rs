@@ -2,7 +2,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{ClientMessage, DaemonMessage, Organize, Retitled, SendId, ThreadId, ThreadState, Writer};
-use lithiumd::{Agents, TestAgent, Write, Writing};
+use lithiumd::{Agents, TestAgent, WriteFn, WriteInput};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -104,7 +104,7 @@ fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     let path = SocketPath::new();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let asking = asked.clone();
-    let write: Write = Arc::new(move |writing: Writing| {
+    let write: WriteFn = Arc::new(move |writing: WriteInput| {
         asking.lock().unwrap().push(writing.prompt);
         Box::pin(async { Ok(json!({ "title": "\"Flaky  Test Fix\"", "needsRefinement": false })) })
     });
@@ -131,7 +131,7 @@ fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_
     let path = SocketPath::new();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let asking = asked.clone();
-    let write: Write = Arc::new(move |writing: Writing| {
+    let write: WriteFn = Arc::new(move |writing: WriteInput| {
         asking.lock().unwrap().push(writing.prompt);
         Box::pin(async { Ok(json!({ "title": "Release Checklist" })) })
     });
