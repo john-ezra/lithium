@@ -190,8 +190,7 @@ pub(crate) fn resume(
 ) {
     for parent in threads {
         crate::subagents::cut_short(parent);
-        let Some(snapshot) = parent.snapshot() else { continue };
-        for task in snapshot.tasks.iter().filter(|task| task.ended.is_none()) {
+        for task in &parent.unended_tasks() {
             if task.machine.is_some() {
                 tokio::spawn(remote::follow(machines.clone(), store.clone(), parent.clone(), task.id, None));
                 continue;

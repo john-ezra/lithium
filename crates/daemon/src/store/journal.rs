@@ -204,6 +204,20 @@ impl Journal {
         lock(&self.0).closed
     }
 
+    /// The file's whole lines. Waits for a write under way to end. Blocks on the disk.
+    pub(super) fn read(&self) -> io::Result<Vec<u8>> {
+        let open = lock(&self.0);
+        let mut lines = std::fs::read(&open.path)?;
+        lines.truncate(usize::try_from(open.whole).unwrap_or(usize::MAX));
+        Ok(lines)
+    }
+
+    /// Whether the file has every change recorded, none held back and none yet to be written.
+    pub(crate) fn caught_up(&self) -> bool {
+        let open = lock(&self.0);
+        open.run.is_none() && open.pending.is_empty()
+    }
+
     /// Waits for a write under way to end. Must be called only while the store is open.
     pub(super) fn remove(&self) -> io::Result<()> {
         let mut open = lock(&self.0);
@@ -387,6 +401,7 @@ pub(super) mod tests {
                 origin: Origin::default(),
                 handed: None,
                 activity: Activity::default(),
+                rested: false,
                 file,
             }),
             synced,
