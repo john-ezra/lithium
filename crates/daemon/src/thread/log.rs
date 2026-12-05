@@ -206,6 +206,7 @@ impl Log {
             || thread.pull_request_badge() != summary.pull_request
             || thread.tasks_running() != summary.tasks_running
             || thread.commands_running() != summary.commands_running
+            || thread.listed_allows() != summary.allowed
             || self.activity.sent_or_made() != summary.active
             || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
         {

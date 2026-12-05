@@ -22,8 +22,8 @@ use lithium_client::comments;
 use lithium_client::daemons::ThreadCopy;
 use lithium_client::machine::{ChildLocator, ThreadAt};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
+    Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
+    Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -2247,27 +2247,24 @@ impl Conversation {
         waiting.filter(|id| thread.users_waiting(*id)).collect()
     }
 
-    /// While no turn shows as running, the message answered next, which the daemon may be giving the agent.
-    fn interruptible(&self) -> Option<ItemId> {
-        let first = self.thread.read().next_waiting().map(|message| message.id);
-        self.thread.read().running_turn.or(first).filter(|_| self.reachable)
-    }
-
     pub fn interrupts(&self) -> bool {
-        self.interruptible().is_some()
+        self.reachable && self.thread.read().allows(Action::Interrupt)
     }
 
     pub fn stopping(&self) -> Option<ClientMessage> {
-        if self.reachable && self.stops() {
-            return Some(ClientMessage::Stop { thread: self.thread.read().id });
+        let thread = self.thread.read();
+        match thread.id {
+            _ if !self.reachable => None,
+            id if thread.allows(Action::Stop) => Some(ClientMessage::Stop { thread: id }),
+            id if thread.allows(Action::Interrupt) => {
+                Some(ClientMessage::Interrupt { thread: id, turn: thread.interrupting()? })
+            }
+            _ => None,
         }
-        Some(ClientMessage::Interrupt { thread: self.thread.read().id, turn: self.interruptible()? })
     }
 
-    /// A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
-        let running = self.thread.read().tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
-        running || self.thread.read().watched().next().is_some() || self.open_setup().is_some()
+        self.thread.read().allows(Action::Stop)
     }
 
     fn open_setup(&self) -> Option<ItemId> {
