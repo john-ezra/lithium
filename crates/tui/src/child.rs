@@ -3,6 +3,7 @@
 //! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
 //! never the thread shown.
 
+use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
@@ -31,7 +32,16 @@ pub struct ChildPane {
     writing_box: View,
     pub writing: Textarea,
     side_chat: bool,
+    /// Over the top of the conversation while it asks whether to delete the side chat, as a terminal's pane asks
+    /// whether to close.
+    asking: View,
+    question: Text,
+    deleting: Option<Confirm>,
 }
+
+/// T3 Code's words for it.
+const DELETE: &str = "Delete this side chat? This permanently clears its conversation history.";
+const DELETE_KEYS: [Hint; 2] = [Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
 
 /// The most lines a side chat's message box grows to, as the page's does.
 const WRITING_LINES: u16 = 6;
@@ -48,10 +58,44 @@ impl ChildPane {
         named.clicked_in(&keys);
         let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
         let writing_box = theme::block(app).padding_y(1).child(&writing).visible(false);
-        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys).visible(false);
+        let question = Text::new(app, DELETE).wrap(WrapMode::Word);
+        let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
+        let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
+        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys);
+        let view = view.child(&asking).visible(false);
         let room = Room::new(0, 0);
-        let (conversation, side_chat) = (None, false);
-        Self { view, bar, title, status, body, said, keys, named, room, conversation, writing_box, writing, side_chat }
+        let (conversation, side_chat, deleting) = (None, false, None);
+        Self {
+            view,
+            bar,
+            title,
+            status,
+            body,
+            said,
+            keys,
+            named,
+            room,
+            conversation,
+            writing_box,
+            writing,
+            side_chat,
+            asking,
+            question,
+            deleting,
+        }
+    }
+
+    pub fn ask_to_delete(&mut self, app: &App) {
+        self.deleting = Some(Confirm::ask(app));
+    }
+
+    /// `None` where nothing asks, and the key is the pane's.
+    pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
+        let deletes = self.deleting.as_ref()?.answer(key);
+        if deletes.is_some() {
+            self.deleting = None;
+        }
+        Some(deletes == Some(true))
     }
 
     pub fn is_side_chat(&self) -> bool {
@@ -99,6 +143,9 @@ impl ChildPane {
         self.title.fg(words).set_text(cut_end(app, title, room));
         self.status.fg(words).set_text(status);
         self.said.fg(theme.muted);
+        let hints = if self.deleting.is_some() { DELETE_KEYS.to_vec() } else { hints };
+        self.asking.visible(self.deleting.is_some()).bg(theme.warning);
+        self.question.fg(theme::painted(&theme).background);
         self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
