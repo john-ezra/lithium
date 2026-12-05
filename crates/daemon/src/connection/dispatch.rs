@@ -2,9 +2,11 @@ use super::threads::{Answer, Start, StartKind, ThreadRequest};
 use super::{Connection, Hold};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
+use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::{ClientMessage, DaemonMessage, RetitleOutcome};
 use std::io;
+use std::path::Path;
 use tokio::io::AsyncWrite;
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
@@ -32,28 +34,28 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 })
             }
             ClientMessage::AddProject { folder } => {
-                let daemon = daemon.clone();
-                self.act(async move { project_answer(daemon.add_project(folder).await) })
+                let projects = daemon.projects().clone();
+                self.act(async move { project_answer(projects.add(folder).await) })
             }
             ClientMessage::NoProject => {
                 let daemon = daemon.clone();
-                self.act(async move { project_answer(daemon.no_project().await) })
+                self.act(async move { project_answer(daemon.scratch().project(daemon.git(), daemon.projects()).await) })
             }
             ClientMessage::ProjectFromThread { thread } => {
                 let daemon = daemon.clone();
                 self.act(async move { project_answer(daemon.project_from_thread(thread).await) })
             }
             ClientMessage::RenameProject { project, title } => {
-                let daemon = daemon.clone();
-                self.act(async move { project_answer(daemon.rename_project(project, title).await) })
+                let projects = daemon.projects().clone();
+                self.act(async move { project_answer(projects.rename(project, title).await) })
             }
             ClientMessage::SetProjectDefaults { project, defaults } => {
-                let daemon = daemon.clone();
-                self.act(async move { project_answer(daemon.set_project_defaults(project, defaults).await) })
+                let projects = daemon.projects().clone();
+                self.act(async move { project_answer(projects.set_defaults(project, defaults).await) })
             }
             ClientMessage::SetProjectActions { project, actions } => {
-                let daemon = daemon.clone();
-                self.act(async move { project_answer(daemon.set_project_actions(project, actions).await) })
+                let projects = daemon.projects().clone();
+                self.act(async move { project_answer(projects.set_actions(project, actions).await) })
             }
             ClientMessage::RemoveProject { project } => {
                 let daemon = daemon.clone();
@@ -81,17 +83,21 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Schedules => self.schedules(),
             ClientMessage::OpenTerminal { thread: id, number, size, following } => {
                 self.leave_terminal((id, number));
-                let opened = daemon.open_terminal(id, number, size);
+                let opened = daemon.thread(id).and_then(|thread| daemon.terminals().open(&thread, number, size));
                 self.take_terminal((id, number), following, opened).await?
             }
             ClientMessage::FollowTerminal { thread: id, number, terminal, size, following } => {
                 self.leave_terminal((id, number));
-                let opened = daemon.follow_terminal(id, number, terminal, size);
+                let opened = daemon.thread(id).map(|_| daemon.terminals().follow(id, number, terminal, size));
                 self.take_terminal((id, number), following, opened).await?
             }
             ClientMessage::LeaveTerminal { thread: id, number } => self.leave_terminal((id, number)),
             // A connection that follows the terminal goes on following it, so that it is told the terminal ended.
-            ClientMessage::CloseTerminal { thread: id, number } => daemon.close_terminal(id, number),
+            ClientMessage::CloseTerminal { thread: id, number } => {
+                if daemon.thread(id).is_some() {
+                    daemon.terminals().close(id, number);
+                }
+            }
             // Only while the client follows the terminal: input after it left goes nowhere.
             ClientMessage::TerminalInput { thread: id, number, bytes, reply } => {
                 if let Some((terminal, _)) = self.terminals.get(&(id, number)) {
@@ -119,7 +125,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                         if let Some(selection) = &selection {
                             daemon.remember(&thread.runs_on().0, selection);
                         }
-                        daemon.touch(thread.project());
+                        daemon.projects().touch(thread.project());
                         crate::naming::title_first(daemon, &thread, send_id);
                     }
                     sent
@@ -181,7 +187,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     thread.mark_unread();
                 }
             }
-            ClientMessage::Look { thread: id } => daemon.look(id),
+            ClientMessage::Look { thread: id } => {
+                if let Some(served) = daemon.served(id) {
+                    served.head.read();
+                }
+            }
             ClientMessage::SetWriter { writer } => daemon.set_writer(writer),
             ClientMessage::SetDefaultMode { mode } => daemon.set_default_mode(mode),
             ClientMessage::Organize { thread: id, change } => {
@@ -200,9 +210,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
 
             ClientMessage::StopSubagent { thread: id, task } => {
-                let stopping = daemon.stop_subagent(id, task);
+                let natives = daemon.natives().clone();
                 self.read(async move {
-                    stopping.await.err().map(|reason| DaemonMessage::NotStopped { thread: id, task, reason })
+                    natives.stop(id, task).await.err().map(|reason| DaemonMessage::NotStopped {
+                        thread: id,
+                        task,
+                        reason,
+                    })
                 });
             }
             ClientMessage::Rewind { thread: id, message, files } => {
@@ -216,7 +230,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 self.read(async move { DaemonMessage::Worktree { thread, removable: removable.await } });
             }
             ClientMessage::Repositories { request } => {
-                let repositories = daemon.repositories();
+                let repositories = daemon.projects().repositories(daemon.git());
                 self.read(async move { DaemonMessage::Repositories { request, projects: repositories.await } });
             }
             ClientMessage::Models { agent } => {
@@ -224,7 +238,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 self.read(async move { DaemonMessage::Models { agent, models: models.await } });
             }
             ClientMessage::Content { sha256 } => {
-                let content = daemon.content(sha256);
+                let content = daemon.store().text_of(sha256);
                 self.read(async move {
                     match content.await {
                         Ok(text) => DaemonMessage::Content { sha256, text },
@@ -237,19 +251,23 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 self.read(async move { DaemonMessage::Commands { agent, folder, commands: commands.await } });
             }
             ClientMessage::Files { folder, query, request } => {
-                let found = daemon.files(&folder, query);
+                let git = daemon.git().clone();
                 self.read(async move {
-                    let (entries, truncated) = found.await;
+                    let (entries, truncated) = crate::files::find(&git, Path::new(&folder), &query).await;
                     DaemonMessage::Files { request, entries, truncated }
                 });
             }
             ClientMessage::Head { folder } => {
-                let standing = daemon.standing(&folder);
-                self.read(async move { DaemonMessage::Head { folder, standing: standing.await } });
+                let git = daemon.git().clone();
+                self.read(
+                    async move { DaemonMessage::Head { standing: git.standing(Path::new(&folder)).await, folder } },
+                );
             }
             ClientMessage::Branches { folder } => {
-                let listed = daemon.branches(&folder);
-                self.read(async move { DaemonMessage::Branches { folder, listed: listed.await } });
+                let git = daemon.git().clone();
+                self.read(async move {
+                    DaemonMessage::Branches { listed: git.branch_list(Path::new(&folder)).await, folder }
+                });
             }
             ClientMessage::Browse { path, from, request } => {
                 self.read(async move {
@@ -257,7 +275,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 });
             }
             ClientMessage::Search { query, request } => {
-                let found = daemon.search(query);
+                let found = crate::search::search(daemon.threads(), daemon.projects().listed(|| ()).0, query);
                 self.read(async move {
                     let found = found.await;
                     DaemonMessage::Found { request, threads: found.threads, messages: found.messages }
@@ -275,10 +293,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                         let _ = outbox.send(answer).await;
                     }
                 };
-                match daemon.git_status(id, tell) {
-                    Some(telling) => {
+                match daemon.thread(id) {
+                    Some(thread) => {
+                        let (git, syncing, folder) = (daemon.git().clone(), daemon.syncing().clone(), thread.folder());
                         self.read(async move {
-                            telling.await;
+                            crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await;
                             None::<DaemonMessage>
                         });
                     }
@@ -288,27 +307,28 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     }
                 }
             }
-            ClientMessage::PullRequest { thread: id, request, host, repository, number } => {
-                match daemon.pull_request(id, &host, &repository, number) {
-                    Some(read) => {
-                        self.read(async move {
-                            match read.await {
-                                Ok(read) => {
-                                    DaemonMessage::PullRequest { thread: id, request, pull_request: Box::new(read) }
-                                }
-                                Err(reason) => DaemonMessage::NoPullRequest { thread: id, request, reason },
+            ClientMessage::PullRequest { thread: id, request, host, repository, number } => match daemon.thread(id) {
+                Some(thread) => {
+                    let read = pull_requests::detail(daemon.clone(), thread.folder(), host, repository, number);
+                    self.read(async move {
+                        match read.await {
+                            Ok(read) => {
+                                DaemonMessage::PullRequest { thread: id, request, pull_request: Box::new(read) }
                             }
-                        });
-                    }
-                    None => {
-                        let reason = no_such_thread(id);
-                        self.writer.send(&DaemonMessage::NoPullRequest { thread: id, request, reason }).await?;
-                    }
+                            Err(reason) => DaemonMessage::NoPullRequest { thread: id, request, reason },
+                        }
+                    });
                 }
-            }
+                None => {
+                    let reason = no_such_thread(id);
+                    self.writer.send(&DaemonMessage::NoPullRequest { thread: id, request, reason }).await?;
+                }
+            },
             ClientMessage::PullRequestDiff { thread: id, request, host, repository, number, page } => {
-                match daemon.pull_request_diff(id, &host, &repository, number, page) {
-                    Some(read) => {
+                match daemon.thread(id) {
+                    Some(thread) => {
+                        let git = daemon.git().clone();
+                        let read = pull_requests::changes(git, thread.folder(), host, repository, number, page);
                         self.read(async move {
                             match read.await {
                                 Ok((diff, more)) => DaemonMessage::PullRequestDiff { thread: id, request, diff, more },
@@ -322,8 +342,9 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     }
                 }
             }
-            ClientMessage::File { thread: id, request, path } => match daemon.file(id, path) {
-                Some(read) => {
+            ClientMessage::File { thread: id, request, path } => match daemon.thread(id) {
+                Some(thread) => {
+                    let read = crate::viewer::read(thread.folder(), path, daemon.store().home().userdata());
                     self.read(async move {
                         match read.await {
                             Ok(text) => DaemonMessage::File { thread: id, request, text },
@@ -339,8 +360,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 if let Some(earlier) = self.diffing.take() {
                     earlier.abort();
                 }
-                match daemon.diff(id, turn) {
-                    Some(diff) => {
+                match daemon.served(id) {
+                    Some(served) => {
+                        let turn = turn.map(|turn| (turn, served.thread.ended_turn(turn)));
+                        let diff = served.checkpoints.changes(served.thread.folder(), served.origin.started_at, turn);
                         self.diffing = Some(self.read(async move {
                             match diff.await {
                                 Ok(diff) => DaemonMessage::Diff { thread: id, request, diff },
@@ -401,9 +424,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             },
             // A checkout cut off part way would leave the folder half moved.
             ClientMessage::Switch { folder, branch, create } => {
-                let (switching, outbox) = (daemon.switch(&folder, branch.clone(), create), self.outbox.clone());
+                let (git, at_work, outbox) = (daemon.git().clone(), daemon.at_work(), self.outbox.clone());
                 self.detach(async move {
-                    let (switched, standing) = switching.await;
+                    let (switched, standing) =
+                        git.switch_unless_at_work(Path::new(&folder), &branch, create, at_work).await;
                     let _ = outbox.send(DaemonMessage::Head { folder: folder.clone(), standing }).await;
                     DaemonMessage::Switched { folder, branch, refused: switched.err() }
                 });
@@ -422,12 +446,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     return self.writer.send(&DaemonMessage::PullRequestNotActed { thread: id, request, reason }).await;
                 };
                 let Some(target) = Target::of(&host, &repository, number) else {
-                    let reason = format!("{repository} names no repository on GitHub.");
+                    let reason = pull_requests::unnamed(&repository);
                     return self.writer.send(&DaemonMessage::PullRequestNotActed { thread: id, request, reason }).await;
                 };
                 let daemon = daemon.clone();
                 self.detach(async move {
-                    match crate::pull_requests::act(&daemon, &thread, &target, act).await {
+                    match pull_requests::act(&daemon, &thread, &target, act).await {
                         Ok(acted) => DaemonMessage::PullRequestActed { thread: id, request, acted },
                         Err(reason) => DaemonMessage::PullRequestNotActed { thread: id, request, reason },
                     }
