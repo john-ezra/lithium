@@ -295,8 +295,8 @@ impl Action<'_> {
                 (link.host.clone(), link.repository.clone(), link.number, link.snapshot.clone());
             // The pull request is open whatever the thread's file can take, so a link the daemon could not keep loses
             // only the link.
-            if let (Ok(true), Some(read)) = (self.thread.link_pull_request(link), read) {
-                self.thread.pull_request_read(&host, &repository, number, &read);
+            if let (Ok(true), Some(read)) = (self.thread.pull_requests().link(link), read) {
+                self.thread.pull_requests().read(&host, &repository, number, &read);
             }
         }
         Ok(opened)

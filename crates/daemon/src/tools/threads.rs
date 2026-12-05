@@ -255,7 +255,7 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             && let Some(task) = delivered_by(&parent, machine.as_deref(), id)
             && said["items"].as_array().is_some_and(|items| items.iter().any(|item| item["itemId"] == result.0))
         {
-            parent.deliver(task.id);
+            parent.tasks().deliver(task.id);
         }
         Ok(said)
     })
@@ -461,7 +461,7 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             said["resultRun"] = json!({"runId": result.0, "status": status.name()});
         }
         // A child waited on that has yet to settle wakes its parent once it does, unless it waits on the user.
-        let owned = caller.daemon.thread(caller.thread).and_then(|parent| parent.open_task_of(id));
+        let owned = caller.daemon.thread(caller.thread).and_then(|parent| parent.tasks().open_of(id));
         if !done && status != "waiting" && pending == 0 && owned.is_some() {
             said["next"] = json!(NEXT);
         }

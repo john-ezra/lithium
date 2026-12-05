@@ -42,7 +42,7 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             Some(Value::Bool(waiting)) => *waiting,
             Some(_) => return Err(invalid("`waiting` must be true or false.".to_owned())),
         };
-        let matched = caller.thread(caller.thread)?.await_commands(&ids, waiting);
+        let matched = caller.thread(caller.thread)?.commands().wait_for(&ids, waiting);
         if waiting && matched.is_empty() {
             let message = "This thread runs no background command by any of those ids that it would be woken for. \
                            The id is the one the command's start gave, and a command that has ended has none.";

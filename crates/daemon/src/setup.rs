@@ -64,7 +64,7 @@ impl AskedBy {
 /// the caller.
 pub(crate) fn run(git: Git, store: Store, thread: Arc<Thread>, action: &ProjectAction, root: String) {
     let command = Attachment::Inline { media_type: "text/plain".to_owned(), text: action.command.clone() };
-    let Some((item, stop)) = thread.begin_setup(&action.name, command, action.agent_waits) else { return };
+    let Some((item, stop)) = thread.setup().begin(&action.name, command, action.agent_waits) else { return };
     let running = SetupRun { git, store, thread, item, command: action.command.clone(), root };
     tokio::spawn(running.run(stop));
 }
@@ -113,7 +113,7 @@ impl SetupRun {
             attachments.push(said(format!("{last}The setup command {why}.")));
         }
         let stopped = matches!(asked, StopRequest::Stopped);
-        self.thread.end_setup(self.item, attachments, failed.as_deref(), stopped);
+        self.thread.setup().end(self.item, attachments, failed.as_deref(), stopped);
     }
 
     /// Returns once the command has exited, or been ended as the user asked or as its thread went, with what it
@@ -156,7 +156,7 @@ impl SetupRun {
                     Ok(read) => printed.take(&chunk[..read]),
                 },
                 () = tokio::time::sleep_until(due), if printed.unsaid => {
-                    self.thread.setup_printed(printed.lines());
+                    self.thread.setup().printed(printed.lines());
                     printed.unsaid = false;
                     said_at = Instant::now();
                 }
@@ -373,9 +373,9 @@ mod tests {
         until("the setup", || setting_up() == Some(true));
 
         delegation::stop(&daemon, &child);
-        until("the task's end", || parent.task(task.id).is_some_and(|task| task.ended.is_some()));
+        until("the task's end", || parent.tasks().get(task.id).is_some_and(|task| task.ended.is_some()));
 
-        let status = parent.task(task.id).and_then(|task| task.ended).map(|ended| ended.status);
+        let status = parent.tasks().get(task.id).and_then(|task| task.ended).map(|ended| ended.status);
         assert_eq!(status, Some(TaskStatus::Interrupted), "the parent was told the stopped task was done");
     }
 }

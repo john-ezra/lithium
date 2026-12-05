@@ -378,7 +378,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
             }
             SubagentEvent::Progressed { key, progress } => {
                 if let Some(LiveSubagent { parent, task, .. }) = running.get(&key) {
-                    parent.progress(*task, progress);
+                    parent.tasks().progress(*task, progress);
                 }
             }
             SubagentEvent::RanOn { key, model } => {
@@ -396,8 +396,8 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     let LiveSubagent { parent, task, relaying, showing, .. } = subagent;
                     let kept = delegation::kept(daemon.store(), parent.id(), result.clone()).await;
                     match unread {
-                        true => parent.end_unread(*task, status, kept),
-                        false => parent.end_task(*task, status, kept),
+                        true => parent.tasks().end_unread(*task, status, kept),
+                        false => parent.tasks().end(*task, status, kept),
                     }
                     let _ = relaying.send(RelayMessage::End(status, result));
                     *showing = false;
@@ -411,15 +411,17 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                         let _ = subagent.relaying.send(RelayMessage::End(TaskStatus::Failed, GONE.to_owned()));
                     }
                     let failed = delegation::inline(GONE_RESULT.to_owned());
-                    subagent.parent.end_task(subagent.task, TaskStatus::Failed, failed);
+                    subagent.parent.tasks().end(subagent.task, TaskStatus::Failed, failed);
                     subagent.stopped();
                 }
             }
             SubagentEvent::Stop { parent, task, said } => {
                 let subagent =
                     running.values_mut().find(|running| running.parent.id() == parent && running.task == task);
-                let ended =
-                    daemon.thread(parent).and_then(|parent| parent.task(task)).is_none_or(|task| task.ended.is_some());
+                let ended = daemon
+                    .thread(parent)
+                    .and_then(|parent| parent.tasks().get(task))
+                    .is_none_or(|task| task.ended.is_some());
                 let answer = match subagent {
                     _ if ended => Ok(()),
                     // No session this daemon runs tells of it.
@@ -462,7 +464,7 @@ async fn start(
         }
     };
     let title = delegation::title(Some(&title), &prompt);
-    let begun = parent.start_task(Some(&call), |id, _| Task {
+    let begun = parent.tasks().start(Some(&call), |id, _| Task {
         id,
         child,
         machine: None,
@@ -496,7 +498,7 @@ async fn start(
         Err(why) => {
             eprintln!("lithiumd: the child thread of a subagent of thread {} was not started", parent.id().0);
             let why = format!("The subagent's child thread could not be started: {why}");
-            parent.end_task(task.id, TaskStatus::Failed, delegation::inline(why));
+            parent.tasks().end(task.id, TaskStatus::Failed, delegation::inline(why));
             None
         }
     }
@@ -505,19 +507,21 @@ async fn start(
 /// One asked for no model runs on its parent's, which may be the provider's default, whose model this names. The child
 /// takes it in its turn, after the message that turn hands over, which would otherwise run on the one asked.
 fn ran_on(daemon: &Daemon, parent: &Thread, task: u32, relaying: &mpsc::UnboundedSender<RelayMessage>, model: String) {
-    let Some(task) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
+    let Some(task) = parent.tasks().get(task).filter(|task| task.ended.is_none()) else { return };
     let Some(held) = task.selection else { return };
     let model = daemon.reported_model(&task.agent, model);
     if held.model.as_ref() == Some(&model) {
         return;
     }
     let selection = Selection { model: Some(model), options: Options::new(), ..held };
-    parent.select_task(task.id, selection.clone());
+    parent.tasks().select(task.id, selection.clone());
     let _ = relaying.send(RelayMessage::Selected(selection));
 }
 
 fn resume(running: &mut LiveSubagent, after: Option<ItemId>, call: String, prompt: String) -> bool {
-    let Some(ended) = running.parent.task(running.task).filter(|task| task.ended.is_some()) else { return false };
+    let Some(ended) = running.parent.tasks().get(running.task).filter(|task| task.ended.is_some()) else {
+        return false;
+    };
     let Some(task) = again(&running.parent, ended, after, &call) else { return false };
     running.task = task;
     give(&running.child, prompt)
@@ -532,7 +536,7 @@ fn revive(
     prompt: String,
     stops: Option<StopSender>,
 ) -> Option<LiveSubagent> {
-    let last = parent.runs_of(&native).pop()?;
+    let last = parent.tasks().runs_of(&native).pop()?;
     let child = daemon.thread(last.child)?;
     let task = again(&parent, last, after, &call)?;
     let (relaying, relayed) = mpsc::unbounded_channel();
@@ -542,7 +546,7 @@ fn revive(
 }
 
 fn again(parent: &Thread, run: Task, after: Option<ItemId>, call: &str) -> Option<u32> {
-    let begun = parent.start_task(Some(call), |id, _| Task {
+    let begun = parent.tasks().start(Some(call), |id, _| Task {
         id,
         request: Some(call.to_owned()),
         after,
@@ -575,7 +579,7 @@ fn give(child: &Thread, prompt: String) -> bool {
 /// No provider's program outlives the daemon, so none will say these ended. A subagent's child is told nothing, since
 /// its agent only shows what its provider ran.
 pub(crate) fn cut_short(parent: &Thread) {
-    let cut: Vec<_> = (parent.unended_tasks().into_iter())
+    let cut: Vec<_> = (parent.tasks().unended().into_iter())
         .filter_map(|task| {
             let native = task.native?;
             let why = format!(
@@ -586,5 +590,5 @@ pub(crate) fn cut_short(parent: &Thread) {
         })
         .collect();
     let told = !parent.delegated_from().is_some_and(|from| from.native);
-    parent.cut_tasks(cut, told);
+    parent.tasks().cut(cut, told);
 }

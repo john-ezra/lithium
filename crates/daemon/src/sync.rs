@@ -66,7 +66,7 @@ impl SyncQueue {
     fn request_unmerged(&self, thread: &Thread) {
         let unmerged =
             |link: &PullRequestLink| link.snapshot.as_ref().is_some_and(|read| read.state != PullRequestState::Merged);
-        for link in thread.pull_requests().into_iter().filter(unmerged) {
+        for link in thread.pull_requests().links().into_iter().filter(unmerged) {
             self.request(&link.host, &link.repository, link.number);
         }
         if thread.glance(|held| held.branch_pull_request.as_ref().is_some_and(unmerged)) == Some(true) {
@@ -97,7 +97,7 @@ impl SyncQueue {
 
 pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSnapshot) {
     for thread in daemon.threads() {
-        thread.pull_request_read(&target.host, &target.repository(), target.number, snapshot);
+        thread.pull_requests().read(&target.host, &target.repository(), target.number, snapshot);
     }
 }
 
@@ -145,7 +145,7 @@ async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Resync
         match seen {
             ResyncCause::Linked(link) => syncing.request(&link.host, &link.repository, link.number),
             ResyncCause::ItemEnded(item) => {
-                if thread.command(item).is_some_and(|command| closes_any(&command)) {
+                if thread.pull_requests().command(item).is_some_and(|command| closes_any(&command)) {
                     closing = true;
                     syncing.request_unmerged(&thread);
                 }
@@ -376,7 +376,7 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
             watch: None,
             linked: None,
         };
-        thread.link_pull_request(link).unwrap();
+        thread.pull_requests().link(link).unwrap();
         std::fs::write(root.join("bin/gh.merged"), "").unwrap();
         let mut memory = Memory::default();
         let settled = || thread.glance(|held| held.place.settled.is_some()).unwrap();
@@ -384,6 +384,6 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         look(&daemon, &mut memory, Scope::All, now()).await;
 
         let merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
-        assert_eq!((thread.pull_requests()[0].snapshot.clone(), settled()), (Some(merged), false));
+        assert_eq!((thread.pull_requests().links()[0].snapshot.clone(), settled()), (Some(merged), false));
     }
 }
