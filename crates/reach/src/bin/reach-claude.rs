@@ -8,7 +8,7 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
-    let (mut resumed, mut servers, mut allowed) = (false, None, Vec::new());
+    let (mut resumed, mut servers, mut allowed, mut bypasses) = (false, None, Vec::new(), false);
     while let Some(argument) = arguments.next() {
         let mut value = |flag: &str| match argument.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
             Some(value) => Some(value.to_owned()),
@@ -21,6 +21,10 @@ fn main() -> ExitCode {
         }
         if let Some(tools) = value("--allowedTools") {
             allowed.extend(tools.split(',').map(str::to_owned));
+            continue;
+        }
+        if let Some(mode) = value("--permission-mode") {
+            bypasses = mode == "bypassPermissions";
             continue;
         }
         let Some(session) = value("--resume") else { continue };
@@ -39,7 +43,7 @@ fn main() -> ExitCode {
         }
     };
     let input = std::io::stdin().lines();
-    match (StandIn { input, output: std::io::stdout(), resumed, made: 0, server, allowed }).run() {
+    match (StandIn { input, output: std::io::stdout(), resumed, made: 0, server, allowed, bypasses }).run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("reach-claude: {error}");
@@ -149,6 +153,7 @@ struct StandIn {
     made: u32,
     server: Option<Server>,
     allowed: Vec<String>,
+    bypasses: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -281,11 +286,11 @@ impl StandIn {
         self.reply(DELEGATED, answered)
     }
 
-    /// Without asking, as the daemon has every tool of its server allowed. Written to the SDK as Claude Code writes a
-    /// call and its result.
+    /// Without asking, as Claude Code runs a tool it is told to allow, and any tool while it bypasses permissions.
+    /// Written to the SDK as Claude Code writes a call and its result.
     fn call_the_daemon(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
-        if !self.allowed.iter().any(|allowed| *allowed == format!("mcp__{SERVER}__*")) {
-            return Err("the SDK did not allow every tool of the daemon's server without asking".into());
+        if !self.bypasses && !self.allowed.contains(&format!("mcp__{SERVER}__{tool}")) {
+            return Err(format!("the SDK did not allow the daemon's {tool} without asking"));
         }
         let server = self.server.as_mut().ok_or("the SDK named no tool server of the daemon's")?;
         let result = server.ask("tools/call", json!({"name": tool, "arguments": arguments}))?;

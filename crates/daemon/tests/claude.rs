@@ -2959,6 +2959,35 @@ async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_w
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_removal_claude_code_flags_in_auto_is_put_to_the_user() {
+    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "rm -rf /"},
+        "options": {"toolUseID": "toolu_rm", "decisionReason": "Dangerous rm operation detected: rm -rf /"}});
+    let mut turn = reply("Kept it.");
+    let ended = turn.split_off(1);
+    turn.push(request.to_string());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let selection = Some(Selection { mode: RuntimeMode::Auto, ..Selection::default() });
+    let text = "Remove it".to_owned();
+    let send_id = SendId::new().unwrap();
+    client
+        .send(ClientMessage::Send { steer: None, attachments: Vec::new(), thread: thread.id, text, send_id, selection })
+        .await;
+
+    let asked = |thread: &Thread| thread.items.iter().find(|item| item.kind == PermissionRequest).map(|item| item.id);
+    let asking = client.follow_until(&mut thread, |thread| asked(thread).is_some());
+    tokio::time::timeout(Duration::from_secs(10), asking).await.expect("the removal was not put to the user");
+    let item = asked(&thread).unwrap();
+    client.send(ClientMessage::Answer { thread: thread.id, item, answer: Answer::Deny }).await;
+    tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
+
+    let answered = given.lock().unwrap()[0][2].clone();
+    assert_eq!((&answered["id"], &answered["result"]["behavior"]), (&json!(2), &json!("deny")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
     let listed = json!({"type": "call_result", "id": 1, "result": [
         {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5"},

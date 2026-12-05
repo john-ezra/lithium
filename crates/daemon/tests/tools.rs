@@ -288,7 +288,6 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     let server = &options["mcpServers"]["lithium"];
 
     assert_eq!(options["mcpServers"].as_object().map(|servers| servers.len()), Some(1), "{options}");
-    assert_eq!(options["allowedTools"], json!(["mcp__lithium__*"]), "{options}");
     assert_eq!(options["mcpServersDelivery"], "argv", "{options}");
     assert_eq!(server["type"], "stdio");
     assert_eq!((server["command"].as_str(), &server["args"]), (Some(BRIDGE), &json!(["tools"])));
@@ -303,6 +302,14 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
     let delegation = ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"];
     assert!(delegation.iter().all(|name| names.contains(&&json!(name))), "{listed}");
+    // What Claude Code runs unasked whatever the mode is what the daemon tells every program only reads.
+    let tools = listed["result"]["tools"].as_array().unwrap().iter();
+    let reading = tools.filter(|tool| tool["annotations"]["readOnlyHint"] == true);
+    let reading: Vec<_> =
+        reading.map(|tool| json!(format!("mcp__lithium__{}", tool["name"].as_str().unwrap()))).collect();
+    assert_eq!(options["allowedTools"], json!(reading), "{options}");
+    assert!(reading.contains(&json!("mcp__lithium__thread_read")), "{options}");
+    assert!(!reading.contains(&json!("mcp__lithium__pull_request_merge")), "{options}");
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
