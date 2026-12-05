@@ -15,7 +15,7 @@ use crate::conversation::{self, Clipboard, Conversation, ConversationKeyOutcome,
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
-use crate::drafts::Drafts;
+use lithium_client::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::fork::Fork;

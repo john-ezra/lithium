@@ -1,5 +1,5 @@
 use crate::conversation::ARM_AFTER;
-use crate::drafts::Drafts;
+use lithium_client::drafts::Drafts;
 use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::notify::{Notifications, Notifier};

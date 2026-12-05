@@ -2,7 +2,7 @@
 //! A restart not made is noted in [`RESTART_PENDING`], so that a later update asks again though nothing newer is
 //! installed.
 
-use crate::drafts::write_whole;
+use lithium_client::files::write_whole;
 use crate::fit::printable_line;
 use crate::list::runs;
 use lithium_client::link::Link;

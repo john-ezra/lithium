@@ -5,7 +5,7 @@
 use crate::attach::{self, PasteOutcome};
 use crate::click::Clicks;
 use crate::conversation::{ActiveEdit, Conversation};
-use crate::drafts::{Drafts, SavedDraft};
+use lithium_client::drafts::{Drafts, SavedDraft};
 use crate::fit::cut_end;
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -384,7 +384,7 @@ impl MessageBox {
             if let Some(started_by) = conversation_now.thread().started_by {
                 // What the box held before an edit of a waiting message is the draft, rather than the edit.
                 let draft = conversation_now.editing().map_or(typed.as_str(), |editing| editing.draft.as_str());
-                self.kept_drafts.keep(app, started_by, draft, &comments);
+                self.kept_drafts.keep(started_by, draft, &comments);
             }
             drop(conversation_now);
             conversation.borrow_mut().set_typed(app, typed);
