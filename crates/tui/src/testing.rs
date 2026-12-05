@@ -197,6 +197,7 @@ fn built(
         machines,
         drafts,
         notifications,
+        crate::visibility::Kept::kept_nowhere(),
         Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         LAST_PROJECT.take().map_or_else(Interface::kept_nowhere, |last| {
