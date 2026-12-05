@@ -298,7 +298,6 @@ impl Request {
 }
 
 fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::Error>> {
-    // The interface owns the runtime and enters it, so the app's own tasks run on it too.
     // Handed to the client library, whose links run on it.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure

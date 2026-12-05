@@ -301,8 +301,9 @@ impl Daemons {
         self.transport.borrow_mut().send(machine, message)
     }
 
-    /// The oldest thing heard that waits, applied, or `None` once nothing waits. `shown` is the thread on screen, which
-    /// a connection that came back is asked for first.
+    /// The oldest thing heard that waits, applied, or `None` once what waited at the first call since the last `None`
+    /// is all taken; anything heard after that first call wakes the app again. `shown` is the thread on screen, which a
+    /// connection that came back is asked for first.
     pub fn next(&mut self, shown: Option<ThreadAt>) -> Option<Notice> {
         loop {
             let (machine, heard) = self.inbox.take()?;

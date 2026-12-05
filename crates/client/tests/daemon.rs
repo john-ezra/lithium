@@ -77,8 +77,8 @@ impl Daemon {
 struct Woken(Mutex<Sender<()>>);
 
 impl Waker for Woken {
-    fn wake(&self) {
-        _ = self.0.lock().unwrap().send(());
+    fn wake(&self) -> bool {
+        self.0.lock().unwrap().send(()).is_ok()
     }
 }
 
