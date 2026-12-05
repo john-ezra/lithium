@@ -44,8 +44,27 @@ impl Checkpoints {
         let _ = self.git.capture(folder, &self.reference(n), None).await;
     }
 
+    /// Since the commit the folder was at when the thread started, or else the one it is at now; given a turn, with its
+    /// number counted from 1 once it has ended, what that turn changed. The error is for the user.
+    pub(crate) fn changes(
+        &self,
+        folder: String,
+        started_at: Option<String>,
+        turn: Option<(ItemId, Option<usize>)>,
+    ) -> impl Future<Output = Result<Diff, String>> + Send + 'static {
+        let checkpoints = self.clone();
+        async move {
+            let folder = Path::new(&folder);
+            match turn {
+                Some((turn, Some(n))) => checkpoints.diff(folder, n, turn).await,
+                Some(_) => Err("that turn has not ended, or is no longer in the conversation".to_owned()),
+                None => checkpoints.git.diff(folder, started_at.as_deref()).await,
+            }
+        }
+    }
+
     /// `n` counts from 1. The error is for the user.
-    pub(crate) async fn diff(&self, folder: &Path, n: usize, turn: ItemId) -> Result<Diff, String> {
+    async fn diff(&self, folder: &Path, n: usize, turn: ItemId) -> Result<Diff, String> {
         let (before, after) = (self.reference(n - 1), self.reference(n));
         for reference in [&before, &after] {
             if !self.git.has_checkpoint(folder, reference).await {
