@@ -30,7 +30,7 @@ use crate::launcher::{Aside, Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::links::{self, Target};
-use crate::list::{Chosen, Here, List, SPIN_EVERY, branch_shown, organizing, running_badge, standing_word, state_word};
+use crate::list::{Chosen, Here, List, SPIN_EVERY, Stands, branch_shown, organizing, running_badge, standing_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
@@ -3012,7 +3012,12 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &theme).0 };
+                let state = match Stands::of(thread) {
+                    _ if self.rewinding_shown() => REWINDING,
+                    // The count of commands beside it says so in full.
+                    Stands::Running => "",
+                    stands => stands.word(&theme).0,
+                };
                 let state = state.to_owned();
                 let project = self.list.on(self.on).project(thread.project);
                 let (project, agent) = (project.map(|project| project.title.clone()), thread.agent.clone());
@@ -3059,7 +3064,7 @@ impl Screen {
         let status_color = match (&self.shown, self.disconnected.contains_key(&self.on)) {
             (_, true) => theme.warning,
             (Shown::Thread(conversation), false) if !self.rewinding_shown() => {
-                state_word(conversation.borrow().thread().state(), &theme).1
+                Stands::of(conversation.borrow().thread()).word(&theme).1
             }
             _ => theme.muted,
         };
@@ -3072,7 +3077,8 @@ impl Screen {
                     1 => Some("terminal open".to_owned()),
                     terminals => Some(format!("{terminals} terminals open")),
                 };
-                [Some(state), running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                let state = Some(state).filter(|state| !state.is_empty());
+                [state, running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
         };
         let status = match self.machines.several() {
@@ -6270,7 +6276,7 @@ impl Screen {
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (self.disconnected.get(&id.machine), thread) {
             (Some(disconnected), _) => down_word(disconnected),
-            (None, Some(thread)) => state_word(thread.state(), &theme).0,
+            (None, Some(thread)) => Stands::of(thread).word(&theme).0,
             (None, None) => "",
         };
         let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
@@ -6390,7 +6396,7 @@ impl Screen {
             };
             let down = self.disconnected.get(&self.on).map(down_word);
             let lit = self.keys_in() == Some(Companion::Terminal(number));
-            page.draw(app, &folder, thread.state(), down, &keys, lit);
+            page.draw(app, &folder, Stands::of(thread), down, &keys, lit);
         }
     }
 
