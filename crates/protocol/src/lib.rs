@@ -2418,6 +2418,15 @@ impl ItemKind {
     }
 }
 
+/// The line a thread is titled by where its first message titles it. Its own opening line is itself.
+fn opening_line(text: &str) -> Cow<'_, str> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    match line.char_indices().nth(TITLE_LIMIT) {
+        Some((cut, _)) => Cow::Owned(format!("{}…", &line[..cut])),
+        None => Cow::Borrowed(line),
+    }
+}
+
 impl Thread {
     pub fn new(id: ThreadId, agent: impl Into<String>, folder: impl Into<String>) -> Self {
         Self {
@@ -2834,11 +2843,26 @@ impl Thread {
         }
         let first = self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| &item.text);
         let first = first.or(self.waiting.first().map(|message| &message.text));
-        let line = first.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("");
-        match line.char_indices().nth(TITLE_LIMIT) {
-            Some((cut, _)) => Cow::Owned(format!("{}…", &line[..cut])),
-            None => Cow::Borrowed(line),
+        first.map_or(Cow::Borrowed(""), |text| opening_line(text))
+    }
+
+    /// Sets its conversation aside where nothing works in it: no turn runs, no message waits, no item is open, and
+    /// nothing holds it waiting. Its items are then cut to what [`Self::summary`] reads of them, the opening line of
+    /// the user's first message and the kind of the last item, so the thread goes on saying of itself what it said
+    /// whole, and every change but one to an item applies as before. Whoever holds it so puts the items back before
+    /// reading them or applying a change to one. Returns whether it was set aside.
+    pub fn rest(&mut self) -> bool {
+        let idle = matches!(self.state(), ThreadState::Idle | ThreadState::Failed) && self.waiting.is_empty();
+        if !idle || self.items.iter().any(|item| item.state == ItemState::Open) {
+            return false;
         }
+        let bare = |item: &Item, text: String| Item::new(item.id, item.kind, text, item.state, item.started);
+        let first = self.items.iter().position(|item| item.kind == ItemKind::UserMessage);
+        let first = first.map(|at| (at, bare(&self.items[at], opening_line(&self.items[at].text).into_owned())));
+        let last = self.items.last().map(|last| bare(last, String::new()));
+        let last = last.filter(|_| first.as_ref().is_none_or(|(at, _)| at + 1 < self.items.len()));
+        self.items = first.map(|(_, first)| first).into_iter().chain(last).collect();
+        true
     }
 
     /// A request, a question, or a call is open only while its turn runs, so only that turn's items are looked at, and
@@ -3009,6 +3033,64 @@ mod tests {
         assert!(!thread(&ended(ItemKind::Interruption)).unseen());
         assert!(!done_then(std::slice::from_ref(&seen)).unseen());
         assert!(done_then(&[seen, unread]).unseen());
+    }
+
+    /// The list is drawn from the summary of a thread held this way, so one that differed would show a title, a
+    /// state, or an unseen mark that opening the thread contradicts.
+    #[test]
+    fn a_thread_whose_items_are_set_aside_says_of_itself_what_it_said_whole_through_later_changes() {
+        let ended = |kind, text: &str| {
+            let reply = ThreadEvent::ItemStarted { item: ItemId(1), kind, text: text.to_owned(), at: None };
+            let done = ThreadEvent::ItemCompleted { item: ItemId(1), at: None };
+            thread(&[
+                waits(0, "\n  Fix the test  \nIt fails"),
+                turn(0),
+                reply,
+                done,
+                ThreadEvent::TurnCompleted { at: None },
+            ])
+        };
+        let mut delegated = ended(ItemKind::AssistantText, "Done");
+        delegated.delegated_from =
+            Some(DelegatedFrom { thread: ThreadId(7), task: 1, title: "Check the dates".to_owned(), native: false });
+        let long = thread(&[waits(0, &"x".repeat(TITLE_LIMIT + 5)), turn(0), ThreadEvent::TurnCompleted { at: None }]);
+        let wholes = [
+            thread(&[]),
+            ended(ItemKind::AssistantText, "Done"),
+            ended(ItemKind::Failure, "It broke"),
+            ended(ItemKind::Interruption, "You interrupted this turn."),
+            delegated,
+            long,
+        ];
+        let later = [
+            ThreadEvent::Seen { turn: Some(ItemId(0)) },
+            ThreadEvent::Seen { turn: None },
+            ThreadEvent::Titled { title: "Fixing the test".to_owned() },
+            ThreadEvent::Settled { at: 5 },
+            ThreadEvent::HeadChanged { head: Some(Head::Branch("main".to_owned())) },
+        ];
+        for mut whole in wholes {
+            let mut aside = whole.clone();
+            assert!(aside.rest(), "a thread nothing works in was not set aside: {whole:?}");
+            assert!(
+                aside.items.len() <= 2 && aside.items.iter().all(|item| item.text.chars().count() <= TITLE_LIMIT + 1)
+            );
+            assert_eq!(aside.summary(), whole.summary());
+            for event in &later {
+                aside.apply(event);
+                whole.apply(event);
+                assert_eq!(aside.summary(), whole.summary(), "after {event:?}");
+            }
+        }
+
+        let mut running = thread(&[waits(0, "Hi"), turn(0), started(1, ItemKind::ToolCall)]);
+        let mut waiting =
+            thread(&[waits(0, "Hi"), turn(0), ThreadEvent::TurnCompleted { at: None }, waits(1, "Again")]);
+        let mut open = thread(&[started(0, ItemKind::Setup)]);
+        for working in [&mut running, &mut waiting, &mut open] {
+            let whole = working.clone();
+            assert!(!working.rest() && *working == whole, "a thread something works in was set aside: {whole:?}");
+        }
     }
 
     fn question(choices: usize, several: bool) -> Question {

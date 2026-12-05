@@ -69,7 +69,7 @@ impl Syncing {
         for link in thread.pull_requests().into_iter().filter(unmerged) {
             self.request(&link.host, &link.repository, link.number);
         }
-        if thread.read(|held| held.branch_pull_request.as_ref().is_some_and(unmerged)) == Some(true) {
+        if thread.glance(|held| held.branch_pull_request.as_ref().is_some_and(unmerged)) == Some(true) {
             self.request_branch(thread.id());
         }
     }
@@ -217,7 +217,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
 async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, Kept>, scope: Scope, now: u64) {
     let mut groups: HashMap<Key, Group> = HashMap::new();
     for thread in daemon.threads() {
-        let Some((place, links)) = thread.read(|held| (held.place, held.pull_requests.clone())) else { continue };
+        let Some((place, links)) = thread.glance(|held| (held.place, held.pull_requests.clone())) else { continue };
         if place.archived.is_some() {
             continue;
         }
@@ -379,7 +379,7 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         thread.link_pull_request(link).unwrap();
         std::fs::write(root.join("bin/gh.merged"), "").unwrap();
         let mut memory = Memory::default();
-        let settled = || thread.read(|held| held.place.settled.is_some()).unwrap();
+        let settled = || thread.glance(|held| held.place.settled.is_some()).unwrap();
 
         look(&daemon, &mut memory, Scope::All, now()).await;
 
