@@ -95,7 +95,7 @@ A worktree an agent asks for, for a task it delegates or a thread it launches, r
 
 ### Where things are
 
-The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
+The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Where that path is longer than a socket's may be, 103 bytes on macOS and 107 on Linux, they meet at `lithiumd.sock` in Lithium's home instead. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
 
 Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
 
