@@ -4,19 +4,19 @@
 
 use crate::actions::Actions;
 use crate::agents::{self, Agent, Lineage};
-use crate::attach::{self, Pasted};
+use crate::attach;
 use crate::child::ChildPane;
 use crate::chooser::{self, Choosing, Part};
 use crate::click::{Click, Clicked, Clicks, Pointed};
-use crate::comments::{self, Context, Reference};
+use crate::comments::{self, Context};
 use crate::companions::{self, Companions, Drawing};
 use crate::composer::{self, Label};
-use crate::conversation::{self, Clipboard, Conversation, Delegated, Editing, Key, Scrolled};
+use crate::conversation::{self, Clipboard, Conversation, Delegated, Key, Scrolled};
 use crate::daemons::{Daemons, Dropped, Heard, Offered, Opening, SideChatStart, Submitted};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{Around, Awaited, Dialogs, Done, Kind};
-use crate::drafts::{Drafts, Written};
+use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::fork::Fork;
@@ -33,7 +33,8 @@ use crate::links::{self, Target};
 use crate::list::{Chosen, Here, List, SPIN_EVERY, Stands, branch_shown, organizing, running_badge, standing_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page;
-use crate::menu::{self, Keyed, Menu};
+use crate::menu;
+use crate::message_box::{Draft, Edit, Edited, Holder, Kept, MessageBox, above};
 use crate::models::Catalog;
 use crate::notify::{Notifications, Watched};
 use crate::opener;
@@ -41,13 +42,13 @@ use crate::page;
 use crate::panes::{Axis, Beside, Companion, Pane, Panes, Toward};
 use crate::projects;
 use crate::pull_request::{self, PullRequestId};
-use crate::recall::{self, Direction};
+use crate::recall::Direction;
 use crate::rewind::Rewind;
 use crate::search::{self, KeysFrom};
 use crate::settings::{self, Act, Apart, Section};
 use crate::shown::{Ended, Leave, New, Page, Parts, Shown, Starting};
 use crate::terminal::{TerminalFocused, TerminalPage, Typed};
-use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::worktree::Choice;
@@ -59,7 +60,7 @@ use lithium_protocol::{
     Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
-use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
+use opentui::native::{ClipboardOutcome, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, Ref, RefCell};
@@ -82,7 +83,7 @@ macro_rules! around {
             keys_in: $keys_in,
             now: &*$screen.now,
             home: $screen.home.as_deref(),
-            contexts: &$screen.contexts,
+            contexts: $screen.message_box.contexts(),
         }
     };
 }
@@ -143,7 +144,6 @@ pub fn build(
         .bind("enter", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
         .unbind("alt+enter");
-    let tray = Text::new(app, "").wrap(WrapMode::None).visible(false);
     let subagent_lead = Text::new(app, "").wrap(WrapMode::None);
     let runs_alone = Text::new(app, RUNS_ALONE).wrap(WrapMode::None);
     let subagent_bar =
@@ -161,9 +161,9 @@ pub fn build(
     let clicks = Clicks::default();
     let footer = composer::Row::new(app, &clicks);
     footer.view.padding_edge(Edge::Top, page::FOOTER_ROWS - 1);
-    let message_box =
-        theme::block(app).padding_y(1).child(&tray).child(&message).child(&subagent_bar).child(&footer.view);
-    let composer = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box);
+    let mut message_box = MessageBox::new(app, message.clone(), kept, &lane, &clicks, [&subagent_bar, &footer.view]);
+    let composer =
+        View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box.view);
     let strip = composer::Row::new(app, &clicks);
     let within = LEFT - BAR - 1;
     strip
@@ -184,7 +184,6 @@ pub fn build(
     let others_row = margins(View::new(app)).child(&others).visible(false);
     let choice = Choice::new(app, &lane, &message);
     let find = FindLine::new(app, &lane);
-    let menu = Menu::new(app, &lane, &clicks);
     let body = View::new(app).column();
     let foot = View::new(app)
         .column()
@@ -194,7 +193,7 @@ pub fn build(
         .child(&composer)
         .child(&strip.view)
         .child(&below)
-        .child(&menu.view);
+        .child(&message_box.menu.view);
     let page = View::new(app)
         .column()
         .grow(1.0)
@@ -255,15 +254,15 @@ pub fn build(
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
         Start::Home { agent } => Shown::New(New::named(agent, String::new())),
     };
-    let mut contexts = Vec::new();
     match &shown {
         Shown::Thread(conversation) => {
             let conversation = conversation.borrow();
             body.add(&conversation.view);
-            if let Some(started_by) = conversation.thread().started_by {
-                let written = kept.read(started_by);
-                message.set_text(written.text);
-                contexts = written.comments.into_iter().map(Context::Comment).collect();
+            let thread = conversation.thread();
+            if let Some(Draft { text, files, contexts, .. }) =
+                message_box.draft_of(At::new(on, thread.id), thread.started_by)
+            {
+                message_box.put_back(text, files, contexts);
             }
         }
         Shown::New(_) => {
@@ -281,11 +280,7 @@ pub fn build(
             acting: false,
             wanted: None,
             onward: None,
-            recalled: None,
-            drafts: HashMap::new(),
-            kept_drafts: kept,
             notes: Vec::new(),
-            kept: Vec::new(),
             daemons,
             list,
             panes: Panes::default(),
@@ -328,18 +323,10 @@ pub fn build(
             subagent_bar,
             subagent_lead,
             runs_alone,
-            message: message.clone(),
-            attached: Vec::new(),
-            contexts,
-            tray,
             others,
             others_row,
             choice,
             find,
-            find_typed: 0,
-            find_ran: 0,
-            menu,
-            menu_rows: Cell::new(0),
             body,
             page,
             main,
@@ -616,7 +603,7 @@ pub fn build(
         |screen| screen.dialogs.borrow_mut().search.typed(),
         Screen::search_due,
     ));
-    screen.borrow().find.on_typed(after_pause(&screen, find::PAUSE, Screen::find_changed, Screen::find_due));
+    screen.borrow().find.on_typed(after_pause(&screen, find::PAUSE, |screen| screen.find.changed(), Screen::find_due));
     let dialogs = screen.borrow().dialogs.clone();
     dialogs.borrow().branches.on_typed(redrawn(&screen, |dialogs| dialogs.branches.typed()));
     dialogs.borrow().projects.on_typed(redrawn(&screen, |dialogs| dialogs.projects.typed()));
@@ -733,44 +720,6 @@ struct Queue {
     held: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Edited {
-    Saved,
-    Cancelled,
-    Removed,
-    SentNow,
-}
-
-struct Kept {
-    text: String,
-    files: Vec<Upload>,
-    contexts: Vec<Context>,
-    whose: String,
-}
-
-#[derive(Default)]
-struct Draft {
-    /// With an `edit`, what the box held before that edit began.
-    text: String,
-    files: Vec<Upload>,
-    contexts: Vec<Context>,
-    notes: Vec<String>,
-    edit: Option<Edit>,
-}
-
-impl Draft {
-    fn is_empty(&self) -> bool {
-        let Self { text, files, contexts, notes, edit } = self;
-        text.is_empty() && files.is_empty() && contexts.is_empty() && notes.is_empty() && edit.is_none()
-    }
-}
-
-struct Edit {
-    message: ItemId,
-    original: String,
-    typed: String,
-}
-
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
 const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
 
@@ -806,13 +755,7 @@ struct Screen {
     acting: bool,
     wanted: Option<ThreadAt>,
     onward: Option<Onward>,
-    recalled: Option<(ThreadAt, recall::Position)>,
-    drafts: HashMap<ThreadAt, Draft>,
-    kept_drafts: Drafts,
     notes: Vec<String>,
-    /// Oldest first. No page can drop them: they belong to a thread the daemon no longer has, or a new thread left
-    /// before it started.
-    kept: Vec<Kept>,
     daemons: Daemons,
     list: List,
     panes: Panes,
@@ -847,7 +790,7 @@ struct Screen {
     now: Rc<dyn Fn() -> u64>,
     clipboard: Clipboard,
     composer: View,
-    message_box: View,
+    message_box: MessageBox,
     footer: composer::Row,
     strip: composer::Row,
     cue: Text,
@@ -859,11 +802,6 @@ struct Screen {
     aside: Text,
     aside_keys: KeysLine,
     below: View,
-    message: Textarea,
-    attached: Vec<Upload>,
-    /// On the thread's changes, for its next message.
-    contexts: Vec<Context>,
-    tray: Text,
     subagent_bar: View,
     subagent_lead: Text,
     runs_alone: Text,
@@ -871,11 +809,6 @@ struct Screen {
     others_row: View,
     choice: Choice,
     find: FindLine,
-    /// Numbers each change typed in the find line; `find_ran` is the last that find has looked for.
-    find_typed: u64,
-    find_ran: u64,
-    menu: Menu,
-    menu_rows: Cell<u16>,
     body: View,
     page: View,
     main: View,
@@ -995,13 +928,7 @@ enum Sending {
     ThenNew,
 }
 
-const MESSAGE_LINES: u16 = 8;
-
-const PLACEHOLDER: &str = "Message the agent";
-
 const RUNS_ALONE: &str = "Runs on its own";
-
-const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
 
 const PROJECT_LEAST: usize = 12;
 
@@ -1373,7 +1300,7 @@ impl Screen {
                 }
             }
             DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
-                self.menu.listed(agent, folder, commands.clone());
+                self.message_box.menu.listed(agent, folder, commands.clone());
                 self.refresh(app);
             }
             DaemonMessage::Commands { .. } => {}
@@ -1404,7 +1331,7 @@ impl Screen {
                 }
             }
             DaemonMessage::Files { request, entries, .. } => {
-                self.menu.found(*request, entries.clone());
+                self.message_box.menu.found(*request, entries.clone());
                 self.refresh(app);
             }
             DaemonMessage::Linear { request, answer } => self.linear_said(app, *request, answer),
@@ -1448,7 +1375,7 @@ impl Screen {
         self.touch(app);
         self.refused.visible(false);
         if key.matches("ctrl+c") {
-            self.kept_drafts.flush();
+            self.message_box.flush();
         }
         if self.over.column() == Some(Column::Details) {
             if self.details_key(app, key) {
@@ -1466,16 +1393,9 @@ impl Screen {
         if let Some(companion) = self.keys_in() {
             return self.companion_key(app, companion, key);
         }
-        let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
-        if let Some(keyed) = menu.flatten() {
-            if let Keyed::Chose { text, cursor, chooser } = keyed {
-                self.message.set_text(&text);
-                if let Ok(cell) = self.message.buffer().byte_index_to_cell_offset(cursor) {
-                    self.message.set_cursor_offset(cell);
-                }
-                if chooser {
-                    self.show_models(app, false);
-                }
+        if let Some(chooser) = (!self.find.is_open()).then(|| self.message_box.menu_key(key)).flatten() {
+            if chooser {
+                self.show_models(app, false);
             }
             self.follow_box(app, false);
             return true;
@@ -1488,10 +1408,8 @@ impl Screen {
             return self.find_key(app, key);
         }
         // The last chip shown goes, and the contexts show after the files.
-        if self.unattaches() && key.matches("backspace") {
-            if self.contexts.pop().is_none() {
-                self.attached.pop();
-            }
+        if self.message_box.unattaches(self.editing().is_some()) && key.matches("backspace") {
+            self.message_box.unattach();
             self.refresh(app);
             self.draw_companions(app);
             return true;
@@ -1526,20 +1444,20 @@ impl Screen {
             Shown::Thread(conversation) => conversation,
             Shown::New(new) if new.starting().is_some() => return false,
             Shown::New(_) if self.choice.is_on() && key.matches("tab") => {
-                self.choice.switch(&self.message);
+                self.choice.switch(&self.message_box.message);
                 self.refresh(app);
                 return true;
             }
             Shown::New(_) => return false,
         };
         // As T3 Code lets a side chat command win over a request that would take the words as its answer.
-        let text = self.message.text();
+        let text = self.message_box.text();
         if key.matches("enter") && self.editing().is_none() && self.side_chats() && side_command(&text).is_some() {
             self.send_typed(app, &text, Sending::Steering);
             return true;
         }
         let words = key.matches("enter") && !text.trim().is_empty();
-        if words && self.carries() && conversation.borrow().takes_words() {
+        if words && self.message_box.carries() && conversation.borrow().takes_words() {
             self.note("Send approval feedback without attachments or added context.".to_owned());
             self.refresh(app);
             return true;
@@ -1774,7 +1692,7 @@ impl Screen {
     }
 
     fn point_page(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        if let Some(pointed) = self.menu.point(row) {
+        if let Some(pointed) = self.message_box.menu.point(row) {
             return Some(pointed);
         }
         let Shown::Thread(conversation) = &*self.shown else { return None };
@@ -1875,14 +1793,12 @@ impl Screen {
                 self.draw_companion(app, companion);
             }
             Done::Comment(comment) => {
-                self.contexts.push(Context::Comment(comment));
+                self.message_box.comment(comment);
                 self.refresh(app);
                 self.draw_companions(app);
             }
             Done::Uncomment(comment) => {
-                if let Some(at) = self.contexts.iter().rposition(|pending| pending.comment() == Some(&comment)) {
-                    self.contexts.remove(at);
-                }
+                self.message_box.uncomment(&comment);
                 self.refresh(app);
                 self.draw_companions(app);
             }
@@ -1953,14 +1869,14 @@ impl Screen {
         let terminal_open = thread.as_ref().is_some_and(|conversation| !conversation.thread().terminals.is_empty());
         let turn = thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
-        let composer = self.over.is_none() && self.keys_in().is_none() && self.message.is_focused();
+        let composer = self.over.is_none() && self.keys_in().is_none() && self.message_box.is_focused();
         keys::Context {
             terminal_focus: matches!(self.keys_in(), Some(Companion::Terminal(_))),
             terminal_open,
             composer,
             turn,
             draft: matches!(*self.shown, Shown::New(_)),
-            empty: composer && self.message.text().is_empty() && !self.carries() && !editing,
+            empty: composer && self.message_box.is_empty() && !editing,
         }
     }
 
@@ -1987,7 +1903,7 @@ impl Screen {
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
-            Command::Kept => !self.kept.is_empty(),
+            Command::Kept => !self.message_box.kept().is_empty(),
             Command::Changes => self.has_changes(),
             Command::PullRequest => views && self.current_pull_request().is_some(),
             Command::Terminal => views,
@@ -2033,7 +1949,7 @@ impl Screen {
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
-            Command::Image => self.attaching(),
+            Command::Image => self.message_box.attaching(editing),
             Command::Stop => self.stopping().is_some(),
             Command::Queue => reachable && thread.is_some() && !editing && !subagent,
             Command::SendNow | Command::EditQueued => reachable && thread.is_some() && !subagent,
@@ -2042,8 +1958,8 @@ impl Screen {
                 let conversation = conversation.borrow();
                 conversation.has_steps() || conversation.chooses_steps()
             }),
-            Command::SendInBackground => reachable && choosing && self.typed_any(),
-            Command::SendAndNew => reachable && thread.is_some() && !editing && self.typed_any(),
+            Command::SendInBackground => reachable && choosing && self.message_box.typed_any(),
+            Command::SendAndNew => reachable && thread.is_some() && !editing && self.message_box.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),
@@ -2225,7 +2141,7 @@ impl Screen {
             Command::Rewind => self.cover(app, Kind::Rewind),
             Command::Fork => self.cover(app, Kind::Fork),
             Command::SideChat => {
-                let text = self.message.text();
+                let text = self.message_box.text();
                 self.start_side_chat(app, &text);
             }
             Command::AddToChat => self.add_to_chat(app),
@@ -2253,7 +2169,7 @@ impl Screen {
             }
             Command::Git => self.show_actions(app),
             Command::Worktree => {
-                self.choice.toggle(&self.message);
+                self.choice.toggle(&self.message_box.message);
                 self.refresh(app);
             }
             Command::Project => self.show_project_picker(app),
@@ -2293,19 +2209,19 @@ impl Screen {
             }
             Command::EditQueued => {
                 let Shown::Thread(conversation) = &*self.shown else { return };
-                let text = conversation.borrow_mut().edit_next(app, self.message.text());
+                let text = conversation.borrow_mut().edit_next(app, self.message_box.text());
                 if let Some(text) = text {
-                    self.message.set_text(comments::typed(&text));
+                    self.message_box.message.set_text(comments::typed(&text));
                     self.refresh(app);
                 }
             }
             Command::SendNow => self.send_now(app),
             Command::Queue => {
-                let text = self.message.text();
+                let text = self.message_box.text();
                 self.send_typed(app, &text, Sending::Queued);
             }
             Command::SendAndNew | Command::SendInBackground => {
-                let text = self.message.text();
+                let text = self.message_box.text();
                 self.send_typed(app, &text, Sending::ThenNew);
             }
             Command::Back | Command::Forward => {
@@ -2322,15 +2238,6 @@ impl Screen {
             // The list's own, which it runs while it shows.
             _ => {}
         }
-    }
-
-    fn typed_any(&self) -> bool {
-        !self.message.text().trim().is_empty() || self.carries()
-    }
-
-    /// Files attached or contexts, which go with the message as its text does.
-    fn carries(&self) -> bool {
-        !self.attached.is_empty() || !self.contexts.is_empty()
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
@@ -2364,15 +2271,6 @@ impl Screen {
         self.history_at = self.history.len() - 1;
     }
 
-    fn unattaches(&self) -> bool {
-        self.carries() && self.attaching() && self.message.text().is_empty()
-    }
-
-    /// A waiting message's files stay as they were sent, so none attach while editing one.
-    fn attaching(&self) -> bool {
-        self.message.is_focused() && self.editing().is_none()
-    }
-
     fn clip(app: &App) {
         app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
             let _ = cx.app().proxy().send(Clipped(outcome));
@@ -2380,9 +2278,8 @@ impl Screen {
     }
 
     fn clipped(&mut self, app: &App, outcome: ClipboardOutcome) {
-        match attach::clipboard_image(outcome, &self.attached) {
-            Ok(image) => self.attached.push(image),
-            Err(why) => self.note(why),
+        if let Err(why) = self.message_box.clipped(outcome) {
+            self.note(why);
         }
         self.refresh(app);
     }
@@ -2397,52 +2294,23 @@ impl Screen {
             Self::clip(app);
             return true;
         }
-        match attach::pasted(text, &self.attached, self.home.as_deref()) {
-            Pasted::Text => return false,
-            Pasted::Files(files) => self.attached.extend(files),
-            Pasted::Long(file) => self.attached.push(file),
-            Pasted::Refused(why) => self.note(why),
+        match self.message_box.paste(text, self.home.as_deref()) {
+            Ok(false) => return false,
+            Ok(true) => {}
+            Err(why) => self.note(why),
         }
         self.refresh(app);
         true
     }
 
-    /// Not while a question asks, since the box may be replying to it.
     fn recall(&mut self, direction: Direction) -> bool {
+        let Some(id) = self.shown_id() else { return false };
         let Shown::Thread(conversation) = &*self.shown else { return false };
-        let conversation = conversation.borrow();
-        let thread = conversation.thread();
-        let id = At::new(self.on, thread.id);
-        let position = self.recalled.as_ref().filter(|(recalled, _)| *recalled == id).map(|(_, position)| position);
-        let current = self.message.text();
-        if conversation.questions_ask() || (position.is_none() && !current.is_empty()) || !self.at_edge(direction) {
+        if !self.message_box.recall(id, conversation, direction) {
             return false;
         }
-        let Some(step) = recall::step(direction, &recall::entries(thread), position, &current) else { return false };
-        drop(conversation);
-        self.recalled = step.position.map(|position| (id, position));
-        self.message.set_text(step.prompt);
         self.follow_menu(false);
         true
-    }
-
-    /// Rows as the box wraps its text; an empty box is on both.
-    fn at_edge(&self, direction: Direction) -> bool {
-        let text = self.message.text();
-        if text.is_empty() {
-            return true;
-        }
-        let view = self.message.view();
-        let offset = |query| view.position(query).ok().map(|position| position.offset);
-        let row = self.message.cursor().0;
-        let on_edge = match direction {
-            Direction::Back => row == 0 && offset(EditorQuery::VisualLineStart) == Some(0),
-            Direction::Forward => {
-                let last = u32::try_from(text.split('\n').count() - 1).unwrap_or(u32::MAX);
-                row == last && offset(EditorQuery::VisualLineEnd) == offset(EditorQuery::EndOfLine)
-            }
-        };
-        on_edge && view.selection().ok().flatten().is_none_or(|(start, end)| start == end)
     }
 
     fn follow_box(&mut self, app: &App, edited: bool) {
@@ -2452,17 +2320,8 @@ impl Screen {
 
     fn follow_menu(&mut self, edited: bool) {
         let context = self.menu_context();
-        let (text, cell) = (self.message.text(), self.message.cursor_offset());
-        let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
-        let asks = match context {
-            Some(context) => self.menu.follow(&text, cursor, edited, context),
-            None => self.menu.follow("", 0, edited, menu::Context::default()),
-        };
-        for ask in asks {
-            if !self.daemons.send(self.on, ask) {
-                self.menu.unasked();
-            }
-        }
+        let (daemons, on) = (&self.daemons, self.on);
+        self.message_box.follow_menu(edited, context, |ask| daemons.send(on, ask));
     }
 
     fn menu_context(&self) -> Option<menu::Context> {
@@ -2487,25 +2346,14 @@ impl Screen {
         })
     }
 
-    /// What each box on screen holds is kept as its thread's draft, and is what its conversation answers a request with.
     fn follow_typed(&self, app: &App) {
         let page = match &*self.shown {
-            Shown::Thread(conversation) => Some((conversation, &self.message, comments::of(&self.contexts))),
+            Shown::Thread(conversation) => Some(conversation),
             Shown::New(_) => None,
         };
         let panes = self.companions.children().values().filter(|pane| pane.is_side_chat());
-        let panes = panes.filter_map(|pane| Some((pane.conversation()?, &pane.writing, Vec::new())));
-        for (conversation, typed, comments) in page.into_iter().chain(panes) {
-            let typed = typed.text();
-            let conversation_now = conversation.borrow();
-            if let Some(started_by) = conversation_now.thread().started_by {
-                // What the box held before an edit of a waiting message is the draft, rather than the edit.
-                let draft = conversation_now.editing().map_or(typed.as_str(), |editing| editing.draft.as_str());
-                self.kept_drafts.keep(app, started_by, draft, &comments);
-            }
-            drop(conversation_now);
-            conversation.borrow_mut().set_typed(app, typed);
-        }
+        let panes = panes.filter_map(|pane| Some((pane.conversation()?, &pane.writing)));
+        self.message_box.follow_typed(app, page, panes);
     }
 
     fn refresh(&self, app: &App) {
@@ -2617,8 +2465,8 @@ impl Screen {
         let subagent = self.subagent_parent().is_some();
         let queue = reachable && !editing && !subagent;
         let sends = reachable && !naming && !self.rewinding_shown() && !subagent && !self.unplaced();
-        let resumes = held && self.message.text().trim().is_empty() && !self.carries();
-        let sendable = self.typed_any();
+        let resumes = held && self.message_box.text().trim().is_empty() && !self.message_box.carries();
+        let sendable = self.message_box.typed_any();
         let primary = match () {
             () if queue && (stops || running) && !sendable && !editing => Primary::Stop,
             () if sends && editing => Primary::Save,
@@ -2642,14 +2490,14 @@ impl Screen {
             (queue && stops).then(|| key(Command::Stop)).flatten(),
             (queue && running && !stops).then(|| named(Command::Stop, "interrupt")).flatten(),
             key(Command::Threads),
-            (!self.kept.is_empty()).then(|| key(Command::Kept)).flatten(),
+            (!self.message_box.kept().is_empty()).then(|| key(Command::Kept)).flatten(),
             (sends && !editing).then(|| Hint::own("enter", if resumes { "resume" } else { "send" })),
             (reachable && editing).then(|| Hint::own("ctrl+x", "remove")),
             (queue && turn).then(|| key(Command::Queue)).flatten(),
             (reachable && turn && (editing || waits)).then(|| key(Command::SendNow)).flatten(),
             (queue && waits).then(|| key(Command::EditQueued)).flatten(),
             away.then(|| Hint::own("ctrl+end", "latest")),
-            self.unattaches().then(|| Hint::own("backspace", "unattach")),
+            self.message_box.unattaches(editing).then(|| Hint::own("backspace", "unattach")),
             git.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
             self.forks().then(|| key(Command::Fork)).flatten(),
@@ -2693,7 +2541,7 @@ impl Screen {
         let threads_key = bindings.key_of(Command::Threads, works);
         let agents_key = bindings.key_of(Command::Agents, works);
         drop(bindings);
-        let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
+        let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && self.shown_id().is_some();
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
@@ -2706,7 +2554,7 @@ impl Screen {
             }
             (None, false) => {
                 let cue: Vec<Hint> = cue.into_iter().flatten().filter(untaken).collect();
-                let menu = menu.map_or(&[][..], Menu::hints).iter().cloned();
+                let menu = self.message_box.menu_hints().iter().cloned();
                 (menu.chain(cue.iter().cloned()).chain(hints.into_iter().flatten().filter(untaken)).collect(), cue)
             }
         };
@@ -3146,7 +2994,7 @@ impl Screen {
         // A place chosen by hand no longer follows the default one.
         self.homing = false;
         // The menu's commands are the old daemon's, offered in its folder.
-        self.menu.forget();
+        self.message_box.menu.forget();
         self.on = machine;
         self.ask_models();
         self.ask_head();
@@ -3215,8 +3063,8 @@ impl Screen {
             None if !self.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
             None => None,
         };
-        let kept = self.kept.first().map(|Kept { whose, .. }| {
-            let more = match self.kept.len() - 1 {
+        let kept = self.message_box.kept().first().map(|Kept { whose, .. }| {
+            let more = match self.message_box.kept().len() - 1 {
                 0 => String::new(),
                 1 => " 1 more is kept after it.".to_owned(),
                 more => format!(" {more} more are kept after it."),
@@ -3249,17 +3097,14 @@ impl Screen {
             Shown::New(_) => None,
         };
         let inside = self.lane.width().saturating_sub(BLOCK_SIDES);
-        // Cut to one line, since an empty box is measured by its placeholder and should want one row.
         let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
-        let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
-        self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
-        let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
+        let typed = self.message_box.rows_wanted(app, inside, words);
         let subagent = self.subagent_parent().is_some();
-        let tray = u16::from(!subagent && self.carries() && self.editing().is_none());
+        let tray = u16::from(!subagent && self.message_box.carries() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
         // no key while find is open, so it does not show then.
-        let menu = if self.find.is_open() { 0 } else { self.menu.wants() };
+        let menu = if self.find.is_open() { 0 } else { self.message_box.menu.wants() };
         let wants = page::Wants {
             session,
             request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
@@ -3271,13 +3116,7 @@ impl Screen {
                 Some(_) if self.find.is_open() => find::ROWS,
                 Some(_) => 0,
             },
-            message: match subagent {
-                true => 1,
-                false => {
-                    typed.map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES)).clamp(1, MESSAGE_LINES)
-                        + tray
-                }
-            },
+            message: if subagent { 1 } else { typed + tray },
             footer: !subagent,
         };
         let covered = self.thread_covered();
@@ -3312,25 +3151,18 @@ impl Screen {
         let composer = if given.message > 0 { given.message + page::BOX_ROWS + given.footer } else { 0 };
         let over = height.saturating_sub(given.bar + composer + strip + below);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
-        self.menu_rows.set(menu);
-        self.menu.lay_out(app, menu, composer + strip + below);
-        // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
-        let tray = if given.message > 1 { tray } else { 0 };
-        let files = self.attached.iter().map(attach::upload_label);
-        let contexts = self.contexts.iter().map(Context::chip);
-        let labels: Vec<String> = files.chain(contexts).map(|label| format!("[{label}]")).collect();
-        self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
-        self.message.height(given.message - tray).visible(!subagent && !unplaced);
+        self.message_box.lay_out_menu(app, menu, composer + strip + below);
+        let shows = !subagent && !unplaced;
+        self.message_box.lay_out(app, inside, given.message, tray, shows, given.footer);
         self.subagent_bar.visible(subagent);
         self.footer.view.height(given.footer).visible(given.footer > 0);
-        self.message_box.height(given.message + page::BOX_ROWS + given.footer);
         self.composer.visible(given.message > 0 && !unplaced);
         // A hidden widget loses the keyboard, so the message box is given it again whenever it should have it.
         let naming = self.choice.has_keyboard();
         let takes = !naming && !self.find.is_open() && !subagent && !unplaced;
         let keys = self.over.is_none() && self.keys_in().is_none();
-        if given.message > 0 && keys && !self.message.is_focused() && takes {
-            self.message.focus();
+        if given.message > 0 && keys && !self.message_box.is_focused() && takes {
+            self.message_box.focus();
         }
     }
 
@@ -3444,21 +3276,14 @@ impl Screen {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
         };
-        let (text, edit) = match edited {
-            Some(Editing { message, original, draft }) => {
-                (draft, Some(Edit { message, original, typed: self.message.text() }))
-            }
-            None => (self.message.text(), None),
-        };
-        let (files, contexts) = (std::mem::take(&mut self.attached), std::mem::take(&mut self.contexts));
-        let typed = Draft { text, files, contexts, notes: std::mem::take(&mut self.notes), edit };
+        let typed = self.message_box.take(edited, std::mem::take(&mut self.notes));
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 let thread = conversation.thread();
-                self.draft_of(At::new(machine, thread.id), thread.started_by)
+                self.message_box.draft_of(At::new(machine, thread.id), thread.started_by)
             }
             Shown::New(_) => {
                 self.choice.reset();
@@ -3471,20 +3296,14 @@ impl Screen {
             Shown::Thread(left) => {
                 let left = left.borrow();
                 let left = left.thread();
-                if let Some(started_by) = left.started_by {
-                    let kept = Written { text: typed.text.clone(), comments: comments::of(&typed.contexts) };
-                    self.kept_drafts.keep_now(started_by, kept);
-                }
-                if !typed.is_empty() {
-                    self.drafts.insert(At::new(left_on, left.id), typed);
-                }
+                self.message_box.park(At::new(left_on, left.id), left.started_by, typed);
             }
             // Nothing else keeps a new thread's page, so what was typed on it is kept here.
             Shown::New(new) if !typed.text.is_empty() || !typed.files.is_empty() || !typed.contexts.is_empty() => {
                 let (agent, folder) = (self.new_agent(left_on, &new), new.folder);
                 let place = self.place_of(app, left_on, &folder, agent.as_deref());
                 let whose = format!("a new thread in {place}, which was not started");
-                self.kept.push(Kept { text: typed.text, files: typed.files, contexts: typed.contexts, whose });
+                self.message_box.keep(Kept { text: typed.text, files: typed.files, contexts: typed.contexts, whose });
             }
             Shown::New(_) => {}
         }
@@ -3494,9 +3313,7 @@ impl Screen {
             Some(edit) => self.edit_again(app, edit, text),
             None => text,
         };
-        self.message.set_text(text);
-        self.attached = files;
-        self.contexts = contexts;
+        self.message_box.put_back(text, files, contexts);
         self.follow_menu(false);
         self.ask_head();
         self.reveal(app);
@@ -3513,27 +3330,9 @@ impl Screen {
         }
     }
 
-    /// What was typed for a thread whose box is not on screen: kept here since its box went, or else on disk.
-    fn draft_of(&mut self, id: ThreadAt, started_by: Option<SendId>) -> Option<Draft> {
-        let kept = |started_by| {
-            let Written { text, comments } = self.kept_drafts.read(started_by);
-            let contexts = comments.into_iter().map(Context::Comment).collect();
-            Draft { text, contexts, ..Draft::default() }
-        };
-        self.drafts.remove(&id).or_else(|| started_by.map(kept))
-    }
-
-    /// As the page keeps what its box held for the thread it leaves, so that it comes back with the thread.
     fn keep_draft(&mut self, id: ThreadAt, text: String) {
-        if let Some(started_by) = self.daemons.thread(id).and_then(|thread| thread.started_by) {
-            let comments = self.drafts.get(&id).map(|draft| comments::of(&draft.contexts)).unwrap_or_default();
-            self.kept_drafts.keep_now(started_by, Written { text: text.clone(), comments });
-        }
-        let draft = self.drafts.entry(id).or_default();
-        draft.text = text;
-        if draft.is_empty() {
-            self.drafts.remove(&id);
-        }
+        let started_by = self.daemons.thread(id).and_then(|thread| thread.started_by);
+        self.message_box.keep_draft(id, started_by, text);
     }
 
     fn show_list(&mut self, app: &App) {
@@ -3760,7 +3559,7 @@ impl Screen {
                 if self.show_page(app, machine, Shown::New(new))
                     && let Some(text) = text
                 {
-                    self.message.set_text(&text);
+                    self.message_box.message.set_text(&text);
                     self.follow_box(app, false);
                 }
             }
@@ -4001,7 +3800,7 @@ impl Screen {
         self.daemons.forget(machine);
         self.dialogs.borrow_mut().schedules.forget_machine(machine);
         self.wanted.take_if(|id| id.machine == machine);
-        self.recalled.take_if(|(id, _)| id.machine == machine);
+        self.message_box.forget_machine(machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
         self.rewinding.retain(|(id, _), timer| {
             let kept = id.machine != machine;
@@ -4277,11 +4076,7 @@ impl Screen {
     /// typed, and once only.
     fn add_to_chat(&mut self, app: &App) {
         let Some((id, title)) = self.adds_to_chat() else { return };
-        let title = one_line(app, &title);
-        let added = |context: &Context| matches!(context, Context::Thread(reference) if reference.thread == id.id);
-        if !self.contexts.iter().any(added) {
-            self.contexts.push(Context::Thread(Reference { thread: id.id, title }));
-        }
+        self.message_box.add_thread(id.id, one_line(app, &title));
         self.keys_to(app, Pane::Thread);
         self.refresh(app);
         self.draw_companions(app);
@@ -4335,12 +4130,13 @@ impl Screen {
             }
         };
         // The box holds a waiting message being edited, whose words are that message's.
-        let words = self.editing().is_none() && (!text.trim().is_empty() || self.carries());
+        let words = self.editing().is_none() && (!text.trim().is_empty() || self.message_box.carries());
+        let (files, contexts) = self.message_box.carried();
         let first = words.then(|| Submitted {
             send_id: first_id,
             text: text.to_owned(),
-            files: self.attached.clone(),
-            contexts: self.contexts.clone(),
+            files,
+            contexts,
             selection: self.daemons.chosen(parent).cloned(),
             steer: None,
             handed: false,
@@ -4380,10 +4176,10 @@ impl Screen {
                 let text = if held.is_empty() { prompt } else { format!("{held}\n\n{prompt}") };
                 match self.shown_id() == Some(id) {
                     true => {
-                        self.message.set_text(text);
+                        self.message_box.message.set_text(text);
                         self.follow_menu(false);
                     }
-                    false => self.drafts.entry(id).or_default().text = text,
+                    false => self.message_box.parked(id).text = text,
                 }
             }
         }
@@ -4531,7 +4327,7 @@ impl Screen {
     /// yet to show it took, and what was typed for it and not sent.
     fn leave_unshown(&mut self, delegated: &[ThreadId]) {
         let held_for =
-            |id: &ThreadAt| self.daemons.unsettled(*id) || self.daemons.rewinding(*id) || self.drafts.contains_key(id);
+            |id: &ThreadAt| self.daemons.unsettled(*id) || self.daemons.rewinding(*id) || self.message_box.parks(*id);
         let shown = |id: &ThreadAt| {
             Some(*id) == self.shown_id()
                 || self.companions.children().contains_key(id)
@@ -4886,7 +4682,7 @@ impl Screen {
         let takes = thread.side_chat_of().is_some()
             && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
         // As the page's box takes the draft of the thread it shows.
-        let draft = takes.then(|| self.draft_of(id, started_by).unwrap_or_default());
+        let draft = takes.then(|| self.message_box.draft_of(id, started_by).unwrap_or_default());
         let (Some(pane), Some(thread)) = (self.companions.child_mut(id), self.daemons.thread(id)) else { return };
         if let Some(Draft { text, notes, .. }) = draft {
             pane.take_messages(SIDE_CHAT_PLACEHOLDER);
@@ -5133,7 +4929,7 @@ impl Screen {
         self.fit_lane();
         // The menu's commands are one daemon's, though another machine may have a folder of the same path.
         if machine != self.on {
-            self.menu.forget();
+            self.message_box.menu.forget();
         }
         self.on = machine;
         self.ask_models();
@@ -5246,7 +5042,7 @@ impl Screen {
         self.tell_showing(app);
         match keys {
             None if self.find.is_open() => self.find.focus(),
-            None => self.message.focus(),
+            None => self.message_box.focus(),
             Some(companion) => {
                 // A pane with a box of its own gives it the keyboard. While it opens a terminal has no widget to take
                 // the keyboard, so the screen keeps its keys.
@@ -5256,7 +5052,7 @@ impl Screen {
                 }
             }
         }
-        self.message_box.border_color(self.box_edge(&app.theme()));
+        self.message_box.view.border_color(self.box_edge(&app.theme()));
         self.draw_companions(app);
         self.refresh(app);
         self.visit();
@@ -5590,7 +5386,8 @@ impl Screen {
         let (id, folder) = (At::new(machine, project.id), project.folder.clone());
         self.list.update_project(machine, project);
         let (_, agent, _) = self.here();
-        let drafted = matches!(&*self.shown, Shown::New(new) if new.starting().is_none()) && self.typed_any();
+        let drafted =
+            matches!(&*self.shown, Shown::New(new) if new.starting().is_none()) && self.message_box.typed_any();
         match asked {
             // As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
             Some(Opening::AddProject(_)) if self.over.column() == Some(Column::Threads) && drafted => {
@@ -5651,7 +5448,7 @@ impl Screen {
 
     fn find_home(&mut self, app: &App) {
         let Shown::New(New { named, carried, folder, .. }) = &*self.shown else { return };
-        if !self.homing || !self.over.is_none() || !self.message.text().is_empty() || self.carries() {
+        if !self.homing || !self.over.is_none() || !self.message_box.is_empty() {
             return;
         }
         let alone = || {
@@ -5800,7 +5597,7 @@ impl Screen {
 
     /// Of a thread deleted.
     fn forget(&mut self, started_by: SendId) {
-        self.kept_drafts.forget(started_by);
+        self.message_box.forget(started_by);
         self.interface.keep_panes(started_by, None);
     }
 
@@ -5827,7 +5624,7 @@ impl Screen {
     }
 
     fn send_typed(&mut self, app: &App, text: &str, how: Sending) {
-        let empty = text.trim().is_empty() && (!self.carries() || self.editing().is_some());
+        let empty = text.trim().is_empty() && (!self.message_box.carries() || self.editing().is_some());
         if !self.reachable() || self.starting() || self.rewinding_shown() || self.unplaced() {
             return;
         }
@@ -5859,7 +5656,7 @@ impl Screen {
             machine: self.machines.paired_name(self.on).map(str::to_owned),
             folder: self.project_here().0,
         });
-        let (files, contexts) = (self.attached.clone(), self.contexts.clone());
+        let (files, contexts) = self.message_box.carried();
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent
         // again.
         let starts = match &*self.shown {
@@ -5956,7 +5753,7 @@ impl Screen {
             return false;
         }
         if key.matches("enter") {
-            let text = self.message.text();
+            let text = self.message_box.text();
             self.send_typed(app, &text, Sending::Queued);
         } else if key.matches("escape") {
             self.end_edit(app, Edited::Cancelled);
@@ -5988,72 +5785,46 @@ impl Screen {
             let conversation = conversation.borrow();
             (conversation.thread().id, conversation.thread().running_turn)
         };
-        let Some(Editing { message: item, original, draft }) = conversation.borrow_mut().end_edit(app) else { return };
-        // The contexts it was sent with stay with it.
-        let typed = self.message.text();
-        let text = typed.clone() + comments::split(&original).1;
-        if matches!(how, Edited::Saved | Edited::SentNow) && text != original && !typed.trim().is_empty() {
-            self.daemons.send(self.on, ClientMessage::EditWaiting { thread, item, text });
-        }
-        match how {
-            Edited::Removed => drop(self.daemons.send(self.on, ClientMessage::RemoveWaiting { thread, item })),
-            Edited::SentNow => {
-                if let Some(turn) = running {
-                    self.daemons.send(self.on, ClientMessage::SendNow { thread, item, turn });
-                }
-            }
-            Edited::Saved | Edited::Cancelled => {}
-        }
-        self.message.set_text(draft);
+        let Some(editing) = conversation.borrow_mut().end_edit(app) else { return };
+        let (daemons, on) = (&self.daemons, self.on);
+        self.message_box.end_edit(editing, how, (thread, running), |ask| {
+            daemons.send(on, ask);
+        });
         self.refresh(app);
     }
 
     fn follow_edit(&mut self, app: &App) {
         let Shown::Thread(conversation) = &*self.shown else { return };
-        let Some(Editing { original, draft, .. }) = conversation.borrow_mut().edit_gone(app) else { return };
-        if !draft.is_empty() || self.message.text() == comments::typed(&original) {
-            self.message.set_text(draft);
-        }
+        let Some(editing) = conversation.borrow_mut().edit_gone(app) else { return };
+        self.message_box.edit_gone(editing);
     }
 
-    fn edit_again(&mut self, app: &App, Edit { message, original, typed }: Edit, draft: String) -> String {
+    fn edit_again(&mut self, app: &App, edit: Edit, draft: String) -> String {
         let Shown::Thread(conversation) = &*self.shown else { return draft };
-        if conversation.borrow().thread().users_waiting(message) {
-            conversation.borrow_mut().edit_again(app, Editing { message, original, draft });
-            return typed;
+        let (text, note) = edit.take_up(app, conversation, draft);
+        if let Some(note) = note {
+            self.note(note.to_owned());
         }
-        if typed == comments::typed(&original) || typed.trim().is_empty() {
-            return draft;
-        }
-        self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
-        above(vec![typed], &draft)
+        text
     }
 
     fn empty_box(&mut self) {
-        self.message.set_text("");
-        self.attached.clear();
-        self.contexts.clear();
+        self.message_box.empty();
         self.follow_menu(false);
     }
 
-    /// The box on screen that what is typed for `id` is in: the page's for the thread shown, or its side chat pane's.
-    /// Without one, it waits in the thread's draft.
-    fn box_of(&self, id: ThreadAt) -> Option<Textarea> {
-        match self.shown_id() == Some(id) {
-            true => Some(self.message.clone()),
-            false => {
-                let pane = self.companions.children().get(&id).filter(|pane| pane.is_side_chat());
-                pane.map(|pane| pane.writing.clone())
-            }
+    /// Where what is typed for `id` is: the page's box for the thread shown, or for a new thread without an `id`, or
+    /// else its side chat pane's, and without either in the thread's draft.
+    fn holder(&self, id: Option<ThreadAt>) -> Holder {
+        let Some(id) = id.filter(|id| self.shown_id() != Some(*id)) else { return Holder::Page };
+        match self.companions.children().get(&id).filter(|pane| pane.is_side_chat()) {
+            Some(pane) => Holder::Beside(id, pane.writing.clone()),
+            None => Holder::Parked(id),
         }
     }
 
     fn box_text(&self, id: Option<ThreadAt>) -> String {
-        let Some(id) = id else { return self.message.text() };
-        match self.box_of(id) {
-            Some(typed) => typed.text(),
-            None => self.drafts.get(&id).map(|draft| draft.text.clone()).unwrap_or_default(),
-        }
+        self.message_box.text_of(&self.holder(id))
     }
 
     /// Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an answer refused
@@ -6064,7 +5835,8 @@ impl Screen {
         else {
             return;
         };
-        if let Some(typed) = self.box_of(id).filter(|typed| typed.text() == *words) {
+        let typed = self.message_box.box_of(&self.holder(Some(id)));
+        if let Some(typed) = typed.filter(|typed| typed.text() == *words) {
             typed.set_text("");
             self.follow_menu(false);
         }
@@ -6072,60 +5844,25 @@ impl Screen {
 
     /// Said on the page wherever the thread's box is on screen, as a side chat's pane has no line of its own for it.
     fn tell(&mut self, id: ThreadAt, note: &str) {
-        match self.box_of(id).is_some() {
-            true => self.note(note.to_owned()),
-            false => {
-                let notes = &mut self.drafts.entry(id).or_default().notes;
-                if !notes.iter().any(|said| said == note) {
-                    notes.push(note.to_owned());
-                }
-            }
+        match self.holder(Some(id)) {
+            Holder::Parked(id) => self.message_box.park_note(id, note),
+            Holder::Page | Holder::Beside(..) => self.note(note.to_owned()),
         }
     }
 
-    /// What was in the box stays, after what is put in.
-    fn put_in_box(
-        &mut self,
-        id: Option<ThreadAt>,
-        texts: Vec<String>,
-        mut files: Vec<Upload>,
-        mut contexts: Vec<Context>,
-    ) {
-        let text = above(texts, &self.box_text(id));
-        let (attached, pending) = match id {
-            Some(id) if self.shown_id() != Some(id) => {
-                let beside = self.box_of(id);
-                let draft = self.drafts.entry(id).or_default();
-                match beside {
-                    Some(typed) => drop(typed.set_text(text)),
-                    None => draft.text = text,
-                }
-                (&mut draft.files, &mut draft.contexts)
-            }
-            _ => {
-                self.message.set_text(text);
-                self.follow_menu(false);
-                (&mut self.attached, &mut self.contexts)
-            }
+    fn put_in_box(&mut self, id: Option<ThreadAt>, texts: Vec<String>, files: Vec<Upload>, contexts: Vec<Context>) {
+        let holder = self.holder(id);
+        let started_by = match &holder {
+            Holder::Page => None,
+            Holder::Beside(id, _) | Holder::Parked(id) => self.daemons.thread(*id).and_then(|thread| thread.started_by),
         };
-        files.append(attached);
-        *attached = files;
-        contexts.append(pending);
-        *pending = contexts;
-        if let Some(id) = id.filter(|id| self.shown_id() != Some(*id))
-            && let Some(started_by) = self.daemons.thread(id).and_then(|thread| thread.started_by)
-            && let Some(draft) = self.drafts.get(&id)
-        {
-            let comments = comments::of(&draft.contexts);
-            self.kept_drafts.keep_now(started_by, Written { text: self.box_text(Some(id)), comments });
+        if self.message_box.put(holder, texts, files, contexts, started_by) {
+            self.follow_menu(false);
         }
     }
 
     fn take_kept(&mut self, app: &App) {
-        if self.kept.is_empty() {
-            return;
-        }
-        let Kept { text, files, contexts, whose } = self.kept.remove(0);
+        let Some(Kept { text, files, contexts, whose }) = self.message_box.take_kept() else { return };
         self.put_in_box(None, vec![text], files, contexts);
         self.note(format!("In the box: what you had typed for {whose}."));
         self.refresh(app);
@@ -6175,9 +5912,10 @@ impl Screen {
         let thread = match self.conversation_of(id).zip(self.shown.leave()) {
             Some((conversation, leave)) => {
                 let thread = conversation.borrow().thread().clone();
-                texts.push(self.message.text());
-                files.append(&mut self.attached);
-                contexts.append(&mut self.contexts);
+                let typed = self.message_box.take(None, Vec::new());
+                texts.push(typed.text);
+                files.extend(typed.files);
+                contexts.extend(typed.contexts);
                 self.body.clear();
                 // Not the thread's own folder, which may be a worktree deleted with it, or one made for it alone where
                 // it had no project.
@@ -6197,7 +5935,7 @@ impl Screen {
                     pane.say(format!("The daemon no longer has this thread: {why}."));
                     self.draw_companion(app, Companion::Child(id));
                 }
-                let draft = self.drafts.remove(&id).unwrap_or_default();
+                let draft = self.message_box.unpark(id);
                 files.extend(draft.files);
                 contexts.extend(draft.contexts);
                 let Some(thread) = held else { return };
@@ -6216,7 +5954,7 @@ impl Screen {
                     format!("the thread “{title}”, in {folder}, which the daemon no longer has ({why})")
                 }
             };
-            self.kept.push(Kept { text: above(texts, ""), files, contexts, whose });
+            self.message_box.keep(Kept { text: above(texts, ""), files, contexts, whose });
         }
         self.refresh(app);
     }
@@ -6284,7 +6022,7 @@ impl Screen {
         self.daemons.reconnected(machine);
         self.list.set_down(machine, None);
         if self.on == machine {
-            self.menu.unasked();
+            self.message_box.menu.unasked();
         }
         if self.dialogs.borrow().schedules.follows(machine) {
             self.daemons.send(machine, ClientMessage::Schedules);
@@ -6443,7 +6181,7 @@ impl Screen {
         let Shown::Thread(conversation) = &*self.shown else { return };
         self.find.open(query);
         conversation.borrow_mut().find(app, &self.find.query(), from);
-        self.find_ran = self.find_typed;
+        self.find.ran();
         self.refresh(app);
     }
 
@@ -6466,19 +6204,14 @@ impl Screen {
         }
     }
 
-    fn find_changed(&mut self) -> u64 {
-        self.find_typed += 1;
-        self.find_typed
-    }
-
     fn find_due(&mut self, app: &App, typed: u64) {
-        if typed != self.find_typed || self.find_ran == typed || !self.find.is_open() {
+        if !self.find.due(typed) {
             return;
         }
         if let Shown::Thread(conversation) = &*self.shown {
             conversation.borrow_mut().find(app, &self.find.query(), None);
         }
-        self.find_ran = typed;
+        self.find.ran();
         self.refresh(app);
     }
 
@@ -6489,7 +6222,7 @@ impl Screen {
             () if key.matches("escape") => {
                 self.find.close();
                 conversation.borrow_mut().end_find(app);
-                self.message.focus();
+                self.message_box.focus();
                 self.refresh(app);
                 return true;
             }
@@ -6501,10 +6234,10 @@ impl Screen {
             }
             () => return false,
         };
-        if self.find_ran == self.find_typed {
+        if self.find.looked() {
             conversation.borrow_mut().find_step(app, forward);
         } else {
-            self.find_due(app, self.find_typed);
+            self.find_due(app, self.find.latest());
         }
         self.refresh(app);
         true
@@ -6539,7 +6272,7 @@ impl Screen {
     /// Only the widgets whose colors stay as they are drawn.
     fn dress(&self, app: &App) {
         let theme = app.theme();
-        for quiet in [&self.title, &self.status, &self.tray, &self.runs_alone, &self.aside, &self.cue] {
+        for quiet in [&self.title, &self.status, &self.runs_alone, &self.aside, &self.cue] {
             quiet.fg(theme.muted);
         }
         for plain in [&self.asks, &self.subagent_lead, &self.limits] {
@@ -6547,8 +6280,7 @@ impl Screen {
         }
         self.refusal.fg(theme.error);
         self.others.fg(theme.warning);
-        self.message_box.border_color(self.box_edge(&theme)).bg(theme.input_bg);
-        self.message.in_theme(&theme);
+        self.message_box.dress(&theme, self.box_edge(&theme));
     }
 
     fn box_edge(&self, theme: &Theme) -> Color {
@@ -6725,14 +6457,11 @@ fn unsent(submitted: Vec<Submitted>) -> (Vec<String>, Vec<Upload>, Vec<Context>)
     (texts, files, contexts)
 }
 
-fn above(texts: Vec<String>, typed: &str) -> String {
-    texts.into_iter().chain([typed.to_owned()]).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
+    use crate::message_box::PLACEHOLDER;
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
