@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 /// What the daemon knows of the agent's turns: the one it runs, the message handed to the agent, those withdrawn, and
 /// where the provider's conversation stood as each ended.
 #[derive(Default)]
-pub(super) struct Turning {
+pub(super) struct TurnState {
     /// Only a turn this daemon started.
     live: Option<LiveTurn>,
     /// Handed to the agent and yet to be taken up: the agent's already, through any turn set aside before the agent
@@ -42,7 +42,7 @@ struct LiveTurn {
 
 pub(super) type Begun = (ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>);
 
-impl Turning {
+impl TurnState {
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
     pub(super) fn running(&self) -> bool {
         self.live.is_some()
@@ -131,7 +131,7 @@ impl Turning {
     }
 
     /// Why the message the turn is about to give is not given, short of its folder.
-    fn refusal(&self, setup_failed: &mut Option<String>) -> Option<TurnOutcome> {
+    fn refusal(&self, setup_failed: impl FnOnce() -> Option<String>) -> Option<TurnOutcome> {
         let message = self.pending();
         if message.is_some_and(|message| self.withdrew(message)) {
             let why = "The task this thread works on was stopped, so this message was not sent to the agent.";
@@ -140,7 +140,7 @@ impl Turning {
         if self.interrupted() {
             return Some(TurnOutcome::Interrupted(INTERRUPTED.to_owned()));
         }
-        message.and_then(|_| setup_failed.take()).map(|why| TurnOutcome::Failed(TurnFailed(why)))
+        message.and_then(|_| setup_failed()).map(|why| TurnOutcome::Failed(TurnFailed(why)))
     }
 
     pub(super) fn rewindable(&self, log: &Log, message: ItemId) -> Result<(usize, usize), String> {
@@ -346,7 +346,7 @@ pub(crate) struct TurnRecord(pub(super) Arc<Record>);
 
 impl TurnRecord {
     pub(crate) fn id(&self) -> ThreadId {
-        self.0.id()
+        self.0.peek().log.thread().id
     }
 
     pub(crate) fn selection(&self) -> Option<Selection> {
@@ -362,7 +362,7 @@ impl TurnRecord {
     }
 
     pub(crate) fn runs_of(&self, native: &str) -> Vec<Task> {
-        self.0.runs_of(native)
+        super::tasks::runs_of(&self.0.peek().log, native)
     }
 
     pub(crate) fn natives(&self) -> &Natives {
@@ -378,13 +378,8 @@ impl TurnRecord {
 
     pub(crate) fn take_up(&self) {
         let state = &mut *self.0.lock();
-        if state.turn.take_up(&mut state.log)
-            && let Some(text) = state.notice.take()
-        {
-            let item = state.log.next_id();
-            let notice = ThreadEvent::ItemStarted { item, kind: ItemKind::Notice, text, at: None };
-            state.log.publish(notice);
-            state.log.publish(ThreadEvent::ItemCompleted { item, at: None });
+        if state.turn.take_up(&mut state.log) {
+            state.branch.tell_notice(&mut state.log);
         }
     }
 
@@ -533,7 +528,7 @@ impl TurnRecord {
             if state.turn.handed() {
                 return None;
             }
-            state.turn.refusal(&mut state.setup_failed)
+            state.turn.refusal(|| state.setup.take_failure())
         };
         if refused.is_some() {
             return refused;
@@ -548,8 +543,8 @@ impl TurnRecord {
 
     pub(super) fn first_to_answer(&self) -> Option<WaitingMessage> {
         let state = self.0.peek();
-        let setting_up = state.setup.as_ref().is_some_and(|setup| setup.waits);
-        state.log.thread().next_waiting().filter(|_| !state.naming && !setting_up).cloned()
+        let held = state.branch.holds_messages() || state.setup.holds_messages();
+        state.log.thread().next_waiting().filter(|_| !held).cloned()
     }
 
     /// Also the number of the folder's checkpoint once they had all ended.
@@ -567,6 +562,6 @@ impl TurnRecord {
     }
 
     pub(super) fn reforked(&self) -> Option<Box<dyn agent::Agent>> {
-        self.0.reforked()
+        super::fork::reforked(&self.0)
     }
 }

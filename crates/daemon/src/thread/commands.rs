@@ -1,17 +1,18 @@
 //! The background commands of the agent's program, as the thread shows them. None is written to the thread's file, as
 //! they run only while the program does.
 
+use super::Thread;
 use super::log::{Log, Shown};
 use lithium_protocol::BackgroundCommand;
 
 #[derive(Default)]
-pub(super) struct Commands {
+pub(super) struct CommandsState {
     /// The commands the agent waits for that its program stopped listing while no turn ran. They are shown still, since
     /// the agent is woken to their end only as its next turn begins.
     ended: Vec<String>,
 }
 
-impl Commands {
+impl CommandsState {
     /// One the agent waits for is waited for while it is among them, and stays shown past them until the thread's next
     /// turn begins, where none runs.
     pub(super) fn show(&mut self, log: &mut Log, mut commands: Vec<BackgroundCommand>, idle: bool) {
@@ -69,5 +70,16 @@ impl Commands {
             let commands = log.thread().commands.iter().filter(|command| !went(command)).cloned().collect();
             log.show(Shown::Commands(commands));
         }
+    }
+}
+
+/// The thread as those who wait on its agent's background commands reach it.
+pub(crate) struct Commands<'a>(pub(super) &'a Thread);
+
+impl Commands<'_> {
+    /// Those of `ids` that can be waited for, which are now waited for or not as `awaited` says.
+    pub(crate) fn wait_for(&self, ids: &[String], awaited: bool) -> Vec<String> {
+        let state = &mut *self.0.record.peek();
+        state.commands.wait_for(&mut state.log, ids, awaited)
     }
 }

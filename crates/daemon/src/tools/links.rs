@@ -185,7 +185,7 @@ fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
         let named: LinkArguments = arguments(arguments_given)?;
         let thread = thread_of(&caller, named.thread_id)?;
         let target = target(&caller, &thread, &named).await?;
-        let already = thread.link_pull_request(agent_link(&target)).map_err(kept_not)?;
+        let already = thread.pull_requests().link(agent_link(&target)).map_err(kept_not)?;
         let mut said = identity(&target);
         said["alreadyLinked"] = json!(already);
         next_for(&thread, &mut said);
@@ -214,7 +214,7 @@ fn link_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) ->
         }
         let (mut linked, mut already) = (Vec::new(), Vec::new());
         for target in &targets {
-            match thread.link_pull_request(agent_link(target)).map_err(kept_not)? {
+            match thread.pull_requests().link(agent_link(target)).map_err(kept_not)? {
                 true => already.push(target),
                 false => linked.push(target),
             }
@@ -254,7 +254,7 @@ fn unlink(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Ca
         let named: LinkArguments = arguments(arguments_given)?;
         let thread = thread_of(&caller, named.thread_id)?;
         let target = target(&caller, &thread, &named).await?;
-        let was = thread.unlink_pull_request(&target.host, &target.repository(), target.number).map_err(kept_not)?;
+        let was = thread.pull_requests().unlink(&target.host, &target.repository(), target.number).map_err(kept_not)?;
         Ok(json!({"host": target.host, "repository": target.repository(), "number": target.number, "wasLinked": was}))
     })
 }
@@ -270,14 +270,14 @@ fn unlink_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) 
     Box::pin(async move {
         let by_state: ByState = arguments(arguments_given)?;
         let thread = thread_of(&caller, by_state.thread_id)?;
-        let links = thread.pull_requests();
+        let links = thread.pull_requests().links();
         let matching: Vec<(&PullRequestLink, PullRequestState)> = (links.iter())
             .filter_map(|link| Some((link, link.snapshot.as_ref()?.state)))
             .filter(|(_, state)| by_state.states.contains(state))
             .collect();
         let mut groups: Vec<(&str, &str, PullRequestState, Vec<u64>)> = Vec::new();
         for (link, state) in &matching {
-            thread.unlink_pull_request(&link.host, &link.repository, link.number).map_err(kept_not)?;
+            thread.pull_requests().unlink(&link.host, &link.repository, link.number).map_err(kept_not)?;
             let (host, repository) = (link.host.as_str(), link.repository.as_str());
             match groups.iter_mut().find(|group| (group.0, group.1, group.2) == (host, repository, *state)) {
                 Some(group) => group.3.push(link.number),
@@ -320,7 +320,7 @@ fn list(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
             None => 0,
         };
         let state = |link: &PullRequestLink| link.snapshot.as_ref().map_or(PullRequestState::Open, |read| read.state);
-        let linked: Vec<PullRequestLink> = (thread.pull_requests().into_iter())
+        let linked: Vec<PullRequestLink> = (thread.pull_requests().links().into_iter())
             .filter(|link| listing.states.as_ref().is_none_or(|states| states.contains(&state(link))))
             .collect();
         let page: Vec<Value> = linked.iter().skip(from).take(PAGE).map(entry).collect();

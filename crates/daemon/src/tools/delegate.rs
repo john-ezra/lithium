@@ -197,7 +197,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
         let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
         // A subagent its provider runs is no task the thread delegated.
-        let Some(task) = parent.task(id).filter(|task| !task.is_native()) else {
+        let Some(task) = parent.tasks().get(id).filter(|task| !task.is_native()) else {
             return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
         };
         match task.machine {
@@ -212,7 +212,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failure> {
     let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
     let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
-    let Some(task) = parent.task(id) else {
+    let Some(task) = parent.tasks().get(id) else {
         return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
     };
     // A child on another machine is read there, by `thread_read`; its questions and approvals are answered there.
@@ -225,7 +225,7 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
     let (question, approval) = (open(ItemKind::Question), open(ItemKind::PermissionRequest));
     let (status, work, summary) = match &task.ended {
         Some(ended) => {
-            parent.deliver(id);
+            parent.tasks().deliver(id);
             let summary = delegation::result_text(caller.daemon.store(), &ended.result).await;
             (status_name(ended.status), "result_available", Some(summary))
         }

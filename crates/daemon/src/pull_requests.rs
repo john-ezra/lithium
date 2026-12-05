@@ -142,7 +142,9 @@ pub(crate) async fn watch(
         return Err(NotWatched::FromChild);
     }
     let (host, repository, number) = (target.host.clone(), target.repository(), target.number);
-    let link = |thread: &Thread| thread.pull_requests().into_iter().find(|link| link.names(&host, &repository, number));
+    let link = |thread: &Thread| {
+        thread.pull_requests().links().into_iter().find(|link| link.names(&host, &repository, number))
+    };
     let before = link(thread);
     let was_watching = before.as_ref().is_some_and(|link| link.watching().is_some());
     let ended = |state| WatchOutcome { was_watching, watching: false, ended: Some(state), checks: None };
@@ -157,6 +159,7 @@ pub(crate) async fn watch(
     if was_watching {
         if let Some(until_merged) = until_merged {
             thread
+                .pull_requests()
                 .change_watch(&host, &repository, number, |watch| watch.until_merged = until_merged)
                 .map_err(NotWatched::NotKept)?;
         }
@@ -178,11 +181,11 @@ pub(crate) async fn watch(
         read.as_ref().map(|_| checks == Some("pending")),
     );
     let snapshot = read.as_ref().map(PullRequestDetails::snapshot);
-    thread.begin_watch(agent_link(target), begun.clone(), snapshot).map_err(NotWatched::NotKept)?;
+    thread.pull_requests().watch(agent_link(target), begun.clone(), snapshot).map_err(NotWatched::NotKept)?;
     // The watch's first read, so that checks finishing before the next look are news.
     if let Some(read) = &read {
         let (watch, news) = watch::weigh(&begun, read, number, &target.url, now);
-        thread.read_watches(vec![WatchRead {
+        thread.pull_requests().read_watches(vec![WatchRead {
             host: host.clone(),
             repository: repository.clone(),
             number,
@@ -198,7 +201,7 @@ pub(crate) async fn watch(
 
 /// Says whether the thread watched it.
 pub(crate) fn unwatch(thread: &Thread, target: &Target) -> Result<bool, &'static str> {
-    thread.change_watch(&target.host, &target.repository(), target.number, |watch| watch.ended = true)
+    thread.pull_requests().change_watch(&target.host, &target.repository(), target.number, |watch| watch.ended = true)
 }
 
 pub(crate) fn agent_link(target: &Target) -> PullRequestLink {
