@@ -1165,11 +1165,12 @@ impl Daemon {
         host: &str,
         repository: &str,
         number: u64,
-    ) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+        page: Option<u32>,
+    ) -> Option<impl Future<Output = Result<(Diff, Option<u32>), String>> + Send + 'static> {
         let folder = self.lock().get(&id)?.thread.folder();
         let (git, target) = (self.git.clone(), Target::of(host, repository, number));
         let unnamed = format!("{repository} names no repository on GitHub.");
-        Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?).await })
+        Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?, page).await })
     }
 
     pub(crate) fn file(

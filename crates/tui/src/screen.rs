@@ -1677,8 +1677,8 @@ impl Screen {
                 self.pull_request_read(app, *request, Ok(pull_request));
             }
             DaemonMessage::NoPullRequest { request, reason, .. } => self.pull_request_read(app, *request, Err(reason)),
-            DaemonMessage::PullRequestDiff { request, diff, .. } => {
-                self.pull_request_changes_read(app, *request, Ok(diff));
+            DaemonMessage::PullRequestDiff { request, diff, more, .. } => {
+                self.pull_request_changes_read(app, *request, Ok((diff, *more)));
             }
             DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
                 self.pull_request_changes_read(app, *request, Err(reason));
@@ -2177,7 +2177,11 @@ impl Screen {
                     self.draw_companions(app);
                     Some(Pointed::Marked)
                 }
-                Some(Companion::PullRequest(id)) => self.pull_request_panes.get_mut(&id)?.point(row),
+                Some(Companion::PullRequest(id)) => {
+                    let pointed = self.pull_request_panes.get_mut(&id)?.point(row);
+                    self.read_more_pull_request_changes(app, id);
+                    pointed
+                }
                 Some(Companion::Terminal(_) | Companion::File(_)) => None,
             },
             Some(Over::List | Over::Details) => None,
@@ -5498,28 +5502,49 @@ impl Screen {
     }
 
     fn read_pull_request_changes(&mut self, app: &App, id: PullRequestId) {
+        self.ask_pull_request_changes(app, id, None);
+    }
+
+    /// Where its changes come a page at a time and the user has come near the last file read.
+    fn read_more_pull_request_changes(&mut self, app: &App, id: PullRequestId) {
+        let page = self.pull_request_panes.get(&id).and_then(PullRequestPane::wants_more);
+        if page.is_some() {
+            self.ask_pull_request_changes(app, id, page);
+        }
+    }
+
+    fn ask_pull_request_changes(&mut self, app: &App, id: PullRequestId, page: Option<u32>) {
         let Some(thread) = self.shown_id() else { return };
         let up = self.up(thread.machine);
         let Some(pane) = self.pull_request_panes.get_mut(&id) else { return };
         self.pull_requests_asked += 1;
         let request = self.pull_requests_asked;
         let ((host, repository), number) = (id.place(), id.number());
-        pane.ask_changes(request);
+        match page {
+            Some(_) => pane.ask_more(request),
+            None => pane.ask_changes(request),
+        }
         if !up {
             pane.changes_unanswered(app, UNREACHED);
         } else if !(self.send)(
             thread.machine,
-            ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number },
+            ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number, page },
         ) {
             pane.changes_unanswered(app, DROPPED);
         }
     }
 
-    fn pull_request_changes_read(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
+    fn pull_request_changes_read(
+        &mut self,
+        app: &App,
+        request: u64,
+        said: Result<(&lithium_protocol::Diff, Option<u32>), &String>,
+    ) {
         let said = said.map_err(String::as_str);
         let mut panes = self.pull_request_panes.iter_mut();
         let answered = panes.find_map(|(id, pane)| pane.changes_answered(app, request, said).then_some(*id));
         if let Some(id) = answered {
+            self.read_more_pull_request_changes(app, id);
             self.draw_pull_request(app, id);
         }
     }
@@ -5582,7 +5607,7 @@ impl Screen {
                 return true;
             }
             Some(pull_request::Asked::Act(act)) => self.act_on_pull_request(app, id, act),
-            None => {}
+            None => self.read_more_pull_request_changes(app, id),
         }
         self.draw_pull_request(app, id);
         took
