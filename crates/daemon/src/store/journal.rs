@@ -39,6 +39,16 @@ pub(crate) enum RecordFailure {
     Failed(String),
 }
 
+/// In words for the user.
+impl From<RecordFailure> for String {
+    fn from(failure: RecordFailure) -> Self {
+        match failure {
+            RecordFailure::Closed => "the daemon is stopping".to_owned(),
+            RecordFailure::Failed(why) => why,
+        }
+    }
+}
+
 pub(super) struct PartialWrite {
     pub landed: usize,
     pub error: io::Error,

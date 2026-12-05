@@ -29,6 +29,8 @@ pub(super) struct Log {
     summary: ThreadSummary,
     list: ListSender,
     activity: Activity,
+    /// What the thread's agent last kept, as its file holds it.
+    kept: Option<String>,
 }
 
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
@@ -104,6 +106,7 @@ impl Log {
         next_item: u64,
         journal: Journal,
         activity: Activity,
+        kept: Option<String>,
         rested: bool,
         list: ListSender,
     ) -> Self {
@@ -111,7 +114,7 @@ impl Log {
         // No one following the list is not a failure.
         let _ = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
-        Self { thread, resting: rested, rests: 0, next_item, journal, followers, summary, list, activity }
+        Self { thread, resting: rested, rests: 0, next_item, journal, followers, summary, list, activity, kept }
     }
 
     /// Its conversation may be set aside, as [`Snapshot::rest`] says, until [`Self::bring_back`] has it.
@@ -130,6 +133,10 @@ impl Log {
 
     pub(super) fn activity(&self) -> Activity {
         self.activity
+    }
+
+    pub(super) fn kept(&self) -> Option<&String> {
+        self.kept.as_ref()
     }
 
     /// Whether the store has closed, after which the file takes nothing more.
@@ -217,8 +224,9 @@ impl Log {
     }
 
     /// For the agent alone, never told: what it last kept.
-    pub(super) fn keep(&self, kept: &str) {
+    pub(super) fn keep(&mut self, kept: &str) {
         self.journal.keep(kept);
+        self.kept = Some(kept.to_owned());
     }
 
     /// `None` once the thread is deleted.

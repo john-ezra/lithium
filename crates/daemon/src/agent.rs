@@ -2,7 +2,7 @@ use crate::account::Account;
 use crate::attachments::Attached;
 use crate::store::Store;
 use crate::subagents::Subagents;
-use crate::thread::Record;
+use crate::thread::TurnRecord;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Input, ItemId,
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
@@ -283,7 +283,7 @@ fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
 /// The record says which items are still open, so an item ended by the user, as a request is by an answer or an
 /// interrupt, is ended once.
 pub struct Turn {
-    record: Arc<Record>,
+    record: TurnRecord,
     store: Store,
     account: Account,
     from_user: mpsc::UnboundedReceiver<FromUser>,
@@ -297,7 +297,7 @@ pub struct Turn {
 
 /// Kept with the provider's program; dropped, it tells that none runs.
 pub struct Background {
-    record: Arc<Record>,
+    record: TurnRecord,
 }
 
 impl Background {
@@ -372,7 +372,7 @@ impl Turn {
     /// `None` once the thread's file can no longer be written: a turn the file never heard of would leave its message
     /// waiting when the daemon comes back, and could not be told of then.
     pub(crate) fn begin(
-        record: Arc<Record>,
+        record: TurnRecord,
         store: Store,
         account: Account,
         opening: &TurnOpener,
@@ -381,12 +381,12 @@ impl Turn {
             TurnOpener::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
             TurnOpener::Woke(_) => (None, Vec::new()),
         };
-        let (opening, from_user, interrupted) = record.begin_turn(opening)?;
+        let (opening, from_user, interrupted) = record.begin(opening)?;
         let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
         Some((turn, interrupted))
     }
 
-    pub(crate) fn left_running(record: Arc<Record>, store: Store, account: Account) -> Option<Self> {
+    pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
         let (chose, attached, set_aside, todos) = (None, Vec::new(), false, None);
