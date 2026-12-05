@@ -8,7 +8,7 @@ pub(crate) mod watch;
 use crate::child::group::Written;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::{PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{PullRequestAt, PullRequestSnapshot, PullRequestState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -345,17 +345,7 @@ pub(crate) struct Target {
 impl Target {
     /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub(crate) fn parse(url: &str) -> Option<Self> {
-        let rest = url.trim().strip_prefix("https://")?;
-        let mut parts = rest.split(['/', '?', '#']);
-        let (host, owner, name, pull, number) =
-            (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        let number = number.parse().ok().filter(|number| *number > 0)?;
-        let named =
-            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-        if pull != "pull" || host.is_empty() || !named(owner) || !named(name) {
-            return None;
-        }
-        let (host, owner, name) = (host.to_lowercase(), owner.to_lowercase(), name.to_lowercase());
+        let PullRequestAt { host, owner, name, number } = PullRequestAt::parse(url)?;
         Some(Self { host, owner, name, number, url: url.trim().to_owned() })
     }
 

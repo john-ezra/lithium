@@ -44,6 +44,7 @@ mod notify;
 mod opener;
 mod page;
 mod panes;
+mod projects;
 mod pull_request;
 mod recall;
 #[cfg(test)]

@@ -113,6 +113,8 @@ pub struct List {
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     grouping: Grouping,
+    /// Else a project's folder shows only while it has active threads or a new thread is being started in it.
+    every_project: bool,
     /// A thread's number from an earlier connection may name another conversation on a daemon that came back on other
     /// state, so nothing is deleted by one.
     listed: HashSet<Machine>,
@@ -474,6 +476,11 @@ impl<'a> OnMachine<'a> {
         projects_in_order(own).into_iter().cloned().collect()
     }
 
+    /// Every machine's, as [`List::pickable`] gives them from this machine.
+    pub fn pickable(&self) -> Vec<Pickable> {
+        self.list.pickable(self.machine, None)
+    }
+
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
         self.list.row_word(self.machine, thread, theme)
     }
@@ -482,6 +489,19 @@ impl<'a> OnMachine<'a> {
         let machine = self.machine;
         self.list.row_threads().filter(move |(at, ..)| at.machine == machine).map(|(_, thread, _)| thread)
     }
+}
+
+/// A group of projects as the palette and a new thread's project picker offer it, by the project it acts on.
+#[derive(Clone)]
+pub struct Pickable {
+    pub key: Key,
+    pub at: ProjectAt,
+    pub title: String,
+    pub folder: String,
+    /// The other machines its projects are on, as T3 Code's badge says them, or empty where all are on this one.
+    pub on: String,
+    /// Each of its projects' titles and folders, which the palette finds it by, as T3 Code's finds a group.
+    pub names: Vec<String>,
 }
 
 pub struct Here<'a> {
@@ -610,6 +630,7 @@ impl List {
             projects: HashMap::new(),
             threads: HashMap::new(),
             grouping: Grouping::default(),
+            every_project: false,
             listed: HashSet::new(),
             cursor: None,
             archive: false,
@@ -645,6 +666,10 @@ impl List {
 
     fn margin(&self) -> u16 {
         if self.column { GUTTER } else { 1 }
+    }
+
+    pub fn list_every_project(&mut self, every: bool) {
+        self.every_project = every;
     }
 
     pub fn replace(
@@ -876,11 +901,44 @@ impl List {
     }
 
     fn group(&self, key: Key) -> Option<Group<'_>> {
-        group::groups(&self.projects, &self.grouping).into_iter().find(|group| group.key == key)
+        self.groups().into_iter().find(|group| group.key == key)
     }
 
     fn acts_on(&self, key: Key, machine: Machine) -> Option<(ProjectAt, &Project)> {
         self.group(key).map(|group| group.acts_on(machine))
+    }
+
+    /// A row for each group, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
+    /// every machine's projects, whether or not the list shows their folder. Each acts on its project on `machine`
+    /// where it has one.
+    pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<Pickable> {
+        let current = current.and_then(|at| self.key_of(at));
+        let pick = |group: Group| {
+            let (at, project) = group.acts_on(machine);
+            let mut elsewhere: Vec<&str> =
+                group.members().iter().filter_map(|(at, _)| self.machines.paired_name(at.machine)).collect();
+            let (remote, here) = (elsewhere.len(), group.members().len());
+            elsewhere.sort_by_cached_key(|name| name.to_lowercase());
+            elsewhere.dedup();
+            let on = match () {
+                () if elsewhere.is_empty() => String::new(),
+                () if remote < here => format!("also on {}", elsewhere.join(", ")),
+                () => format!("on {}", elsewhere.join(", ")),
+            };
+            let (title, folder) = (group.title().to_owned(), project.folder.clone());
+            let names = group.members().iter().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
+            Pickable { key: group.key, at, title, folder, on, names: names.collect() }
+        };
+        let mut pickable: Vec<Pickable> = self.groups().into_iter().map(pick).collect();
+        if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
+            let current = pickable.remove(at);
+            pickable.insert(0, current);
+        }
+        pickable
+    }
+
+    fn groups(&self) -> Vec<Group<'_>> {
+        group::groups(&self.projects, &self.grouping)
     }
 
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
@@ -901,21 +959,24 @@ impl List {
     }
 
     pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {
-        self.newest_where(id, |_| true)
-    }
-
-    /// T3 Code takes the latest by the user's last message; here the newer thread is taken.
-    pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
-        self.newest_where(id, |thread| thread.place.settled.is_none())
-    }
-
-    fn newest_where(&self, id: ProjectAt, keep: impl Fn(&ThreadSummary) -> bool) -> Option<ThreadAt> {
         let listed = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
-            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none() && keep(thread)
+            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none()
         };
         let family = self.family();
         let own = self.threads.iter().filter(|(at, _)| family.parent(**at).is_none());
         own.filter(listed).map(|(at, _)| *at).max_by_key(|at| at.id.0)
+    }
+
+    /// The open thread of its group active last, as T3 Code opens a project from its palette.
+    pub fn newest_open_among(&self, id: ProjectAt) -> Option<ThreadAt> {
+        let group = self.group(self.key_of(id)?)?;
+        let family = self.family();
+        let open = self.threads.iter().filter(|(at, thread)| {
+            let member = group.members().iter().any(|(project, _)| *project == At::new(at.machine, thread.project));
+            member && family.parent(**at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
+        });
+        let last = open.max_by_key(|(at, thread)| (thread.active, at.machine == id.machine, at.id.0));
+        last.map(|(at, _)| *at)
     }
 
     fn asks(&self, family: &Family, id: ThreadAt) -> bool {
@@ -2487,7 +2548,7 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
             }
         }
         let drafted = group.members().iter().any(|(at, _)| Some(*at) == drafting);
-        if active.is_empty() && !drafted {
+        if active.is_empty() && !drafted && !list.every_project {
             continue;
         }
         folders.push(Row::Project(group));

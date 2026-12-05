@@ -40,6 +40,7 @@ use crate::notify::{Notifications, Watched};
 use crate::opener;
 use crate::page;
 use crate::panes::{Axis, Beside, Companion, Pane, Panes, Toward};
+use crate::projects::{self, ProjectPicker};
 use crate::pull_request::{self, PullRequestId, PullRequestPane};
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
@@ -61,7 +62,7 @@ use lithium_protocol::{
     ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId,
     ThreadState, ThreadSummary, Upload,
 };
-use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -70,6 +71,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -194,10 +196,11 @@ pub fn build(
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let clipboard: Clipboard = Rc::new(clipboard);
     let keys = Rc::new(RefCell::new(keys));
-    let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
+    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
     });
+    list.list_every_project(interface.lists_every_project());
     let named = || KeysLine::new(&keys, &clicks);
     let changes = Changes::new(app, &rooms.changes, named(), &clicks);
     let launcher = Launcher::new(app, &rooms.launcher, &clicks);
@@ -205,6 +208,7 @@ pub fn build(
     let dialog = popup.room();
     let chooser = Chooser::new(app, dialog, named(), &clicks);
     let branch_picker = BranchPicker::new(app, dialog, named(), &clicks);
+    let project_picker = ProjectPicker::new(app, dialog, named(), &clicks);
     let agents = Agents::new(app, dialog, named(), &clicks);
     let actions = Actions::new(app, dialog, named(), &clicks);
     let accounts = Accounts::new(app, dialog, named(), &clicks, {
@@ -224,6 +228,8 @@ pub fn build(
     page_keys.clicked_in(&cue);
     let aside_keys = named();
     aside_keys.clicked_in(&aside);
+    let asks_keys = keys_line::Named::new(&clicks);
+    asks_keys.clicked_in(&asks);
     let details = Details::new(app, &beside, &clicks);
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
@@ -233,9 +239,16 @@ pub fn build(
         main.add(&companion.absolute());
     }
     main.add(&refused);
-    for view in
-        [&chooser.view, &branch_picker.view, &agents.view, &actions.view, &rewind.view, &fork.view, &search.view]
-    {
+    for view in [
+        &chooser.view,
+        &branch_picker.view,
+        &project_picker.view,
+        &agents.view,
+        &actions.view,
+        &rewind.view,
+        &fork.view,
+        &search.view,
+    ] {
         popup.add(view);
     }
     for view in [
@@ -334,6 +347,7 @@ pub fn build(
             refused_text,
             chooser,
             branch_picker,
+            project_picker,
             agents,
             actions,
             rewind,
@@ -387,6 +401,7 @@ pub fn build(
             cue_row,
             hero,
             asks,
+            asks_keys,
             aside,
             aside_keys,
             below,
@@ -712,6 +727,17 @@ pub fn build(
             }
         }
     });
+    screen.borrow().project_picker.on_typed({
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade()
+                && let Ok(mut screen) = screen.try_borrow_mut()
+            {
+                screen.project_picker.typed();
+                screen.draw_over(cx.app());
+            }
+        }
+    });
     screen.borrow().list.on_typed({
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -769,6 +795,7 @@ enum Over {
     Details,
     Chooser,
     Branches,
+    Projects,
     Agents,
     Actions,
     Rewind,
@@ -815,6 +842,7 @@ impl Over {
             Self::Details
             | Self::Chooser
             | Self::Branches
+            | Self::Projects
             | Self::Agents
             | Self::Actions
             | Self::Rewind
@@ -1114,6 +1142,7 @@ struct Screen {
     refused_text: Text,
     chooser: Chooser,
     branch_picker: BranchPicker,
+    project_picker: ProjectPicker,
     agents: Agents,
     actions: Actions,
     rewind: Rewind,
@@ -1175,6 +1204,8 @@ struct Screen {
     cue_row: View,
     hero: View,
     asks: Text,
+    /// A click on the project the page names chooses another.
+    asks_keys: keys_line::Named,
     aside: Text,
     aside_keys: KeysLine,
     below: View,
@@ -1280,6 +1311,7 @@ fn page_first(command: Command) -> bool {
             | Model
             | Effort
             | Mode
+            | Project
             | Host
             | CycleHost
             | Branch
@@ -1338,6 +1370,7 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
         Over::Chooser if chooser.shows_run_context() => Some(Command::Host),
         Over::Chooser => Some(Command::Model),
         Over::Branches => Some(Command::Branch),
+        Over::Projects => Some(Command::Project),
         Over::Agents => Some(Command::Agents),
         Over::Actions => Some(Command::Git),
         Over::Rewind => Some(Command::Rewind),
@@ -2012,7 +2045,7 @@ impl Screen {
             }
             Key::Opens(thread) => self.open(app, thread),
             Key::OpensBeside(thread) => self.open_beside(app, thread),
-            Key::Follows { target, edit } => self.follow(app, target, edit),
+            Key::Follows { target, elsewhere } => self.follow(app, target, elsewhere),
         }
     }
 
@@ -2027,6 +2060,11 @@ impl Screen {
         let right =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
+        // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
+        let on = match on {
+            Some(Click::Key(_)) => on,
+            on => self.link_under(app, event).or(on),
+        };
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.refused.visible(false);
@@ -2097,6 +2135,10 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => Some(Then::Press(key)),
+            Some(Click::Link(target)) => {
+                self.follow(app, target, false);
+                Some(Then::Draw)
+            }
             Some(Click::Row(row) | Click::Text(row)) => Some(match self.point(app, row)? {
                 Pointed::Press(key) => Then::Press(key),
                 Pointed::Marked => Then::Draw,
@@ -2104,6 +2146,23 @@ impl Screen {
             // It may have given a text box the keyboard, which a view's keys line then says.
             None => Some(Then::Draw),
         }
+    }
+
+    /// The address a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
+    /// click with one is the terminal's, which opens the link itself, and a terminal's program has its own clicks.
+    fn link_under(&self, app: &App, event: &MouseEvent) -> Option<Click> {
+        let left =
+            matches!(event.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left));
+        if !left || event.modifiers != Modifiers::NONE {
+            return None;
+        }
+        let (Pane::Thread | Pane::Companion(Companion::Child(_) | Companion::PullRequest(_))) = self.pane_at(event)?
+        else {
+            return None;
+        };
+        let session = app.session();
+        let link = session.link_id(i32::from(event.x), i32::from(event.y)).ok()??;
+        links::address(&session.context().link_url(link).ok()?).map(Click::Link)
     }
 
     fn press(&mut self, app: &App, press: details::Press) {
@@ -2193,6 +2252,7 @@ impl Screen {
             Some(Over::List | Over::Details) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
             Some(Over::Branches) => self.branch_picker.point(row),
+            Some(Over::Projects) => self.project_picker.point(row),
             Some(Over::Agents) => self.agents.point(row),
             Some(Over::Actions) => self.actions.point(app, row),
             Some(Over::Rewind) => self.rewind.point(row),
@@ -2258,6 +2318,7 @@ impl Screen {
             Over::Details => self.details_key(app, key),
             Over::Chooser => self.chooser_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Branches => self.branches_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Projects => self.projects_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Actions => self.actions_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Rewind => self.rewind_key(app, key, back) && !key.matches("ctrl+c"),
@@ -2538,6 +2599,7 @@ impl Screen {
             }
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
+            Command::Project => matches!(self.shown, Shown::New(New { stage: Stage::Typing, .. })),
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
@@ -2762,6 +2824,7 @@ impl Screen {
                 self.choice.toggle(&self.message);
                 self.refresh(app);
             }
+            Command::Project => self.show_project_picker(app),
             Command::Host => self.show_run_context(app),
             Command::Branch => self.show_branch_picker(app),
             Command::CycleHost => {
@@ -3161,6 +3224,7 @@ impl Screen {
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
             works(Command::Model).then(|| key(Command::Model)).flatten(),
             works(Command::Mode).then(|| key(Command::Mode)).flatten(),
+            works(Command::Project).then(|| key(Command::Project)).flatten(),
             works(Command::Host).then(|| key(Command::Host)).flatten(),
             works(Command::Worktree)
                 .then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" }))
@@ -3186,8 +3250,13 @@ impl Screen {
             (sends && choosing).then(|| key(Command::SendInBackground)).flatten(),
             (sends && queue && views).then(|| key(Command::SendAndNew)).flatten(),
         ];
-        let aside =
-            (choosing && !alone).then(|| named(Command::NewWithoutProject, "start without a project")).flatten();
+        // As T3 Code offers its project picker below the headline of a thread without one.
+        let aside = match () {
+            () if alone => named(Command::Project, "choose a project"),
+            () if choosing => named(Command::NewWithoutProject, "start without a project"),
+            () => None,
+        };
+        let project_key = bindings.key_of(Command::Project, works).and_then(|key| keys::key_named(&key));
         let threads_key = bindings.key_of(Command::Threads, works);
         let agents_key = bindings.key_of(Command::Agents, works);
         drop(bindings);
@@ -3218,7 +3287,10 @@ impl Screen {
         };
         let width = usize::from(self.lane.width());
         let room = width.saturating_sub(margins);
-        self.asks.set_text(self.asks(app, room));
+        let (asks, chooses) = self.asks(app, room);
+        self.asks.set_text(asks);
+        let chooses = chooses.zip(project_key);
+        self.asks_keys.show(vec![keys_line::Line::keyed(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
         self.say_composer(app, primary, usize::from(self.lane.width().saturating_sub(BLOCK_SIDES)));
@@ -3638,8 +3710,48 @@ impl Screen {
         self.cover_with_chooser(app, Choosing::RunOn { machines, on, worktree });
     }
 
+    /// The project the new thread shown is in, which is none while it has no folder.
+    fn new_project(&self) -> Option<ProjectAt> {
+        let Shown::New(new) = &self.shown else { return None };
+        self.list.project_in(self.on, &new.folder).map(|project| At::new(self.on, project.id))
+    }
+
+    /// With no project to choose, the headline adds one, as T3 Code's does.
+    fn show_project_picker(&mut self, app: &App) {
+        if !projects::any_to_choose(&self.list.pickable(self.on, None)) {
+            return self.run(app, Command::AddProject);
+        }
+        self.cover(app, Over::Projects);
+        self.project_picker.show();
+        self.draw_over(app);
+    }
+
+    fn projects_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        let offered = self.list.pickable(self.on, self.new_project());
+        let Some(chose) = self.project_picker.key(key, &offered, back) else { return false };
+        match chose {
+            None => self.draw_over(app),
+            Some(projects::Chose::Back) => self.reveal(app),
+            Some(projects::Chose::Project(project)) => {
+                self.reveal(app);
+                if let Some(folder) =
+                    self.list.on(project.machine).project(project.id).map(|found| found.folder.clone())
+                {
+                    self.move_new(app, project.machine, folder);
+                }
+            }
+            Some(projects::Chose::Add) => {
+                self.reveal(app);
+                self.run(app, Command::AddProject);
+            }
+        }
+        true
+    }
+
+    /// What was typed stays in the box, as T3 Code moves a draft.
     fn move_new(&mut self, app: &App, machine: Machine, folder: String) {
-        if machine == self.on || !self.to_start() {
+        let Shown::New(New { stage: Stage::Typing, folder: from, .. }) = &self.shown else { return };
+        if (machine, &folder) == (self.on, from) {
             return;
         }
         let runs = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
@@ -3650,7 +3762,7 @@ impl Screen {
         if let Shown::New(new) = &mut self.shown {
             (new.folder, new.named, new.choice, new.carried, new.base) = (folder, named, choice, carried, None);
         }
-        // A machine chosen by hand no longer follows the default one.
+        // A place chosen by hand no longer follows the default one.
         self.homing = false;
         // The menu's commands are the old daemon's, offered in its folder.
         self.menu.forget();
@@ -3899,19 +4011,25 @@ impl Screen {
         matches!(&self.shown, Shown::New(new) if new.folder.is_empty())
     }
 
-    fn asks(&self, app: &App, room: usize) -> Vec<Span<'static>> {
-        let Shown::New(new) = &self.shown else { return Vec::new() };
+    /// With the columns that choose another project, which are the project's name or the words asking for one.
+    fn asks(&self, app: &App, room: usize) -> (Vec<Span<'static>>, Option<Range<usize>>) {
+        let Shown::New(new) = &self.shown else { return (Vec::new(), None) };
         let project = self.list.project_in(self.on, &new.folder).map(|project| one_line(app, &project.title));
         let asks = match project {
             _ if self.alone() => "What should we work on?",
             _ if new.folder.is_empty() && self.homing && self.unlisted() => "",
-            _ if new.folder.is_empty() => "Add a project to start",
+            _ if new.folder.is_empty() => {
+                let asks = cut_end(app, "Add a project to start", room);
+                let chooses = 0..columns(app, &asks);
+                return (vec![asks.into()], Some(chooses));
+            }
             Some(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
-                return vec![BUILD_IN.into(), project.bold(), "?".into()];
+                let chooses = columns(app, BUILD_IN)..columns(app, &format!("{BUILD_IN}{project}"));
+                return (vec![BUILD_IN.into(), project.bold(), "?".into()], Some(chooses));
             }
             _ => "What should we build?",
         };
-        vec![cut_end(app, asks, room).into()]
+        (vec![cut_end(app, asks, room).into()], None)
     }
 
     fn starting(&self) -> bool {
@@ -4238,7 +4356,7 @@ impl Screen {
         match over {
             Over::List | Over::Details => {}
             // Shown, and given the keyboard, once it covers the page.
-            Over::Chooser | Over::Branches => {}
+            Over::Chooser | Over::Branches | Over::Projects => {}
             Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
@@ -4378,6 +4496,11 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
+            Act::EveryProject(every) => {
+                self.interface.list_every_project(every);
+                self.list.list_every_project(every);
+                self.list_changed(app);
+            }
             Act::Accounts => self.cover(app, Over::Accounts),
             Act::Writer => self.cover(app, Over::Writer),
             Act::Project(project) => self.show_defaults(app, project),
@@ -4408,6 +4531,7 @@ impl Screen {
             themes: self.look.offered(),
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
+            every_project: self.interface.lists_every_project(),
             accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
             writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
             mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
@@ -5769,19 +5893,24 @@ impl Screen {
         }
     }
 
-    /// A link chosen in the thread shown: a file to show beside it or to edit, or an address for the browser, which
-    /// opens only as the user chooses it, as T3 Code opens one.
-    fn follow(&mut self, app: &App, target: Target, edit: bool) {
+    /// A link chosen in the thread shown: a file to show beside it or to edit, a pull request to show beside it or to
+    /// browse, or another address for the browser, which opens only as the user chooses it, as T3 Code opens one.
+    fn follow(&mut self, app: &App, target: Target, elsewhere: bool) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let folder = conversation.borrow().thread().folder.clone();
         match target {
-            Target::Web(address) => {
-                if let Err(why) = opener::browse(&address) {
+            Target::PullRequest { at, .. } if !elsewhere => {
+                self.open_pull_request(app, PullRequestId::named(&at.host, &at.repository(), at.number));
+            }
+            Target::Web(url) | Target::PullRequest { url, .. } => {
+                if let Err(why) = opener::browse(&url) {
                     self.note(why);
                     self.refresh(app);
                 }
             }
-            Target::File { path, line } if edit => self.edit(app, links::local(&folder, &path), line.unwrap_or(1)),
+            Target::File { path, line } if elsewhere => {
+                self.edit(app, links::local(&folder, &path), line.unwrap_or(1));
+            }
             Target::File { path, line } => self.open_file(app, FileId::of(&links::named(&folder, &path)), line),
         }
     }
@@ -5921,7 +6050,6 @@ impl Screen {
         let here = At::new(self.on, thread.id);
         kept.map(|companion| match companion {
             Companion::Terminal(number) if reachable && !thread.terminals.contains(&number) => None,
-            Companion::PullRequest(id) if id.in_thread(thread).is_none() => None,
             companion => companion.map_child(|beside| {
                 let id = match beside {
                     Beside::Task(task) => children.of(thread.tasks.iter().find(|named| named.id == task)?)?,
@@ -6272,6 +6400,7 @@ impl Screen {
             Over::Details => self.details.unmark(),
             Over::Chooser => self.chooser.hide(),
             Over::Branches => self.branch_picker.hide(),
+            Over::Projects => self.project_picker.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
             Over::Rewind => self.rewind.hide(),
@@ -6409,6 +6538,10 @@ impl Screen {
             Over::Branches => {
                 let listed = self.shown_folder().and_then(|folder| self.branches.get(&(self.on, folder)));
                 self.branch_picker.draw(app, listed);
+            }
+            Over::Projects => {
+                let offered = self.list.pickable(self.on, self.new_project());
+                self.project_picker.draw(app, &offered);
             }
             Over::Rewind => self.rewind.draw(app),
             Over::Fork => self.fork.draw(app),
@@ -6914,7 +7047,14 @@ impl Screen {
         let (id, folder) = (At::new(machine, project.id), project.folder.clone());
         self.list.update_project(machine, project);
         let (_, agent, _) = self.here();
+        let drafted = matches!(self.shown, Shown::New(New { stage: Stage::Typing, .. })) && self.typed_any();
         match asked {
+            // As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
+            Some(Opening::AddProject(_)) if self.over == Some(Over::List) && drafted => {
+                self.reveal(app);
+                self.move_new(app, machine, folder);
+                self.list.choose_project(id);
+            }
             Some(Opening::AddProject(_)) if self.over == Some(Over::List) => match self.list.newest_in(id) {
                 Some(thread) => self.open(app, thread),
                 None => {
@@ -7750,6 +7890,7 @@ impl Screen {
             Some(Over::Details) => ("Here, in the details", details::HINTS.to_vec()),
             Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
             Some(Over::Branches) => ("Here, among the branches", self.branch_picker.named.all()),
+            Some(Over::Projects) => ("Here, among the projects", self.project_picker.named.all()),
             Some(Over::Agents) => ("Here, among the agents", self.agents.named.all()),
             Some(Over::Actions) => ("Here, in the Git actions", self.actions.named.all()),
             Some(Over::Rewind) => ("Here, in Edit from here", self.rewind.named.all()),
@@ -7814,6 +7955,7 @@ impl Screen {
             Over::Details => &self.details.view,
             Over::Chooser => &self.chooser.view,
             Over::Branches => &self.branch_picker.view,
+            Over::Projects => &self.project_picker.view,
             Over::Agents => &self.agents.view,
             Over::Actions => &self.actions.view,
             Over::Rewind => &self.rewind.view,
@@ -7913,17 +8055,16 @@ impl Screen {
                 self.draw_over(app)
             }
             Some(search::Chosen::Project(project)) => {
-                let project = At::new(self.on, project);
-                let folder = self.list.on(self.on).project(project.id).map(|project| project.folder.clone());
-                match (self.list.newest_open_in(project), folder) {
+                let folder = self.list.on(project.machine).project(project.id).map(|project| project.folder.clone());
+                match (self.list.newest_open_among(project), folder) {
                     (Some(thread), _) => {
                         self.find_after = None;
                         self.open(app, thread);
                     }
                     (None, Some(folder)) => {
                         let (_, agent, _) = self.here();
-                        let new = self.new_from_here(self.on, agent, folder);
-                        self.show_page(app, self.on, Shown::New(new));
+                        let new = self.new_from_here(project.machine, agent, folder);
+                        self.show_page(app, project.machine, Shown::New(new));
                     }
                     (None, None) => self.draw_over(app),
                 }
@@ -10644,6 +10785,52 @@ mod tests {
                 .collect();
             assert_eq!(modes, [(mini, Some(runs_in))], "chosen: {named}");
         }
+    }
+
+    /// A project with no thread has no folder in the list, so the headline is the way to it, and what was typed must
+    /// go with the thread to that project's machine and folder.
+    #[test]
+    fn a_new_thread_moved_to_another_machines_project_from_its_headline_starts_there_with_what_was_typed() {
+        let start = Start::New { agent: None, folder: "/home/someone/lithium".to_owned() };
+        let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |projects, threads| {
+            let (agents, remembered) = (vec!["test".to_owned()], Default::default());
+            DaemonMessage::List {
+                choosing: agents.clone(),
+                agents,
+                accounts: Vec::new(),
+                remembered,
+                projects,
+                threads,
+            }
+        };
+        let here = vec![summary(1, "/home/someone/lithium", "Fix the list", ThreadState::Idle)];
+        app.proxy().send(On { machine: Machine::HERE, said: list(projects_of(&here), here) }).unwrap();
+        app.proxy().send(On { machine: mini, said: list(vec![project("/Users/someone/notes")], Vec::new()) }).unwrap();
+        settled(&app);
+        app.type_text("Write it down");
+        app.press("ctrl+alt+k");
+        app.type_text("not");
+        app.press("enter");
+        settled(&app);
+        sent.borrow_mut().clear();
+        app.press("enter");
+        let thread = Thread::new(THREAD, "test", "/Users/someone/notes");
+        app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread } }).unwrap();
+        settled(&app);
+
+        let sent = sent.borrow();
+        let started = sent.iter().find_map(|(machine, message)| match message {
+            ClientMessage::Start { folder, .. } => Some((*machine, folder.as_str())),
+            _ => None,
+        });
+        assert_eq!(started, Some((mini, "/Users/someone/notes")));
+        let said = sent.iter().find_map(|(machine, message)| match message {
+            ClientMessage::Send { text, .. } => Some((*machine, text.as_str())),
+            _ => None,
+        });
+        assert_eq!(said, Some((mini, "Write it down")));
     }
 
     #[test]
