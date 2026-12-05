@@ -904,8 +904,7 @@ impl List {
         self.newest_where(id, |_| true)
     }
 
-    /// T3 Code takes the latest by the user's last message; a summary holds no time of its messages, so the newer
-    /// thread is taken.
+    /// T3 Code takes the latest by the user's last message; here the newer thread is taken.
     pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
         self.newest_where(id, |thread| thread.place.settled.is_none())
     }
@@ -2492,8 +2491,11 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
             continue;
         }
         folders.push(Row::Project(group));
-        // A thread's number says which is newer only among its own daemon's, so each machine's show together.
-        active.sort_unstable_by_key(|(machine, thread)| (*machine, std::cmp::Reverse(thread.id.0)));
+        // A thread's number says which is newer only among its own daemon's, so those of a daemon that gives no time
+        // show together, last.
+        active.sort_unstable_by_key(|(machine, thread)| {
+            (std::cmp::Reverse(thread.active), *machine, std::cmp::Reverse(thread.id.0))
+        });
         folders.extend(active.into_iter().map(in_folder));
     }
     let apart = |(machine, thread, among, title): (Machine, &'a ThreadSummary, bool, &'a str)| Row::Thread {
