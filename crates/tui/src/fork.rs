@@ -2,13 +2,17 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
-use crate::fit::{cut_end, one_line, wrapped};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Context, Feature, Model, Owner};
+use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_protocol::{ClientMessage, ItemId, ItemKind, ItemState, SendId, Thread, ThreadId};
+use lithium_client::daemons::Ticket;
+use lithium_client::link::DROPPED;
+use lithium_client::machine::{Machine, ThreadAt};
+use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, SendId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -36,6 +40,8 @@ pub struct Fork {
     cursor: usize,
     window: Window<usize>,
     room: Room,
+    /// Each fork asked for, with the thread it was asked from.
+    asked: Vec<(Ticket, ThreadId)>,
 }
 
 impl Fork {
@@ -59,21 +65,24 @@ impl Fork {
             cursor: 0,
             window,
             room: room.clone(),
+            asked: Vec::new(),
         }
+    }
+
+    pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
+        Self::forked_from(thread).map(|item| (item.id, item.text.clone())).collect()
     }
 
     /// The agent's replies whose turns have ended, those the thread was forked with among them. None for a subagent
     /// that ran in its provider's own conversation, which the daemon does not fork.
-    pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
-        if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-            return Vec::new();
-        }
+    fn forked_from(thread: &Thread) -> impl Iterator<Item = &Item> {
+        let native = thread.delegated_from.as_ref().is_some_and(|from| from.native);
         let running = thread.running_turn.and_then(|turn| thread.items.iter().position(|item| item.id == turn));
-        let ended = &thread.items[..running.unwrap_or(thread.items.len())];
-        let reply = |item: &&lithium_protocol::Item| {
+        let ended = if native { &[][..] } else { &thread.items[..running.unwrap_or(thread.items.len())] };
+        let reply = |item: &&Item| {
             item.kind == ItemKind::AssistantText && item.state == ItemState::Complete && !item.text.trim().is_empty()
         };
-        ended.iter().filter(reply).map(|item| (item.id, item.text.clone())).collect()
+        ended.iter().filter(reply)
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {
@@ -173,12 +182,11 @@ impl Dialog for Fork {
         match Fork::key(self, app, key, back) {
             Some(ForkChoice::Fork { thread, reply }) => {
                 let send_id = SendId::new().expect("the system has randomness");
-                if around.reachable() {
-                    around.ask(
-                        around.on(),
-                        ClientMessage::Fork { thread, reply, send_id },
-                        DialogRequest::Fork(thread),
-                    );
+                let fork = ClientMessage::Fork { thread, reply, send_id };
+                if around.reachable()
+                    && let Some(ticket) = around.ask_for(around.on(), fork, Owner::Dialog(DialogKind::Fork))
+                {
+                    self.asked.push((ticket, thread));
                 }
                 DialogOutcome::Close
             }
@@ -194,6 +202,44 @@ impl Dialog for Fork {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Fork::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for Fork {
+    /// Asked on every keystroke, so it stops at the first reply rather than gathering them all.
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        let thread = model.shown().and_then(|shown| model.thread(shown));
+        model.reachable() && thread.is_some_and(|thread| Self::forked_from(&thread).next().is_some())
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut Context) {
+        cx.open(DialogKind::Fork);
+    }
+
+    /// As T3 Code goes to a fork only from the thread it was forked from.
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut Context) {
+        let Some(at) = self.asked.iter().position(|(asked, _)| *asked == ticket) else { return };
+        let (_, from) = self.asked.remove(at);
+        let refused = match answer {
+            Answer::Said(DaemonMessage::Opened { thread }) => {
+                if cx.model().shown() == Some(ThreadAt::new(machine, from)) {
+                    cx.show(ThreadAt::new(machine, thread.id));
+                }
+                return;
+            }
+            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
+            Answer::Said(_) => return,
+            Answer::Dropped => DROPPED,
+        };
+        cx.note(format!("Cannot fork: {}", shown_reason(app, refused)));
     }
 }
 

@@ -5,12 +5,13 @@
 use crate::agents::elapsed;
 use crate::blocks::code_blocks;
 use crate::click::{Clicks, RowClick};
+use crate::feature::{Context, Feature, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
 use crate::frame::Room;
-use crate::keys::{Hint, key_named};
+use crate::keys::{Command, Hint, entry_of, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::steps::{self, Fold, Run};
@@ -2254,19 +2255,29 @@ impl Conversation {
         self.thread.read().running_turn.or(first).filter(|_| self.reachable)
     }
 
-    pub fn interrupts(&self) -> bool {
-        self.interruptible().is_some()
+    /// A side chat's pane interrupts its running turn. The page's thread is not stopped while a waiting message is
+    /// being edited, nor where it is a subagent's child, which runs only as its provider has it.
+    fn stopping(&self, model: &Model) -> Option<ClientMessage> {
+        let thread = self.thread.read();
+        if !self.on_page(model) {
+            return Some(ClientMessage::Interrupt { thread: thread.id, turn: thread.running_turn? });
+        }
+        if self.editing.is_some() || thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+            return None;
+        }
+        if self.reachable && self.stops() {
+            return Some(ClientMessage::Stop { thread: thread.id });
+        }
+        Some(ClientMessage::Interrupt { thread: thread.id, turn: self.interruptible()? })
     }
 
-    pub fn stopping(&self) -> Option<ClientMessage> {
-        if self.reachable && self.stops() {
-            return Some(ClientMessage::Stop { thread: self.thread.read().id });
-        }
-        Some(ClientMessage::Interrupt { thread: self.thread.read().id, turn: self.interruptible()? })
+    /// Or else in a side chat's pane.
+    fn on_page(&self, model: &Model) -> bool {
+        model.shown() == Some(ThreadAt::new(model.on(), self.thread.read().id))
     }
 
     /// A subagent's task is its provider's to stop, and so no stop's.
-    pub fn stops(&self) -> bool {
+    fn stops(&self) -> bool {
         let running = self.thread.read().tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
         running || self.thread.read().watched().next().is_some() || self.open_setup().is_some()
     }
@@ -2276,6 +2287,36 @@ impl Conversation {
         self.thread.read().items.iter().rev().find(open).map(|item| item.id)
     }
 }
+
+impl Feature for Conversation {
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        match command {
+            Command::Stop => self.stopping(model).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn runs.
+    fn hint(&self, _: &App, command: Command, model: &Model) -> Option<&'static str> {
+        match command {
+            Command::Stop if !self.on_page(model) => self.thread.read().running_turn.map(|_| INTERRUPT),
+            Command::Stop if !model.reachable() || self.stopping(model).is_none() => None,
+            Command::Stop if self.stops() => Some(entry_of(command).hint),
+            Command::Stop => self.interruptible().map(|_| INTERRUPT),
+            _ => None,
+        }
+    }
+
+    fn run(&mut self, _: &App, command: Command, cx: &mut Context) {
+        if command == Command::Stop
+            && let Some(stopping) = self.stopping(cx.model())
+        {
+            cx.send(cx.model().on(), stopping);
+        }
+    }
+}
+
+const INTERRUPT: &str = "interrupt";
 
 struct Finding {
     matches: Vec<Match>,

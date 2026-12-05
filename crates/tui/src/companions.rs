@@ -8,6 +8,7 @@ use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::{Conversation, ConversationKeyOutcome};
+use crate::feature::Feature;
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
@@ -117,6 +118,15 @@ pub trait CompanionPane {
     fn placed(&mut self, _around: &PaneSurroundings) {}
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts);
+
+    /// Of a pane that owns commands.
+    fn feature(&self) -> Option<&dyn Feature> {
+        None
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        None
+    }
 
     /// Once it is no longer among the panes.
     fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {

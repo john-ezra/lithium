@@ -20,6 +20,7 @@ mod dialogs;
 mod diff_view;
 mod drafts;
 mod family;
+mod feature;
 mod find;
 mod fit;
 mod fork;

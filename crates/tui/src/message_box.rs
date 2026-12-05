@@ -6,9 +6,10 @@ use crate::attach::{self, PasteOutcome};
 use crate::click::Clicks;
 use crate::conversation::{ActiveEdit, Conversation};
 use crate::drafts::{Drafts, SavedDraft};
+use crate::feature::{Context, Feature, Model};
 use crate::fit::cut_end;
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::menu::{self, Menu, MenuKeyOutcome};
 use crate::page;
 use crate::recall::{self, Direction};
@@ -552,13 +553,37 @@ impl MessageBox {
         self.kept.push(kept);
     }
 
-    pub fn kept(&self) -> &[KeptMessage] {
-        &self.kept
+    /// What the page says of the oldest kept, with how `key_of` names the key that puts it in the box.
+    pub fn kept_said(&self, key_of: impl Fn(Command) -> Option<String>) -> Option<String> {
+        let KeptMessage { whose, .. } = self.kept.first()?;
+        let more = match self.kept.len() - 1 {
+            0 => String::new(),
+            1 => " 1 more is kept after it.".to_owned(),
+            more => format!(" {more} more are kept after it."),
+        };
+        let puts = key_of(Command::Kept).map(|key| format!(" {key} puts it in the box.")).unwrap_or_default();
+        Some(format!("Kept: what you had typed for {whose}.{puts}{more}"))
+    }
+}
+
+impl Feature for MessageBox {
+    fn available(&self, _: &App, command: Command, _: &Model) -> bool {
+        match command {
+            Command::Kept => !self.kept.is_empty(),
+            _ => false,
+        }
     }
 
-    /// The oldest kept, which leaves the kept as it is put in the box.
-    pub fn take_kept(&mut self) -> Option<KeptMessage> {
-        (!self.kept.is_empty()).then(|| self.kept.remove(0))
+    /// The oldest kept goes in the box, and leaves the kept.
+    fn run(&mut self, _: &App, command: Command, cx: &mut Context) {
+        if command != Command::Kept || self.kept.is_empty() {
+            return;
+        }
+        let KeptMessage { text, files, contexts, whose } = self.kept.remove(0);
+        if self.put(DraftLocation::Page, vec![text], files, contexts, None) {
+            cx.typed();
+        }
+        cx.note(format!("In the box: what you had typed for {whose}."));
     }
 }
 

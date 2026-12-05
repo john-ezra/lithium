@@ -8,6 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::family::Family;
+use crate::feature::{Context, Feature, Model, Owner};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group, GroupKey, Grouping};
@@ -36,19 +37,35 @@ use std::time::Duration;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ListChoice {
     Open(ThreadAt),
-    New { machine: Machine, agent: Option<String>, folder: String },
+    New {
+        machine: Machine,
+        agent: Option<String>,
+        folder: String,
+    },
     Back,
     Ask(ThreadAt),
-    Delete { thread: ThreadAt, remove_worktree: bool },
-    Add { machine: Machine, folder: String },
-    Rename { project: ProjectAt, title: String },
+    Delete {
+        thread: ThreadAt,
+        remove_worktree: bool,
+    },
+    Add {
+        machine: Machine,
+        folder: String,
+    },
+    Rename {
+        project: ProjectAt,
+        title: String,
+    },
     Remove(ProjectAt),
     Defaults(ProjectAt),
-    MarkUnread(ThreadAt),
-    Organize { thread: ThreadAt, change: OrganizeAction },
+    Organize {
+        thread: ThreadAt,
+        change: OrganizeAction,
+    },
     ArchiveSettled(Vec<ThreadAt>),
     LeftArchive,
-    Retitle(ThreadAt),
+    /// The command is the list's, and runs as every feature's does, through the shell.
+    Run(Command),
     TurnIntoProject(ThreadAt, String),
 }
 
@@ -1481,11 +1498,10 @@ impl List {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
             Command::Rename => shown && (thread.is_some() || project),
-            Command::Retitle => shown && thread.is_some_and(|thread| !thread.titling),
             Command::Pin | Command::Settle => shown && thread.is_some(),
             Command::Defaults => shown && project,
             Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
-            Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
+            Command::Archive => shown && thread.is_some_and(|thread| !runs(thread.state)),
             Command::TurnIntoProject => {
                 shown && self.chosen_thread(app).is_some_and(|(at, thread)| self.alone(at) && !runs(thread.state))
             }
@@ -1493,6 +1509,16 @@ impl List {
             Command::Delete => thread.is_some() || (shown && project),
             Command::ThreadActions => thread.is_some(),
             Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
+            command if entry_of(command).owner == Owner::List => self.offers(app, command),
+            _ => false,
+        }
+    }
+
+    fn offers(&self, app: &App, command: Command) -> bool {
+        let thread = self.chosen_thread(app).map(|(_, thread)| thread).filter(|_| !self.archive);
+        match command {
+            Command::Retitle => thread.is_some_and(|thread| !thread.titling),
+            Command::Unread => thread.is_some_and(|thread| !runs(thread.state)),
             _ => false,
         }
     }
@@ -1519,6 +1545,7 @@ impl List {
             folder: folder.to_owned(),
         };
         match (command, chosen) {
+            (command, _) if entry_of(command).owner == Owner::List => Some(ListChoice::Run(command)),
             (Command::Threads, _) => Some(ListChoice::Back),
             (Command::AddProject, _) => {
                 match self.can_add_on()[..] {
@@ -1553,8 +1580,6 @@ impl List {
                 self.ask(ListPrompt::Name(Target::Thread(id)), &title);
                 None
             }
-            (Command::Retitle, Some(Spot::Thread(id))) => Some(ListChoice::Retitle(id)),
-            (Command::Unread, Some(Spot::Thread(id))) => Some(ListChoice::MarkUnread(id)),
             (Command::TurnIntoProject, Some(Spot::Thread(id))) => {
                 Some(ListChoice::TurnIntoProject(id, self.threads.get(&id)?.title.clone()))
             }
@@ -2650,6 +2675,23 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     rows
 }
 
+impl Feature for List {
+    fn available(&self, app: &App, command: Command, _: &Model) -> bool {
+        self.offers(app, command)
+    }
+
+    fn run(&mut self, app: &App, command: Command, cx: &mut Context) {
+        let Some((id, _)) = self.chosen_thread(app).filter(|_| self.offers(app, command)) else { return };
+        let (message, unsent) = match command {
+            Command::Retitle => (ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated"),
+            Command::Unread => (ClientMessage::MarkUnread { thread: id.id }, "Not marked unread"),
+            _ => return,
+        };
+        if !cx.send(id.machine, message) {
+            self.tell(format!("{unsent}, as the daemon could not be reached."));
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
