@@ -1,14 +1,15 @@
 //! What the screen asked of a daemon, kept by the ticket the client library gave the asking, so that the answer the
 //! library hands back under that ticket finds what it answers.
 
+use crate::feature::Owner;
 use lithium_client::daemons::SubmittedMessage;
 use lithium_protocol::{OrganizeAction, ProjectId, ThreadId};
 
 pub enum PendingRequest {
     Thread(ThreadId),
     Start,
-    /// From that thread.
-    Fork(ThreadId),
+    /// Whose answer goes to that feature, through [`crate::feature::Feature::heard`].
+    Heard(Owner),
     SideChat(Box<SideChatStart>),
     Delete(ThreadId),
     AddProject(String),

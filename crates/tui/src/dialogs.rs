@@ -9,6 +9,7 @@ use crate::branches::BranchPicker;
 use crate::chooser::{Chooser, Part};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
+use crate::feature::{Feature, Owner};
 use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
@@ -90,6 +91,15 @@ pub trait Dialog {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings);
+
+    /// Of a dialog that owns commands.
+    fn feature(&self) -> Option<&dyn Feature> {
+        None
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        None
+    }
 }
 
 /// What a dialog reaches of the screen around it. Nothing here may reach the dialogs, since the one asking is lent out
@@ -128,6 +138,8 @@ pub trait DialogSurroundings {
     fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers in turn, and waits for that answer once sent.
     fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
+    /// As [`DialogSurroundings::ask`], with the answer going to the feature `by`, under the ticket given.
+    fn ask_for(&mut self, machine: Machine, message: ClientMessage, by: Owner) -> Option<Ticket>;
     /// The ticket its answers come back under, once sent.
     fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket>;
     /// Asks this machine's daemon about the group, on a connection of its own.
@@ -137,8 +149,6 @@ pub trait DialogSurroundings {
 /// What the daemon answers in turn to what a dialog asked of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogRequest {
-    /// From that thread.
-    Fork(ThreadId),
     SetDefaults,
     SetActions,
     ChangeAccount,
