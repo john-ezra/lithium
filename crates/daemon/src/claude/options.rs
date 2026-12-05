@@ -1,3 +1,4 @@
+use crate::agent::effort_label;
 use lithium_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -50,36 +51,25 @@ fn value(id: &str, label: &str, default: bool) -> OptionValue {
     OptionValue { id: id.to_owned(), label: label.to_owned(), description: String::new(), default }
 }
 
-fn effort_label(effort: &str) -> &str {
-    match effort {
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra High",
-        "max" => "Max",
-        other => other,
-    }
-}
-
 /// A model listed again with its larger context window becomes that model with the window to choose. `None` if `listed`
 /// holds no list.
 pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Listed {
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         value: Option<String>,
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         resolved_model: Option<String>,
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         display_name: Option<String>,
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         description: Option<String>,
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         supports_effort: Option<bool>,
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         supported_effort_levels: Option<Vec<String>>,
-        #[serde(default, deserialize_with = "super::translate::lenient")]
+        #[serde(default, deserialize_with = "crate::agent::reading::lenient")]
         supports_fast_mode: Option<bool>,
     }
     let listed: Vec<Listed> = serde_json::from_value(listed).ok()?;

@@ -8,6 +8,7 @@ mod subagents;
 mod translate;
 
 use crate::accounts::{LaunchSetup, Setup};
+use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
     RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
@@ -781,10 +782,7 @@ impl CodexAgent {
         };
         self.server = Some(server);
         match reply {
-            Some(reply) => {
-                let item = turn.start_item(ItemKind::AssistantText, &reply);
-                turn.complete(item);
-            }
+            Some(reply) => turn.say(ItemKind::AssistantText, &reply),
             None => turn.taken_up(),
         }
         Ok(())
@@ -807,7 +805,7 @@ impl CodexAgent {
             held: VecDeque::new(),
             translator: None,
             named: None,
-            items: HashMap::new(),
+            items: item::Open::default(),
             asked: HashMap::new(),
             allowed: &mut self.allowed,
             interrupted: false,
@@ -953,7 +951,7 @@ struct Following<'t> {
     translator: Option<Translator>,
     /// Codex's id for the first of its own turns this turn started.
     named: Option<String>,
-    items: HashMap<String, OpenItem>,
+    items: item::Open<String>,
     asked: HashMap<RequestId, (OpenItem, RequestKind)>,
     allowed: &'t mut SessionAllowance,
     interrupted: bool,
@@ -1084,8 +1082,7 @@ impl Following<'_> {
                          have it answered. Codex said: {}",
                         error.message
                     );
-                    let notice = self.turn.start_item(ItemKind::Notice, &why);
-                    self.turn.complete(notice);
+                    self.turn.say(ItemKind::Notice, &why);
                 }
                 None
             }
@@ -1334,35 +1331,7 @@ impl Following<'_> {
 
     async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
         match step {
-            Step::Start { key, kind, text } => {
-                let item = self.turn.start_item(kind, &text);
-                self.items.insert(key, item);
-            }
-            Step::Append { key, text } => {
-                if let Some(item) = self.items.get(&key) {
-                    self.turn.append(item, &text);
-                }
-            }
-            Step::Input { key, given } => {
-                if let Some(item) = self.items.get(&key) {
-                    self.turn.give_input(item, given).await;
-                }
-            }
-            Step::Attach { key, content } => {
-                if let Some(item) = self.items.get(&key) {
-                    attach(self.turn, item, content).await;
-                }
-            }
-            Step::Complete { key } => {
-                if let Some(item) = self.items.remove(&key) {
-                    self.turn.complete(item);
-                }
-            }
-            Step::Fail { key } => {
-                if let Some(item) = self.items.remove(&key) {
-                    self.turn.fail(item);
-                }
-            }
+            Step::Item(step) => self.items.apply(self.turn, step).await,
             // Codex has moved on without the answer, so the request is no longer open.
             Step::Resolved(id) => {
                 if let Some((item, _)) = self.asked.remove(&id) {
@@ -1441,13 +1410,6 @@ async fn until_interrupted<T>(turn: &mut Turn, waiting: impl Future<Output = T>)
         biased;
         () = interrupted => None,
         done = waiting => Some(done),
-    }
-}
-
-async fn attach(turn: &mut Turn, item: &OpenItem, content: String) {
-    if let Err(error) = turn.attach(item, "text/plain", content.into_bytes()).await {
-        let missing = format!("The daemon could not keep this text: {error}");
-        let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
     }
 }
 
