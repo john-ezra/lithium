@@ -43,6 +43,39 @@ pub struct PullRequestDetail {
     pub discussions_cut: bool,
 }
 
+/// A pull request by its address, each name in lowercase as every link to one is kept, so that the daemon and its
+/// clients name it alike.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestAt {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub number: u64,
+}
+
+impl PullRequestAt {
+    /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
+    pub fn parse(url: &str) -> Option<Self> {
+        let rest = url.trim().strip_prefix("https://")?;
+        let mut parts = rest.split(['/', '?', '#']);
+        let (host, owner, name, pull, number) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let number = number.parse().ok().filter(|number| *number > 0)?;
+        let named =
+            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if pull != "pull" || host.is_empty() || !named(owner) || !named(name) {
+            return None;
+        }
+        let (host, owner, name) = (host.to_lowercase(), owner.to_lowercase(), name.to_lowercase());
+        Some(Self { host, owner, name, number })
+    }
+
+    /// `owner/name`.
+    pub fn repository(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}
+
 impl PullRequestDetail {
     pub fn standing(&self) -> PullRequestStanding {
         PullRequestStanding::of(self.state, self.is_draft)

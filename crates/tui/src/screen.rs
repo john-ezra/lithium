@@ -60,7 +60,7 @@ use lithium_protocol::{
     ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId,
     ThreadState, ThreadSummary, Upload,
 };
-use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -2011,7 +2011,7 @@ impl Screen {
             }
             Key::Opens(thread) => self.open(app, thread),
             Key::OpensBeside(thread) => self.open_beside(app, thread),
-            Key::Follows { target, edit } => self.follow(app, target, edit),
+            Key::Follows { target, elsewhere } => self.follow(app, target, elsewhere),
         }
     }
 
@@ -2026,6 +2026,7 @@ impl Screen {
         let right =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
+        let on = on.or_else(|| self.link_under(app, event));
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.refused.visible(false);
@@ -2096,6 +2097,10 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => Some(Then::Press(key)),
+            Some(Click::Link(target)) => {
+                self.follow(app, target, false);
+                Some(Then::Draw)
+            }
             Some(Click::Row(row) | Click::Text(row)) => Some(match self.point(app, row)? {
                 Pointed::Press(key) => Then::Press(key),
                 Pointed::Marked => Then::Draw,
@@ -2103,6 +2108,23 @@ impl Screen {
             // It may have given a text box the keyboard, which a view's keys line then says.
             None => Some(Then::Draw),
         }
+    }
+
+    /// The address a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
+    /// click with one is the terminal's, which opens the link itself, and a terminal's program has its own clicks.
+    fn link_under(&self, app: &App, event: &MouseEvent) -> Option<Click> {
+        let left =
+            matches!(event.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left));
+        if !left || event.modifiers != Modifiers::NONE {
+            return None;
+        }
+        let (Pane::Thread | Pane::Companion(Companion::Child(_) | Companion::PullRequest(_))) = self.pane_at(event)?
+        else {
+            return None;
+        };
+        let session = app.session();
+        let link = session.link_id(i32::from(event.x), i32::from(event.y)).ok()??;
+        links::address(&session.context().link_url(link).ok()?).map(Click::Link)
     }
 
     fn press(&mut self, app: &App, press: details::Press) {
@@ -5731,19 +5753,24 @@ impl Screen {
         }
     }
 
-    /// A link chosen in the thread shown: a file to show beside it or to edit, or an address for the browser, which
-    /// opens only as the user chooses it, as T3 Code opens one.
-    fn follow(&mut self, app: &App, target: Target, edit: bool) {
+    /// A link chosen in the thread shown: a file to show beside it or to edit, a pull request to show beside it or to
+    /// browse, or another address for the browser, which opens only as the user chooses it, as T3 Code opens one.
+    fn follow(&mut self, app: &App, target: Target, elsewhere: bool) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let folder = conversation.borrow().thread().folder.clone();
         match target {
-            Target::Web(address) => {
-                if let Err(why) = opener::browse(&address) {
+            Target::PullRequest { at, .. } if !elsewhere => {
+                self.open_pull_request(app, PullRequestId::named(&at.host, &at.repository(), at.number));
+            }
+            Target::Web(url) | Target::PullRequest { url, .. } => {
+                if let Err(why) = opener::browse(&url) {
                     self.note(why);
                     self.refresh(app);
                 }
             }
-            Target::File { path, line } if edit => self.edit(app, links::local(&folder, &path), line.unwrap_or(1)),
+            Target::File { path, line } if elsewhere => {
+                self.edit(app, links::local(&folder, &path), line.unwrap_or(1));
+            }
             Target::File { path, line } => self.open_file(app, FileId::of(&links::named(&folder, &path)), line),
         }
     }
@@ -5883,7 +5910,6 @@ impl Screen {
         let here = At::new(self.on, thread.id);
         kept.map(|companion| match companion {
             Companion::Terminal(number) if reachable && !thread.terminals.contains(&number) => None,
-            Companion::PullRequest(id) if id.in_thread(thread).is_none() => None,
             companion => companion.map_child(|beside| {
                 let id = match beside {
                     Beside::Task(task) => children.of(thread.tasks.iter().find(|named| named.id == task)?)?,
