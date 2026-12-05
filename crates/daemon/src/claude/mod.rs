@@ -42,7 +42,7 @@ use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Todos, Tr
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
-/// A request a subagent makes in the background can come, or stay open, while no turn runs.
+/// For a request still open as its turn ends without its answer: stopped, failed, or set aside for a message's.
 const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
 
 /// So that the user may still read them, in what Claude says next.
@@ -664,7 +664,7 @@ impl Kept {
     }
 
     /// `None` if it does not answer. What the adapter writes meanwhile is read as between turns, but a turn Claude
-    /// begins is held for the turn.
+    /// begins, or a request, is held for the turn.
     async fn call(&mut self, mut call: Value) -> Option<Answered> {
         self.calls += 1;
         let id = self.calls;
@@ -687,28 +687,37 @@ impl Kept {
                 continue;
             }
             match translate::between(&line) {
-                Between::Turn => self.held.push_back(line),
+                Between::Turn | Between::Asked => self.held.push_back(line),
                 Between::Failed => return None,
                 between => self.hear(between),
             }
         }
     }
 
-    /// But for a turn it begins and its failure, which are its reader's.
+    /// But for a turn it begins, what it asks, and its failure, which are its reader's.
     fn hear(&mut self, between: Between) {
         match between {
             Between::Notified(why) => self.notified.push(why),
             Between::Background(background) => self.backgrounded(background),
-            Between::Asked(id) => {
-                eprintln!("lithiumd: denied a permission request Claude's adapter made while no turn ran");
-                self.adapter.send(&denial(id, UNASKABLE));
-            }
-            Between::Questioned(id) => {
-                eprintln!("lithiumd: denied questions Claude's adapter asked while no turn ran");
-                self.adapter.send(&denial(id, UNASKABLE_QUESTIONS));
-            }
             Between::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter between turns"),
-            Between::Turn | Between::Failed | Between::Nothing => {}
+            Between::Turn | Between::Asked | Between::Withdrawn | Between::Failed | Between::Nothing => {}
+        }
+    }
+
+    /// The answer to a request the user is not asked, whatever turn it comes in.
+    fn answers(&self, step: &Step) -> Option<Value> {
+        match step {
+            Step::Ask { request, removal: Some(warning), .. } if self.mode() == BYPASS => {
+                eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
+                Some(denial(*request, &removal_denied(warning)))
+            }
+            // In Auto the user chose not to be asked, so what Claude Code would ask is allowed.
+            Step::Ask { request, input, .. } if self.on.mode == AUTO => Some(allowing(*request, input.clone())),
+            Step::Refuse { request, why } => {
+                eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
+                Some(denial(*request, why))
+            }
+            _ => None,
         }
     }
 
@@ -733,6 +742,8 @@ impl Kept {
                 action = turn.from_user() => {
                     // The thread hands on an answer only for a request, and replies only for questions.
                     let line = match action {
+                        // Claude is in no turn to stop, and the turn's end denies what it still asks.
+                        FromUser::Interrupt if reading.over => return Next::Interrupted,
                         FromUser::Interrupt => {
                             self.adapter.send(&json!({"type": "interrupt"}));
                             if reading.translator.interrupt() {
@@ -740,6 +751,8 @@ impl Kept {
                             }
                             continue;
                         }
+                        // Claude is in no turn to take the message into, so it waits for a turn of its own.
+                        FromUser::Steer(_) if reading.over => continue,
                         FromUser::Steer(message) => return Next::Steer(message),
                         FromUser::Answer { request, answer } => {
                             let Some(Asked { request: id, input, for_session, .. }) = reading.asked.remove(&request)
@@ -761,6 +774,9 @@ impl Kept {
                         }
                     };
                     self.adapter.send(&line);
+                    if reading.settled() {
+                        return Next::Settled;
+                    }
                     continue;
                 }
             };
@@ -775,6 +791,16 @@ impl Kept {
         }
     }
 
+    /// Opens the turn of a request that came while none ran.
+    fn why_asked(&self, line: &str) -> String {
+        let asker =
+            match translate::asker(line).and_then(|agent| Some(format!("agent \"{}\"", self.natives.title(&agent)?))) {
+                Some(agent) => agent,
+                None => "work".to_owned(),
+            };
+        format!("Claude's background {asker} needs an answer. The turn that started it has ended, so it asks here.")
+    }
+
     fn why_woken(&mut self) -> String {
         let notified = std::mem::take(&mut self.notified);
         if notified.is_empty() { WOKEN.to_owned() } else { notified.join("\n") }
@@ -787,6 +813,15 @@ struct Reading {
     asked: HashMap<ItemId, Asked>,
     /// By the identifier it was sent with.
     steers: HashMap<String, String>,
+    /// Claude is in no turn of its own, and the turn goes on only for what it still asks the user: one a request
+    /// opened, or one Claude has ended well with a request of its background work unanswered.
+    over: bool,
+}
+
+impl Reading {
+    fn settled(&self) -> bool {
+        self.over && self.asked.is_empty()
+    }
 }
 
 enum Next {
@@ -794,6 +829,8 @@ enum Next {
     Ended,
     /// Interrupted once Claude had ended the turn but for a message sent into it, so nothing more of it comes.
     Interrupted,
+    /// The last of what the turn asked, once Claude had ended it, has its answer.
+    Settled,
     Steer(ItemId),
     NotStarted,
 }
@@ -977,13 +1014,15 @@ impl ClaudeAgent {
             items: HashMap::new(),
             asked: HashMap::new(),
             steers: HashMap::new(),
+            // A turn Claude began by itself says so in its first line.
+            over: answering.is_none(),
         };
         // The message, until Claude takes it up, and the lines of a turn Claude has begun meanwhile, until one says
         // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
             let (lines, ended) = match kept.line(turn, &mut reading, self.claude.starts_within).await {
-                Next::Interrupted => return self.ended(kept, reading, turn, Ok(())),
+                Next::Interrupted | Next::Settled => return self.ended(kept, reading, turn, Ok(())),
                 Next::NotStarted => {
                     eprintln!("lithiumd: let go of Claude's adapter, whose Claude Code did not start in time");
                     say_unread(turn, &reading);
@@ -1022,6 +1061,8 @@ impl ClaudeAgent {
                             (begun.take().into_iter().flatten().chain([line]).collect(), false)
                         }
                         Taking::Own => (begun.take().into_iter().flatten().chain([line]).collect(), false),
+                        // Asked in this turn, which is open, whoever's the turn Claude has begun turns out to be.
+                        Taking::Between(Between::Asked | Between::Withdrawn) => (vec![line], false),
                         Taking::Between(between) => {
                             kept.hear(between);
                             continue;
@@ -1033,6 +1074,21 @@ impl ClaudeAgent {
                         self.kept = Some(kept);
                         return Ok(());
                     }
+                    (None, _) if reading.over => match translate::between(&line) {
+                        Between::Turn => {
+                            reading.over = false;
+                            for why in std::mem::take(&mut kept.notified) {
+                                let notice = turn.start_item(ItemKind::Notice, &why);
+                                turn.complete(notice);
+                            }
+                            (vec![line], false)
+                        }
+                        Between::Asked | Between::Withdrawn | Between::Failed => (vec![line], false),
+                        between => {
+                            kept.hear(between);
+                            (Vec::new(), false)
+                        }
+                    },
                     (None, _) => (vec![line], false),
                 },
                 // What a turn not yet known to be the message's began with is the message's to hear as the adapter
@@ -1042,6 +1098,12 @@ impl ClaudeAgent {
             for line in lines {
                 match self.read(&mut reading, &mut kept, turn, &line).await {
                     Read::On => {}
+                    // What Claude's background work asked stays open for the user, as T3 Code leaves it, and the turn
+                    // with it.
+                    Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
+                        reading.over = true;
+                        reading.translator.outlast();
+                    }
                     Read::Ended(outcome) => return self.ended(kept, reading, turn, outcome),
                     Read::AdapterFailed(reason) => {
                         say_unread(turn, &reading);
@@ -1052,6 +1114,9 @@ impl ClaudeAgent {
             if ended {
                 say_unread(turn, &reading);
                 return Err(Unfinished::stopped(kept.adapter.stopped(None).await, &reading.translator));
+            }
+            if reading.settled() {
+                return self.ended(kept, reading, turn, Ok(()));
             }
         }
     }
@@ -1111,6 +1176,10 @@ impl ClaudeAgent {
         });
         let Reading { items, asked, .. } = reading;
         for step in steps {
+            if let Some(answer) = kept.answers(&step) {
+                kept.adapter.send(&answer);
+                continue;
+            }
             match step {
                 Step::Start { key, kind, text } => {
                     items.insert(key, turn.start_item(kind, &text));
@@ -1142,14 +1211,6 @@ impl ClaudeAgent {
                         attach(turn, item, &media_type, content).await;
                     }
                 }
-                Step::Ask { request, removal: Some(warning), .. } if kept.mode() == BYPASS => {
-                    eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
-                    kept.adapter.send(&denial(request, &removal_denied(&warning)));
-                }
-                // In Auto the user chose not to be asked, so what Claude Code would ask is allowed.
-                Step::Ask { request, input, .. } if kept.on.mode == AUTO => {
-                    kept.adapter.send(&allowing(request, input));
-                }
                 Step::Ask { key, request, text, detail, input, call, for_session, .. } => {
                     let call = call.and_then(|call| items.get(&call));
                     let takes = Takes { session: for_session.is_some(), words: true };
@@ -1170,10 +1231,8 @@ impl ClaudeAgent {
                     }
                     kept.adapter.send(&denial(request, PLAN_SHOWN));
                 }
-                Step::Refuse { request, why } => {
-                    eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
-                    kept.adapter.send(&denial(request, why));
-                }
+                // Answered above.
+                Step::Refuse { .. } => {}
                 Step::Session(session) => {
                     if self.session.as_ref() != Some(&session) {
                         turn.keep(&session);
@@ -1234,7 +1293,7 @@ impl ClaudeAgent {
     }
 }
 
-/// It can no longer be asked, and what made it would wait for an answer for ever.
+/// The turn ends without its answer, and what made it would wait for one for ever.
 fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
     for asked in asked.into_values() {
         if asked.questions {
@@ -1350,7 +1409,8 @@ impl Agent for ClaudeAgent {
 
     /// An adapter that ends or fails meanwhile is dropped with all it wrote, and the next message starts another, which
     /// resumes the session. While a handed message waits for its turn, that turn reads what Claude writes, so Claude
-    /// has woken here only if it began a turn of its own before taking the message up.
+    /// has woken here only if it began a turn of its own before taking the message up. A request that needs the user
+    /// wakes a turn too, to be asked in.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1361,7 +1421,10 @@ impl Agent for ClaudeAgent {
                     if self.handed.as_ref().is_some_and(|handed| translate::takes_up(line, handed)) {
                         return std::future::pending().await;
                     }
-                    return kept.why_woken();
+                    return match translate::between(line) {
+                        Between::Asked => kept.why_asked(line),
+                        _ => kept.why_woken(),
+                    };
                 }
                 if self.handed.is_some() {
                     return std::future::pending().await;
@@ -1383,12 +1446,21 @@ impl Agent for ClaudeAgent {
                         continue;
                     }
                     between => {
-                        if let Ok(Some(line)) = kept.adapter.peek().await {
-                            let line = line.to_owned();
-                            kept.heard(&line);
-                        }
+                        let Ok(Some(line)) = kept.adapter.peek().await else { continue };
+                        let line = line.to_owned();
+                        let answer = match between {
+                            Between::Asked => match translate::request(&line).map(|step| kept.answers(&step)) {
+                                Some(None) => return kept.why_asked(&line),
+                                answer => answer.flatten(),
+                            },
+                            _ => None,
+                        };
+                        kept.heard(&line);
                         kept.adapter.skip();
                         kept.hear(between);
+                        if let Some(answer) = answer {
+                            kept.adapter.send(&answer);
+                        }
                     }
                 }
             }

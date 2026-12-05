@@ -2,15 +2,19 @@
 //! for a throwaway conversation in a scratch folder about nothing real.
 //!
 //! ```sh
-//! cargo run --example record_claude -- <recording> <folder> <prompt> [<seconds>]
+//! cargo run --example record_claude -- <recording> <folder> <prompt> [<seconds>] [--supervised] [--turns <count>]
 //! ```
 //!
 //! The adapter in this repository drives the `claude` on `PATH`. The turn has every permission request allowed and
 //! every question answered with its first choice, or its first two where it takes several; given `<seconds>`, it is
-//! interrupted that long after the first request or questions are answered. Before checking a recording in, read every
-//! line of it and replace whatever identifies the user, the machine, or the account.
+//! interrupted that long after the first request or questions are answered. The recording ends with the first turn, or
+//! with the last of `<count>`, the rest being turns that begin without a message. The thread runs with full access, or,
+//! given `--supervised`, asks before whatever Claude Code would. Before checking a recording in, read every line of it
+//! and replace whatever identifies the user, the machine, or the account.
 
-use lithium_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, SendId, ThreadEvent, decode, encode};
+use lithium_protocol::{
+    Answer, ClientMessage, DaemonMessage, Hello, Reply, RuntimeMode, Selection, SendId, ThreadEvent, decode, encode,
+};
 use lithiumd::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,14 +30,29 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         // The daemon starts each adapter through this program, which passes each line on and records it.
         [tee, recording, command @ ..] if tee == "--tee" => tee_through(Path::new(recording), command),
-        [recording, folder, prompt, rest @ ..] if rest.len() <= 1 => {
-            let interrupt = match rest.first().map(|seconds| seconds.parse::<u64>()) {
-                Some(Ok(seconds)) => Some(Duration::from_secs(seconds)),
-                Some(Err(_)) => return usage(),
-                None => None,
+        [recording, folder, prompt, rest @ ..] => {
+            let (rest, turns) = match rest {
+                [rest @ .., flag, turns] if flag == "--turns" => match turns.parse::<usize>() {
+                    Ok(turns) if turns > 0 => (rest, turns),
+                    _ => return usage(),
+                },
+                rest => (rest, 1),
+            };
+            let (rest, mode) = match rest {
+                [rest @ .., flag] if flag == "--supervised" => (rest, Some(RuntimeMode::ApprovalRequired)),
+                rest => (rest, None),
+            };
+            let interrupt = match rest {
+                [] => None,
+                [seconds] => match seconds.parse::<u64>() {
+                    Ok(seconds) => Some(Duration::from_secs(seconds)),
+                    Err(_) => return usage(),
+                },
+                _ => return usage(),
             };
             let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-            runtime.block_on(record(Path::new(recording), folder, prompt, interrupt))
+            let session = Session { folder, prompt, mode, interrupt, turns };
+            runtime.block_on(record(Path::new(recording), session))
         }
         _ => return usage(),
     };
@@ -47,25 +66,31 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("record_claude: give a recording to write, a folder, a prompt, and the seconds to interrupt after");
+    eprintln!(
+        "record_claude: give a recording to write, a folder, a prompt, the seconds to interrupt after, --supervised \
+         to have the thread ask, and --turns with how many turns to record"
+    );
     ExitCode::FAILURE
 }
 
-async fn record(recording: &Path, folder: &str, prompt: &str, interrupt: Option<Duration>) -> Result<(), String> {
+struct Session<'a> {
+    folder: &'a str,
+    prompt: &'a str,
+    /// `None` leaves the thread on the mode it starts in.
+    mode: Option<RuntimeMode>,
+    interrupt: Option<Duration>,
+    turns: usize,
+}
+
+async fn record(recording: &Path, session: Session<'_>) -> Result<(), String> {
     std::fs::File::create(recording).map_err(|error| format!("cannot write the recording: {error}"))?;
     let directory = std::env::temp_dir().join(format!("lithium-record-claude-{}", std::process::id()));
-    let outcome = converse(&directory, recording, folder, prompt, interrupt).await;
+    let outcome = converse(&directory, recording, session).await;
     let _ = std::fs::remove_dir_all(&directory);
     outcome
 }
 
-async fn converse(
-    directory: &Path,
-    recording: &Path,
-    folder: &str,
-    prompt: &str,
-    interrupt: Option<Duration>,
-) -> Result<(), String> {
+async fn converse(directory: &Path, recording: &Path, session: Session<'_>) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|error| error.to_string())?;
     let recording = std::path::absolute(recording).map_err(|error| error.to_string())?;
     let program = find_on_path("claude").ok_or("there is no claude on PATH")?;
@@ -78,21 +103,28 @@ async fn converse(
     let claude = Claude::spawning(tee, std::env::vars_os(), Some(program));
     let agents = {
         let claude = claude.clone();
-        Agents::new().register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
+        // A thread takes a message's mode only where its agent offers choices.
+        let lister = claude.lister();
+        Agents::new().register_choosing(
+            "claude",
+            move |folder, session| Box::new(claude.agent(folder, session)),
+            lister,
+        )
     };
     let socket = directory.join("lithiumd.sock");
     let store = Store::open(&directory.join("home")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
     let served =
         tokio::spawn(serve(listening, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));
-    let outcome = talk(&socket, folder, prompt, interrupt).await;
+    let outcome = talk(&socket, session).await;
     served.abort();
     store.close();
     claude.stop().await;
     outcome
 }
 
-async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<Duration>) -> Result<(), String> {
+async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
+    let Session { folder, prompt, mode, mut interrupt, mut turns } = session;
     let failed = |error: std::io::Error| error.to_string();
     let (reader, mut writer) = UnixStream::connect(socket).await.map_err(failed)?.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -136,7 +168,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
                     thread: opened.id,
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),
-                    selection: None,
+                    selection: mode.map(|mode| Selection { mode, ..Selection::default() }),
                     attachments: Vec::new(),
                 };
                 writer.write_all(&encode(&send)).await.map_err(failed)?;
@@ -160,7 +192,13 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
                         let reply = Reply::Chose(if next.several { vec![0, 1] } else { vec![0] });
                         ClientMessage::Reply { thread: thread.id, item, question, reply }
                     }
-                    ThreadEvent::TurnCompleted { .. } => return Ok(()),
+                    ThreadEvent::TurnCompleted { .. } => {
+                        turns -= 1;
+                        if turns == 0 {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
                 writer.write_all(&encode(&answer)).await.map_err(failed)?;
