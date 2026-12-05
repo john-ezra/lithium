@@ -30,7 +30,7 @@ pub struct DetailsContent<'a> {
     pub runs_on: Option<(String, String)>,
     pub agents: Lineage,
     /// The accounts of the provider the new thread would start on. Their limits show only where the page has no thread.
-    pub accounts: Vec<&'a Account>,
+    pub accounts: Vec<Account>,
     /// Seconds since the Unix epoch.
     pub now: u64,
     /// As [`ThreadStanding::mark`] takes it.
@@ -359,9 +359,9 @@ impl Pen<'_> {
         Some(Section::whole(head, true))
     }
 
-    fn accounts_limits(&self, accounts: &[&Account], now: u64) -> Option<Section> {
+    fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {
         let theme = self.theme;
-        let entry = |account: &&Account| {
+        let entry = |account: &Account| {
             let name = one_line(self.app, &account.name).fg(theme.foreground);
             match (&account.limits, limits::gauges(&account.limits, now, theme)) {
                 (Limits::NotYetKnown, LimitGauges::Unknown(why)) => {

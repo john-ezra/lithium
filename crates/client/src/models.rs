@@ -2,7 +2,7 @@
 
 use crate::machine::Machine;
 use lithium_protocol::ModelList;
-use std::cell::{Ref, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -31,13 +31,14 @@ impl Catalog {
         self.0.borrow_mut().retain(|(of, _), _| *of != machine);
     }
 
-    pub fn list(&self, machine: Machine, agent: &str) -> Option<Ref<'_, ModelList>> {
-        Ref::filter_map(self.0.borrow(), |lists| lists.get(&(machine, agent.to_owned()))?.as_ref()).ok()
+    pub fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
+        self.0.borrow().get(&(machine, agent.to_owned()))?.clone()
     }
 
     /// The id itself for a model the agent does not list, and until its models are listed.
     pub fn name(&self, machine: Machine, agent: &str, id: &str) -> String {
-        let list = self.list(machine, agent);
-        list.as_deref().and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
+        let lists = self.0.borrow();
+        let list = lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref);
+        list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
     }
 }

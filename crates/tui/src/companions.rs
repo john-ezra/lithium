@@ -30,6 +30,7 @@ use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// They work in every pane, the terminal too.
 const PANE_COMMANDS: [Command; 14] = [
@@ -194,7 +195,7 @@ impl PaneSurroundings<'_> {
     }
 
     /// Read from the copy the daemons are followed by.
-    pub fn thread(&self) -> Option<Ref<'_, Thread>> {
+    pub fn thread(&self) -> Option<Arc<Thread>> {
         self.daemons.thread(self.shown_id()?)
     }
 
@@ -213,7 +214,7 @@ impl PaneSurroundings<'_> {
 
     /// What a pane says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
-        self.daemons.down(machine).map(down_word)
+        self.daemons.down(machine).as_ref().map(down_word)
     }
 
     pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {

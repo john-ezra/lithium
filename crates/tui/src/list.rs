@@ -1647,7 +1647,8 @@ impl List {
 
     /// With none up, this one alone, so that what is typed is refused as unsent.
     fn can_add_on(&self) -> Vec<Machine> {
-        let mut up: Vec<Machine> = self.machines.all().filter(|machine| !self.down.contains_key(machine)).collect();
+        let mut up: Vec<Machine> =
+            self.machines.all().into_iter().filter(|machine| !self.down.contains_key(machine)).collect();
         up.sort_by_cached_key(|machine| (*machine != Machine::HERE, self.machines.name(*machine).to_lowercase()));
         if up.is_empty() {
             up.push(Machine::HERE);
