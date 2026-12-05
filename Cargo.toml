@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/daemon", "crates/tui", "crates/reach", "crates/testing"]
+members = ["crates/protocol", "crates/daemon", "crates/client", "crates/tui", "crates/reach", "crates/testing"]
 
 [workspace.package]
 version = "0.15.0"
@@ -13,6 +13,7 @@ jiff = "1.0.3"
 # Watches the folder Omarchy keeps its current theme in, on Linux, the only system Omarchy runs on.
 inotify = { version = "0.11.5", default-features = false }
 libc = "0.2.191"
+lithium-client = { path = "crates/client" }
 lithium-protocol = { path = "crates/protocol" }
 lithium-testing = { path = "crates/testing" }
 # Without the default `static` feature, the interface links OpenTUI's shared library, which carries FFmpeg under the

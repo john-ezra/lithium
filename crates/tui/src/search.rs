@@ -6,10 +6,10 @@ use crate::frame::Room;
 use crate::keys::{self, Command, CommandPlace, Hint, Keys, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{OnMachine, PickableProject, branch_shown};
-use crate::machine::{MachineScoped, ProjectAt};
 use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 use lithium_protocol::{ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
 use opentui::input::KeyEvent;
@@ -740,9 +740,9 @@ impl Dialog for Search {
                     (None, None) => DialogOutcome::Draw,
                 }
             }
-            Some(SearchChoice::Open(id)) => DialogOutcome::Found { thread: MachineScoped::new(on, id), find: None },
+            Some(SearchChoice::Open(id)) => DialogOutcome::Found { thread: ThreadAt::new(on, id), find: None },
             Some(SearchChoice::Find { thread, item, find }) => {
-                DialogOutcome::Found { thread: MachineScoped::new(on, thread), find: Some((find, item)) }
+                DialogOutcome::Found { thread: ThreadAt::new(on, thread), find: Some((find, item)) }
             }
             None => DialogOutcome::Draw,
         }

@@ -92,7 +92,7 @@ impl Rewind {
             .iter()
             .filter(users)
             .filter(opened)
-            .map(|item| (item.id, crate::comments::typed(&item.text).to_owned()))
+            .map(|item| (item.id, lithium_client::comments::typed(&item.text).to_owned()))
             .collect()
     }
 
@@ -249,8 +249,8 @@ impl Dialog for Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Reconnected;
     use crate::testing::*;
+    use lithium_client::link::Reconnected;
     use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemState, ThreadEvent};
 
     fn two_turns() -> Thread {

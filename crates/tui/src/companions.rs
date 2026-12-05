@@ -7,21 +7,21 @@
 use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::comments::{Comment, MessageContext};
 use crate::conversation::{Conversation, ConversationKeyOutcome};
-use crate::daemons::Daemons;
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, LauncherChoice, Offer};
-use crate::link::{DROPPED, down_word};
 use crate::list::List;
-use crate::machine::{Machine, MachineScoped, ThreadAt};
 use crate::panes::{Companion, PaneDirection, Panes};
 use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
+use lithium_client::comments::{Comment, MessageContext};
+use lithium_client::daemons::Daemons;
+use lithium_client::link::{DROPPED, down_word};
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -191,12 +191,13 @@ impl PaneSurroundings<'_> {
         }
     }
 
+    /// Read from the copy the daemons are followed by.
     pub fn thread(&self) -> Option<Ref<'_, Thread>> {
-        self.conversation().map(|conversation| Ref::map(conversation, Conversation::thread))
+        self.daemons.thread(self.shown_id()?)
     }
 
     pub fn shown_id(&self) -> Option<ThreadAt> {
-        self.thread().map(|thread| MachineScoped::new(self.on, thread.id))
+        Some(ThreadAt::new(self.on, self.conversation()?.thread().id))
     }
 
     /// Whether the daemon of the page can be told of the thread shown.

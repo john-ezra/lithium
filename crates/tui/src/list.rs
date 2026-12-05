@@ -14,10 +14,10 @@ use crate::group::{self, Group, GroupKey, Grouping};
 use crate::keys::{Command, CommandPlace, Hint, KeyResolution, Keys, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
-use crate::machine::{Machine, MachineScoped, Machines, ProjectAt, ThreadAt};
 use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
     ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository, PullRequestBadge,
     PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
@@ -257,7 +257,7 @@ impl Row<'_> {
     fn spot(&self) -> Spot {
         match self {
             Row::Project(group) => Spot::Project(group.key),
-            Row::Thread { machine, thread, .. } => Spot::Thread(MachineScoped::new(*machine, thread.id)),
+            Row::Thread { machine, thread, .. } => Spot::Thread(ThreadAt::new(*machine, thread.id)),
             Row::Settled { .. } => Spot::Settled,
         }
     }
@@ -469,11 +469,11 @@ pub struct OnMachine<'a> {
 
 impl<'a> OnMachine<'a> {
     pub fn summary(&self, id: ThreadId) -> Option<&'a ThreadSummary> {
-        self.list.summary(MachineScoped::new(self.machine, id))
+        self.list.summary(ThreadAt::new(self.machine, id))
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&'a Project> {
-        self.list.projects.get(&MachineScoped::new(self.machine, id))
+        self.list.projects.get(&ProjectAt::new(self.machine, id))
     }
 
     pub fn projects(&self) -> Vec<Project> {
@@ -688,8 +688,8 @@ impl List {
     ) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
-        self.projects.extend(projects.into_iter().map(|project| (MachineScoped::new(machine, project.id), project)));
-        self.threads.extend(threads.into_iter().map(|thread| (MachineScoped::new(machine, thread.id), thread)));
+        self.projects.extend(projects.into_iter().map(|project| (ProjectAt::new(machine, project.id), project)));
+        self.threads.extend(threads.into_iter().map(|thread| (ThreadAt::new(machine, thread.id), thread)));
         self.listed.insert(machine);
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
@@ -729,8 +729,7 @@ impl List {
         }
     }
 
-    pub fn forget(&mut self, app: &App, machine: Machine, machines: Machines, shown: Option<ThreadAt>) {
-        self.machines = machines;
+    pub fn forget(&mut self, app: &App, machine: Machine, shown: Option<ThreadAt>) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
         self.deleting.retain(|at, _| at.machine != machine);
@@ -762,10 +761,6 @@ impl List {
         }
     }
 
-    pub fn set_machines(&mut self, machines: Machines) {
-        self.machines = machines;
-    }
-
     pub fn not_loaded(&mut self, machine: Machine, threads: Vec<ThreadNotLoaded>) {
         self.not_loaded.insert(machine, threads);
     }
@@ -776,7 +771,7 @@ impl List {
         machines.sort_unstable();
         let said = |machine: &Machine| {
             let named = self.machines.paired_name(*machine);
-            not_loaded::message(app, &self.not_loaded[machine], self.home.as_deref(), named)
+            not_loaded::message(app, &self.not_loaded[machine], self.home.as_deref(), named.as_deref())
         };
         machines.into_iter().filter_map(said).collect()
     }
@@ -794,7 +789,7 @@ impl List {
 
     pub fn update(&mut self, machine: Machine, thread: ThreadSummary) {
         let before = self.order();
-        let (id, place) = (MachineScoped::new(machine, thread.id), thread.place);
+        let (id, place) = (ThreadAt::new(machine, thread.id), thread.place);
         let held = self.threads.get(&id).map(|held| held.place);
         self.threads.insert(id, thread);
         let Some(cursor) = self.cursor else { return };
@@ -820,7 +815,7 @@ impl List {
     }
 
     pub fn update_project(&mut self, machine: Machine, project: Project) {
-        self.projects.insert(MachineScoped::new(machine, project.id), project);
+        self.projects.insert(ProjectAt::new(machine, project.id), project);
     }
 
     pub fn remove(&mut self, id: ThreadAt) {
@@ -882,7 +877,7 @@ impl List {
     }
 
     pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        match parent.and_then(|parent| self.summary(MachineScoped::new(on, parent))) {
+        match parent.and_then(|parent| self.summary(ThreadAt::new(on, parent))) {
             Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
             _ => title.to_owned(),
         }
@@ -952,7 +947,7 @@ impl List {
         let current = current.and_then(|at| self.key_of(at));
         let pick = |group: Group| {
             let (at, project) = group.acts_on(machine);
-            let mut elsewhere: Vec<&str> =
+            let mut elsewhere: Vec<String> =
                 group.members().iter().filter_map(|(at, _)| self.machines.paired_name(at.machine)).collect();
             let (remote, here) = (elsewhere.len(), group.members().len());
             elsewhere.sort_by_cached_key(|name| name.to_lowercase());
@@ -982,7 +977,7 @@ impl List {
         let group = self.group(self.key_of(id)?)?;
         let on = match group.members().len() {
             1 => String::new(),
-            _ => format!(" on {}", one_line(app, self.machines.name(id.machine))),
+            _ => format!(" on {}", one_line(app, &self.machines.name(id.machine))),
         };
         Some((one_line(app, group.title()), on))
     }
@@ -1010,7 +1005,7 @@ impl List {
         let family = self.family();
         let open = self.threads.iter().filter(|(at, thread)| {
             let member =
-                group.members().iter().any(|(project, _)| *project == MachineScoped::new(at.machine, thread.project));
+                group.members().iter().any(|(project, _)| *project == ProjectAt::new(at.machine, thread.project));
             member && family.parent(**at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
         });
         let last = open.max_by_key(|(at, thread)| (thread.active, at.machine == id.machine, at.id.0));
@@ -1027,7 +1022,7 @@ impl List {
     }
 
     fn row_stands(&self, family: &Family, machine: Machine, thread: &ThreadSummary) -> ThreadStanding {
-        let at = MachineScoped::new(machine, thread.id);
+        let at = ThreadAt::new(machine, thread.id);
         match thread.state {
             _ if self.deleting.contains_key(&at) => ThreadStanding::Deleting,
             _ if self.asks(family, at) => ThreadStanding::In(ThreadState::Asking),
@@ -1077,7 +1072,7 @@ impl List {
     fn take_here(&mut self, here: &PageContext) {
         self.here = here.thread;
         let drafting = here.thread.is_none().then(|| self.project_in(here.machine, here.folder)).flatten();
-        self.drafting = drafting.map(|project| MachineScoped::new(here.machine, project.id));
+        self.drafting = drafting.map(|project| ProjectAt::new(here.machine, project.id));
     }
 
     pub fn show_archived(&mut self) {
@@ -1268,7 +1263,7 @@ impl List {
     }
 
     fn alone(&self, thread: ThreadAt) -> bool {
-        let project = self.threads.get(&thread).map(|held| MachineScoped::new(thread.machine, held.project));
+        let project = self.threads.get(&thread).map(|held| ProjectAt::new(thread.machine, held.project));
         project.and_then(|project| self.key_of(project)) == Some(GroupKey::NoProject)
     }
 
@@ -1535,7 +1530,7 @@ impl List {
             (Command::Jump(row), _) => self.nth_thread(row, self.here).map(ListChoice::Open),
             (Command::NewThread, Some(Spot::Thread(id))) => {
                 let thread = self.threads.get(&id)?;
-                let project = self.projects.get(&MachineScoped::new(id.machine, thread.project));
+                let project = self.projects.get(&ProjectAt::new(id.machine, thread.project));
                 let folder = project.map_or(&thread.folder, |project| &project.folder);
                 Some(new(id.machine, here.agent, folder))
             }
@@ -2026,7 +2021,7 @@ impl List {
         let mut down: Vec<(Machine, &str)> = self.down.iter().map(|(machine, down)| (*machine, *down)).collect();
         down.sort_unstable();
         let down = down.into_iter().map(|(machine, down)| match self.machines.paired_name(machine) {
-            Some(name) => format!("{} {down}", one_line(app, name)).fg(link),
+            Some(name) => format!("{} {down}", one_line(app, &name)).fg(link),
             None => down.to_owned().fg(link),
         });
         let asking = (asking > 0).then(|| format!("{asking} asking").fg(asks));
@@ -2116,7 +2111,7 @@ impl List {
                     let removing = group.members().iter().any(|(at, _)| self.removing.contains_key(at));
                     let removing = if removing { "  removing" } else { "" };
                     let machines = group.members().iter().map(|(at, _)| self.machines.paired_name(at.machine));
-                    let machines: Option<Vec<String>> = machines.map(|name| Some(one_line(app, name?))).collect();
+                    let machines: Option<Vec<String>> = machines.map(|name| Some(one_line(app, &name?))).collect();
                     let on = machines.map(|machines| format!("  on {}", machines.join(", ")));
                     let on = on.filter(|on| across >= TITLE_LEAST + columns(app, removing) + columns(app, on));
                     let on = on.unwrap_or_default();
@@ -2150,7 +2145,7 @@ impl List {
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // Among another machine's threads in one group only the name tells them apart, so there the title
                     // gives way to it.
-                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
+                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, &name));
                     let apart = machine_name.as_ref().filter(|_| *among);
                     let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
                     let apart = apart.filter(|name| !name.is_empty());
@@ -2366,7 +2361,8 @@ impl List {
         let (heading, aside, keys) = match &self.asking {
             Some(ListPrompt::Machine(_)) => ("Add project", None, MACHINE_KEYS.to_vec()),
             Some(ListPrompt::Folder(browser)) => {
-                let on = self.machines.paired_name(browser.machine()).map(|name| format!("on {}", one_line(app, name)));
+                let on =
+                    self.machines.paired_name(browser.machine()).map(|name| format!("on {}", one_line(app, &name)));
                 ("Add project", on, browser.keys(&self.input.value()))
             }
             Some(ListPrompt::Name(Target::Project(id))) => {
@@ -2392,7 +2388,7 @@ impl List {
                 let name = self
                     .machines
                     .paired_name(*machine)
-                    .map_or_else(|| "This machine".to_owned(), |name| one_line(app, name));
+                    .map_or_else(|| "This machine".to_owned(), |name| one_line(app, &name));
                 ChooserLine::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
             });
             let lines: Vec<ChooserLine> = named.collect();
@@ -2593,7 +2589,7 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     let shown = |(at, _): &(&ThreadAt, &ThreadSummary)| family.parent(**at).is_none();
     let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
     for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
-        under.entry(MachineScoped::new(at.machine, thread.project)).or_default().push((at.machine, thread));
+        under.entry(ProjectAt::new(at.machine, thread.project)).or_default().push((at.machine, thread));
     }
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
@@ -2648,7 +2644,7 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
         settled.sort_unstable_by_key(|(machine, thread, ..)| {
             (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
         });
-        settled.retain(|(machine, thread, ..)| open || Some(MachineScoped::new(*machine, thread.id)) == here);
+        settled.retain(|(machine, thread, ..)| open || Some(ThreadAt::new(*machine, thread.id)) == here);
         rows.extend(settled.into_iter().map(apart));
     }
     rows

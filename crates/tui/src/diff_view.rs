@@ -4,7 +4,6 @@
 //! in rows. Only the rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::comments::{Comment, Point, QuotedLine, Side};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
@@ -12,6 +11,7 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::theme;
 use crate::window::Window;
+use lithium_client::comments::{Comment, Point, QuotedLine, Side};
 use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;

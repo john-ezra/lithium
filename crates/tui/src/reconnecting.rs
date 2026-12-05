@@ -1,7 +1,7 @@
-use crate::link::Link;
-use crate::machine::{Machine, Machines};
 use crate::screen::StartPage;
 use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
+use lithium_client::link::Link;
+use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,

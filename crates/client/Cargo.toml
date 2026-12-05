@@ -1,0 +1,16 @@
+[package]
+name = "lithium-client"
+description = "What every Lithium client knows of the daemons it reaches, apart from drawing: the links, the answers to what it asked, and its copy of what they hold"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lithium-protocol.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+lithium-testing.workspace = true
+lithiumd = { path = "../daemon" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

@@ -4,8 +4,8 @@
 use crate::chooser::ChooserLine;
 use crate::fit::one_line;
 use crate::keys::Hint;
-use crate::machine::Machine;
 use crate::menu::matching;
+use lithium_client::machine::Machine;
 use lithium_protocol::{ClientMessage, Folder, FolderListing};
 use opentui::input::KeyEvent;
 use opentui::prelude::App;

@@ -1,7 +1,7 @@
 //! [`Grouping`] holds the whole of the rule. A project's repository is what its daemon last said of it; until it says,
 //! the project is a group of its own.
 
-use crate::machine::{Machine, MachineScoped, ProjectAt};
+use lithium_client::machine::{Machine, ProjectAt};
 use lithium_protocol::{Project, ProjectRepository};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -62,7 +62,7 @@ impl Grouping {
             let Some(repository) = repository else { continue };
             let next = Repository(self.named.len());
             let repository = *self.named.entry(repository).or_insert(next);
-            self.repositories.insert(MachineScoped::new(machine, project), repository);
+            self.repositories.insert(ProjectAt::new(machine, project), repository);
         }
         true
     }

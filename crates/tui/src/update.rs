@@ -4,8 +4,8 @@
 
 use crate::drafts::write_whole;
 use crate::fit::printable_line;
-use crate::link::Link;
 use crate::list::runs;
+use lithium_client::link::Link;
 use lithium_protocol::{Home, RESTART_PENDING, started_as};
 use serde::Deserialize;
 use std::collections::BTreeMap;
