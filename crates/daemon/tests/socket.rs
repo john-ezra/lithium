@@ -1493,7 +1493,8 @@ async fn a_thread_left_by_a_client_behind_on_its_events_and_opened_again_is_told
     let path = SocketPath::new();
     start_daemon(&path, relays());
     let mut behind = Client::join(&path.0).await;
-    let thread = behind.start("relay", &temp_folder()).await.id;
+    let mut followed = behind.start("relay", &temp_folder()).await;
+    let thread = followed.id;
     let mut sender = Client::join(&path.0).await;
     let message = |text: String| ClientMessage::Send {
         steer: None,
@@ -1504,9 +1505,12 @@ async fn a_thread_left_by_a_client_behind_on_its_events_and_opened_again_is_told
         attachments: Vec::new(),
     };
 
-    // The relay's turn waits on another thread's, which never runs, so every later message waits. Together they are
-    // more than a socket holds unread, so the daemon still has some to send the client that reads none of them.
+    // The relay writes its first step and then waits on another thread's, which never runs, so the turn says nothing
+    // more and every later message waits. Together they are more than a socket holds unread, so the daemon still has
+    // some to send the client that reads none of them.
     sender.send(message("Relay".to_owned())).await;
+    let held = |thread: &Thread| thread.items.last().is_some_and(|reply| reply.text == "0 ");
+    follow_all_until(&mut behind, &mut [&mut followed], held).await;
     for _ in 0..24 {
         sender.send(message("x".repeat(1 << 19))).await;
     }
