@@ -17,11 +17,13 @@ use crate::limits::duration;
 use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::request::Request;
 use lithium_protocol::{
-    Action, ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository,
-    PullRequestBadge, PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId,
-    ThreadNotLoaded, ThreadState, ThreadSummary, UncommittedCounts,
+    Action, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository, PullRequestBadge,
+    PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
+    ThreadSummary, UncommittedCounts,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -105,8 +107,6 @@ pub struct List {
     folders: View,
     refusal: Text,
     answers: Text,
-    /// So that no answer to one request is taken for another's.
-    requests: u64,
     notice: Text,
     keys: Text,
     keys_margin: View,
@@ -629,7 +629,6 @@ impl List {
             folders,
             refusal,
             answers,
-            requests: 0,
             notice,
             keys,
             keys_margin,
@@ -1244,18 +1243,17 @@ impl List {
         self.grouping.scratch(machine, folder);
     }
 
-    pub fn ask_repositories(&mut self, machine: Machine) -> ClientMessage {
-        self.requests += 1;
-        self.grouping.asking(machine, self.requests);
-        ClientMessage::Repositories { request: self.requests }
+    /// `None` where the daemon could not be asked.
+    pub fn asking_repositories(&mut self, machine: Machine, ticket: Option<Ticket>) {
+        self.grouping.asking(machine, ticket);
     }
 
-    pub fn repositories(&mut self, machine: Machine, request: u64, projects: Vec<ProjectRepository>) {
+    pub fn repositories(&mut self, machine: Machine, ticket: Ticket, projects: Vec<ProjectRepository>) {
         let chosen = match self.cursor {
             Some(Spot::Project(key)) => self.group(key).map(|group| group.members()[0].0),
             _ => None,
         };
-        if self.grouping.answered(machine, request, projects)
+        if self.grouping.answered(machine, ticket, projects)
             && let Some(chosen) = chosen
         {
             self.cursor = self.key_of(chosen).map(Spot::Project);
@@ -1769,25 +1767,16 @@ impl List {
         self.ask(ListPrompt::Folder(Browser::new(machine, from)), value);
     }
 
-    pub fn browse(&mut self) -> Option<(Machine, ClientMessage)> {
-        let Some(ListPrompt::Folder(browser)) = &mut self.asking else { return None };
-        let requests = &mut self.requests;
-        let asks = browser.asks(&self.input.value(), || {
-            *requests += 1;
-            *requests
-        });
-        asks.map(|asks| (browser.machine(), asks))
-    }
-
-    pub fn not_browsed(&mut self) {
+    /// `request` answers `None` where the daemon could not be asked.
+    pub fn browse(&mut self, request: impl FnOnce(Machine, Request) -> Option<Ticket>) {
         if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.unasked();
+            browser.ask(&self.input.value(), request);
         }
     }
 
-    pub fn browsed(&mut self, machine: Machine, request: u64, listed: FolderListing) -> bool {
+    pub fn browsed(&mut self, machine: Machine, ticket: Ticket, listed: FolderListing) -> bool {
         match &mut self.asking {
-            Some(ListPrompt::Folder(browser)) => browser.listed(machine, request, listed),
+            Some(ListPrompt::Folder(browser)) => browser.listed(machine, ticket, listed),
             _ => false,
         }
     }

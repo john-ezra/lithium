@@ -198,6 +198,7 @@ fn built(
     sent: impl FnMut(Machine, ClientMessage) + 'static,
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
+    FOLLOWINGS.with_borrow_mut(Vec::clear);
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
     let notifications = Notifications::kept_nowhere(Box::new(RecordingNotifier));
     let home = Some("/home/someone".to_owned());
@@ -278,6 +279,12 @@ struct Sent(Box<dyn FnMut(Machine, ClientMessage)>);
 impl Transport for Sent {
     fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
         let taken = LINK_TAKES.get();
+        if taken
+            && let ClientMessage::OpenTerminal { following, .. } | ClientMessage::FollowTerminal { following, .. } =
+                &message
+        {
+            FOLLOWINGS.with_borrow_mut(|all| all.push(*following));
+        }
         match message {
             ClientMessage::Repositories { request } if taken => {
                 REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, request)));
@@ -304,6 +311,11 @@ pub(crate) fn machines_asked() -> Vec<(u64, MachinesRequest)> {
     ASKED.with_borrow_mut(std::mem::take)
 }
 
+/// The number the `nth` following of a terminal the app last built sent carries, counting from 1.
+pub(crate) fn following(nth: usize) -> u64 {
+    FOLLOWINGS.with_borrow(|all| all.get(nth - 1).copied()).unwrap_or_else(|| panic!("no terminal followed {nth}th"))
+}
+
 pub(crate) fn repositories_asked() -> Vec<(Machine, u64)> {
     REPOSITORIES_ASKED.with_borrow_mut(std::mem::take)
 }
@@ -318,6 +330,7 @@ thread_local! {
     static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, u64)>> = const { RefCell::new(Vec::new()) };
+    static FOLLOWINGS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 struct RecordingNotifier;

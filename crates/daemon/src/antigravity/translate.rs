@@ -5,47 +5,23 @@
 use super::attach::Prompts;
 use super::subagents::{self, Launch};
 use crate::agent::ItemInput;
+use crate::agent::item::{self, Key, Keys, TextBlock};
+use crate::agent::reading::{Each, Fields, Maybe, lenient};
 use lithium_protocol::{
     Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
     Settings, Todo, TodoState,
 };
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Key(u64);
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    Start {
-        key: Key,
-        kind: ItemKind,
-        text: String,
-    },
-    Append {
-        key: Key,
-        text: String,
-    },
-    /// Whole, in place of what was said of it before.
-    Input {
-        key: Key,
-        given: ItemInput,
-    },
-    Complete {
-        key: Key,
-    },
-    Fail {
-        key: Key,
-    },
-    Attach {
-        key: Key,
-        media_type: String,
-        content: Vec<u8>,
-    },
+    Item(item::Step<Key>),
     /// Where it was and how it failed, never what it held.
     Skipped(String),
     Context(ContextUsage),
@@ -60,6 +36,12 @@ pub(crate) enum Step {
     },
     /// Antigravity's list of its own work, whole.
     Todos(Vec<Todo>),
+}
+
+impl From<item::Step<Key>> for Step {
+    fn from(step: item::Step<Key>) -> Self {
+        Self::Item(step)
+    }
 }
 
 impl Step {
@@ -87,14 +69,14 @@ pub(crate) struct PermissionPrompt {
 /// Fed each update and request, in order.
 pub(crate) struct Translator {
     session: String,
-    streaming: Option<TextBlock>,
+    streaming: Option<TextBlock<Key>>,
     /// Kept until the turn ends, so that a request about one that has ended still shows what was known of it.
     calls: HashMap<String, Call>,
     /// With whether they failed.
     launches: HashMap<String, bool>,
     /// Calls of [`TODOS_TOOL`], which show as the list they say.
     todo_calls: HashSet<String>,
-    keys: u64,
+    keys: Keys,
 }
 
 struct Call {
@@ -109,13 +91,6 @@ struct Call {
     ended: bool,
 }
 
-/// It becomes an item only once it holds more than whitespace.
-struct TextBlock {
-    kind: ItemKind,
-    text: String,
-    item: Option<Key>,
-}
-
 const UNTITLED: &str = "Tool call";
 
 /// Antigravity says its list of its own work only by calling this tool, never by the protocol's `plan` update.
@@ -126,12 +101,8 @@ pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
 impl Translator {
     pub(crate) fn new(session: &str) -> Self {
         let (calls, launches, todo_calls) = (HashMap::new(), HashMap::new(), HashSet::new());
-        Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys: 0 }
-    }
-
-    fn key(&mut self) -> Key {
-        self.keys += 1;
-        Key(self.keys)
+        let keys = Keys::default();
+        Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys }
     }
 
     pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
@@ -186,29 +157,16 @@ impl Translator {
             steps.push(Step::Skipped("a piece of a reply that is not text".to_owned()));
             return;
         };
-        if self.streaming.as_ref().is_some_and(|shown| shown.kind != kind) {
+        if self.streaming.as_ref().is_some_and(|shown| shown.kind() != kind) {
             self.end_streaming(steps);
         }
-        let shown = self.streaming.get_or_insert_with(|| TextBlock { kind, text: String::new(), item: None });
-        if text.is_empty() {
-            return;
-        }
-        shown.text.push_str(&text);
-        match shown.item {
-            Some(key) => steps.push(Step::Append { key, text }),
-            None if !shown.text.trim().is_empty() => {
-                self.keys += 1;
-                let key = Key(self.keys);
-                shown.item = Some(key);
-                steps.push(Step::Start { key, kind, text: shown.text.clone() });
-            }
-            None => {}
-        }
+        let keys = &mut self.keys;
+        self.streaming.get_or_insert_with(|| TextBlock::new(kind)).show(&text, || keys.next(), steps);
     }
 
     fn end_streaming(&mut self, steps: &mut Vec<Step>) {
-        if let Some(TextBlock { item: Some(key), .. }) = self.streaming.take() {
-            steps.push(Step::Complete { key });
+        if let Some(mut block) = self.streaming.take() {
+            block.end(steps);
         }
     }
 
@@ -251,7 +209,7 @@ impl Translator {
         };
         let title = update.title.filter(|title| !title.trim().is_empty());
         if !self.calls.contains_key(&update.id) {
-            let key = self.key();
+            let key = self.keys.next();
             let runs = update.raw_input.as_ref().is_some_and(|input| runs(update.kind.as_deref(), input).is_some());
             let text = match &title {
                 // Antigravity titles a command with the command alone, and every other call with what it does.
@@ -260,7 +218,7 @@ impl Translator {
                 None => UNTITLED.to_owned(),
             };
             let title = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
-            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
+            steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text }));
             let call = Call {
                 key,
                 title,
@@ -284,13 +242,13 @@ impl Translator {
             call.kind = Some(kind);
         }
         if let Some(locations) = update.locations {
-            call.paths = locations.0.into_iter().filter_map(expected).map(|location| location.path).collect();
+            call.paths = locations.readable().map(|location| location.path).collect();
         }
         if let Some(given) = call.given()
             && call.given.as_ref() != Some(&given)
         {
             call.given = Some(given.clone());
-            steps.push(Step::Input { key: call.key, given });
+            steps.push(Step::Item(item::Step::Input { key: call.key, given }));
         }
         if call.ended {
             return;
@@ -307,9 +265,9 @@ impl Translator {
         call.ended = true;
         let key = call.key;
         for (media_type, content) in std::mem::take(&mut call.content) {
-            steps.push(Step::Attach { key, media_type, content });
+            steps.push(Step::Item(item::Step::Attach { key, media_type, content }));
         }
-        steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+        steps.push(Step::Item(if failed { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 
     /// Whether the update is of a call of [`TODOS_TOOL`], which shows as the list its input says and as no call. Its
@@ -344,7 +302,7 @@ impl Translator {
             };
             Some(Todo { text: entry.title, state }).filter(|todo| !todo.text.trim().is_empty())
         };
-        steps.push(Step::Todos(said.steps.into_iter().filter_map(expected).filter_map(todo).collect()));
+        steps.push(Step::Todos(said.steps.into_iter().filter_map(Maybe::expected).filter_map(todo).collect()));
         true
     }
 
@@ -390,9 +348,9 @@ impl Translator {
         open.sort_by_key(|call| call.key.0);
         for Call { key, content, .. } in open {
             for (media_type, content) in content {
-                steps.push(Step::Attach { key, media_type, content });
+                steps.push(Step::Item(item::Step::Attach { key, media_type, content }));
             }
-            steps.push(Step::Complete { key });
+            steps.push(Step::Item(item::Step::Complete { key }));
         }
         steps
     }
@@ -559,7 +517,7 @@ impl Configurable {
     pub(crate) fn hear_answer(&mut self, result: &RawValue) {
         let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return };
         if let Some(ModeState { current_mode_id, available_modes }) = answer.modes {
-            let modes: Vec<_> = available_modes.into_iter().flat_map(|modes| modes.0).filter_map(expected).collect();
+            let modes: Vec<_> = available_modes.into_iter().flat_map(Each::readable).collect();
             if !modes.is_empty() {
                 self.modes = modes.iter().map(|mode| mode.id.clone()).collect();
             }
@@ -592,17 +550,17 @@ impl Configurable {
 
     fn hear_options(&mut self, options: Each<ConfigOption>) {
         let mut thinking = None;
-        for option in options.0.into_iter().filter_map(expected) {
+        for option in options.readable() {
             let ConfigOption { id: Some(id), category: Some(category), current_value, options, name } = option else {
                 continue;
             };
             let choices: Vec<Choice> = options
                 .into_iter()
                 .flat_map(|options| options.0)
-                .filter_map(expected)
+                .filter_map(Maybe::expected)
                 .flat_map(|listed| match listed {
                     Listed::One(choice) => vec![choice],
-                    Listed::Group { options } => options.0.into_iter().filter_map(expected).collect(),
+                    Listed::Group { options } => options.readable().collect(),
                 })
                 .collect();
             match category.as_str() {
@@ -826,7 +784,7 @@ fn offered(available: Each<AvailableCommand>) -> Vec<Command> {
     available
         .0
         .into_iter()
-        .filter_map(expected)
+        .filter_map(Maybe::expected)
         .filter(|command| !command.name.trim().is_empty() && named.insert(command.name.clone()))
         .map(|command| Command {
             name: command.name,
@@ -1078,33 +1036,6 @@ struct PermissionOption {
     kind: String,
 }
 
-/// A list read item by item, so that an item of a shape the types do not expect costs only itself.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Each<T>(Vec<Maybe<T>>);
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Maybe<T> {
-    Expected(T),
-    Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
-}
-
-fn expected<T>(maybe: Maybe<T>) -> Option<T> {
-    match maybe {
-        Maybe::Expected(value) => Some(value),
-        Maybe::Unexpected(_) => None,
-    }
-}
-
-/// A value of another shape reads as missing.
-fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
-        Some(Maybe::Expected(value)) => Some(value),
-        Some(Maybe::Unexpected(_)) | None => None,
-    })
-}
-
 /// Never blank: an input that would show nothing, as `{}`, `""`, or `null`, is no input, and fails to read.
 #[derive(Clone)]
 struct Input {
@@ -1145,20 +1076,14 @@ impl<'de> Deserialize<'de> for Input {
                 formatter.write_str("a tool's input")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
-                let (mut lines, mut json, mut texts) = (Vec::new(), Vec::new(), Vec::new());
-                while let Some((name, value)) = fields.next_entry::<String, serde_json::Value>()? {
-                    json.push(format!("{}:{value}", serde_json::Value::from(name.as_str())));
-                    lines.push(match value {
-                        serde_json::Value::String(text) => {
-                            let line = format!("{name}: {text}");
-                            texts.push((name, text));
-                            line
-                        }
-                        value => format!("{name}: {value}"),
-                    });
-                }
-                Self::shown(lines.join("\n"), format!("{{{}}}", json.join(",")), texts)
+            fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Input, A::Error> {
+                let fields = Fields::deserialize(MapAccessDeserializer::new(fields))?;
+                let (shown, json) = (fields.lines(), fields.json());
+                let texts = fields.0.into_iter().filter_map(|(name, value)| match value {
+                    serde_json::Value::String(text) => Some((name, text)),
+                    _ => None,
+                });
+                Self::shown(shown, json, texts.collect())
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Input, A::Error> {
@@ -1261,7 +1186,7 @@ mod tests {
         let mut read = |update: &str| {
             let line = format!(r#"{{"sessionId":"s","update":{update}}}"#);
             let steps = translator.update(Some(&RawValue::from_string(line).unwrap()));
-            steps.into_iter().filter(|step| matches!(step, Step::Input { .. })).collect::<Vec<_>>()
+            steps.into_iter().filter(|step| matches!(step, Step::Item(item::Step::Input { .. }))).collect::<Vec<_>>()
         };
         let run = r#"{"sessionUpdate":"tool_call","toolCallId":"r","kind":"execute","title":"touch a",
             "rawInput":{"CommandLine":"touch a","WaitMsBeforeAsync":5000}}"#;
@@ -1275,7 +1200,7 @@ mod tests {
 
         let given = [run, ran, edit, other, changed].map(|update| read(&update.replace('\n', "")));
 
-        let input = |key, given| vec![Step::Input { key: Key(key), given }];
+        let input = |key, given| vec![Step::Item(item::Step::Input { key: Key(key), given })];
         assert_eq!(
             given,
             [
@@ -1298,7 +1223,7 @@ mod tests {
     }
 
     fn start(key: u64, kind: ItemKind, text: &str) -> Step {
-        Step::Start { key: Key(key), kind, text: text.to_owned() }
+        Step::Item(item::Step::Start { key: Key(key), kind, text: text.to_owned() })
     }
 
     #[test]
@@ -1316,10 +1241,10 @@ mod tests {
             steps,
             [
                 start(1, ItemKind::Thinking, "Thinking"),
-                Step::Complete { key: Key(1) },
+                Step::Item(item::Step::Complete { key: Key(1) }),
                 start(2, ItemKind::AssistantText, "\nRan "),
-                Step::Append { key: Key(2), text: "it.".to_owned() },
-                Step::Complete { key: Key(2) },
+                Step::Item(item::Step::Append { key: Key(2), text: "it.".to_owned() }),
+                Step::Item(item::Step::Complete { key: Key(2) }),
                 start(3, ItemKind::ToolCall, "ls"),
             ]
         );
@@ -1344,9 +1269,13 @@ mod tests {
             [
                 start(1, ItemKind::ToolCall, "Run schedule"),
                 start(2, ItemKind::AssistantText, "Scheduled"),
-                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"done".to_vec() },
-                Step::Complete { key: Key(1) },
-                Step::Append { key: Key(2), text: " tick".to_owned() },
+                Step::Item(item::Step::Attach {
+                    key: Key(1),
+                    media_type: "text/plain".to_owned(),
+                    content: b"done".to_vec()
+                }),
+                Step::Item(item::Step::Complete { key: Key(1) }),
+                Step::Item(item::Step::Append { key: Key(2), text: " tick".to_owned() }),
             ]
         );
     }
@@ -1364,13 +1293,17 @@ mod tests {
             steps,
             [
                 start(1, ItemKind::ToolCall, UNTITLED),
-                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"denied".to_vec() },
-                Step::Attach {
+                Step::Item(item::Step::Attach {
+                    key: Key(1),
+                    media_type: "text/plain".to_owned(),
+                    content: b"denied".to_vec()
+                }),
+                Step::Item(item::Step::Attach {
                     key: Key(1),
                     media_type: "text/plain".to_owned(),
                     content: b"The new text of /x:\nnew".to_vec()
-                },
-                Step::Fail { key: Key(1) },
+                }),
+                Step::Item(item::Step::Fail { key: Key(1) }),
             ]
         );
     }
@@ -1398,13 +1331,13 @@ mod tests {
             ]
         );
         assert!(!format!("{steps:?}").contains("MARKER"), "{steps:?}");
-        assert!(steps.contains(&Step::Attach {
+        assert!(steps.contains(&Step::Item(item::Step::Attach {
             key: Key(1),
             media_type: "text/plain".to_owned(),
             content: b"kept".to_vec()
-        }));
+        })));
         let context = Step::Context(ContextUsage { used: 1, size: Some(2) });
-        assert!(steps.ends_with(&[Step::Complete { key: Key(1) }, context]), "{steps:?}");
+        assert!(steps.ends_with(&[Step::Item(item::Step::Complete { key: Key(1) }), context]), "{steps:?}");
     }
 
     #[test]
@@ -1504,7 +1437,7 @@ mod tests {
             [
                 start(1, ItemKind::ToolCall, "ls"),
                 Step::Skipped("what a tool returned, which is not of the expected shape".to_owned()),
-                Step::Complete { key: Key(1) },
+                Step::Item(item::Step::Complete { key: Key(1) }),
             ]
         );
     }
@@ -1519,8 +1452,12 @@ mod tests {
         assert_eq!(
             translator.end(),
             [
-                Step::Attach { key: Key(1), media_type: "text/plain".to_owned(), content: b"so far".to_vec() },
-                Step::Complete { key: Key(1) },
+                Step::Item(item::Step::Attach {
+                    key: Key(1),
+                    media_type: "text/plain".to_owned(),
+                    content: b"so far".to_vec()
+                }),
+                Step::Item(item::Step::Complete { key: Key(1) }),
             ]
         );
     }

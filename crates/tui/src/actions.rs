@@ -10,9 +10,11 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::{ClientMessage, GitAct, GitAction, GitDone, GitStatus, PullRequestState};
+use lithium_client::request::Request;
+use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -21,7 +23,7 @@ use std::collections::HashSet;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ActionsRequest {
     Back,
-    Act { request: u64, act: GitAct },
+    Act(GitAct),
 }
 
 enum GitStatusRead {
@@ -51,6 +53,12 @@ struct ActReport {
     title: String,
     description: Option<String>,
     failed: bool,
+}
+
+impl ActReport {
+    fn failed(why: &str) -> Self {
+        ActReport { title: "Action failed".to_owned(), description: Some(why.to_owned()), failed: true }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,13 +91,12 @@ pub struct Actions {
     thread: Option<ThreadAt>,
     read: GitStatusRead,
     stage: Stage,
-    /// The only request for where the folder stands whose answer is taken; `requests` counts every kind.
-    asked: u64,
-    requests: u64,
+    /// The only request for where the folder stands whose answer is taken.
+    asked: Option<Ticket>,
     window: Window<usize>,
     reading: bool,
     /// Its request, and the step it has begun, if it has said.
-    running: Option<(u64, Option<String>)>,
+    running: Option<(Ticket, Option<String>)>,
     said: Option<ActReport>,
 }
 
@@ -126,8 +133,7 @@ impl Actions {
             thread: None,
             read: GitStatusRead::Reading,
             stage: Stage::Menu,
-            asked: 0,
-            requests: 0,
+            asked: None,
             window,
             reading: false,
             running: None,
@@ -143,10 +149,7 @@ impl Actions {
             self.message.set_text("");
         }
         self.view.visible(true);
-        let request = self.reading();
-        if !around.send(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
-            self.unanswered(DROPPED);
-        }
+        self.read_status(thread, around);
     }
 
     /// Once the daemon has said how Git went, where it says what was done is taken, the folder is read again.
@@ -155,22 +158,28 @@ impl Actions {
             && around.reachable()
             && let Some(thread) = self.thread
         {
-            let request = self.reading();
-            if !around.send(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
-                self.unanswered(DROPPED);
-            }
+            self.read_status(thread, around);
         }
         DialogOutcome::Draw
     }
 
-    fn reading(&mut self) -> u64 {
-        self.requests += 1;
-        (self.asked, self.reading) = (self.requests, true);
-        self.asked
+    fn read_status(&mut self, thread: ThreadAt, around: &mut dyn DialogSurroundings) {
+        self.reading = true;
+        self.asked = around.request(thread.machine, Request::GitStatus { thread: thread.id });
+        if self.asked.is_none() {
+            self.unanswered(DROPPED);
+        }
     }
 
-    pub fn status_read(&mut self, request: u64, said: Result<&GitStatus, &str>) {
-        if request == self.asked {
+    fn act(&mut self, thread: ThreadAt, act: GitAct, around: &mut dyn DialogSurroundings) {
+        match around.request(thread.machine, Request::GitAct { thread: thread.id, act }) {
+            Some(ticket) => self.running = Some((ticket, None)),
+            None => self.said = Some(ActReport::failed(DROPPED)),
+        }
+    }
+
+    pub fn status_read(&mut self, ticket: Ticket, said: Result<&GitStatus, &str>) {
+        if Some(ticket) == self.asked {
             self.reading = false;
             self.read = match said {
                 Ok(status) => GitStatusRead::Known(Box::new(status.clone())),
@@ -179,17 +188,17 @@ impl Actions {
         }
     }
 
-    pub fn progressed(&mut self, request: u64, step: &str) {
+    pub fn progressed(&mut self, ticket: Ticket, step: &str) {
         if let Some((running, at)) = &mut self.running
-            && *running == request
+            && *running == ticket
         {
             *at = Some(step.to_owned());
         }
     }
 
     /// `true` when it was the one running, after which the folder is to be read again.
-    pub fn ended(&mut self, request: u64, came_to: Result<&GitDone, (&str, &str)>) -> bool {
-        if self.running.as_ref().is_none_or(|(running, _)| *running != request) {
+    pub fn ended(&mut self, ticket: Ticket, came_to: Result<&GitDone, (&str, &str)>) -> bool {
+        if self.running.as_ref().is_none_or(|(running, _)| *running != ticket) {
             return false;
         }
         self.running = None;
@@ -204,8 +213,7 @@ impl Actions {
 
     pub fn unanswered(&mut self, why: &str) {
         if self.running.take().is_some() {
-            let description = Some(why.to_owned());
-            self.said = Some(ActReport { title: "Action failed".to_owned(), description, failed: true });
+            self.said = Some(ActReport::failed(why));
         }
         if std::mem::take(&mut self.reading) {
             self.read = GitStatusRead::Unavailable(why.to_owned());
@@ -275,10 +283,8 @@ impl Actions {
     }
 
     fn run(&mut self, act: GitAct) -> Option<ActionsRequest> {
-        self.requests += 1;
-        self.running = Some((self.requests, None));
         self.said = None;
-        Some(ActionsRequest::Act { request: self.requests, act })
+        Some(ActionsRequest::Act(act))
     }
 
     fn confirm_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<ActionsRequest> {
@@ -848,11 +854,9 @@ impl Dialog for Actions {
         let (took, asked) = Actions::key(self, app, key, around.reachable(), back);
         match asked {
             Some(ActionsRequest::Back) => return DialogOutcome::Close,
-            Some(ActionsRequest::Act { request, act }) => {
-                if let Some(thread) = self.thread
-                    && !around.send(thread.machine, ClientMessage::GitAct { thread: thread.id, request, act })
-                {
-                    self.unanswered(DROPPED);
+            Some(ActionsRequest::Act(act)) => {
+                if let Some(thread) = self.thread {
+                    self.act(thread, act, around);
                 }
             }
             None => {}

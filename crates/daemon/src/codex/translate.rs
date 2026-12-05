@@ -5,36 +5,16 @@ use super::protocol::{
     PlanStepStatus, RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification,
     ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
-use crate::agent::{CompactionOutcome, ItemInput};
+use crate::agent::item::{self, TextBlock};
+use crate::agent::{CompactionOutcome, ItemInput, first_line};
 use lithium_protocol::{ContextUsage, ItemKind, Limit, Setting, Settings, Todo, TodoState, UsedPercent, Window};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
-    Start {
-        key: String,
-        kind: ItemKind,
-        text: String,
-    },
-    Append {
-        key: String,
-        text: String,
-    },
-    Input {
-        key: String,
-        given: ItemInput,
-    },
-    Attach {
-        key: String,
-        content: String,
-    },
-    Complete {
-        key: String,
-    },
-    Fail {
-        key: String,
-    },
+    /// Codex's own ids name the items.
+    Item(item::Step<String>),
     /// Codex stops waiting for the answer to request `id` once the turn has moved on.
     Resolved(RequestId),
     /// The error is the reason in words for the user.
@@ -44,6 +24,12 @@ pub enum Step {
     Context(ContextUsage),
     /// Codex's plan, whole.
     Todos(Vec<Todo>),
+}
+
+impl From<item::Step<String>> for Step {
+    fn from(step: item::Step<String>) -> Self {
+        Self::Item(step)
+    }
 }
 
 pub fn settings(loaded: &ThreadResponse) -> Settings {
@@ -88,7 +74,7 @@ pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
 
 pub struct Translator {
     turn: String,
-    texts: HashMap<String, Text>,
+    texts: HashMap<String, TextBlock<String>>,
     /// Each with the title it started with, the whole of what it does as [`whole`] gives it, and the input it was last
     /// given.
     calls: HashMap<String, (String, Vec<String>, Option<ItemInput>)>,
@@ -97,48 +83,6 @@ pub struct Translator {
     compacting: HashSet<String>,
     /// Oldest first.
     commands: Vec<(String, String)>,
-}
-
-/// Becomes an item only once it holds more than whitespace, so reasoning with no summary makes none.
-struct Text {
-    kind: ItemKind,
-    shown: String,
-    started: bool,
-}
-
-impl Text {
-    fn new(kind: ItemKind) -> Self {
-        Self { kind, shown: String::new(), started: false }
-    }
-
-    fn show(&mut self, key: &str, text: &str, steps: &mut Vec<Step>) {
-        if text.is_empty() {
-            return;
-        }
-        self.shown.push_str(text);
-        if self.started {
-            steps.push(Step::Append { key: key.to_owned(), text: text.to_owned() });
-        } else if !self.shown.trim().is_empty() {
-            self.started = true;
-            steps.push(Step::Start { key: key.to_owned(), kind: self.kind, text: self.shown.clone() });
-        }
-    }
-
-    /// A shown item can only be added to, so a whole text that does not go on from what was streamed is dropped once
-    /// anything was shown.
-    fn settle(mut self, key: &str, whole: &str, steps: &mut Vec<Step>) {
-        match whole.strip_prefix(self.shown.as_str()) {
-            Some(rest) => self.show(key, rest, steps),
-            None if !self.started => {
-                self.shown.clear();
-                self.show(key, whole, steps);
-            }
-            None => eprintln!("lithiumd: kept what Codex streamed of an item whose whole text differs from it"),
-        }
-        if self.started {
-            steps.push(Step::Complete { key: key.to_owned() });
-        }
-    }
 }
 
 const PARTS: &str = "\n\n";
@@ -165,16 +109,17 @@ impl Translator {
             Notification::ItemCompleted(ItemNotification { item, .. }) => self.completed(item, &mut steps),
             Notification::AgentMessageDelta(delta) => {
                 let text =
-                    self.texts.entry(delta.item_id.clone()).or_insert_with(|| Text::new(ItemKind::AssistantText));
-                text.show(&delta.item_id, &delta.delta, &mut steps);
+                    self.texts.entry(delta.item_id.clone()).or_insert_with(|| TextBlock::new(ItemKind::AssistantText));
+                text.show(&delta.delta, || delta.item_id.clone(), &mut steps);
             }
             Notification::ReasoningSummaryPartAdded(part) if part.summary_index > 0 => {
-                let text = self.texts.entry(part.item_id.clone()).or_insert_with(|| Text::new(ItemKind::Thinking));
-                text.show(&part.item_id, PARTS, &mut steps);
+                let text = self.texts.entry(part.item_id.clone()).or_insert_with(|| TextBlock::new(ItemKind::Thinking));
+                text.show(PARTS, || part.item_id.clone(), &mut steps);
             }
             Notification::ReasoningSummaryTextDelta(delta) => {
-                let text = self.texts.entry(delta.item_id.clone()).or_insert_with(|| Text::new(ItemKind::Thinking));
-                text.show(&delta.item_id, &delta.delta, &mut steps);
+                let text =
+                    self.texts.entry(delta.item_id.clone()).or_insert_with(|| TextBlock::new(ItemKind::Thinking));
+                text.show(&delta.delta, || delta.item_id.clone(), &mut steps);
             }
             Notification::Error(error) if !error.will_retry => self.error = Some(error.error.message),
             Notification::ServerRequestResolved(resolved) => steps.push(Step::Resolved(resolved.request_id)),
@@ -217,14 +162,15 @@ impl Translator {
     fn started(&mut self, item: ThreadItem, steps: &mut Vec<Step>) {
         match item {
             ThreadItem::AgentMessage { id, text, .. } | ThreadItem::Plan { id, text } => {
-                self.texts
-                    .entry(id.clone())
-                    .or_insert_with(|| Text::new(ItemKind::AssistantText))
-                    .show(&id, &text, steps);
+                self.texts.entry(id.clone()).or_insert_with(|| TextBlock::new(ItemKind::AssistantText)).show(
+                    &text,
+                    || id.clone(),
+                    steps,
+                );
             }
             ThreadItem::Reasoning { id, summary, .. } => {
-                let text = self.texts.entry(id.clone()).or_insert_with(|| Text::new(ItemKind::Thinking));
-                text.show(&id, &summary.join(PARTS), steps);
+                let text = self.texts.entry(id.clone()).or_insert_with(|| TextBlock::new(ItemKind::Thinking));
+                text.show(&summary.join(PARTS), || id.clone(), steps);
             }
             ThreadItem::ContextCompaction { id } => {
                 self.compacting.insert(id);
@@ -244,10 +190,14 @@ impl Translator {
 
     fn start_call(&mut self, id: &str, title: String, item: &ThreadItem, steps: &mut Vec<Step>) {
         if !self.calls.contains_key(id) {
-            steps.push(Step::Start { key: id.to_owned(), kind: ItemKind::ToolCall, text: title.clone() });
+            steps.push(Step::Item(item::Step::Start {
+                key: id.to_owned(),
+                kind: ItemKind::ToolCall,
+                text: title.clone(),
+            }));
             let input = given(item);
             if let Some(given) = &input {
-                steps.push(Step::Input { key: id.to_owned(), given: given.clone() });
+                steps.push(Step::Item(item::Step::Input { key: id.to_owned(), given: given.clone() }));
             }
             self.calls.insert(id.to_owned(), (title, whole(item), input));
         }
@@ -271,14 +221,19 @@ impl Translator {
                 let started = self.calls.remove(id).and_then(|(_, _, input)| input);
                 // Codex says what a web search searched for only as it ends.
                 if let Some(given) = given(item).filter(|given| started.as_ref() != Some(given)) {
-                    steps.push(Step::Input { key: id.to_owned(), given });
+                    steps.push(Step::Item(item::Step::Input { key: id.to_owned(), given }));
                 }
                 let key = id.to_owned();
                 for content in contents(item) {
-                    steps.push(Step::Attach { key: key.clone(), content });
+                    let media_type = "text/plain".to_owned();
+                    steps.push(Step::Item(item::Step::Attach {
+                        key: key.clone(),
+                        media_type,
+                        content: content.into_bytes(),
+                    }));
                 }
                 let failed = matches!(status(item), Some(ToolStatus::Failed | ToolStatus::Declined));
-                steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+                steps.push(Step::Item(if failed { item::Step::Fail { key } } else { item::Step::Complete { key } }));
                 return;
             }
         };
@@ -286,8 +241,14 @@ impl Translator {
             ThreadItem::AgentMessage { .. } | ThreadItem::Plan { .. } => ItemKind::AssistantText,
             _ => ItemKind::Thinking,
         };
-        let text = self.texts.remove(id).unwrap_or_else(|| Text::new(kind));
-        text.settle(id, &whole, steps);
+        // Until it shows, what streamed is whitespace, which the whole text takes the place of.
+        let mut text = match self.texts.remove(id) {
+            Some(text) if text.shown() => text,
+            _ => TextBlock::new(kind),
+        };
+        if !text.settle(&whole, || id.clone(), steps) {
+            eprintln!("lithiumd: kept what Codex streamed of an item whose whole text differs from it");
+        }
     }
 
     pub fn call(&self, id: &str) -> Option<(&str, &[String])> {
@@ -308,8 +269,8 @@ impl Translator {
 }
 
 fn compacted(key: String, ended: &CompactionOutcome, steps: &mut Vec<Step>) {
-    steps.push(Step::Start { key: key.clone(), kind: ItemKind::Compaction, text: ended.words() });
-    steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
+    steps.push(Step::Item(item::Step::Start { key: key.clone(), kind: ItemKind::Compaction, text: ended.words() }));
+    steps.push(Step::Item(if ended.failed() { item::Step::Fail { key } } else { item::Step::Complete { key } }));
 }
 
 fn call(item: &ThreadItem) -> Option<(&str, String)> {
@@ -357,10 +318,6 @@ pub fn edit_title(changes: &[FileChange]) -> String {
 
 pub fn changes_text(changes: &[FileChange]) -> Vec<String> {
     changes.iter().map(|change| format!("{}\n{}", change.path, change.diff)).collect()
-}
-
-pub fn first_line(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 /// What a request about the call shows.
@@ -515,19 +472,27 @@ mod tests {
     }
 
     fn start(key: &str, kind: ItemKind, text: &str) -> Step {
-        Step::Start { key: key.to_owned(), kind, text: text.to_owned() }
+        Step::Item(item::Step::Start { key: key.to_owned(), kind, text: text.to_owned() })
     }
 
     fn append(key: &str, text: &str) -> Step {
-        Step::Append { key: key.to_owned(), text: text.to_owned() }
+        Step::Item(item::Step::Append { key: key.to_owned(), text: text.to_owned() })
     }
 
     fn given(key: &str, given: ItemInput) -> Step {
-        Step::Input { key: key.to_owned(), given }
+        Step::Item(item::Step::Input { key: key.to_owned(), given })
+    }
+
+    fn attached(key: &str, text: &str) -> Step {
+        Step::Item(item::Step::Attach {
+            key: key.to_owned(),
+            media_type: "text/plain".to_owned(),
+            content: text.into(),
+        })
     }
 
     fn complete(key: &str) -> Step {
-        Step::Complete { key: key.to_owned() }
+        Step::Item(item::Step::Complete { key: key.to_owned() })
     }
 
     fn named() -> Translator {
@@ -652,7 +617,7 @@ mod tests {
             [
                 start("c", ItemKind::ToolCall, "Run ls -a"),
                 given("c", ItemInput::Command("/bin/bash -lc \"ls -a\"".to_owned())),
-                Step::Attach { key: "c".to_owned(), content: ".\n..\n".to_owned() },
+                attached("c", ".\n..\n"),
                 complete("c")
             ]
         );
@@ -664,7 +629,10 @@ mod tests {
             let mut translator = named();
             let steps = translator.read(item("item/completed", command(status, None)));
 
-            let [start_call, Step::Input { .. }, Step::Fail { key }] = &steps[..] else { panic!("{steps:?}") };
+            let [start_call, Step::Item(item::Step::Input { .. }), Step::Item(item::Step::Fail { key })] = &steps[..]
+            else {
+                panic!("{steps:?}")
+            };
             assert_eq!((start_call, key.as_str()), (&start("c", ItemKind::ToolCall, "Run ls -a"), "c"));
         }
     }
@@ -686,8 +654,8 @@ mod tests {
             [
                 start("e", ItemKind::ToolCall, "Edit /work/a.txt and 1 more"),
                 given("e", ItemInput::Edit(vec!["/work/a.txt".to_owned(), "/work/b.txt".to_owned()])),
-                Step::Attach { key: "e".to_owned(), content: "/work/a.txt\nnew\n".to_owned() },
-                Step::Attach { key: "e".to_owned(), content: "/work/b.txt\nold\n".to_owned() },
+                attached("e", "/work/a.txt\nnew\n"),
+                attached("e", "/work/b.txt\nold\n"),
                 complete("e")
             ]
         );
@@ -715,7 +683,7 @@ mod tests {
             [
                 start("m", ItemKind::ToolCall, "docs/search"),
                 given("m", ItemInput::Tool(r#"{"q":"rust"}"#.to_owned())),
-                Step::Attach { key: "m".to_owned(), content: "Found".to_owned() },
+                attached("m", "Found"),
                 complete("m")
             ]
         );
@@ -727,8 +695,8 @@ mod tests {
             [
                 start("m", ItemKind::ToolCall, "docs/search"),
                 given("m", ItemInput::Tool(r#"{"q":"rust"}"#.to_owned())),
-                Step::Attach { key: "m".to_owned(), content: "No such page.".to_owned() },
-                Step::Fail { key: "m".to_owned() }
+                attached("m", "No such page."),
+                Step::Item(item::Step::Fail { key: "m".to_owned() })
             ]
         );
     }
