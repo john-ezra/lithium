@@ -1,5 +1,4 @@
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation::ARM_AFTER;
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line, wrapped};
@@ -21,7 +20,7 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 pub enum SchedulesChoice {
     Act(ScheduleAct),
@@ -354,7 +353,7 @@ impl Schedules {
             }
             () if key.matches("d") => {
                 let task = chosen?;
-                self.confirming = Some(Confirming { task: task.id, armed: armed_after(app) });
+                self.confirming = Some(Confirming { task: task.id, armed: dialog::armed_after(app) });
             }
             () => {}
         }
@@ -695,17 +694,6 @@ impl Schedules {
     }
 }
 
-fn armed_after(app: &App) -> Rc<Cell<bool>> {
-    let armed = Rc::new(Cell::new(false));
-    let weak: Weak<Cell<bool>> = Rc::downgrade(&armed);
-    app.set_timeout(ARM_AFTER, move |_| {
-        if let Some(armed) = weak.upgrade() {
-            armed.set(true);
-        }
-    });
-    armed
-}
-
 fn fields(repeats: Repeats) -> Vec<Field> {
     let when: &[Field] = match repeats {
         Repeats::AtTime => &[Field::Time, Field::Days],
@@ -821,10 +809,10 @@ impl Dialog for Schedules {
         self.form.visible(false);
     }
 
-    /// So that a deletion is confirmed only once the view has shown for [`ARM_AFTER`] again.
+    /// So that a deletion is confirmed only once the view has shown for [`crate::conversation::ARM_AFTER`] again.
     fn shown_again(&mut self, app: &App) {
         if let Some(confirming) = &mut self.confirming {
-            confirming.armed = armed_after(app);
+            confirming.armed = dialog::armed_after(app);
         }
     }
 

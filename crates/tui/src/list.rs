@@ -243,7 +243,7 @@ const WORKTREE_KEYS: &[Hint] = &[
     Hint::own("ctrl+w", "delete with worktree"),
     Hint::own("any other key", "keeps it"),
 ];
-const REMOVE_KEYS: &[Hint] = &[Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
+pub const REMOVE_KEYS: &[Hint] = &[Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
 
 const ADD_FROM: &str = "~/";
 
@@ -1915,7 +1915,7 @@ impl List {
     fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<ConfirmQuestion> {
         match confirming.target {
             Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
-            Target::Project(project) => self.removal(app, project),
+            Target::Project(project) => self.removal(app, project, self.asked_inside()),
         }
     }
 
@@ -1951,9 +1951,14 @@ impl List {
         Some(ConfirmQuestion { question, says })
     }
 
-    fn removal(&self, app: &App, id: ProjectAt) -> Option<ConfirmQuestion> {
-        let theme = app.theme();
-        let (inside, muted) = (self.asked_inside(), theme.muted);
+    /// What the list asks before it removes a project, a line to a row, for a view that asks it in the list's place.
+    pub fn removal_asked(&self, app: &App, id: ProjectAt, inside: usize) -> Option<Vec<String>> {
+        let ConfirmQuestion { question, says } = self.removal(app, id, inside)?;
+        Some(question.into_iter().chain(says.into_iter().map(|(said, _)| said)).collect())
+    }
+
+    fn removal(&self, app: &App, id: ProjectAt, inside: usize) -> Option<ConfirmQuestion> {
+        let muted = app.theme().muted;
         let project = self.projects.get(&id)?;
         // Settled and archived threads count too: each goes with it.
         let family = self.family();

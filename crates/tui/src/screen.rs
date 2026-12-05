@@ -3749,6 +3749,11 @@ impl Screen {
             Act::Writer => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
+            Act::Remove(project) => {
+                if !self.remove_project(app, project) {
+                    self.dialogs.borrow_mut().settings.tell("Not removed, as the daemon could not be reached.");
+                }
+            }
         }
         self.draw_over(app);
     }
@@ -5157,6 +5162,16 @@ impl Screen {
         true
     }
 
+    /// Whether the daemon was asked.
+    fn remove_project(&mut self, app: &App, project: ProjectAt) -> bool {
+        let remove = ClientMessage::RemoveProject { project: project.id };
+        let asked = self.daemons.ask(project.machine, remove, PendingRequest::RemoveProject(project.id));
+        if asked {
+            self.list.removing(app, project);
+        }
+        asked
+    }
+
     fn list_chose(&mut self, app: &App, chosen: Option<ListChoice>) {
         match chosen {
             Some(ListChoice::Open(id)) => self.open(app, id),
@@ -5188,13 +5203,7 @@ impl Screen {
                 }
             }
             Some(ListChoice::Remove(project)) => {
-                if self.daemons.ask(
-                    project.machine,
-                    ClientMessage::RemoveProject { project: project.id },
-                    PendingRequest::RemoveProject(project.id),
-                ) {
-                    self.list.removing(app, project);
-                } else {
+                if !self.remove_project(app, project) {
                     self.list.tell("Not removed, as the daemon could not be reached.".to_owned());
                 }
             }
@@ -5598,7 +5607,12 @@ impl Screen {
             }
             PendingRequest::RemoveProject(id) => {
                 self.list.not_removed(MachineScoped::new(machine, id));
-                self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
+                let said = format!("Cannot remove it: {}", shown_reason(app, reason));
+                if self.over.dialog == Some(DialogKind::Settings) {
+                    self.dialogs.borrow_mut().settings.tell(&said);
+                    self.draw_over(app);
+                }
+                self.list.tell(said);
             }
             PendingRequest::Organize(id, change) => {
                 self.not_organized(app, MachineScoped::new(machine, id), &change, reason)
