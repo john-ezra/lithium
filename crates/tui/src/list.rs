@@ -2669,7 +2669,7 @@ impl Feature for List {
         self.offers(app, command)
     }
 
-    fn run(&mut self, app: &App, command: Command, cx: &mut Context) {
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         let Some((id, _)) = self.chosen_thread(app).filter(|_| self.offers(app, command)) else { return };
         let (message, unsent) = match command {
             Command::Retitle => (ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated"),

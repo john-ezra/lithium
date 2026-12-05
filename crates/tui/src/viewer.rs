@@ -719,7 +719,7 @@ impl CompanionPane for FilePane {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let done = match FilePane::key(self, app, key) {
             Some(ViewerRequest::Close) => return (true, PaneOutcome::Close),
             Some(ViewerRequest::Read) => {

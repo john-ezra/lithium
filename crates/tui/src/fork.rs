@@ -220,12 +220,12 @@ impl Feature for Fork {
         model.reachable() && thread.is_some_and(|thread| Self::forked_from(&thread).next().is_some())
     }
 
-    fn run(&mut self, _: &App, _: Command, cx: &mut Context) {
-        cx.open(DialogKind::Fork);
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        cx.cover(DialogKind::Fork);
     }
 
     /// As T3 Code goes to a fork only from the thread it was forked from.
-    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.asked.iter().position(|(asked, _)| *asked == ticket) else { return };
         let (_, from) = self.asked.remove(at);
         let refused = match answer {

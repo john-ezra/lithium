@@ -9,7 +9,7 @@ use crate::branches::BranchPicker;
 use crate::chooser::{Chooser, Part};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
-use crate::feature::{Feature, Owner};
+use crate::feature::{Context, Feature, Owner};
 use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
@@ -101,9 +101,9 @@ pub trait Dialog {
     }
 }
 
-/// What a dialog reaches of the screen around it. Nothing here may reach the dialogs, since the one asking is lent out
-/// of them while it asks.
-pub trait DialogSurroundings {
+/// What a dialog reaches of the screen around it, and the context it acts through. Nothing here may reach the dialogs,
+/// since the one asking is lent out of them while it asks: what it asks of the screen is carried out once it is back.
+pub trait DialogSurroundings: Context {
     /// The machine of the page shown.
     fn on(&self) -> Machine;
     /// Whether the daemon of the page can be told of the thread shown.
@@ -134,7 +134,6 @@ pub trait DialogSurroundings {
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<&Disconnected>;
-    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers in turn, and waits for that answer once sent.
     fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
     /// As [`DialogSurroundings::ask`], with the answer going to the feature `by`, under the ticket given.

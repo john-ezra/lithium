@@ -332,7 +332,7 @@ impl CompanionPane for Changes {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let (took, asked) = Changes::key(self, app, key, back);
         let done = match asked {
             Some(ChangesRequest::Back) => PaneOutcome::Close,
@@ -350,7 +350,12 @@ impl CompanionPane for Changes {
         (took && !key.matches("ctrl+c"), done)
     }
 
-    fn point(&mut self, _app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+    fn point(
+        &mut self,
+        _app: &App,
+        row: RowClick,
+        _around: &mut PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
         (Changes::point(self, row), PaneOutcome::Nothing)
     }
 

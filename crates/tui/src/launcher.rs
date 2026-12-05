@@ -135,12 +135,17 @@ impl CompanionPane for Launcher {
         companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal])
     }
 
-    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let launched = Launcher::key(self, key);
         (!key.matches("ctrl+c"), PaneOutcome::Launch(launched))
     }
 
-    fn point(&mut self, _app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+    fn point(
+        &mut self,
+        _app: &App,
+        row: RowClick,
+        _around: &mut PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
         (Launcher::point(self, row), PaneOutcome::Nothing)
     }
 
