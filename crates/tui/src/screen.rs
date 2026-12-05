@@ -12,7 +12,7 @@ use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::comments::{self, Context, Reference};
 use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, Delegated, Editing, Key, Scrolled};
-use crate::daemons::{Daemons, Heard, Offered, Opening, SideChatStart, Submitted};
+use crate::daemons::{Daemons, Dropped, Heard, Offered, Opening, SideChatStart, Submitted};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{Around, Awaited, Dialogs, Done, Kind};
@@ -65,7 +65,6 @@ use opentui::style::Span;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, VecDeque};
-use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
@@ -267,13 +266,11 @@ pub fn build(
             homing,
             over: Over::default(),
             acting: false,
-            submitted: HashMap::new(),
             wanted: None,
             onward: None,
             recalled: None,
             drafts: HashMap::new(),
             kept_drafts: kept,
-            chosen: HashMap::new(),
             notes: Vec::new(),
             kept: Vec::new(),
             daemons,
@@ -813,15 +810,11 @@ struct Screen {
     over: Over,
     /// The list has the keys only for the actions of the thread shown, and gives them back once it asks nothing more.
     acting: bool,
-    /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
-    submitted: HashMap<ThreadAt, Vec<Submitted>>,
     wanted: Option<ThreadAt>,
     onward: Option<Onward>,
     recalled: Option<(ThreadAt, recall::Position)>,
     drafts: HashMap<ThreadAt, Draft>,
     kept_drafts: Drafts,
-    /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
-    chosen: HashMap<ThreadAt, Selection>,
     notes: Vec<String>,
     /// Oldest first. No page can drop them: they belong to a thread the daemon no longer has, or a new thread left
     /// before it started.
@@ -852,9 +845,8 @@ struct Screen {
     refused_text: Text,
     /// Lent out, with the screen around them, while one of them acts.
     dialogs: Rc<RefCell<Dialogs>>,
-    /// The prompt of the message rewound to before, which goes back to the box once the thread is rewound, and the
-    /// timer that gives up after [`REWIND_WITHIN`].
-    rewinding: HashMap<(ThreadAt, ItemId), (String, TimerId)>,
+    /// The timer of each rewind in flight, which gives up after [`REWIND_WITHIN`].
+    rewinding: HashMap<(ThreadAt, ItemId), TimerId>,
     find_after: Option<(ThreadAt, String, ItemId)>,
     home: Option<String>,
     machines: Machines,
@@ -1192,12 +1184,6 @@ impl Screen {
             return;
         }
         let heard = self.daemons.heard(machine, message);
-        // Besides a snapshot replacing the copy, only a waiting message settles what was handed to the daemon.
-        if let DaemonMessage::Event { thread, event: ThreadEvent::MessageWaiting { send_id: Some(taken), .. } } =
-            message
-        {
-            self.settle(At::new(machine, *thread), |send_id| send_id == *taken);
-        }
         match heard {
             Heard::Nothing => self.told(app, machine, message),
             Heard::Facts => {
@@ -2061,7 +2047,7 @@ impl Screen {
             }
             return;
         }
-        match self.submit(id, typed, Vec::new(), Vec::new(), running) {
+        match self.daemons.submit(id, typed, Vec::new(), Vec::new(), running) {
             Ok(()) => {
                 if let Some(pane) = self.child_panes.get(&id) {
                     pane.writing.set_text("");
@@ -4005,12 +3991,12 @@ impl Screen {
             }
             Done::Switch { branch, shown, create } => self.switch_folder(app, branch, shown, create),
             Done::Rewind { thread, message, files, prompt } => {
-                if self.reachable() && self.daemons.send(self.on, ClientMessage::Rewind { thread, message, files }) {
-                    let id = At::new(self.on, thread);
+                let id = At::new(self.on, thread);
+                if self.reachable() && self.daemons.rewind(id, message, files, prompt) {
                     let late = app.set_timeout(REWIND_WITHIN, move |cx| {
                         let _ = cx.app().proxy().send(RewindLate(id, message));
                     });
-                    self.rewinding.insert((id, message), (prompt, late));
+                    self.rewinding.insert((id, message), late);
                 }
                 self.reveal(app);
             }
@@ -4187,7 +4173,7 @@ impl Screen {
         self.wanted.take_if(|id| id.machine == machine);
         self.recalled.take_if(|(id, _)| id.machine == machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
-        self.rewinding.retain(|(id, _), (_, timer)| {
+        self.rewinding.retain(|(id, _), timer| {
             let kept = id.machine != machine;
             if !kept {
                 app.cancel_timer(*timer);
@@ -4280,7 +4266,7 @@ impl Screen {
         match (self.shown.parts(), part) {
             (Parts::Thread(conversation), _) => {
                 let thread = conversation.borrow().thread().id;
-                self.chosen.insert(At::new(self.on, thread), selection);
+                self.daemons.choose(At::new(self.on, thread), selection);
             }
             (Parts::New(new), Part::Mode) => new.mode = Some(selection.mode),
             (Parts::New(new), Part::Plan) => new.plan = Some(selection.plan),
@@ -4297,7 +4283,7 @@ impl Screen {
                 let thread = conversation.thread();
                 let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
                 let held = thread.selection.as_ref()?;
-                Some(self.chosen.get(&At::new(self.on, thread.id)).or(waiting).unwrap_or(held).clone())
+                Some(self.daemons.chosen(At::new(self.on, thread.id)).or(waiting).unwrap_or(held).clone())
             }
             Shown::New(new) => {
                 let agent = self.new_agent(self.on, new)?;
@@ -4525,7 +4511,7 @@ impl Screen {
             text: text.to_owned(),
             files: self.attached.clone(),
             contexts: self.contexts.clone(),
-            selection: self.chosen.get(&parent).cloned(),
+            selection: self.daemons.chosen(parent).cloned(),
             steer: None,
             handed: false,
         });
@@ -4540,7 +4526,7 @@ impl Screen {
     }
 
     fn rewinding_shown(&self) -> bool {
-        self.shown_id().is_some_and(|shown| self.rewinding.keys().any(|(thread, _)| *thread == shown))
+        self.shown_id().is_some_and(|shown| self.daemons.rewinding(shown))
     }
 
     fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
@@ -4553,8 +4539,10 @@ impl Screen {
     }
 
     fn rewound(&mut self, app: &App, id: ThreadAt, message: ItemId, refused: Option<&str>) {
-        let Some((prompt, late)) = self.rewinding.remove(&(id, message)) else { return };
-        app.cancel_timer(late);
+        let Some(prompt) = self.daemons.rewound(id, message) else { return };
+        if let Some(late) = self.rewinding.remove(&(id, message)) {
+            app.cancel_timer(late);
+        }
         match refused {
             Some(reason) => self.tell(id, &format!("Not rewound: {}", shown_reason(app, reason))),
             None => {
@@ -4573,7 +4561,8 @@ impl Screen {
     }
 
     fn rewind_late(&mut self, app: &App, id: ThreadAt, message: ItemId) {
-        if self.rewinding.remove(&(id, message)).is_some() {
+        self.rewinding.remove(&(id, message));
+        if self.daemons.rewound(id, message).is_some() {
             self.tell(id, REWIND_LATE);
             self.refresh(app);
         }
@@ -4722,11 +4711,8 @@ impl Screen {
     /// stays too, since only the thread's own events settle it or say that it has gone: a message or a rewind it has
     /// yet to show it took, and what was typed for it and not sent.
     fn leave_unshown(&mut self, delegated: &[ThreadId]) {
-        let held_for = |id: &ThreadAt| {
-            self.submitted.get(id).is_some_and(|submitted| !submitted.is_empty())
-                || self.rewinding.keys().any(|(thread, _)| thread == id)
-                || self.drafts.contains_key(id)
-        };
+        let held_for =
+            |id: &ThreadAt| self.daemons.unsettled(*id) || self.daemons.rewinding(*id) || self.drafts.contains_key(id);
         let shown = |id: &ThreadAt| {
             Some(*id) == self.shown_id()
                 || self.child_panes.contains_key(id)
@@ -5452,7 +5438,7 @@ impl Screen {
         let unused =
             |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty() && thread.waiting.is_empty();
         self.daemons.thread(id).is_some_and(unused)
-            && self.submitted.get(&id).is_none_or(Vec::is_empty)
+            && !self.daemons.unsettled(id)
             && self.box_text(Some(id)).trim().is_empty()
     }
 
@@ -6131,10 +6117,10 @@ impl Screen {
                 if let Some(selection) =
                     selection.map(|selection| *selection).or_else(|| self.starts_on(machine, &agent, &folder, None))
                 {
-                    self.chosen.insert(id, selection);
+                    self.daemons.choose(id, selection);
                 }
-                let selection = self.chosen.get(&id).cloned();
-                let mut first = Submitted {
+                let selection = self.daemons.chosen(id).cloned();
+                let first = Submitted {
                     send_id: first_id,
                     text: first,
                     files,
@@ -6143,8 +6129,7 @@ impl Screen {
                     steer: None,
                     handed: false,
                 };
-                first.handed = self.daemons.send(machine, first.message(id.id));
-                self.submitted.entry(id).or_default().push(first);
+                self.daemons.hand(id, first);
                 if then_new {
                     let new = self.new_from_here(machine, Some(agent), folder);
                     if self.show_page(app, machine, Shown::New(new)) {
@@ -6160,9 +6145,8 @@ impl Screen {
             }
             Some(Opening::SideChat(start)) => {
                 let SideChatStart { parent, first } = *start;
-                if let Some(mut first) = first {
-                    first.handed = self.daemons.send(machine, first.message(id.id));
-                    self.submitted.entry(id).or_default().push(first);
+                if let Some(first) = first {
+                    self.daemons.hand(id, first);
                 }
                 match self.shown_id() == Some(At::new(machine, parent)) {
                     true => self.open_beside(app, id),
@@ -6210,24 +6194,14 @@ impl Screen {
                 }
             }
         }
-        // The daemon takes each message once, however many times it comes.
-        for untaken in self.submitted.get_mut(&id).into_iter().flatten().filter(|sent| !sent.handed) {
-            untaken.handed = self.daemons.send(machine, untaken.message(id.id));
-        }
+        self.daemons.resend(id);
         self.redraw(app);
     }
 
-    /// Once the held copy is the daemon's whole copy, which settles what was handed to the daemon and any rewind asked
-    /// here that it shows done, whose event may have been missed while behind or while the link was down.
+    /// Once the held copy is the daemon's whole copy, which settles any rewind asked here that it shows done.
     fn install(&mut self, app: &App, id: ThreadAt) {
         let Some(thread) = self.daemons.thread(id).cloned() else { return };
-        self.settle(id, |send_id| thread.holds(send_id));
-        let rewound: Vec<ItemId> = self
-            .rewinding
-            .keys()
-            .filter(|(at, message)| *at == id && !thread.items.iter().any(|item| item.id == *message))
-            .map(|(_, message)| *message)
-            .collect();
+        let rewound = self.daemons.rewinds_done(id);
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
@@ -6423,9 +6397,7 @@ impl Screen {
     }
 
     fn not_kept(&mut self, app: &App, id: ThreadAt, send_id: SendId, reason: &str) {
-        let Some(submitted) = self.submitted.get_mut(&id) else { return };
-        let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return };
-        let Submitted { text, files, contexts, .. } = submitted.remove(at);
+        let Some(Submitted { text, files, contexts, .. }) = self.daemons.not_kept(id, send_id) else { return };
         self.put_in_box(Some(id), vec![text], files, contexts);
         self.tell(
             id,
@@ -6470,49 +6442,13 @@ impl Screen {
         self.refresh(app);
     }
 
-    fn give_back(&mut self, app: &App, id: ThreadAt) {
-        let (texts, files, contexts) = unsent(self.submitted.remove(&id));
+    fn give_back(&mut self, app: &App, id: ThreadAt, submitted: Vec<Submitted>) {
+        let (texts, files, contexts) = unsent(submitted);
         if !texts.is_empty() {
             self.put_in_box(Some(id), texts, files, contexts);
             self.tell(id, GAVE_UP);
         }
         self.refresh(app);
-    }
-
-    /// A choice carried by a message the daemon took is from then what the thread runs on, so it is no longer held
-    /// here.
-    fn settle(&mut self, id: ThreadAt, holds: impl Fn(SendId) -> bool) {
-        let Some(submitted) = self.submitted.get_mut(&id) else { return };
-        let chosen = self.chosen.get(&id);
-        let mut carried = false;
-        submitted.retain(|submitted| {
-            let taken = holds(submitted.send_id);
-            carried |= taken && chosen.is_some() && submitted.selection.as_ref() == chosen;
-            !taken
-        });
-        if carried {
-            self.chosen.remove(&id);
-        }
-    }
-
-    fn submit(
-        &mut self,
-        id: ThreadAt,
-        text: &str,
-        files: Vec<Upload>,
-        contexts: Vec<Context>,
-        steer: Option<ItemId>,
-    ) -> io::Result<()> {
-        let send_id = SendId::new()?;
-        let selection = self.chosen.get(&id).cloned();
-        let submitted = Submitted { send_id, text: text.to_owned(), files, contexts, selection, steer, handed: false };
-        let handed = self.daemons.send(id.machine, submitted.message(id.id));
-        self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
-        // The daemon leaves releasing held messages to the client, which knows a person sent this one.
-        if self.holds_queue(id) {
-            self.daemons.send(id.machine, ClientMessage::Resume { thread: id.id });
-        }
-        Ok(())
     }
 
     fn holds_queue(&self, id: ThreadAt) -> bool {
@@ -6574,7 +6510,7 @@ impl Screen {
                     (conversation.thread().id, conversation.thread().running_turn)
                 };
                 let steer = running.filter(|_| how != Sending::Queued);
-                self.submit(At::new(self.on, thread), text, files, contexts, steer)
+                self.daemons.submit(At::new(self.on, thread), text, files, contexts, steer)
             }
         };
         match sent {
@@ -6860,12 +6796,11 @@ impl Screen {
 
     /// For a thread the daemon no longer has. `why` is in words for the user.
     fn let_go(&mut self, app: &App, id: ThreadAt, why: String) {
-        self.chosen.remove(&id);
-        let (mut texts, mut files, mut contexts) = unsent(self.submitted.remove(&id));
+        let (held, submitted) = self.daemons.let_go(id);
+        let (mut texts, mut files, mut contexts) = unsent(submitted);
         let thread = match self.conversation_of(id).zip(self.shown.leave()) {
             Some((conversation, leave)) => {
                 let thread = conversation.borrow().thread().clone();
-                self.daemons.let_go(id);
                 texts.push(self.message.text());
                 files.append(&mut self.attached);
                 contexts.append(&mut self.contexts);
@@ -6891,7 +6826,7 @@ impl Screen {
                 let draft = self.drafts.remove(&id).unwrap_or_default();
                 files.extend(draft.files);
                 contexts.extend(draft.contexts);
-                let Some(thread) = self.daemons.let_go(id) else { return };
+                let Some(thread) = held else { return };
                 thread
             }
         };
@@ -6920,17 +6855,11 @@ impl Screen {
         }
         let retrying = disconnected.retrying;
         self.list.set_down(machine, Some(down_word(&disconnected)));
-        let unanswered = self.daemons.disconnected(machine, disconnected);
+        let Dropped { unanswered, unsent } = self.daemons.disconnected(machine, disconnected);
         self.list.unlist(machine);
-        for (_, submitted) in self.submitted.iter_mut().filter(|(thread, _)| thread.machine == machine) {
-            submitted.iter_mut().for_each(|submitted| submitted.handed = false);
-        }
         if !retrying {
-            let mut unsettled: Vec<ThreadAt> =
-                self.submitted.keys().copied().filter(|thread| thread.machine == machine).collect();
-            unsettled.sort_by_key(|thread| thread.id.0);
-            for thread in unsettled {
-                self.give_back(app, thread);
+            for (thread, submitted) in unsent {
+                self.give_back(app, At::new(machine, thread), submitted);
             }
             if self.on == machine {
                 self.start_refused(app, GAVE_UP.to_owned());
@@ -7444,9 +7373,9 @@ fn side_command(text: &str) -> Option<&str> {
     (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw")).then(|| after.trim())
 }
 
-fn unsent(submitted: Option<Vec<Submitted>>) -> (Vec<String>, Vec<Upload>, Vec<Context>) {
+fn unsent(submitted: Vec<Submitted>) -> (Vec<String>, Vec<Upload>, Vec<Context>) {
     let (mut texts, mut files, mut contexts) = (Vec::new(), Vec::new(), Vec::new());
-    for sent in submitted.into_iter().flatten() {
+    for sent in submitted {
         texts.push(sent.text);
         files.extend(sent.files);
         contexts.extend(sent.contexts);
