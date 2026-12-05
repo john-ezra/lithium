@@ -1486,43 +1486,48 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
     assert_eq!([opened_first, opened_second], [first, second], "the client that switched holds them otherwise");
 }
 
-/// Anything of the following it left that came after the thread was opened again would be applied twice.
+/// A client that reads slowly has events of the thread still to come when it leaves. Told after the thread is opened
+/// again, whose answer holds them already, each would be applied a second time.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_left_mid_reply_and_opened_again_is_held_as_by_a_client_that_stayed() {
+async fn a_thread_left_by_a_client_behind_on_its_events_and_opened_again_is_told_nothing_twice() {
     let path = SocketPath::new();
     start_daemon(&path, relays());
-    let mut client = Client::join(&path.0).await;
-    let mut stayed = client.start("relay", &temp_folder()).await;
-    let mut other = client.start("relay", &temp_folder()).await;
-    let mut returning = Client::join(&path.0).await;
-    returning.open(stayed.id).await;
+    let mut behind = Client::join(&path.0).await;
+    let thread = behind.start("relay", &temp_folder()).await.id;
+    let mut sender = Client::join(&path.0).await;
+    let message = |text: String| ClientMessage::Send {
+        steer: None,
+        thread,
+        text,
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments: Vec::new(),
+    };
 
-    for thread in [&stayed, &other] {
-        client
-            .send(ClientMessage::Send {
-                steer: None,
-                thread: thread.id,
-                text: "Relay".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: None,
-                attachments: Vec::new(),
-            })
-            .await;
+    // The relay's turn waits on another thread's, which never runs, so every later message waits. Together they are
+    // more than a socket holds unread, so the daemon still has some to send the client that reads none of them.
+    sender.send(message("Relay".to_owned())).await;
+    for _ in 0..24 {
+        sender.send(message("x".repeat(1 << 19))).await;
     }
-    returning.send(ClientMessage::Leave { thread: stayed.id }).await;
-    returning.send(ClientMessage::Open { thread: stayed.id }).await;
-    let mut returned = loop {
-        match returning.message().await {
-            Some(DaemonMessage::Event { .. }) => {}
+    assert_eq!(sender.open(thread).await.waiting.len(), 24);
+    behind.send(ClientMessage::Leave { thread }).await;
+    behind.send(ClientMessage::Open { thread }).await;
+    let opened_again = loop {
+        match behind.message().await {
+            Some(DaemonMessage::Event { .. } | DaemonMessage::Snapshot { .. }) => {}
             Some(DaemonMessage::Opened { thread }) => break thread,
-            other => panic!("expected what was left of the thread's events, then the thread, got {other:?}"),
+            other => panic!("expected what the daemon had yet to send of the thread, then the thread, got {other:?}"),
         }
     };
-    let answered = |thread: &Thread| thread.items.len() == 2 && thread.running_turn.is_none();
-    follow_all_until(&mut client, &mut [&mut stayed, &mut other], answered).await;
-    follow_all_until(&mut returning, &mut [&mut returned], answered).await;
+    sender.send(message("Last".to_owned())).await;
+    let next = behind.message().await;
 
-    assert_eq!(returned, stayed);
+    assert_eq!(opened_again.waiting.len(), 24);
+    assert!(
+        matches!(&next, Some(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { text, .. }, .. }) if text == "Last"),
+        "something of the following that was left came after the thread was opened again"
+    );
 }
 
 #[test]
