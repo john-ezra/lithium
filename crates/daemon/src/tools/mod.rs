@@ -21,7 +21,7 @@ mod threads;
 mod watching;
 
 pub use bridge::bridge;
-pub(crate) use mcp::serves;
+pub(crate) use mcp::reading;
 
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
