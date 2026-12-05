@@ -711,8 +711,11 @@ impl Kept {
                 eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
                 Some(denial(*request, &removal_denied(warning)))
             }
-            // In Auto the user chose not to be asked, so what Claude Code would ask is allowed.
-            Step::Ask { request, input, .. } if self.on.mode == AUTO => Some(allowing(*request, input.clone())),
+            // In Auto the user chose not to be asked, so what Claude Code would ask is allowed, but not a removal its
+            // check flagged: Auto asks before what is not routine.
+            Step::Ask { request, input, removal: None, .. } if self.on.mode == AUTO => {
+                Some(allowing(*request, input.clone()))
+            }
             Step::Refuse { request, why } => {
                 eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
                 Some(denial(*request, why))
@@ -936,8 +939,9 @@ impl ClaudeAgent {
             // stderr while it is not. Other accounts can read the token there but cannot use it, as the socket is the
             // user's alone.
             options["mcpServersDelivery"] = json!("argv");
-            // The daemon's own tools, which it checks itself, are never put to the user.
-            options["allowedTools"] = json!(["mcp__lithium__*"]);
+            // Only those that read, so that Claude Code asks about one that acts as its mode asks about any tool that acts.
+            let reading: Vec<String> = crate::tools::reading().map(|tool| format!("mcp__lithium__{tool}")).collect();
+            options["allowedTools"] = json!(reading);
         }
         Ok(options)
     }
