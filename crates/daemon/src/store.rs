@@ -204,7 +204,9 @@ pub(crate) struct Activity {
     /// Set by the user, an agent, or a scheduled task, never by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<u64>,
-    /// As `resumed`, but set by the user alone. Absent from a line written before this was kept.
+    /// When the user last sent it a message. A line written as someone else sends one holds what
+    /// [`Self::sent_or_made`] gave before it, so that the thread counts from then still. Absent from a line written
+    /// before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<u64>,
 }
@@ -230,7 +232,7 @@ impl Activity {
 
     /// `unattended` as [`lithium_protocol::WaitingMessage::unattended`] says.
     pub(crate) fn resumed_at(self, at: u64, unattended: bool) -> Self {
-        Self { resumed: Some(at), sent: if unattended { self.sent } else { Some(at) }, ..self }
+        Self { resumed: Some(at), sent: if unattended { self.sent_or_made() } else { Some(at) }, ..self }
     }
 }
 

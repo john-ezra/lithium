@@ -890,6 +890,43 @@ async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_rea
     assert_eq!(items[1]["runId"], launched["runId"], "{read}");
 }
 
+/// The list orders threads by that time, so one an agent's message moved would stand above the thread the user works in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_an_agent_leaves_a_threads_time_in_the_list_as_it_was_and_the_users_moves_it() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let mut call = async |name: &str, arguments: Value| {
+        let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let model = json!({"instanceId": "test", "model": "test"});
+    let launched = call("thread_launch", json!({"modelSelection": model, "message": "Say hello."})).await;
+    let id = launched["threadId"].as_u64().expect("a thread was launched");
+    call("thread_wait", json!({"threadId": id, "runId": launched["runId"]})).await;
+    let time = async || {
+        let listed = Client::join(&path.0).await.list().await;
+        listed.iter().find(|listed| listed.id.0 == id).expect("the launched thread is listed").active
+    };
+
+    let launched_at = time().await;
+    let sent = call("thread_send", json!({"threadId": id, "message": "Once more."})).await;
+    call("thread_wait", json!({"threadId": id, "runId": sent["runId"]})).await;
+    let after_the_agents = time().await;
+    let mut user = Client::join(&path.0).await;
+    let mut launched = user.open(ThreadId(id)).await;
+    user.exchange(&mut launched, "And again.").await;
+    let after_the_users = time().await;
+    interrupt(&mut client, &mut thread).await;
+
+    assert!(launched_at.is_some(), "the launched thread has no time");
+    assert_eq!(after_the_agents, launched_at, "the agent's message moved the thread");
+    assert!(after_the_users > launched_at, "the user's message did not move the thread");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_an_agent_launches_without_a_project_works_in_a_new_folder_of_its_own() {
     let path = SocketPath::new();
