@@ -9207,6 +9207,47 @@ mod tests {
         assert!(!sent.borrow()[asked..].iter().any(acted), "{:?}", &sent.borrow()[asked..]);
     }
 
+    /// Typed and not yet taken, the first message would be lost with the machine.
+    #[test]
+    fn a_new_thread_starting_on_a_machine_that_leaves_the_group_gives_its_first_message_back() {
+        let start = StartPage::New { agent: Some("test".to_owned()), folder: "/Users/someone/notes".to_owned() };
+        let (app, machines, sent) = among(80, 24, start, &["mini"], |machines| machines.named("mini").unwrap());
+        let mini = machines.named("mini").unwrap();
+        let (agents, remembered) = (vec!["test".to_owned()], Default::default());
+        let projects = vec![project("/Users/someone/notes")];
+        let list = DaemonMessage::List {
+            choosing: agents.clone(),
+            agents,
+            accounts: Vec::new(),
+            remembered,
+            projects,
+            threads: Vec::new(),
+        };
+        app.proxy().send(FromMachine { machine: Machine::HERE, said: list.clone() }).unwrap();
+        app.proxy().send(FromMachine { machine: mini, said: list }).unwrap();
+        settled(&app);
+        app.type_text("Write it down");
+        app.press("enter");
+        let starting = settled(&app);
+        let asked =
+            sent.borrow().iter().any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start { .. }));
+        app.proxy()
+            .send(DaemonMessage::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
+            .unwrap();
+        let gone = settled(&app);
+        // Back in the box, or kept aside for alt+r to put back.
+        let back = match boxed(&gone).contains("Write it down") {
+            true => gone,
+            false => {
+                app.press("alt+r");
+                settled(&app)
+            }
+        };
+
+        assert!(asked && !boxed(&starting).contains("Write it down"), "{starting}");
+        assert!(boxed(&back).contains("Write it down"), "the first message was lost:\n{back}");
+    }
+
     #[test]
     fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         let (app, machines, sent) =

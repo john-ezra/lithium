@@ -319,7 +319,7 @@ What members send each other to keep the group alike is that list of machines an
 
 ### Layout
 
-The repository is one Cargo workspace with five crates, and one adapter.
+The repository is one Cargo workspace with six crates, and one adapter.
 
 - `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
 - `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminals, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.

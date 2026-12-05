@@ -242,7 +242,8 @@ pub enum ReceiveOutcome {
     Another(ThreadAt, Box<Thread>),
     /// A thread followed when the link dropped that the daemon would not open again, for this reason.
     NotReopened(ThreadAt, String),
-    /// The machines of the group, as this machine's daemon now lists them, changed so.
+    /// The machines of the group, as this machine's daemon now lists them, changed so. Each that went is still known,
+    /// by its name too, until [`Daemons::forget`] forgets it.
     Paired(MachinesChange),
 }
 
@@ -633,11 +634,13 @@ impl Daemons {
         daemon.rewinding.keys().filter(done).map(|(_, message)| *message).collect()
     }
 
-    /// Of a machine removed, whose number is never used again.
+    /// Of a machine that went from the group, once the app has done what it does for it. Its number is never used
+    /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
+        self.machines.forget(machine);
     }
 
     pub fn up(&self, machine: Machine) -> bool {

@@ -115,25 +115,31 @@ impl Machines {
         Self::new([])
     }
 
+    /// A machine that went stays named until it is forgotten, so that whoever cleans up after it can still say which
+    /// machine it was.
     pub fn pair_with(&self, linked: impl IntoIterator<Item = String>) -> MachinesChange {
         let mut registry = self.0.borrow_mut();
         let mut linked: Vec<String> = linked.into_iter().collect();
-        let (mut named, mut came, mut went) = (Vec::new(), Vec::new(), Vec::new());
-        for (machine, held) in std::mem::take(&mut registry.named) {
-            match linked.iter().position(|name| *name == held) {
-                _ if machine == Machine::HERE => named.push((machine, held)),
-                Some(at) => named.push((machine, linked.remove(at))),
-                None => went.push((machine, held)),
+        let mut went = Vec::new();
+        for (machine, held) in registry.named.iter().skip(1) {
+            match linked.iter().position(|name| name == held) {
+                Some(at) => _ = linked.remove(at),
+                None => went.push((*machine, held.clone())),
             }
         }
+        let mut came = Vec::new();
         for name in linked {
             let machine = Machine(registry.next);
             registry.next += 1;
             came.push((machine, name.clone()));
-            named.push((machine, name));
+            registry.named.push((machine, name));
         }
-        registry.named = named;
         MachinesChange { came, went }
+    }
+
+    /// Of a machine that went, once nothing more is to be done for it.
+    pub(crate) fn forget(&self, machine: Machine) {
+        self.0.borrow_mut().named.retain(|(held, _)| *held == Machine::HERE || *held != machine);
     }
 
     /// As the registry stood when asked, whatever changes it meanwhile.
