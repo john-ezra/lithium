@@ -2275,6 +2275,15 @@ impl Screen {
             }
             return true;
         }
+        if let Companion::Child(id) = companion
+            && let Some(deletes) = self.child_panes.get_mut(&id).and_then(|pane| pane.answer(key))
+        {
+            match deletes {
+                true => self.delete_side_chat(app, id),
+                false => self.draw_child(app, id),
+            }
+            return true;
+        }
         let opened_by = match companion {
             Companion::Changes => Some(Command::Changes),
             Companion::Terminal(_) => Some(Command::Terminal),
@@ -2299,6 +2308,7 @@ impl Screen {
                 Command::Terminal,
                 Command::Steps,
                 Command::AddToChat,
+                Command::DeleteSideChat,
                 Command::Stop,
             ],
             Companion::Child(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
@@ -2501,6 +2511,7 @@ impl Screen {
             Command::Fork => self.forks(),
             Command::SideChat => self.side_chats(),
             Command::AddToChat => self.adds_to_chat().is_some(),
+            Command::DeleteSideChat => self.deletes_side_chat().is_some(),
             Command::Agents => thread.is_some(),
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
@@ -2714,6 +2725,7 @@ impl Screen {
                 self.start_side_chat(app, &text);
             }
             Command::AddToChat => self.add_to_chat(app),
+            Command::DeleteSideChat => self.ask_to_delete_side_chat(app),
             Command::Agents => self.cover(app, Over::Agents),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
@@ -4861,6 +4873,47 @@ impl Screen {
         self.draw_companions(app);
     }
 
+    /// The side chat whose pane has the keys, where the daemon can be asked to delete it.
+    fn deletes_side_chat(&self) -> Option<ThreadAt> {
+        let Some(Companion::Child(id)) = self.keys_in() else { return None };
+        (self.is_side_chat_pane(id) && self.up(id.machine) && self.following.contains(&id)).then_some(id)
+    }
+
+    /// As T3 Code's side chat pane asks before it deletes one. One never used has nothing to lose, and closing its pane
+    /// deletes it.
+    fn ask_to_delete_side_chat(&mut self, app: &App) {
+        let Some(id) = self.deletes_side_chat() else { return };
+        if self.unused_side_chat(id) {
+            return self.close_companion(app, Companion::Child(id));
+        }
+        if let Some(pane) = self.child_panes.get_mut(&id) {
+            pane.ask_to_delete(app);
+        }
+        self.draw_child(app, id);
+    }
+
+    /// Its pane closes as the daemon is asked, as T3 Code closes it once deleted.
+    fn delete_side_chat(&mut self, app: &App, id: ThreadAt) {
+        match self.ask_to_delete(id) {
+            true => self.close_companion(app, Companion::Child(id)),
+            false => {
+                self.note("Not deleted, as the daemon could not be reached.".to_owned());
+                self.refresh(app);
+                self.draw_child(app, id);
+            }
+        }
+    }
+
+    /// Of a side chat, whose deletion the list neither asked for nor tells of.
+    fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
+        let asked = self.up(id.machine)
+            && (self.send)(id.machine, ClientMessage::Delete { thread: id.id, remove_worktree: false });
+        if asked {
+            self.opening(id.machine).push_back(Opening::Delete(id.id));
+        }
+        asked
+    }
+
     /// Starts a side chat beside the thread shown, with `text`, and what the box carries, as its first message. The box
     /// empties, as what it held was that message or the command that asked for the side chat.
     fn start_side_chat(&mut self, app: &App, text: &str) {
@@ -5910,10 +5963,8 @@ impl Screen {
                 self.release_companion(companion);
                 if let Companion::Child(id) = companion
                     && unused
-                    && self.up(id.machine)
-                    && (self.send)(id.machine, ClientMessage::Delete { thread: id.id, remove_worktree: false })
                 {
-                    self.opening(id.machine).push_back(Opening::Delete(id.id));
+                    self.ask_to_delete(id);
                 }
             }
         }
@@ -6245,6 +6296,7 @@ impl Screen {
                     Some(Hint::own("esc", "close")),
                     (side_chat && running).then(|| named(Command::Stop, "interrupt")).flatten(),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
+                    side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
                     away.then(|| Hint::own("ctrl+end", "latest")),
                     scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
                     steps.then(|| key(Command::Steps)).flatten(),
@@ -10709,10 +10761,8 @@ mod tests {
         assert!(!sent.iter().any(|message| matches!(message, ClientMessage::Answer { .. })), "{sent:?}");
     }
 
-    /// A message the user sent a side chat is their work, which closing its pane before the side chat has run would
-    /// delete.
-    #[test]
-    fn closing_a_side_chat_whose_message_waits_keeps_it() {
+    /// A side chat beside the thread shown, with the keys, whose first message waits.
+    fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = screen_of_height(30);
         app.type_text("Which file is it?");
         app.press("ctrl+alt+a");
@@ -10743,6 +10793,14 @@ mod tests {
             unattended: false,
         };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(2), event: waits }).unwrap();
+        (app, sent)
+    }
+
+    /// A message the user sent a side chat is their work, which closing its pane before the side chat has run would
+    /// delete.
+    #[test]
+    fn closing_a_side_chat_whose_message_waits_keeps_it() {
+        let (app, sent) = side_chat_with_a_message();
         let open = settled(&app);
 
         app.press("escape");
@@ -10751,5 +10809,30 @@ mod tests {
         assert!(open.contains(SIDE_CHAT_PLACEHOLDER) && !closed.contains(SIDE_CHAT_PLACEHOLDER), "{open}\n{closed}");
         let deleted = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete { .. }));
         assert!(!deleted, "{:?}", sent.borrow());
+    }
+
+    /// A side chat deleted is gone for good, so a key pressed as its question comes, or any but ctrl+y, deletes nothing.
+    #[test]
+    fn a_side_chat_is_deleted_only_once_its_question_is_answered_with_ctrl_y() {
+        let (app, sent) = side_chat_with_a_message();
+        let deleted = || sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete { .. }));
+
+        app.press("ctrl+alt+d");
+        let asked = settled(&app);
+        app.press("ctrl+y");
+        app.advance(ARM_AFTER);
+        app.press("x");
+        let kept = settled(&app);
+        let unasked = deleted();
+        app.press("ctrl+alt+d");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        let closed = settled(&app);
+
+        assert!(asked.contains("Delete this side chat?"), "{asked}");
+        assert!(!unasked && kept.contains(SIDE_CHAT_PLACEHOLDER), "{:?}\n{kept}", sent.borrow());
+        let delete = ClientMessage::Delete { thread: ThreadId(2), remove_worktree: false };
+        assert_eq!(sent.borrow().last(), Some(&delete));
+        assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
     }
 }

@@ -2,13 +2,16 @@ mod client;
 mod repository;
 
 use client::{Client, SocketPath, start_daemon};
-use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, ItemKind, NewWorktree, SendId, Thread};
+use lithium_protocol::{
+    ClientMessage, DaemonMessage, Diff, ItemId, ItemKind, NewWorktree, SendId, Thread, ThreadEvent,
+};
 use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Start, Turn, TurnFuture};
 use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// `refuses` stands for a provider refusing to rewind, as Codex does for a turn from before the daemon started.
+/// `refuses` stands for a provider refusing to rewind, as Codex does for a turn from before the daemon started. A
+/// message that starts with "ask" is only answered, and one that starts with "run" writes its file with a tool call.
 struct Writer {
     folder: PathBuf,
     rewound: Arc<Mutex<Vec<ItemId>>>,
@@ -17,11 +20,19 @@ struct Writer {
 
 impl Agent for Writer {
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        if let Start::Message(text) = start {
+        let mut ran = false;
+        if let Start::Message(text) = start
+            && !text.starts_with("ask")
+        {
             std::fs::write(self.folder.join(format!("{text}.txt")), text).unwrap();
+            ran = text.starts_with("run");
         }
         Box::pin(async move {
             turn.taken_up();
+            if ran {
+                let call = turn.start_item(ItemKind::ToolCall, "write");
+                turn.complete(call);
+            }
             Ok(())
         })
     }
@@ -139,6 +150,60 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
     assert_eq!(std::fs::read_to_string(folder.join("first.txt")).unwrap(), "unstaged");
     assert_eq!(git(&folder, &["show", ":first.txt"]), "staged", "what the user staged is gone");
     assert!(folder.join("second.txt").exists(), "the file the turn not rewound wrote is gone");
+}
+
+/// A restore puts the whole folder back, and would take with it what a side chat's tools changed there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_chat_keeps_its_thread_from_restoring_files_only_once_it_has_run_a_tool() {
+    let path = SocketPath::new();
+    let agents = Agents::new().register("writer", |folder, _| -> Box<dyn Agent> {
+        Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default(), refuses: false })
+    });
+    start_daemon(&path, agents);
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let start = ClientMessage::Start {
+        agent: Some("writer".to_owned()),
+        folder: text(&project).to_owned(),
+        worktree: Some(NewWorktree::default()),
+        first: None,
+        send_id: SendId::new().unwrap(),
+    };
+    client.send(start).await;
+    let mut thread = opened(&mut client).await;
+    let folder = PathBuf::from(&thread.folder);
+    client.exchange(&mut thread, "first").await;
+    client.exchange(&mut thread, "second").await;
+    client.send(ClientMessage::SideChat { thread: thread.id, send_id: SendId::new().unwrap() }).await;
+    let mut chat = opened(&mut client).await;
+
+    client.exchange(&mut chat, "asked").await;
+    let second = thread.turns[1];
+    client.rewind(&mut thread, second, true).await;
+    let restored = !folder.join("second.txt").exists();
+    client.exchange(&mut thread, "third").await;
+    client.exchange(&mut chat, "run").await;
+    client.send(ClientMessage::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
+    loop {
+        match client.message().await.expect("the daemon answers") {
+            DaemonMessage::NotRewound { .. } => break,
+            DaemonMessage::Event { event: ThreadEvent::Rewound { .. }, .. } => {
+                panic!("rewound over a side chat's work")
+            }
+            _ => {}
+        }
+    }
+
+    assert!(restored, "a side chat that only answered kept its thread's files from being restored");
+    assert!(folder.join("third.txt").exists() && folder.join("run.txt").exists());
+}
+
+async fn opened(client: &mut Client) -> Thread {
+    loop {
+        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
+            return thread;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
