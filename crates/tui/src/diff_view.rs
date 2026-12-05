@@ -1002,13 +1002,13 @@ fn numbered<'a>(hunked: &[HunkLine<'a>]) -> Vec<NumberedLine<'a>> {
     lines
 }
 
-fn quoted<'a>(line: &NumberedLine<'a>) -> QuotedLine<'a> {
+fn quoted(line: &NumberedLine) -> QuotedLine {
     let sign = match line.kind {
         Kind::Added => '+',
         Kind::Removed => '-',
         Kind::Context | Kind::Note => ' ',
     };
-    QuotedLine { sign, old: line.old, new: line.new, text: line.text }
+    QuotedLine { sign, old: line.old, new: line.new, text: line.text.to_owned() }
 }
 
 #[derive(Clone, Copy)]

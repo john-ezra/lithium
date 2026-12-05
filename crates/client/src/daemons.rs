@@ -16,10 +16,11 @@ use lithium_protocol::{
     Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, RememberedChoice, RuntimeMode, Selection,
     SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
 };
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -122,19 +123,25 @@ impl Awaited {
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
 /// view that holds one reads the thread as the daemon last told it.
 #[derive(Clone, Debug)]
-pub struct ThreadCopy(Rc<RefCell<Thread>>);
+pub struct ThreadCopy(Rc<RefCell<Arc<Thread>>>);
 
 impl ThreadCopy {
     fn new(thread: Thread) -> Self {
-        Self(Rc::new(RefCell::new(thread)))
+        Self(Rc::new(RefCell::new(Arc::new(thread))))
     }
 
-    pub fn read(&self) -> Ref<'_, Thread> {
-        self.0.borrow()
+    /// The thread as it stands, which no later event changes. An event folded in while a snapshot is still held
+    /// copies the thread, so one is read and let go rather than kept.
+    pub fn read(&self) -> Arc<Thread> {
+        self.0.borrow().clone()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Thread)) {
+        change(Arc::make_mut(&mut self.0.borrow_mut()));
     }
 
     fn replace(&self, thread: &Thread) {
-        self.0.borrow_mut().clone_from(thread);
+        self.change(|held| held.clone_from(thread));
     }
 }
 
@@ -183,14 +190,15 @@ pub struct DaemonOffer {
 }
 
 impl DaemonOffer {
-    pub fn name_of<'a>(&'a self, agent: &'a str) -> &'a str {
-        self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
+    pub fn name_of(&self, agent: &str) -> String {
+        let account = self.accounts.iter().find(|account| account.id == agent);
+        account.map_or(agent, |account| account.name.as_str()).to_owned()
     }
 
     /// The accounts of the agent's provider, the agent's own among them.
-    pub fn provider_accounts(&self, agent: &str) -> Vec<&Account> {
+    pub fn provider_accounts(&self, agent: &str) -> Vec<Account> {
         let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
-        self.accounts.iter().filter(|account| Some(&account.provider) == provider).collect()
+        self.accounts.iter().filter(|account| Some(&account.provider) == provider).cloned().collect()
     }
 
     /// `own` is included so that the built-in test agent is offered only where it was asked for.
@@ -211,13 +219,18 @@ pub struct Offers(Rc<RefCell<HashMap<Machine, DaemonOffer>>>);
 
 impl Offers {
     /// `None` until anything is known of the machine's daemon.
-    pub fn of(&self, machine: Machine) -> Option<Ref<'_, DaemonOffer>> {
-        Ref::filter_map(self.0.borrow(), |offers| offers.get(&machine)).ok()
+    pub fn of(&self, machine: Machine) -> Option<DaemonOffer> {
+        self.0.borrow().get(&machine).cloned()
     }
 
     /// Of the machine's daemon, as it last listed them.
     pub fn accounts(&self, machine: Machine) -> Vec<Account> {
-        self.of(machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
+        self.0.borrow().get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
+    }
+
+    /// Whether the machine's daemon lets the user choose the agent's model and settings.
+    pub fn chooses(&self, machine: Machine, agent: &str) -> bool {
+        self.0.borrow().get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
     }
 
     fn change<T>(&self, machine: Machine, change: impl FnOnce(&mut DaemonOffer) -> T) -> T {
@@ -438,7 +451,7 @@ impl Daemons {
                     daemon.settle(*thread, |send_id| send_id == *taken);
                 }
                 if let Some(held) = daemon.followed.get(thread) {
-                    held.0.borrow_mut().apply(event);
+                    held.change(|held| held.apply(event));
                 }
                 ReceiveOutcome::Nothing
             }
@@ -521,7 +534,7 @@ impl Daemons {
                 let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
                 let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
                 // A link that gave up is tried again each time the group is listed.
-                let refused = self.machines.all().filter(|machine| {
+                let refused = self.machines.all().into_iter().filter(|machine| {
                     *machine != Machine::HERE
                         && !gone.iter().any(|gone| gone.machine == *machine)
                         && self.down(*machine).is_some_and(|down| !down.retrying)
@@ -621,7 +634,8 @@ impl Daemons {
         self.each.get(&id.machine).is_some_and(|daemon| daemon.following.contains(&id.id))
     }
 
-    pub fn thread(&self, id: ThreadAt) -> Option<Ref<'_, Thread>> {
+    /// As [`ThreadCopy::read`].
+    pub fn thread(&self, id: ThreadAt) -> Option<Arc<Thread>> {
         Some(self.each.get(&id.machine)?.followed.get(&id.id)?.read())
     }
 
@@ -685,7 +699,7 @@ impl Daemons {
         steer: Option<ItemId>,
     ) -> io::Result<()> {
         let send_id = SendId::new()?;
-        let selection = self.chosen(id).cloned();
+        let selection = self.chosen(id);
         let submitted =
             SubmittedMessage { send_id, text: text.to_owned(), files, contexts, selection, steer, handed: false };
         self.hand(id, submitted);
@@ -718,8 +732,8 @@ impl Daemons {
         self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id)).is_some_and(|sent| !sent.is_empty())
     }
 
-    pub fn chosen(&self, id: ThreadAt) -> Option<&Selection> {
-        self.each.get(&id.machine)?.chosen.get(&id.id)
+    pub fn chosen(&self, id: ThreadAt) -> Option<Selection> {
+        self.each.get(&id.machine)?.chosen.get(&id.id).cloned()
     }
 
     pub fn choose(&mut self, id: ThreadAt, selection: Selection) {
@@ -765,15 +779,15 @@ impl Daemons {
     }
 
     pub fn up(&self, machine: Machine) -> bool {
-        self.down(machine).is_none()
+        self.each.get(&machine).is_none_or(|daemon| daemon.down.is_none())
     }
 
-    pub fn down(&self, machine: Machine) -> Option<&Disconnected> {
-        self.each.get(&machine)?.down.as_ref()
+    pub fn down(&self, machine: Machine) -> Option<Disconnected> {
+        self.each.get(&machine)?.down.clone()
     }
 
     /// `None` until the daemon has said something of what it offers.
-    pub fn offered(&self, machine: Machine) -> Option<Ref<'_, DaemonOffer>> {
+    pub fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
         self.offers.of(machine)
     }
 
@@ -783,24 +797,23 @@ impl Daemons {
     }
 
     /// Shared with whatever reads what the daemons offer.
-    pub fn offers(&self) -> &Offers {
-        &self.offers
+    pub fn offers(&self) -> Offers {
+        self.offers.clone()
     }
 
     /// Shared with whatever names a model.
-    pub fn models(&self) -> &Catalog {
-        &self.models
+    pub fn models(&self) -> Catalog {
+        self.models.clone()
     }
 
     /// Shared with whatever names a machine.
-    pub fn machines(&self) -> &Machines {
-        &self.machines
+    pub fn machines(&self) -> Machines {
+        self.machines.clone()
     }
 
     /// Only an agent that takes the user's choice lists its models, and each is asked once.
     pub fn ask_models(&mut self, machine: Machine, agent: String) {
-        let chooses = self.offered(machine).is_some_and(|offered| offered.choosing.contains(&agent));
-        if chooses
+        if self.offers.chooses(machine, &agent)
             && !self.models.asked(machine, &agent)
             && self.transport.get_mut().send(machine, ClientMessage::Models { agent: agent.clone() })
         {
@@ -817,8 +830,8 @@ impl Daemons {
         told
     }
 
-    pub fn head(&self, machine: Machine, folder: &str) -> Option<&GitStanding> {
-        self.each.get(&machine)?.heads.get(folder)
+    pub fn head(&self, machine: Machine, folder: &str) -> Option<GitStanding> {
+        self.each.get(&machine)?.heads.get(folder).cloned()
     }
 
     pub fn head_unasked(&self) -> bool {
@@ -831,8 +844,8 @@ impl Daemons {
         }
     }
 
-    pub fn branches(&self, machine: Machine, folder: &str) -> Option<&BranchList> {
-        self.each.get(&machine)?.branches.get(folder)
+    pub fn branches(&self, machine: Machine, folder: &str) -> Option<BranchList> {
+        self.each.get(&machine)?.branches.get(folder).cloned()
     }
 
     pub fn ask_branches(&mut self, machine: Machine, folder: String) {
@@ -845,9 +858,9 @@ impl Daemons {
     }
 
     /// The branch the folder is moving to, by the name it shows by until the daemon answers.
-    pub fn switching(&self, machine: Machine, folder: &str) -> Option<&str> {
+    pub fn switching(&self, machine: Machine, folder: &str) -> Option<String> {
         let (switching, held, branch) = self.switching.as_ref()?;
-        (*switching == machine && held == folder).then_some(branch.as_str())
+        (*switching == machine && held == folder).then(|| branch.clone())
     }
 
     /// `shown` is the name the branch shows by until the daemon answers.
