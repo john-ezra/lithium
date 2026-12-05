@@ -904,8 +904,7 @@ impl List {
         self.newest_where(id, |_| true)
     }
 
-    /// T3 Code takes the latest by the user's last message; a summary holds no time of its messages, so the newer
-    /// thread is taken.
+    /// T3 Code takes the latest by the user's last message; here the newer thread is taken.
     pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
         self.newest_where(id, |thread| thread.place.settled.is_none())
     }
