@@ -1452,7 +1452,9 @@ impl Daemon {
         let worktree = threads.get(&id)?.origin.worktree.clone()?;
         // Every folder is named with its links resolved, as the daemon made the worktree's.
         let works_in = |served: &Served| Path::new(&served.thread.folder()).starts_with(&worktree.path);
-        let shared = threads.iter().any(|(other, served)| *other != id && works_in(served));
+        // Its own side chats work in it too, and are deleted with it.
+        let beside = |served: &Served| served.thread.read(|thread| thread.side_chat_of() == Some(id)) == Some(true);
+        let shared = threads.iter().any(|(other, served)| *other != id && works_in(served) && !beside(served));
         (!shared).then_some(worktree)
     }
 
@@ -1467,16 +1469,18 @@ impl Daemon {
     /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Its side chats go with
     /// it, as T3 Code's do.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
-        let not_removed = self.delete_one(id, remove_worktree).await?;
+        self.thread(id).ok_or_else(|| no_such_thread(id))?;
+        // First, as they work in its folder: where its worktree is to go, they have ended before it does.
         for chat in self.side_chats_of(id) {
-            if let Err(why) = self.delete_one(chat.id(), false).await {
+            if let Err(why) = self.delete_one(chat.id(), false, remove_worktree).await {
                 eprintln!("lithiumd: side chat {} of deleted thread {} not deleted: {why}", chat.id().0, id.0);
             }
         }
-        Ok(not_removed)
+        self.delete_one(id, remove_worktree, false).await
     }
 
-    async fn delete_one(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
+    /// With `ended`, returns only once what the thread started has ended, as it does anyway before removing a worktree.
+    async fn delete_one(&self, id: ThreadId, remove_worktree: bool, ended: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
@@ -1500,7 +1504,10 @@ impl Daemon {
             }
         };
         let Some(worktree) = worktree else {
-            tokio::spawn(ending);
+            match ended {
+                true => ending.await,
+                false => drop(tokio::spawn(ending)),
+            }
             return Ok(None);
         };
         ending.await;

@@ -77,6 +77,16 @@ pub enum Start {
     Home { agent: Option<String> },
 }
 
+/// The screen says which pane has the keys, and so which box takes them, so the toolkit's own Tab, which moves the
+/// keyboard to the next widget while the keys stay where they were, is never wanted: Tab is what has the keys takes it.
+pub fn app_options() -> AppOptions {
+    let mut options = AppOptions::default().with_title("Lithium");
+    // Asked for before the interface starts, so that its first frame is drawn in them.
+    options.palette_size = theme::COLORS;
+    options.tab_focus = false;
+    options
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     app: &App,
@@ -631,7 +641,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, key| {
             let mut screen = screen.borrow_mut();
-            if screen.key(cx.app(), key) || screen.holds_tab(key) {
+            if screen.key(cx.app(), key) {
                 cx.stop_propagation();
             }
         }
@@ -1862,16 +1872,6 @@ impl Screen {
         self.visit();
     }
 
-    /// Tab moves the keyboard to the next widget shown, which from the comment being written or the message box beside
-    /// it is the other of the two, while the keys stay with the pane they were in.
-    fn holds_tab(&self, key: &KeyEvent) -> bool {
-        let in_a_box = match self.keys_in() {
-            Some(companion) => companion == Companion::Changes,
-            None => self.message.is_focused(),
-        };
-        (key.matches("tab") || key.matches("shift+tab")) && in_a_box && self.changes.writes()
-    }
-
     /// Says whether it took the key, which the message box then does not see.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
@@ -1893,10 +1893,7 @@ impl Screen {
             return true;
         }
         if let Some(over) = self.over {
-            // Tab moves focus to the next widget on screen, which under a dialog may be one the dialog dims.
-            let asks = over.pops_up() || (over == Over::List && self.list.asks_the_user());
-            let leaves = asks && (key.matches("tab") || key.matches("shift+tab"));
-            return self.over_key(app, over, key) || leaves;
+            return self.over_key(app, over, key);
         }
         if let Some(companion) = self.keys_in() {
             return self.companion_key(app, companion, key);
@@ -2353,26 +2350,23 @@ impl Screen {
         let conversation = pane.conversation().cloned();
         let did = conversation.as_ref().map(|conversation| conversation.borrow_mut().key(app, key));
         let running = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
+        let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         let took = match did {
-            Some(Key::Passed) | None => {
-                if key.matches("enter") {
-                    self.send_side_chat(app, id, &typed, running);
-                    true
-                } else if key.matches("escape")
-                    && let Some(finding) = conversation.as_ref().filter(|shown| shown.borrow().found().is_some())
-                {
-                    finding.borrow_mut().end_find();
-                    true
-                } else if key.matches("escape") {
-                    match running {
-                        Some(turn) => drop((self.send)(id.machine, ClientMessage::Interrupt { thread: id.id, turn })),
-                        None => self.close_companion(app, Companion::Child(id)),
-                    }
-                    true
-                } else {
-                    key.matches("tab") || key.matches("shift+tab")
-                }
+            Some(Key::Passed) | None if key.matches("enter") => {
+                self.send_side_chat(app, id, &typed, running);
+                true
             }
+            Some(Key::Passed) | None if key.matches("escape") => {
+                match (finding, running) {
+                    (Some(finding), _) => finding.borrow_mut().end_find(),
+                    (None, Some(turn)) => {
+                        (self.send)(id.machine, ClientMessage::Interrupt { thread: id.id, turn });
+                    }
+                    (None, None) => self.close_companion(app, Companion::Child(id)),
+                }
+                true
+            }
+            Some(Key::Passed) | None => false,
             Some(did) => {
                 self.act_on(app, id.machine, did);
                 true
@@ -3221,10 +3215,10 @@ impl Screen {
         let cued = !keys_line::plain(&cue).is_empty();
         self.cue.set_text(cue);
         let others = self.list.asking_besides(self.shown_id());
-        // As T3 Code's thread says its side chat waits: one whose pane is closed asks nowhere else.
+        // As T3 Code's thread says its side chat waits: one whose pane is not on screen asks nowhere to be seen.
         let side_chats = self.shown_id().map(|shown| self.list.side_chats(shown)).unwrap_or_default();
         let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
-            summary.state == ThreadState::Asking && !self.panes.shows(Companion::Child(*id))
+            summary.state == ThreadState::Asking && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
         };
         let side_chats = side_chats.iter().filter(|chat| asking(chat)).count();
         // Under a dialog, the key reaches no page.
@@ -4870,8 +4864,8 @@ impl Screen {
         self.draw_companions(app);
     }
 
-    /// Starts a side chat beside the thread shown, with `text`, and what the box carries, as its first message, which
-    /// leaves the box.
+    /// Starts a side chat beside the thread shown, with `text`, and what the box carries, as its first message. The box
+    /// empties, as what it held was that message or the command that asked for the side chat.
     fn start_side_chat(&mut self, app: &App, text: &str) {
         let Some(parent) = self.shown_id().filter(|_| self.side_chats()) else { return };
         let (send_id, first_id) = match (SendId::new(), SendId::new()) {
@@ -4896,7 +4890,7 @@ impl Screen {
         }
         let start = SideChatStart { parent: parent.id, first };
         self.opening(parent.machine).push_back(Opening::SideChat(Box::new(start)));
-        if words {
+        if self.editing().is_none() {
             self.empty_box();
         }
         self.refresh(app);
