@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 85;
+pub const PROTOCOL_VERSION: u32 = 86;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,14 +301,18 @@ pub enum ClientMessage {
         number: u64,
     },
     /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it needs
-    /// no branch checked out. The answer names `request` and may come after answers to later requests; an unknown
-    /// thread, or a patch GitHub did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
+    /// no branch checked out. A pull request too large for GitHub to give whole comes as its files, a page of them to
+    /// an answer: with no `page` the answer holds the first, and with the `more` of an answer, those that follow it.
+    /// The answer names `request` and may come after answers to later requests; an unknown thread, or changes GitHub
+    /// did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
     PullRequestDiff {
         thread: ThreadId,
         request: u64,
         host: String,
         repository: String,
         number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
     },
     /// Done through the user's own `gh` in the thread's folder, by the steps the agent's tool for it takes. Runs on if
     /// the connection drops. The [`DaemonMessage::PullRequestActed`] or [`DaemonMessage::PullRequestNotActed`] answer
@@ -762,6 +766,9 @@ pub enum DaemonMessage {
         thread: ThreadId,
         request: u64,
         diff: Diff,
+        /// The page that holds the files after these; none when these are the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        more: Option<u32>,
     },
     NoPullRequestDiff {
         thread: ThreadId,

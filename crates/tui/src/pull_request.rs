@@ -163,6 +163,8 @@ pub struct PullRequestPane {
     built: Option<Built>,
     /// The latest request for its changes; none until they first show.
     changes_asked: Option<u64>,
+    /// The page of its files after those read, with the request for it once it is asked for; none when all are read.
+    more: Option<(u32, Option<u64>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,6 +283,7 @@ impl PullRequestPane {
             asked_at: 0,
             built,
             changes_asked,
+            more: None,
         }
     }
 
@@ -327,17 +330,48 @@ impl PullRequestPane {
 
     /// The file chosen stays chosen by its path if the answer still has it.
     pub fn ask_changes(&mut self, request: u64) {
-        self.changes_asked = Some(request);
+        (self.changes_asked, self.more) = (Some(request), None);
         self.changes.read(true);
     }
 
-    /// Only the latest request's first answer is taken.
-    pub fn changes_answered(&mut self, app: &App, request: u64, said: Result<&Diff, &str>) -> bool {
-        self.changes_asked == Some(request) && self.changes.answered(app, said)
+    /// The page to ask for now, as T3 Code reads the files that follow once those read are scrolled near their end.
+    pub fn wants_more(&self) -> Option<u32> {
+        match self.more {
+            Some((page, None)) if self.face == Face::Changes && self.changes.nears_last() => Some(page),
+            _ => None,
+        }
     }
 
+    pub fn ask_more(&mut self, request: u64) {
+        if let Some((_, asked)) = &mut self.more {
+            *asked = Some(request);
+        }
+    }
+
+    /// Only the latest request's first answer is taken, and after it only the answer to the page it left to ask for.
+    /// `said` holds the page after the files it gives. A page that fails is not asked for again, as T3 Code asks again
+    /// only when told to.
+    pub fn changes_answered(&mut self, app: &App, request: u64, said: Result<(&Diff, Option<u32>), &str>) -> bool {
+        let after = said.ok().and_then(|(_, more)| more).map(|page| (page, None));
+        let said = said.map(|(diff, _)| diff);
+        if self.changes_asked == Some(request) && self.changes.answered(app, said) {
+            self.more = after;
+            return true;
+        }
+        if !matches!(self.more, Some((_, Some(asked))) if asked == request) {
+            return false;
+        }
+        self.more = after;
+        self.changes.more(app, said);
+        true
+    }
+
+    /// Those asked for last got no answer, whether the first of its changes or the files after those read.
     pub fn changes_unanswered(&mut self, app: &App, why: &str) {
-        if self.reads_changes() {
+        if matches!(self.more, Some((_, Some(_)))) {
+            self.more = None;
+            self.changes.more(app, Err(why));
+        } else if self.reads_changes() {
             self.changes.unanswered(app, why);
         }
     }
@@ -646,7 +680,10 @@ impl PullRequestPane {
 
     /// What its bar says on the changes face, which shows them, rather than how the pull request stands.
     pub fn changes_status(&self) -> Option<String> {
-        (self.face == Face::Changes).then(|| self.changes.status())
+        (self.face == Face::Changes).then(|| match (&self.more, &self.read) {
+            (Some(_), Some(read)) => format!("{} of {} files", self.changes.files_read(), read.changed_files),
+            _ => self.changes.status(),
+        })
     }
 
     pub fn draw(&mut self, app: &App, around: Around) {
@@ -1214,6 +1251,10 @@ mod tests {
         Diff { since: Since::PullRequest, files: vec![file], cut: Vec::new() }
     }
 
+    fn changes(request: u64, path: &str) -> DaemonMessage {
+        DaemonMessage::PullRequestDiff { thread: THREAD, request, diff: changed(path), more: None }
+    }
+
     fn asked(sent: &RefCell<Vec<ClientMessage>>, changes: bool) -> Vec<u64> {
         let sent = sent.borrow();
         let asked = sent.iter().filter_map(|message| match message {
@@ -1267,19 +1308,47 @@ mod tests {
         app.press("c");
         settled(&app);
         let first = asked(&sent, true)[0];
-        give(DaemonMessage::PullRequestDiff { thread: THREAD, request: first, diff: changed("before.rs") });
+        give(changes(first, "before.rs"));
         synced("Renamed");
         let unchanged = read(1000);
         synced("Renamed again");
         read(2000);
-        let late = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: first, diff: changed("late.rs") });
+        let late = give(changes(first, "late.rs"));
         let second = *asked(&sent, true).last().unwrap();
-        let after = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: second, diff: changed("after.rs") });
+        let after = give(changes(second, "after.rs"));
 
         assert!(unchanged.contains("before.rs"), "{unchanged}");
         assert_eq!(asked(&sent, true).len(), 2);
         assert!(!late.contains("late.rs"), "{late}");
         assert!(after.contains("after.rs"), "{after}");
+    }
+
+    #[test]
+    fn files_that_come_a_page_at_a_time_are_read_on_once_the_last_one_read_is_chosen() {
+        let (app, sent) = opened(detail(1000));
+        app.press("c");
+        settled(&app);
+        let pages = || {
+            let sent = sent.borrow();
+            let pages = sent.iter().filter_map(|message| match message {
+                ClientMessage::PullRequestDiff { request, page, .. } => Some((*request, *page)),
+                _ => None,
+            });
+            pages.collect::<Vec<_>>()
+        };
+        let give = |request: u64, path: &str, more: Option<u32>| {
+            let diff = changed(path);
+            app.proxy().send(DaemonMessage::PullRequestDiff { thread: THREAD, request, diff, more }).unwrap();
+            settled(&app)
+        };
+        let (first, _) = pages()[0];
+        give(first, "first.rs", Some(2));
+        let &(second, page) = pages().last().unwrap();
+        let both = give(second, "second.rs", None);
+
+        assert_eq!(page, Some(2));
+        assert!(both.contains("first.rs") && both.contains("second.rs"), "{both}");
+        assert_eq!(pages().len(), 2);
     }
 
     fn opened(read: PullRequestDetail) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {

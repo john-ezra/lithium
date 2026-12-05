@@ -71,6 +71,9 @@ pub enum Contents {
     Unread,
     /// A file Git does not track that the daemon could not read.
     Unreadable,
+    /// GitHub listed the file without its lines: its change is too long for the list or, where it counts no line of
+    /// it, the file is binary or none of its lines changed.
+    Withheld,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

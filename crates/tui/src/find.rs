@@ -1,7 +1,7 @@
 use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
-use crate::theme::{BAR, RIGHT, Themed};
+use crate::theme::{BAR, RIGHT, Themed, mixed};
 use lithium_protocol::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -22,6 +22,8 @@ const SIDES: u16 = 2;
 /// it as T3 Code's bar does, so that no match is ever under the panel.
 pub const ROWS: u16 = 3;
 
+const FOUND: f32 = 0.3;
+
 #[derive(Clone, Copy)]
 pub struct Look {
     pub found: Style,
@@ -31,7 +33,7 @@ pub struct Look {
 impl Look {
     pub fn new(theme: &Theme) -> Self {
         Self {
-            found: Style::new().fg(theme.foreground).bg(theme.warning.darken(0.55)),
+            found: Style::new().fg(theme.foreground).bg(mixed(theme.background, theme.warning, FOUND)),
             active: Style::new().fg(crate::theme::painted(theme).background).bg(theme.warning),
         }
     }

@@ -19,7 +19,7 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::{
     ClientMessage, Head, Listed, Organize, Project, ProjectId, ProjectRepository, PullRequestBadge,
-    PullRequestStanding, Removable, Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    PullRequestStanding, Removable, Retitled, SendId, Thread, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -261,6 +261,9 @@ impl Row<'_> {
 pub enum Stands {
     Deleting,
     Done,
+    /// Its agent has nothing left to do and a command it left running still runs, which no [`ThreadState`] tells: the
+    /// daemon holds a thread only for a command its agent said it waits for.
+    Running,
     In(ThreadState),
 }
 
@@ -269,6 +272,7 @@ impl Stands {
         match self {
             Stands::Deleting => ("deleting", theme.muted),
             Stands::Done => ("done", theme.success),
+            Stands::Running => ("running", theme.muted),
             Stands::In(state) => state_word(state, theme),
         }
     }
@@ -281,22 +285,34 @@ impl Stands {
             Stands::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
             Stands::In(ThreadState::Asking) => "◆",
             Stands::In(ThreadState::Failed) => "✕",
-            Stands::In(ThreadState::Waiting) => WAITING[turn / WAITING_HOLDS % WAITING.len()],
+            Stands::Running | Stands::In(ThreadState::Waiting) => WAITING[turn / WAITING_HOLDS % WAITING.len()],
             Stands::In(ThreadState::Idle) => "",
         }
     }
 
     /// Whether its mark changes with the spinner's steps.
     pub fn turns(self) -> bool {
-        matches!(self, Stands::In(ThreadState::Working | ThreadState::Waiting))
+        matches!(self, Stands::Running | Stands::In(ThreadState::Working | ThreadState::Waiting))
+    }
+
+    /// How a thread stands by its own state alone, as its page tells it.
+    pub fn of(thread: &Thread) -> Self {
+        match thread.state() {
+            ThreadState::Idle => Self::at_rest(thread.commands_running()),
+            state => Stands::In(state),
+        }
+    }
+
+    fn at_rest(commands: u32) -> Self {
+        if commands > 0 { Stands::Running } else { Stands::In(ThreadState::Idle) }
     }
 }
 
 /// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// An ellipsis stood on end that fills and holds, slower than the spinner, so that a thread waiting on others reads as
-/// alive but not itself at work.
+/// An ellipsis stood on end that fills and holds, slower than the spinner, so that a thread waiting on others, or on a
+/// command it left running, reads as alive but not itself at work.
 const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
 
 /// The spinner's steps each waiting mark is held for.
@@ -477,7 +493,7 @@ pub struct Here<'a> {
     pub alone: bool,
 }
 
-pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
+fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
     match state {
         ThreadState::Idle => ("idle", theme.muted),
         ThreadState::Working => ("working", theme.foreground),
@@ -918,14 +934,34 @@ impl List {
             _ if self.deleting.contains_key(&at) => Stands::Deleting,
             _ if self.asks(family, at) => Stands::In(ThreadState::Asking),
             ThreadState::Idle if thread.unseen => Stands::Done,
-            ThreadState::Failed if !thread.unseen && thread.tasks_running > 0 => Stands::In(ThreadState::Waiting),
-            ThreadState::Failed if !thread.unseen => Stands::In(ThreadState::Idle),
+            ThreadState::Failed if thread.unseen => Stands::In(ThreadState::Failed),
+            ThreadState::Failed if thread.tasks_running > 0 => Stands::In(ThreadState::Waiting),
+            ThreadState::Idle | ThreadState::Failed => Stands::at_rest(thread.commands_running),
             state => Stands::In(state),
         }
     }
 
-    fn running_children(&self, id: ThreadAt) -> usize {
-        let running = |child: &&ThreadAt| self.threads.get(child).is_some_and(|child| runs(child.state));
+    /// The threads its daemon deletes with it: its side chats and its subagents' threads, and theirs.
+    fn deleted_with(&self, id: ThreadAt) -> usize {
+        let mut found = vec![id.id];
+        let mut next = 0;
+        while let Some(&at) = found.get(next) {
+            let under = |(child, summary): (&ThreadAt, &ThreadSummary)| {
+                (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
+                    .then_some(child.id)
+            };
+            let children: Vec<ThreadId> = self.threads.iter().filter_map(under).collect();
+            found.extend(children);
+            next += 1;
+        }
+        found.len() - 1
+    }
+
+    /// A task delegated to another machine has its thread there, which no deletion here reaches.
+    fn running_elsewhere(&self, id: ThreadAt) -> usize {
+        let running = |child: &&ThreadAt| {
+            child.machine != id.machine && self.threads.get(child).is_some_and(|child| runs(child.state))
+        };
         self.family().children(id).iter().filter(running).count()
     }
 
@@ -1760,16 +1796,19 @@ impl List {
         let question = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
             .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
         let mut says = colored(app, DELETES, inside, muted);
-        let running = match self.running_children(thread) {
+        let with = match self.deleted_with(thread) {
             0 => None,
-            1 => Some(
-                "Its running delegated task runs on, as a thread of its own, and its result is dropped.".to_owned(),
-            ),
+            1 => Some("The thread under it is deleted with it.".to_owned()),
+            count => Some(format!("The {count} threads under it are deleted with it.")),
+        };
+        let running = match self.running_elsewhere(thread) {
+            0 => None,
+            1 => Some("Its task running on another machine runs on there, and its result is dropped.".to_owned()),
             count => Some(format!(
-                "Its {count} running delegated tasks run on, as threads of their own, and their results are dropped."
+                "Its {count} tasks running on other machines run on there, and their results are dropped."
             )),
         };
-        says.extend(running.iter().flat_map(|running| colored(app, running, inside, muted)));
+        says.extend(with.iter().chain(&running).flat_map(|line| colored(app, line, inside, muted)));
         if let Offer::Worktree(Removable { folder, uncommitted }) = offer {
             let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
             let offer = format!(
@@ -1966,8 +2005,6 @@ impl List {
                         false => (word, STATE_COLUMNS),
                     };
                     let mut room = across.saturating_sub(state_columns);
-                    // Commands the agent left running count too: the state word says only what the agent does, and a
-                    // thread whose agent is done may still be at work.
                     let (tasks, commands) = (thread.tasks_running, thread.commands_running);
                     let fits = |badge: &String| !badge.is_empty() && room >= TITLE_LEAST + 2 + columns(app, badge);
                     let badges = [running_badge(tasks, commands, narrow), running_badge(tasks, commands, true)];
@@ -2524,6 +2561,23 @@ mod tests {
         };
         assert!(says(&held, "waiting") && !says(&held, "done"), "{held}");
         assert!(says(&ended, "done") && !says(&ended, "waiting"), "{ended}");
+    }
+
+    #[test]
+    fn a_thread_reads_idle_only_once_the_command_its_agent_left_running_has_ended() {
+        let running = ThreadSummary { commands_running: 1, ..summary(5, PROJECT, "Build the site", ThreadState::Idle) };
+        let (app, _) = listing(80, 24, vec![running]);
+        app.press("alt+l");
+        let runs = settled(&app);
+        app.proxy().send(listed(summary(5, PROJECT, "Build the site", ThreadState::Idle))).unwrap();
+        let ended = settled(&app);
+
+        let reads_idle = |frame: &str| {
+            let row = rows(frame).into_iter().find(|row| row.contains("Build the site")).unwrap_or_default();
+            row.split_whitespace().any(|said| said == "idle")
+        };
+        assert!(!reads_idle(&runs), "{runs}");
+        assert!(reads_idle(&ended), "{ended}");
     }
 
     #[test]
