@@ -8,6 +8,7 @@ use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
 use crate::keys::key_named;
 use crate::keys_line::{self, Line, Named};
+use crate::list::Stands;
 use lithium_protocol::{
     Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
 };
@@ -387,19 +388,19 @@ impl TerminalPage {
         emulator.write(osc(10, theme.foreground) + &osc(11, theme.background) + &osc(12, theme.cursor));
     }
 
-    pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>, keys: &BarKeys, lit: bool) {
+    pub fn draw(&self, app: &App, folder: &str, stands: Stands, down: Option<&str>, keys: &BarKeys, lit: bool) {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
         let shown = self.shown.as_ref();
         let closing = shown.is_some_and(|shown| shown.closing.is_some());
-        let asking = state == ThreadState::Asking && down.is_none();
+        let asking = matches!(stands, Stands::In(ThreadState::Asking)) && down.is_none();
         let word = match (shown.map(|shown| &shown.stage), down) {
             (_, Some(down)) => down.to_owned(),
             (_, None) if asking => "asking".to_owned(),
             (Some(Stage::Ended { unseen }), None) => {
                 if *unseen { "ended while disconnected" } else { "shell exited" }.to_owned()
             }
-            (_, None) => crate::list::state_word(state, &theme).0.to_owned(),
+            (_, None) => stands.word(&theme).0.to_owned(),
         };
         let close = keys.close.as_ref().filter(|_| shown.is_some_and(Shown::may_run) && down.is_none());
         let name = self.name();
