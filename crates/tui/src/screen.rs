@@ -15,7 +15,6 @@ use crate::conversation::{self, Clipboard, Conversation, ConversationKeyOutcome,
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
-use crate::drafts::Drafts;
 use crate::feature::{self, Ask, Context, Feature, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -55,6 +54,7 @@ use lithium_client::comments::{self, MessageContext};
 use lithium_client::daemons::{
     DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, SubmittedMessage, ThreadCopy, Ticket,
 };
+use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
@@ -77,6 +77,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What a pane reaches of the screen: the screen's parts but the panes, so that the panes can be lent out beside it.
@@ -2043,7 +2044,7 @@ impl Screen {
         let offers = |machine: &Machine| {
             self.up(*machine) && self.offered(*machine).is_some_and(|offered| offered.scratch.is_some())
         };
-        let offering: Vec<Machine> = self.machines.all().filter(offers).collect();
+        let offering: Vec<Machine> = self.machines.all().into_iter().filter(offers).collect();
         let first = [Machine::HERE, self.on].into_iter().find(|machine| offering.contains(machine));
         first.or(if let [only] = offering[..] { Some(only) } else { None })
     }
@@ -2051,7 +2052,7 @@ impl Screen {
     /// A thread without a project is one whose project is its daemon's scratch folder.
     fn alone(&self) -> bool {
         let offered = self.offered(self.on);
-        let Some(scratch) = offered.as_deref().and_then(|offered| offered.scratch.as_deref()) else { return false };
+        let Some(scratch) = offered.as_ref().and_then(|offered| offered.scratch.as_deref()) else { return false };
         match &*self.shown {
             PageContents::Thread(conversation) => {
                 let project = self.list.on(self.on).project(conversation.borrow().thread().project);
@@ -2569,7 +2570,7 @@ impl Screen {
             _ => theme.muted,
         };
         let status = match self.daemons.down(self.on) {
-            Some(disconnected) => down_word(disconnected).to_owned(),
+            Some(disconnected) => down_word(&disconnected).to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
                 let terminal = match terminals {
@@ -2761,7 +2762,7 @@ impl Screen {
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             accounts: self
                 .shown_agent()
-                .zip(offered.as_deref())
+                .zip(offered.as_ref())
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
             now: (self.now)(),
@@ -2806,7 +2807,7 @@ impl Screen {
     fn runs_on(&self, app: &App) -> Option<RunSettings> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
         let listed = self.shown_agent().and_then(|agent| self.daemons.models().list(self.on, &agent));
-        let listed = listed.as_deref();
+        let listed = listed.as_ref();
         let default = || match listed? {
             ModelList::Listed { models, default, .. } => {
                 models.iter().find(|model| Some(&model.id) == default.as_ref()).map(|model| model.name.as_str())
@@ -2929,7 +2930,7 @@ impl Screen {
         self.strip.show(app, left, right, room);
     }
 
-    fn head_of(&self, new: &UnstartedThread) -> Option<&GitStanding> {
+    fn head_of(&self, new: &UnstartedThread) -> Option<GitStanding> {
         self.daemons.head(self.on, &new.folder)
     }
 
@@ -2938,7 +2939,7 @@ impl Screen {
         (!new.folder.is_empty()).then(|| new.folder.clone())
     }
 
-    fn branches_of(&self, new: &UnstartedThread) -> Option<&BranchList> {
+    fn branches_of(&self, new: &UnstartedThread) -> Option<BranchList> {
         self.daemons.branches(self.on, &new.folder)
     }
 
@@ -2958,17 +2959,17 @@ impl Screen {
         found.map(|branch| branch.name.clone())
     }
 
-    fn switching_of(&self, new: &UnstartedThread) -> Option<&str> {
+    fn switching_of(&self, new: &UnstartedThread) -> Option<String> {
         self.daemons.switching(self.on, &new.folder)
     }
 
     fn strip_branch(&self, app: &App, new: &UnstartedThread) -> Option<String> {
         let Some(GitStanding::At(head)) = self.head_of(new) else { return None };
         if self.choice.is_on() {
-            let from = self.base_of(new).unwrap_or_else(|| branch_shown(app, Some(head), false));
+            let from = self.base_of(new).unwrap_or_else(|| branch_shown(app, Some(&head), false));
             return Some(format!("From {from}"));
         }
-        Some(self.switching_of(new).map_or_else(|| branch_shown(app, Some(head), false), str::to_owned))
+        Some(self.switching_of(new).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
     }
 
     /// A thread waits while its folder moves to another branch, which would change under it, and in a new worktree
@@ -2977,7 +2978,7 @@ impl Screen {
     fn start_waits(&self, app: &App) -> Option<String> {
         let PageContents::New(new) = &*self.shown else { return None };
         if let Some(branch) = self.switching_of(new) {
-            return Some(still_switching(branch));
+            return Some(still_switching(&branch));
         }
         let unknown = matches!(self.head_of(new), None | Some(GitStanding::At(_)));
         if self.choice.wanted().is_none() || !unknown || self.base_of(new).is_some() {
@@ -2992,7 +2993,7 @@ impl Screen {
                 let again = keys.key_of(Command::Branch, works).map(|key| format!(" {key} lists them again."));
                 let here = keys.key_of(Command::Worktree, works).map(|key| format!(" {key} starts in the checkout."));
                 let ways = again.into_iter().chain(here).collect::<String>();
-                format!("No base branch for the new worktree: {}.{ways}", shown_reason(app, reason))
+                format!("No base branch for the new worktree: {}.{ways}", shown_reason(app, &reason))
             }
         })
     }
@@ -3008,7 +3009,7 @@ impl Screen {
         let base = self.choice.is_on();
         let chosen = match (base, self.head_of(new)) {
             (true, _) => self.base_of(new),
-            (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch.clone()),
+            (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch),
             (false, _) => None,
         };
         self.cover(app, DialogKind::Branches);
@@ -3029,7 +3030,7 @@ impl Screen {
     /// the first message for the daemon to refuse, rather than start the thread in the folder unasked.
     fn offers_workspace(&self) -> bool {
         let PageContents::New(new) = &*self.shown else { return false };
-        let outside = self.head_of(new) == Some(&GitStanding::Outside);
+        let outside = self.head_of(new) == Some(GitStanding::Outside);
         !new.folder.is_empty() && !self.alone() && (!outside || self.choice.is_on())
     }
 
@@ -3055,7 +3056,7 @@ impl Screen {
         let mut machines: Vec<(Machine, String)> = match self.alone() {
             true => {
                 let scratch = |machine| Some((machine, self.offered(machine)?.scratch.clone()?));
-                self.machines.all().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
+                self.machines.all().into_iter().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
             }
             false => self.list.group_folders(self.on, &new.folder),
         };
@@ -3171,7 +3172,7 @@ impl Screen {
 
     fn about_daemon(&self, app: &App) -> Option<String> {
         let link = match self.daemons.down(self.on) {
-            Some(disconnected) => Some(down_said(app, disconnected)),
+            Some(disconnected) => Some(down_said(app, &disconnected)),
             None if !self.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
             None => None,
         };
@@ -3983,7 +3984,7 @@ impl Screen {
         let on = defaults.map_or(self.on, |project| project.machine);
         self.cover(app, DialogKind::Chooser);
         let offered = self.offered(on);
-        let offered = offered.as_deref();
+        let offered = offered.as_ref();
         let remembered = offered.map(|offered| offered.remembered.clone()).unwrap_or_default();
         let names = offered.map(DaemonOffer::names).unwrap_or_default();
         let agents = {
@@ -4033,7 +4034,8 @@ impl Screen {
                 let thread = conversation.thread();
                 let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
                 let held = thread.selection.as_ref()?;
-                Some(self.daemons.chosen(ThreadAt::new(self.on, thread.id)).or(waiting).unwrap_or(held).clone())
+                let chosen = self.daemons.chosen(ThreadAt::new(self.on, thread.id));
+                Some(chosen.unwrap_or_else(|| waiting.unwrap_or(held).clone()))
             }
             PageContents::New(new) => {
                 let agent = self.new_agent(self.on, new)?;
@@ -4047,7 +4049,7 @@ impl Screen {
         }
     }
 
-    fn offered(&self, machine: Machine) -> Option<Ref<'_, DaemonOffer>> {
+    fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
         self.daemons.offered(machine)
     }
 
@@ -4070,7 +4072,7 @@ impl Screen {
         if self.over.dialog == Some(DialogKind::Settings) {
             let writer = self.offered(self.on).and_then(|offered| Some(offered.writer.as_ref()?.0.agent.clone()));
             named.extend(writer.map(|agent| (self.on, agent)));
-            let projects = self.machines.all().flat_map(|machine| {
+            let projects = self.machines.all().into_iter().flat_map(|machine| {
                 let defaults =
                     self.list.on(machine).projects().into_iter().filter_map(|project| project.defaults.model);
                 defaults.map(move |model| (machine, model.agent))
@@ -4095,7 +4097,7 @@ impl Screen {
 
     fn new_agent(&self, machine: Machine, new: &UnstartedThread) -> Option<String> {
         let offered = self.offered(machine);
-        let offered = offered.as_deref();
+        let offered = offered.as_ref();
         let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
         let known = |agent: &String| names.contains(agent);
         let default = self.project_defaults(machine, &new.folder).model.map(|model| model.agent);
@@ -4233,7 +4235,7 @@ impl Screen {
             text: text.to_owned(),
             files,
             contexts,
-            selection: self.daemons.chosen(parent).cloned(),
+            selection: self.daemons.chosen(parent),
             steer: None,
             handed: false,
         });
@@ -5352,7 +5354,7 @@ impl Screen {
                 {
                     self.daemons.choose(id, selection);
                 }
-                let selection = self.daemons.chosen(id).cloned();
+                let selection = self.daemons.chosen(id);
                 let first = SubmittedMessage {
                     send_id: first_id,
                     text: first,
@@ -5549,7 +5551,7 @@ impl Screen {
     }
 
     fn unlisted(&self) -> bool {
-        self.machines.all().any(|machine| self.up(machine) && !self.list.has_listed(machine))
+        self.machines.all().into_iter().any(|machine| self.up(machine) && !self.list.has_listed(machine))
     }
 
     /// A thread followed before the link dropped that the daemon will not open again is one it no longer has.
@@ -5981,7 +5983,7 @@ impl Screen {
         let (mut texts, mut files, mut contexts) = unsent(submitted);
         let thread = match self.conversation_of(id).zip(self.shown.leave()) {
             Some((conversation, leave)) => {
-                let thread = conversation.borrow().thread().clone();
+                let thread = conversation.borrow().thread();
                 let typed = self.message_box.take(None, Vec::new());
                 texts.push(typed.text);
                 files.extend(typed.files);
@@ -6009,7 +6011,7 @@ impl Screen {
                 files.extend(draft.files);
                 contexts.extend(draft.contexts);
                 let Some(thread) = held else { return };
-                thread.read().clone()
+                thread.read()
             }
         };
         texts.retain(|text| !text.is_empty());
@@ -6404,7 +6406,7 @@ impl DialogSurroundings for Screen {
     }
 
     fn down(&self) -> Option<&'static str> {
-        self.daemons.down(self.on).map(down_word)
+        self.daemons.down(self.on).as_ref().map(down_word)
     }
 
     fn now(&self) -> u64 {
@@ -6423,7 +6425,7 @@ impl DialogSurroundings for Screen {
         &self.list
     }
 
-    fn thread(&self) -> Option<Ref<'_, Thread>> {
+    fn thread(&self) -> Option<Arc<Thread>> {
         self.daemons.thread(self.shown_id()?)
     }
 
@@ -6439,7 +6441,7 @@ impl DialogSurroundings for Screen {
         self.home.as_deref()
     }
 
-    fn branches(&self) -> Option<&BranchList> {
+    fn branches(&self) -> Option<BranchList> {
         self.shown_folder().and_then(|folder| self.daemons.branches(self.on, &folder))
     }
 
@@ -6448,13 +6450,12 @@ impl DialogSurroundings for Screen {
     }
 
     fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)> {
-        self.offered(machine).and_then(|offered| offered.writer.clone())
+        self.offered(machine).and_then(|offered| offered.writer)
     }
 
     fn held(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
-        let offered = offered.as_deref();
-        let projects = self.machines.all().flat_map(|machine| {
+        let projects = self.machines.all().into_iter().flat_map(|machine| {
             let on = Screen::machine_named(self, app, machine).map(|name| format!(" on {name}"));
             let projects = self.list.on(machine).projects().into_iter();
             projects.map(move |project| {
@@ -6471,9 +6472,9 @@ impl DialogSurroundings for Screen {
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
             every_project: self.interface.lists_every_project(),
-            accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
-            writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
-            mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
+            mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
+            writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|(writer, _)| writer),
+            accounts: offered.map(|offered| offered.accounts).unwrap_or_default(),
             projects: projects.collect(),
         }
     }
@@ -6482,7 +6483,7 @@ impl DialogSurroundings for Screen {
         self.keys.borrow()
     }
 
-    fn disconnected(&self, name: &str) -> Option<&Disconnected> {
+    fn disconnected(&self, name: &str) -> Option<Disconnected> {
         self.machines.named(name).and_then(|machine| self.daemons.down(machine))
     }
 

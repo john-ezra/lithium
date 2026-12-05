@@ -151,7 +151,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let key = hello.token.filter(|_| hello.tools == TOOLS_VERSION).map(|token| key(&token));
-    let Some((key, thread)) = key.and_then(|key| Some((key, daemon.tools().thread(&key)?))) else {
+    let Some((key, thread)) = key.and_then(|key| Some((key, daemon.agents().tools().thread(&key)?))) else {
         return writer.send(&ToolsAnswer::current(false)).await;
     };
     writer.send(&ToolsAnswer::current(true)).await?;
@@ -168,7 +168,7 @@ where
             }
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
-                if daemon.tools().thread(&key).is_none() {
+                if daemon.agents().tools().thread(&key).is_none() {
                     return Ok(());
                 }
                 match mcp::read(&line, child) {

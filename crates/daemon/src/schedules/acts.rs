@@ -131,22 +131,22 @@ fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTas
 }
 
 fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, String> {
-    let agents = daemon.agents();
+    let agents = daemon.agents().names();
     let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;
     let own = project.defaults.model.filter(|own| agents.contains(&own.agent));
     let agent = match new.agent {
         Some(agent) if !agents.contains(&agent) => return Err(format!("this daemon has no agent named \"{agent}\"")),
         Some(agent) => agent,
         None => (own.as_ref().map(|own| own.agent.clone()))
-            .or_else(|| daemon.last_agent().filter(|last| agents.contains(last)))
+            .or_else(|| daemon.remembered().last_agent().filter(|last| agents.contains(last)))
             .or_else(|| agents.first().cloned())
             .ok_or("this daemon has no agents")?,
     };
     let started = match own.filter(|own| own.agent == agent) {
         Some(DefaultModel { model, options, .. }) => Selection { model: Some(model), options, ..Selection::default() },
-        None => daemon.remembered().get(&agent).map(RememberedChoice::selection).unwrap_or_default(),
+        None => daemon.remembered().choices().get(&agent).map(RememberedChoice::selection).unwrap_or_default(),
     };
-    let selection = daemon.chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
+    let selection = daemon.agents().chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
     Ok(ScheduleRequest {
         title: new.title,
         prompt: new.prompt,

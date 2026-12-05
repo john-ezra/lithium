@@ -276,7 +276,8 @@ fn cut(line: &str, most: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::daemon::{Agents, Daemon};
+    use crate::agents::Agents;
+    use crate::daemon::Daemon;
     use crate::delegation::{self, DelegationRequest};
     use crate::git::Git;
     use crate::git::tests::git;
