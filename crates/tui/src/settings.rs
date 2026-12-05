@@ -7,6 +7,7 @@ use crate::fit::{cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
+use crate::list::{List, REMOVE_KEYS};
 use crate::machine::{Machine, ProjectAt};
 use crate::models::Catalog;
 use crate::notify;
@@ -17,6 +18,8 @@ use lithium_protocol::{Account, DefaultModel, Defaults, Project, RuntimeMode, Wr
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -151,6 +154,8 @@ pub enum Act {
     Mode(RuntimeMode),
     Project(ProjectAt),
     Setup(ProjectAt),
+    /// Chosen only once its question is answered.
+    Remove(ProjectAt),
 }
 
 impl Act {
@@ -158,6 +163,7 @@ impl Act {
         match self {
             Act::Theme(_) | Act::Notify(_) | Act::Visibility(_) | Act::EveryProject(_) | Act::Mode(_) => "choose",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) => "open",
+            Act::Remove(_) => "remove",
         }
     }
 }
@@ -198,6 +204,11 @@ enum Line {
     Choice { mark: Mark, name: String, said: String, chosen: bool },
 }
 
+struct Removing {
+    project: ProjectAt,
+    armed: Rc<Cell<bool>>,
+}
+
 pub struct Settings {
     pub view: View,
     title: Text,
@@ -208,6 +219,7 @@ pub struct Settings {
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
+    removing: Option<Removing>,
     marks: Vec<Mark>,
     window: Window<usize>,
     room: Room,
@@ -235,6 +247,7 @@ impl Settings {
             page: None,
             at: Section::General,
             cursor: None,
+            removing: None,
             marks: Vec::new(),
             window,
             room: room.clone(),
@@ -244,7 +257,7 @@ impl Settings {
 
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
-        (self.page, self.at, self.cursor) = (None, at, None);
+        (self.page, self.at, self.cursor, self.removing) = (None, at, None, None);
         self.notice.visible(false);
         self.window.to_first();
     }
@@ -282,11 +295,19 @@ impl Settings {
         self.notice.set_text(said).visible(true);
     }
 
-    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
-        if key.kind == KeyEventKind::Release {
+    /// Only ctrl+y, which is never text, answers a removal's question, and any other key keeps the project.
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
+        if key.kind == KeyEventKind::Release || (self.removing.is_some() && key.kind == KeyEventKind::Repeat) {
             return None;
         }
         self.notice.visible(false);
+        if let Some(removing) = self.removing.take() {
+            if key.matches("ctrl+y") && !removing.armed.get() {
+                self.tell("Kept: ctrl+y removes only once the question has shown for half a second.");
+            }
+            let confirmed = key.matches("ctrl+y") && removing.armed.get();
+            return confirmed.then_some(SettingsChoice::Act(Act::Remove(removing.project)));
+        }
         let at = self.marks.iter().position(|mark| Some(*mark) == self.mark());
         let by = match () {
             () if back => return Some(SettingsChoice::Close),
@@ -302,6 +323,10 @@ impl Settings {
             () if key.matches("enter") => {
                 return match self.mark()? {
                     Mark::Section(section) => self.enter(section),
+                    Mark::Act(Act::Remove(project)) => {
+                        self.removing = Some(Removing { project, armed: dialog::armed_after(app) });
+                        None
+                    }
                     Mark::Act(act) => Some(SettingsChoice::Act(act)),
                 };
             }
@@ -330,12 +355,28 @@ impl Settings {
         }
     }
 
-    pub fn draw(&mut self, app: &App, held: &SettingsValues) {
+    /// `list` asks a removal's question, which goes unasked where it cannot be, as of a project since removed.
+    pub fn draw(&mut self, app: &App, held: &SettingsValues, list: &List) {
         let theme = app.theme();
         dialog::apply_theme(app, &self.title, None, &self.keys);
-        self.notice.fg(theme.warning);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
+        let removing = self.removing.as_ref().map(|removing| removing.project);
+        // A blank row sets the question apart from the rows above it.
+        let asked = removing.and_then(|project| list.removal_asked(app, project, inside));
+        let asked = asked.map(|asked| [String::new()].into_iter().chain(asked).collect::<Vec<_>>());
+        if removing.is_some() && asked.is_none() {
+            self.removing = None;
+            self.notice.visible(false);
+        }
+        match &asked {
+            Some(asked) => self.notice.fg(theme.foreground).set_text(asked.join("\n")).visible(true),
+            None => self.notice.fg(theme.warning),
+        };
+        let notice_rows = match &asked {
+            Some(asked) => asked.len(),
+            None => usize::from(self.notice.is_visible()),
+        };
         let lines = self.lines(app, held);
         self.marks = lines
             .iter()
@@ -369,7 +410,10 @@ impl Settings {
         };
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
         let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
-        self.keys.set_text(self.named.row(app, hints.collect(), usize::from(width)));
+        self.keys.set_text(match asked {
+            Some(_) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
+            None => self.named.row(app, hints.collect(), usize::from(width)),
+        });
         let drawn: Vec<ChooserLine> = lines
             .into_iter()
             .map(|line| match line {
@@ -380,7 +424,7 @@ impl Settings {
                 }
             })
             .collect();
-        let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(self.notice.is_visible()));
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + notice_rows);
         draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &theme);
     }
 
@@ -464,6 +508,8 @@ impl Settings {
                     let setup =
                         project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
                     lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
+                    let removes = "Deletes its entry and its threads, not its files".to_owned();
+                    lines.push(choice(Act::Remove(*at), "Remove project", removes, false));
                 }
             }
             // Sections shown in a view apart never open here.
@@ -512,8 +558,8 @@ impl Dialog for Settings {
         self.view.visible(false);
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let chosen = Settings::key(self, key, back);
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
+        let chosen = Settings::key(self, app, key, back);
         self.chose(chosen)
     }
 
@@ -524,12 +570,13 @@ impl Dialog for Settings {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        Settings::draw(self, app, &around.held(app));
+        Settings::draw(self, app, &around.held(app), around.list());
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use lithium_protocol::{ClientMessage, DaemonMessage, RuntimeMode};
 
@@ -545,5 +592,24 @@ mod tests {
         assert_eq!(modes_sent, [ClientMessage::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }]);
         let chosen: Vec<_> = told.lines().filter(|line| line.contains('●')).collect();
         assert!(matches!(&chosen[..], [line] if line.contains("Auto-accept edits")), "{told}");
+    }
+
+    #[test]
+    fn a_project_with_no_threads_is_removed_from_settings_only_by_ctrl_y_once_its_question_has_shown() {
+        let (app, sent) = listing(100, 40, threads());
+        let empty = project("/srv/empty");
+        app.proxy().send(DaemonMessage::ProjectListed { project: empty.clone() }).unwrap();
+        settled(&app);
+        in_settings(&app, &["Projects", "Remove project"]);
+        let asked = settled(&app);
+        app.press("ctrl+y");
+        let sent_early = sent.borrow().clone();
+        app.press("enter");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+
+        assert!(asked.contains("Remove project “empty”?"), "{asked}");
+        assert!(sent_early.is_empty(), "removed before the question had shown for half a second");
+        assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject { project: empty.id }]);
     }
 }
