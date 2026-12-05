@@ -4,7 +4,8 @@ use super::protocol::{
     PermissionsResponse, QuestionAnswer, QuestionsParams, QuestionsResponse, RequestMethod, Scope, ServerRequest,
     SpecialPath,
 };
-use super::translate::{Translator, first_line};
+use super::translate::Translator;
+use crate::agent::first_line;
 use lithium_protocol::{AcceptedAnswers, Answer, Reply, RuntimeMode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
