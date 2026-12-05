@@ -87,7 +87,8 @@ pub(crate) async fn delegate(
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
     let begun = parent
-        .start_task(asked.request.as_deref(), |id, after| Task {
+        .tasks()
+        .start(asked.request.as_deref(), |id, after| Task {
             id,
             child,
             machine: None,
@@ -115,7 +116,7 @@ pub(crate) async fn delegate(
     // The daemon's, so that the child starts, or its task ends, whether or not the call is still waiting for it.
     let launching = tokio::spawn(launch(daemon.clone(), parent.clone(), task.clone(), worktree, prompt));
     let _ = launching.await;
-    Ok(parent.task(task.id).unwrap_or(task))
+    Ok(parent.tasks().get(task.id).unwrap_or(task))
 }
 
 async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
@@ -126,12 +127,12 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
         }
         Ok(None) => {
             let why = "The task was stopped before its child thread started.".to_owned();
-            parent.end_task(task.id, TaskStatus::Cancelled, inline(why));
+            parent.tasks().end(task.id, TaskStatus::Cancelled, inline(why));
         }
         Err(why) => {
             eprintln!("lithiumd: the child thread of a delegated task of thread {} was not started", parent.id().0);
             let why = format!("The child thread could not be started: {why}");
-            parent.end_task(task.id, TaskStatus::Failed, inline(why));
+            parent.tasks().end(task.id, TaskStatus::Failed, inline(why));
         }
     }
 }
@@ -143,9 +144,9 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
     }
     // Before the turn is interrupted, so that the next message is not given to its agent as the turn ends.
     thread.hold_waiting();
-    thread.stop_setup();
-    thread.end_watches();
-    for task in thread.unended_tasks() {
+    thread.setup().stop();
+    thread.pull_requests().end_watches();
+    for task in thread.tasks().unended() {
         cancel(daemon, thread, &task);
     }
     thread.interrupt_running();
@@ -163,7 +164,7 @@ pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
         }
         return;
     }
-    parent.dispose(task.id);
+    parent.tasks().dispose(task.id);
     if task.ended.is_none()
         && let Some(child) = daemon.thread(task.child)
     {
@@ -194,7 +195,7 @@ pub(crate) fn resume(
 ) {
     for parent in threads {
         crate::subagents::cut_short(parent);
-        for task in &parent.unended_tasks() {
+        for task in &parent.tasks().unended() {
             if task.machine.is_some() {
                 tokio::spawn(remote::follow(machines.clone(), store.clone(), parent.clone(), task.id, None));
                 continue;
@@ -206,7 +207,7 @@ pub(crate) fn resume(
                 }
                 None => {
                     let why = "The daemon stopped before this task's child thread was made.";
-                    parent.end_task(task.id, TaskStatus::Failed, inline(why.to_owned()));
+                    parent.tasks().end(task.id, TaskStatus::Failed, inline(why.to_owned()));
                 }
             }
         }
@@ -214,7 +215,7 @@ pub(crate) fn resume(
 }
 
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
-    let requested = parent.task(task).and_then(|task| task.selection?.model);
+    let requested = parent.tasks().get(task).and_then(|task| task.selection?.model);
     let settled = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
         loop {
@@ -233,7 +234,7 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
         None => deleted(),
     };
     let result = kept(&store, parent.id(), text).await;
-    parent.end_task(task, status, result);
+    parent.tasks().end(task, status, result);
 }
 
 fn deleted() -> (TaskStatus, String) {
@@ -357,7 +358,7 @@ pub(crate) async fn wait(parent: &Thread, child: Option<&Arc<Thread>>, task: u32
     let mut parent_events = parent.events();
     let mut child_events = child.and_then(|child| child.events());
     loop {
-        if parent.task(task).is_some_and(|task| task.ended.is_some()) {
+        if parent.tasks().get(task).is_some_and(|task| task.ended.is_some()) {
             return true;
         }
         let asking =

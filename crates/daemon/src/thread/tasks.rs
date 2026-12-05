@@ -1,0 +1,142 @@
+//! The tasks a thread delegates, to child threads or to its provider's subagents, from their start until the agent
+//! is told of their end.
+
+use super::log::{Log, Shown};
+use super::{Record, Thread};
+use lithium_protocol::{Attachment, ItemId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
+
+pub(crate) enum TaskStart {
+    New(Task),
+    /// The call's key named this task already.
+    Again(Task),
+}
+
+pub(super) fn runs_of(log: &Log, native: &str) -> Vec<Task> {
+    log.thread().tasks.iter().filter(|task| task.native.as_deref() == Some(native)).cloned().collect()
+}
+
+/// Tells the agent of the tasks that ended since it was last told, unless a turn runs, which tells it as it ends.
+fn wake(record: &Record) -> bool {
+    let state = &mut *record.peek();
+    !state.turn.running() && state.turn.wake(&mut state.log)
+}
+
+/// Its agent is told with the next message instead, as a message that waits does.
+pub(super) fn wake_unless_settled(record: &Record) -> bool {
+    let state = &mut *record.peek();
+    !state.turn.running() && state.log.thread().place.settled.is_none() && state.turn.wake(&mut state.log)
+}
+
+/// The thread as the tasks it delegates reach it.
+pub(crate) struct Tasks<'a>(pub(super) &'a Thread);
+
+impl Tasks<'_> {
+    pub(crate) fn get(&self, id: u32) -> Option<Task> {
+        self.0.record.peek().log.thread().task(id).cloned()
+    }
+
+    pub(crate) fn unended(&self) -> Vec<Task> {
+        self.0.record.peek().log.thread().tasks.iter().filter(|task| task.ended.is_none()).cloned().collect()
+    }
+
+    pub(crate) fn open_of(&self, child: ThreadId) -> Option<u32> {
+        let state = self.0.record.peek();
+        let open = |task: &&Task| task.machine.is_none() && task.child == child && task.ended.is_none();
+        state.log.thread().tasks.iter().find(open).map(|task| task.id)
+    }
+
+    pub(crate) fn disposed(&self, task: u32) -> bool {
+        let state = self.0.record.peek();
+        state.log.thread().task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
+    }
+
+    pub(crate) fn runs_of(&self, native: &str) -> Vec<Task> {
+        runs_of(&self.0.record.peek().log, native)
+    }
+
+    /// A task the agent named `request` already is returned instead. The error says why the file could not take it.
+    pub(crate) fn start(
+        &self,
+        request: Option<&str>,
+        task: impl FnOnce(u32, Option<ItemId>) -> Task,
+    ) -> Result<TaskStart, String> {
+        let mut state = self.0.record.lock();
+        let held = state.log.thread().tasks.iter().find(|held| request.is_some() && held.request.as_deref() == request);
+        if let Some(held) = held {
+            return Ok(TaskStart::Again(held.clone()));
+        }
+        let id =
+            u32::try_from(state.log.thread().tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
+        let task = Task {
+            started: Some(crate::projects::now()),
+            ..task(id, state.log.thread().items.last().map(|item| item.id))
+        };
+        state.log.publish_whole(ThreadEvent::TaskStarted { task: Box::new(task.clone()) })?;
+        Ok(TaskStart::New(task))
+    }
+
+    pub(crate) fn end(&self, task: u32, status: TaskStatus, result: Attachment) {
+        if self.ended(vec![(task, status, result)], false) && wake(&self.0.record) {
+            self.0.wake_answering();
+        }
+    }
+
+    pub(crate) fn end_unread(&self, task: u32, status: TaskStatus, result: Attachment) {
+        if self.ended(vec![(task, status, result)], true) && wake(&self.0.record) {
+            self.0.wake_answering();
+        }
+    }
+
+    pub(crate) fn cut(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) {
+        if self.ended(ended, unread) && wake_unless_settled(&self.0.record) {
+            self.0.wake_answering();
+        }
+    }
+
+    /// A subagent the provider ran is delivered as it ends, since the agent heard of its end from its provider, unless
+    /// the provider left its end `unread`. Whether the agent is to be told of any.
+    fn ended(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) -> bool {
+        let mut state = self.0.record.peek();
+        let mut told = false;
+        for (task, status, result) in ended {
+            let Some(native) = state.log.thread().task(task).filter(|task| task.ended.is_none()).map(Task::is_native)
+            else {
+                continue;
+            };
+            state.log.publish(ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) });
+            match native && !unread {
+                true => drop(state.log.publish(ThreadEvent::TaskDelivered { task })),
+                false => told = true,
+            }
+        }
+        told
+    }
+
+    pub(crate) fn select(&self, task: u32, selection: Selection) {
+        let mut state = self.0.record.peek();
+        if state.log.thread().task(task).is_some_and(|task| task.ended.is_none()) {
+            state.log.publish(ThreadEvent::TaskSelected { task, selection });
+        }
+    }
+
+    pub(crate) fn progress(&self, task: u32, progress: String) {
+        let mut state = self.0.record.peek();
+        if state.log.thread().task(task).is_some_and(|task| task.ended.is_none()) {
+            state.log.show(Shown::TaskProgressed { task, progress });
+        }
+    }
+
+    pub(crate) fn deliver(&self, task: u32) {
+        let mut state = self.0.record.peek();
+        if state.log.thread().task(task).is_some_and(|task| task.ended.is_some() && task.delivered.is_none()) {
+            state.log.publish(ThreadEvent::TaskDelivered { task });
+        }
+    }
+
+    pub(crate) fn dispose(&self, task: u32) {
+        let mut state = self.0.record.peek();
+        if state.log.thread().task(task).is_some_and(|task| task.delivered.is_none()) {
+            state.log.publish(ThreadEvent::TaskDelivered { task });
+        }
+    }
+}

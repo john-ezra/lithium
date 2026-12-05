@@ -369,7 +369,7 @@ fn forget(starting: &mut HashMap<SendId, Arc<PendingStart>>, send_id: SendId, un
     }
 }
 
-/// Makes a fork's agent again, as [`Record::fork`](crate::thread::Record::fork) says, in the fork's folder.
+/// Makes a fork's agent again, as [`Forks::carry_on_from`](crate::thread::Forks::carry_on_from) says, in the fork's folder.
 fn remaking(constructor: Constructor, folder: &str) -> Remake {
     let folder = PathBuf::from(folder);
     Box::new(move |conversation| constructor(&folder, conversation))
@@ -518,7 +518,7 @@ impl Daemon {
         for stored in stored {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
             let forked = stored.thread.forked_from.as_ref().and_then(|from| {
-                threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.point_of(from))
+                threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.fork().point_of(from))
             });
             // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked.
             let conversation = match (stored.kept.clone(), &forked) {
@@ -538,7 +538,7 @@ impl Daemon {
             let folder = stored.thread.folder.clone();
             let served = ServedThread::taken_up(stored, agent, chooses, account, serving, false);
             if let Some(point) = &forked {
-                served.thread.fork(point, remaking(constructor.clone(), &folder));
+                served.thread.fork().carry_on_from(point, remaking(constructor.clone(), &folder));
             }
             threads.insert(id, served);
         }
@@ -748,7 +748,7 @@ impl Daemon {
         at: ForkAt,
     ) -> Result<Arc<Thread>, String> {
         let source = self.thread(thread).ok_or_else(|| no_such_thread(thread))?;
-        let mut point = source.fork_point(at)?;
+        let mut point = source.fork().point(at)?;
         let Some(constructor) = self.agents.constructor(&point.agent) else {
             return Err(format!("this daemon has no agent named \"{}\"", point.agent));
         };
@@ -771,7 +771,7 @@ impl Daemon {
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), false);
-        served.thread.fork(&point, remake);
+        served.thread.fork().carry_on_from(&point, remake);
         if let Some(selection) = point.selection.take() {
             served.thread.select(selection);
         }
@@ -846,7 +846,7 @@ impl Daemon {
         origin.project = Some(parent.project());
         let asked_by = AskedBy::agent(&parent.selection().unwrap_or_default());
         let setup = self.setup_of(parent.project(), made.is_some(), asked_by);
-        if parent.disposed(task.id) {
+        if parent.tasks().disposed(task.id) {
             self.unplaced(made, String::new()).await;
             return Ok(None);
         }
@@ -915,8 +915,12 @@ impl Daemon {
 
     /// For the threads whose setup the agent waited for as the daemon stopped, before any is given a message.
     pub(crate) fn set_up_again(&self) {
-        let pending: Vec<Arc<Thread>> =
-            self.lock().values().map(|served| served.thread.clone()).filter(|thread| thread.setup_pending()).collect();
+        let pending: Vec<Arc<Thread>> = self
+            .lock()
+            .values()
+            .map(|served| served.thread.clone())
+            .filter(|thread| thread.setup().pending())
+            .collect();
         for thread in pending {
             let setup = self.projects.get(thread.project()).and_then(|project| {
                 let action = project.setup()?.clone();
@@ -924,7 +928,7 @@ impl Daemon {
             });
             match setup {
                 Some(setup) => self.set_up(&thread, Some(setup)),
-                None => thread.release_setup(),
+                None => thread.setup().release(),
             }
         }
     }
@@ -1404,7 +1408,7 @@ impl Daemon {
         // Weak, so that the terminal does not keep a deleted thread.
         let thread = Arc::downgrade(&served.thread);
         let told = move |running| {
-            thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(number, running));
+            thread.upgrade().into_iter().for_each(|thread| thread.terminals().running(number, running));
         };
         Some(match self.terminals.start(id, Path::new(&folder), size, self.histories().of(id, number), told) {
             Ok(terminal) => {
@@ -2227,7 +2231,7 @@ mod tests {
                 panic!("the task was not delegated")
             };
             let child = daemon.thread(task.child).unwrap();
-            let told = || turned.task(task.id).is_some_and(|task| task.delivered.is_some());
+            let told = || turned.tasks().get(task.id).is_some_and(|task| task.delivered.is_some());
             until("the end of every turn", &|| {
                 told() && ![&turned, &child, &other].iter().any(|thread| thread.working())
             });

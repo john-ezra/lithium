@@ -73,13 +73,13 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> LinearAnswer 
                 display_key: issue.key,
                 title: issue.title,
             };
-            return linked(held.link_issue(link).is_some());
+            return linked(held.issues().link(link).is_some());
         }
         LinearAsk::Unlink { thread, team, key } => {
             let Some(held) = daemon.thread(thread) else {
                 return LinearAnswer::Failed { reason: no_such_thread(thread) };
             };
-            return linked(held.unlink_issue(&team, &key).is_some());
+            return linked(held.issues().unlink(&team, &key).is_some());
         }
     };
     answered.unwrap_or_else(|reason| LinearAnswer::Failed { reason })

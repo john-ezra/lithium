@@ -37,12 +37,12 @@ fn task_of(
         return None;
     }
     let parent = daemon.thread(from.thread)?;
-    if let Some(open) = parent.open_task_of(thread.id()) {
+    if let Some(open) = parent.tasks().open_of(thread.id()) {
         return Some(open);
     }
     let (agent, _) = thread.runs_on();
     let selection = thread.selection().map(|held| selection.unwrap_or(held));
-    let begun = parent.start_task(None, |id, after| Task {
+    let begun = parent.tasks().start(None, |id, after| Task {
         id,
         child: thread.id(),
         machine: None,
