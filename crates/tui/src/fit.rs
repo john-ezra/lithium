@@ -55,6 +55,19 @@ fn longest<'a>(app: &App, pieces: impl Iterator<Item = &'a str>, room: usize) ->
     pieces.take_while(|piece| columns(app, piece) <= room).last().unwrap_or_default()
 }
 
+/// The longest start of `text` that [`cuts`] allows and that fits `room`, when the whole of it does not. Measures no
+/// further than the first start that is too wide, so that each row of a long line costs no more than one of a short.
+fn overflowing<'a>(app: &App, text: &'a str, room: usize) -> Option<&'a str> {
+    let mut fits = "";
+    for at in cuts(app, text) {
+        if columns(app, &text[..at]) > room {
+            return Some(fits);
+        }
+        fits = &text[..at];
+    }
+    (columns(app, text) > room).then_some(fits)
+}
+
 /// Each escape sequence ends by its line's end at the latest.
 pub fn printable(text: &str) -> String {
     text.split('\n').map(|line| as_left(&strip_ansi_sequences(line))).collect::<Vec<_>>().join("\n")
@@ -137,8 +150,7 @@ pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
                     lines.push(std::mem::take(&mut line));
                 }
                 let mut rest = piece;
-                while columns(app, rest) > room {
-                    let filled = longest(app, cuts(app, rest).map(|at| &rest[..at]), room);
+                while let Some(filled) = overflowing(app, rest, room) {
                     // A character wider than the line goes on a line of its own, with what belongs to it, where the
                     // row clips it.
                     let filled =
@@ -170,8 +182,7 @@ pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<St
 pub fn pre_wrapped(app: &App, line: &str, room: usize) -> Vec<String> {
     let room = room.max(1);
     let (mut pieces, mut rest) = (Vec::new(), line);
-    while columns(app, rest) > room {
-        let fits = longest(app, cuts(app, rest).map(|at| &rest[..at]), room);
+    while let Some(fits) = overflowing(app, rest, room) {
         // A character wider than the line goes in a piece of its own, where the row clips it.
         let fits = if fits.is_empty() { &rest[..cuts(app, rest).next().unwrap_or(rest.len())] } else { fits };
         let word_ends = |at: &usize| rest[*at..].starts_with(' ') && !fits[..*at].ends_with(' ');
