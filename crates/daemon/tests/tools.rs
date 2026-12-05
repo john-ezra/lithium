@@ -1095,6 +1095,32 @@ async fn deleting_a_child_ends_its_task_as_stopped_and_wakes_the_parent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_thread_deletes_the_threads_delegated_from_it_and_theirs_and_no_other() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (_other_client, other) = sent(&path.0, HOLD).await;
+    let mut other_bridge = Bridged::start(&server(&path).await);
+    other_bridge.initialize().await;
+    let (others_child, _others_child_bridge, _others_child_client, _) = holding_child(&path, &mut other_bridge).await;
+    std::fs::remove_file(options_file(&path)).unwrap();
+    let (mut client, thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (child, mut child_bridge, _child_client, _) = holding_child(&path, &mut bridge).await;
+    let (grandchild, _grandchild_bridge, _grandchild_client, _) = holding_child(&path, &mut child_bridge).await;
+
+    client.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
+    while !matches!(client.message().await, Some(DaemonMessage::Deleted { .. })) {}
+
+    let mut listed: Vec<ThreadId> = Client::join(&path.0).await.list().await.iter().map(|listed| listed.id).collect();
+    listed.sort_unstable_by_key(|id| id.0);
+    assert_eq!(listed, [other.id, others_child]);
+    let kept = |id: ThreadId| path.state().join("threads").join(format!("{}.jsonl", id.0)).exists();
+    let on_disk = [thread.id, child, grandchild, other.id, others_child].map(kept);
+    assert_eq!(on_disk, [false, false, false, true, true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitted_edits() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);

@@ -924,8 +924,27 @@ impl List {
         }
     }
 
-    fn running_children(&self, id: ThreadAt) -> usize {
-        let running = |child: &&ThreadAt| self.threads.get(child).is_some_and(|child| runs(child.state));
+    /// The threads its daemon deletes with it: its side chats and its subagents' threads, and theirs.
+    fn deleted_with(&self, id: ThreadAt) -> usize {
+        let mut found = vec![id.id];
+        let mut next = 0;
+        while let Some(&at) = found.get(next) {
+            let under = |(child, summary): (&ThreadAt, &ThreadSummary)| {
+                (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
+                    .then_some(child.id)
+            };
+            let children: Vec<ThreadId> = self.threads.iter().filter_map(under).collect();
+            found.extend(children);
+            next += 1;
+        }
+        found.len() - 1
+    }
+
+    /// A task delegated to another machine has its thread there, which no deletion here reaches.
+    fn running_elsewhere(&self, id: ThreadAt) -> usize {
+        let running = |child: &&ThreadAt| {
+            child.machine != id.machine && self.threads.get(child).is_some_and(|child| runs(child.state))
+        };
         self.family().children(id).iter().filter(running).count()
     }
 
@@ -1760,16 +1779,19 @@ impl List {
         let question = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
             .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
         let mut says = colored(app, DELETES, inside, muted);
-        let running = match self.running_children(thread) {
+        let with = match self.deleted_with(thread) {
             0 => None,
-            1 => Some(
-                "Its running delegated task runs on, as a thread of its own, and its result is dropped.".to_owned(),
-            ),
+            1 => Some("The thread under it is deleted with it.".to_owned()),
+            count => Some(format!("The {count} threads under it are deleted with it.")),
+        };
+        let running = match self.running_elsewhere(thread) {
+            0 => None,
+            1 => Some("Its task running on another machine runs on there, and its result is dropped.".to_owned()),
             count => Some(format!(
-                "Its {count} running delegated tasks run on, as threads of their own, and their results are dropped."
+                "Its {count} tasks running on other machines run on there, and their results are dropped."
             )),
         };
-        says.extend(running.iter().flat_map(|running| colored(app, running, inside, muted)));
+        says.extend(with.iter().chain(&running).flat_map(|line| colored(app, line, inside, muted)));
         if let Offer::Worktree(Removable { folder, uncommitted }) = offer {
             let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
             let offer = format!(
