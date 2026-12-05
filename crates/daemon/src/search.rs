@@ -86,9 +86,18 @@ impl Searching {
         Self { titles, matcher, query, subjects: Vec::new(), hits_left, best: HashMap::new() }
     }
 
+    /// Whether [`Self::read`] would read the thread's messages, which only a thread given whole has.
+    pub(crate) fn reads_messages_of(&self, thread: &Snapshot) -> bool {
+        Self::searches(thread) && self.matcher.is_some() && self.hits_left > 0
+    }
+
+    fn searches(thread: &Snapshot) -> bool {
+        thread.delegated_from.is_none() && thread.place.archived.is_none()
+    }
+
     /// Threads must be given newest first.
     pub(crate) fn read(&mut self, thread: &Snapshot, project: Option<&str>) {
-        if thread.delegated_from.is_some() || thread.place.archived.is_some() {
+        if !Self::searches(thread) {
             return;
         }
         let branch = match &thread.head {
