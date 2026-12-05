@@ -13,11 +13,13 @@ use lithium_protocol::{
     Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, Organize, ProjectId, Remembered,
     RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 
 pub struct Daemons {
-    send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
+    /// Borrowed only while it sends, so that a view reading the session can send through it.
+    send: RefCell<Box<dyn FnMut(Machine, ClientMessage) -> bool>>,
     each: HashMap<Machine, Daemon>,
     models: Catalog,
     /// Until answered. The page asks again only once its last asking is answered.
@@ -185,12 +187,12 @@ pub enum Heard {
 impl Daemons {
     /// `models` is shared with whatever names a model.
     pub fn new(send: impl FnMut(Machine, ClientMessage) -> bool + 'static, models: Catalog) -> Self {
-        Self { send: Box::new(send), each: HashMap::new(), models, head_asked: None, switching: None }
+        Self { send: RefCell::new(Box::new(send)), each: HashMap::new(), models, head_asked: None, switching: None }
     }
 
     /// Whether the message was handed to the link, which it is not while the link is down.
-    pub fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
-        (self.send)(machine, message)
+    pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {
+        (self.send.borrow_mut())(machine, message)
     }
 
     pub fn heard(&mut self, machine: Machine, message: &DaemonMessage) -> Heard {
@@ -452,7 +454,7 @@ impl Daemons {
         let Some(daemon) = self.each.get_mut(&id.machine) else { return };
         let untaken = daemon.submitted.get_mut(&id.id).into_iter().flatten().filter(|sent| !sent.handed);
         for untaken in untaken {
-            untaken.handed = (self.send)(id.machine, untaken.message(id.id));
+            untaken.handed = (self.send.borrow_mut())(id.machine, untaken.message(id.id));
         }
     }
 
@@ -536,7 +538,7 @@ impl Daemons {
         let chooses = self.offered(machine).is_some_and(|offered| offered.choosing.contains(&agent));
         if chooses
             && !self.models.asked(machine, &agent)
-            && (self.send)(machine, ClientMessage::Models { agent: agent.clone() })
+            && (self.send.borrow_mut())(machine, ClientMessage::Models { agent: agent.clone() })
         {
             self.models.ask(machine, agent);
         }
@@ -544,7 +546,7 @@ impl Daemons {
 
     /// Whether the daemon was told.
     pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
-        let told = self.up(machine) && (self.send)(machine, ClientMessage::SetDefaultMode { mode });
+        let told = self.up(machine) && (self.send.borrow_mut())(machine, ClientMessage::SetDefaultMode { mode });
         if told {
             self.offered_mut(machine).default_mode = mode;
         }
@@ -560,7 +562,7 @@ impl Daemons {
     }
 
     pub fn ask_head(&mut self, machine: Machine, folder: String) {
-        if self.up(machine) && (self.send)(machine, ClientMessage::Head { folder: folder.clone() }) {
+        if self.up(machine) && (self.send.borrow_mut())(machine, ClientMessage::Head { folder: folder.clone() }) {
             self.head_asked = Some((machine, folder));
         }
     }
@@ -573,7 +575,7 @@ impl Daemons {
         if !self.up(machine) || self.each.get(&machine).is_some_and(|daemon| daemon.branches_asked.contains(&folder)) {
             return;
         }
-        if (self.send)(machine, ClientMessage::Branches { folder: folder.clone() }) {
+        if (self.send.borrow_mut())(machine, ClientMessage::Branches { folder: folder.clone() }) {
             self.each.entry(machine).or_default().branches_asked.insert(folder);
         }
     }
@@ -586,7 +588,7 @@ impl Daemons {
 
     /// `shown` is the name the branch shows by until the daemon answers.
     pub fn switch(&mut self, machine: Machine, folder: String, branch: String, shown: String, create: bool) {
-        if (self.send)(machine, ClientMessage::Switch { folder: folder.clone(), branch, create }) {
+        if (self.send.borrow_mut())(machine, ClientMessage::Switch { folder: folder.clone(), branch, create }) {
             self.switching = Some((machine, folder, shown));
         }
     }

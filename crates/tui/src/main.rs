@@ -11,6 +11,7 @@ mod child;
 mod chooser;
 mod click;
 mod comments;
+mod companions;
 mod composer;
 mod confirm;
 mod conversation;

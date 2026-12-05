@@ -24,6 +24,8 @@ use tokio::task::AbortHandle;
 /// The daemon says hello as soon as it accepts.
 pub const DROPPED: &str = "the link to the daemon dropped before it answered";
 
+pub const UNREACHED: &str = "the daemon could not be reached";
+
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
 
 const FIRST_WAIT: Duration = Duration::from_millis(250);
@@ -48,6 +50,11 @@ pub struct Link {
 pub struct Disconnected {
     pub reason: String,
     pub retrying: bool,
+}
+
+/// What a view of what the daemon has says of it while the link is down.
+pub fn down_word(disconnected: &Disconnected) -> &'static str {
+    if disconnected.retrying { "reconnecting" } else { "disconnected" }
 }
 
 /// The new connection follows no thread and not the list. What the app hands the outbox after this goes over it.
