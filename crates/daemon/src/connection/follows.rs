@@ -34,6 +34,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         self.writer.send(&daemon.new_threads()).await?;
         self.writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
         self.writer.send(&DaemonMessage::Scratch { folder: daemon.scratch_folder().await }).await?;
+        self.writer.send(&DaemonMessage::NotLoaded { threads: daemon.not_loaded() }).await?;
         // Another machine's client has no say in this machine's group.
         if !self.linked {
             let changes = daemon.machines.follow();
