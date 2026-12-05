@@ -5,7 +5,6 @@ use crate::thread::Thread;
 use lithium_protocol::{Head, ThreadEvent};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
-use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
@@ -25,9 +24,14 @@ impl Heads {
         head: impl Fn(PathBuf) -> F + Send + 'static,
     ) -> Self {
         let (asking, asked) = mpsc::unbounded_channel();
-        if let Some(events) = thread.events() {
-            tokio::spawn(read(Arc::downgrade(thread), events, asked, head));
-        }
+        let ended = asking.clone();
+        thread.watch(move |event| {
+            if let ThreadEvent::TurnCompleted { .. } = event {
+                // The reader ends only with the thread.
+                let _ = ended.send(());
+            }
+        });
+        tokio::spawn(read(Arc::downgrade(thread), asked, head));
         Self(asking)
     }
 
@@ -40,33 +44,15 @@ impl Heads {
 
 async fn read<F: Future<Output = Option<Head>>>(
     thread: Weak<Thread>,
-    mut events: broadcast::Receiver<ThreadEvent>,
     mut asked: mpsc::UnboundedReceiver<()>,
     head: impl Fn(PathBuf) -> F,
 ) {
-    loop {
-        tokio::select! {
-            asking = asked.recv() => if asking.is_none() {
-                return;
-            },
-            event = events.recv() => match event {
-                // A reader that fell behind may have missed the end of a turn.
-                Ok(ThreadEvent::TurnCompleted { .. }) | Err(RecvError::Lagged(_)) => {}
-                Ok(_) => continue,
-                Err(RecvError::Closed) => return,
-            },
-        }
+    while asked.recv().await.is_some() {
         // One read answers every ask, and every turn's end, that came before it begins.
         while asked.try_recv().is_ok() {}
-        loop {
-            match events.try_recv() {
-                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Closed) => return,
-            }
-        }
         let Some(thread) = thread.upgrade() else { return };
-        let at = head(PathBuf::from(thread.folder())).await;
+        // Boxed, since a task is as large as its largest wait, and every thread has this one from the daemon's start.
+        let at = Box::pin(head(PathBuf::from(thread.folder()))).await;
         thread.set_head(at);
     }
 }
@@ -82,7 +68,7 @@ mod tests {
     use lithium_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Semaphore, broadcast};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_ask_and_every_turns_end_during_a_read_are_answered_by_one_more_read() {
