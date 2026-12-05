@@ -38,6 +38,8 @@ The script puts `lithium` and `lithiumd` in `~/.local/bin`, and says so where th
 lithiumd service install
 ```
 
+Where Tailscale is installed, the service listens at this machine's Tailscale address, so any device signed in to Tailscale as you and running Lithium can pair with it without a code, and then run agents here as you. To keep every other machine out, run `lithium pair --reachable-by nobody`; [How a machine can be reached](docs/TECHNICAL.md#how-a-machine-can-be-reached) has the settings in between.
+
 To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
 
 Lithium also installs through [mise](https://mise.jdx.dev). Add it to mise's own settings, `~/.config/mise/config.toml`, and run `mise install` in place of the script:
