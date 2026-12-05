@@ -541,6 +541,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         tasks_running: 0,
         commands_running: 0,
         remote_children: Vec::new(),
+        active: None,
     }
 }
 
