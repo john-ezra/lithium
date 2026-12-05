@@ -11,7 +11,9 @@ use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::Machine;
+use lithium_client::request::Request;
 use lithium_protocol::{
     ClientMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
 };
@@ -56,7 +58,7 @@ struct Form {
     /// Indexed from Sunday.
     days: [bool; 7],
     day: usize,
-    sent: Option<u64>,
+    sent: Option<Ticket>,
 }
 
 /// Made once, so that the field the user types in keeps the focus as the form is drawn.
@@ -101,8 +103,7 @@ pub struct Schedules {
     adding: Option<Form>,
     confirming: Option<Confirming>,
     said: Option<String>,
-    asked: HashMap<u64, &'static str>,
-    next_request: u64,
+    asked: HashMap<Ticket, &'static str>,
     room: Room,
     /// Whose daemon's tasks show.
     on: Machine,
@@ -228,7 +229,6 @@ impl Schedules {
             confirming: None,
             said: None,
             asked: HashMap::new(),
-            next_request: 0,
             room: room.clone(),
             on: Machine::HERE,
             machines: HashMap::new(),
@@ -279,9 +279,9 @@ impl Schedules {
         }
     }
 
-    pub fn acted(&mut self, request: u64, refused: Option<&str>) {
-        let what = self.asked.remove(&request);
-        let adding = self.adding.as_ref().and_then(|form| form.sent) == Some(request);
+    pub fn acted(&mut self, ticket: Ticket, refused: Option<&str>) {
+        let what = self.asked.remove(&ticket);
+        let adding = self.adding.as_ref().and_then(|form| form.sent) == Some(ticket);
         match refused {
             Some(reason) => {
                 self.said = Some(format!("{}: {reason}", what.unwrap_or("Not done")));
@@ -368,12 +368,6 @@ impl Schedules {
         Some(SchedulesChoice::Act(act))
     }
 
-    pub fn request(&mut self, what: &'static str) -> u64 {
-        self.next_request += 1;
-        self.asked.insert(self.next_request, what);
-        self.next_request
-    }
-
     pub fn not_done(act: &ScheduleAct) -> &'static str {
         match act {
             ScheduleAct::Add { .. } => "Not saved",
@@ -384,17 +378,16 @@ impl Schedules {
         }
     }
 
-    pub fn unsent(&mut self, request: u64) {
-        let what = self.asked.remove(&request).unwrap_or("Not done");
-        self.said = Some(format!("{what}, as the daemon could not be reached."));
-        if let Some(form) = self.adding.as_mut().filter(|form| form.sent == Some(request)) {
-            form.sent = None;
-        }
-    }
-
-    pub fn adding_as(&mut self, request: u64) {
-        if let Some(form) = self.adding.as_mut() {
-            form.sent = Some(request);
+    /// `None` for an act the daemon could not be sent.
+    fn sent(&mut self, act: &ScheduleAct, ticket: Option<Ticket>) {
+        let what = Schedules::not_done(act);
+        let Some(ticket) = ticket else {
+            self.said = Some(format!("{what}, as the daemon could not be reached."));
+            return;
+        };
+        self.asked.insert(ticket, what);
+        if let Some(form) = self.adding.as_mut().filter(|_| matches!(act, ScheduleAct::Add { .. })) {
+            form.sent = Some(ticket);
         }
     }
 
@@ -826,13 +819,8 @@ impl Dialog for Schedules {
         match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
             Some(SchedulesChoice::Back) => return DialogOutcome::Settings(None),
             Some(SchedulesChoice::Act(act)) => {
-                let request = self.request(Schedules::not_done(&act));
-                let adding = matches!(act, ScheduleAct::Add { .. });
-                if !around.send(on, ClientMessage::Schedule { request, act }) {
-                    self.unsent(request);
-                } else if adding {
-                    self.adding_as(request);
-                }
+                let ticket = around.request(on, Request::Schedule { act: act.clone() });
+                self.sent(&act, ticket);
             }
             None => {}
         }

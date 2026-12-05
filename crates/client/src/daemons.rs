@@ -10,12 +10,13 @@ use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport};
 use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
 use crate::models::Catalog;
-use lithium_protocol::machines::MachinesRequest;
+use crate::request::Request;
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, RememberedChoice, RuntimeMode, Selection,
     SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
 };
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -28,7 +29,7 @@ pub struct Daemons {
     offers: Offers,
     models: Catalog,
     machines: Machines,
-    next_ticket: u64,
+    next_ticket: Cell<u64>,
     /// Until answered. The page asks again only once its last asking is answered.
     head_asked: Option<(Machine, String)>,
     /// The folder moving to another branch, with the name the branch shows by until the daemon answers.
@@ -232,9 +233,12 @@ pub enum ReceiveOutcome {
     /// As [`ReceiveOutcome::Facts`], and the switch of a folder's branch asked from here is over. `branch` is the name
     /// it showed by meanwhile.
     Switched(String),
-    /// The message answers the oldest thing asked that was waiting for it: what the app asked under this ticket, or,
-    /// with `None`, nothing the app asked. A thread the message opened is followed, with its copy held.
+    /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked. A thread the
+    /// message opened is followed, with its copy held.
     Answered(Option<Ticket>),
+    /// The message answers, or tells how far along is, what the app sent under this ticket through
+    /// [`Daemons::request`].
+    Requested(Ticket),
     /// The copy held of the thread is the daemon's whole copy.
     Replaced(ThreadAt),
     /// A thread followed when the link dropped is followed again as the conversation it was, its copy the daemon's.
@@ -277,7 +281,11 @@ pub enum Notice {
     },
     /// The new connection has been asked for the list, and for each thread followed.
     Reconnected(Machine),
-    Machines(MachinesReply),
+    /// The answer to what [`Daemons::ask_machines`] asked under `ticket`.
+    Machines {
+        ticket: Ticket,
+        answer: Result<MachinesAnswer, String>,
+    },
 }
 
 impl Daemons {
@@ -290,7 +298,7 @@ impl Daemons {
             offers: Offers::default(),
             models: Catalog::default(),
             machines,
-            next_ticket: 0,
+            next_ticket: Cell::new(0),
             head_asked: None,
             switching: None,
         }
@@ -325,14 +333,30 @@ impl Daemons {
                     self.follow_again(machine, shown.filter(|shown| shown.machine == machine).map(|shown| shown.id));
                     Notice::Reconnected(machine)
                 }
-                Heard::Machines(reply) => Notice::Machines(reply),
+                Heard::Machines(MachinesReply { request, answer }) => {
+                    Notice::Machines { ticket: Ticket(request), answer }
+                }
             });
         }
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.
-    pub fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
-        self.transport.get_mut().ask_machines(request, asked);
+    pub fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
+        let ticket = self.ticket();
+        self.transport.get_mut().ask_machines(ticket.0, asked);
+        ticket
+    }
+
+    /// The ticket every answer to the request comes back under, once handed to the link.
+    pub fn request(&self, machine: Machine, request: Request) -> Option<Ticket> {
+        let ticket = self.ticket();
+        self.send(machine, request.message(ticket.0)).then_some(ticket)
+    }
+
+    fn ticket(&self) -> Ticket {
+        let ticket = Ticket(self.next_ticket.get());
+        self.next_ticket.set(ticket.0 + 1);
+        ticket
     }
 
     fn daemon(&mut self, machine: Machine) -> &mut Daemon {
@@ -470,6 +494,28 @@ impl Daemons {
                 }
                 ReceiveOutcome::Nothing
             }
+            DaemonMessage::Browsed { request, .. }
+            | DaemonMessage::Files { request, .. }
+            | DaemonMessage::Found { request, .. }
+            | DaemonMessage::Diff { request, .. }
+            | DaemonMessage::NoDiff { request, .. }
+            | DaemonMessage::PullRequest { request, .. }
+            | DaemonMessage::NoPullRequest { request, .. }
+            | DaemonMessage::PullRequestDiff { request, .. }
+            | DaemonMessage::NoPullRequestDiff { request, .. }
+            | DaemonMessage::PullRequestActed { request, .. }
+            | DaemonMessage::PullRequestNotActed { request, .. }
+            | DaemonMessage::GitStatus { request, .. }
+            | DaemonMessage::NoGitStatus { request, .. }
+            | DaemonMessage::GitProgress { request, .. }
+            | DaemonMessage::GitActed { request, .. }
+            | DaemonMessage::GitFailed { request, .. }
+            | DaemonMessage::File { request, .. }
+            | DaemonMessage::NoFile { request, .. }
+            | DaemonMessage::Linear { request, .. }
+            | DaemonMessage::ScheduleActed { request, .. }
+            | DaemonMessage::Repositories { request, .. }
+            | DaemonMessage::Terminal { following: request, .. } => ReceiveOutcome::Requested(Ticket(*request)),
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
                 let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
@@ -543,8 +589,7 @@ impl Daemons {
         if !self.send(machine, message) {
             return None;
         }
-        let ticket = Ticket(self.next_ticket);
-        self.next_ticket += 1;
+        let ticket = self.ticket();
         self.asked_of(machine).push_back(Asked { ticket: Some(ticket), awaited });
         Some(ticket)
     }
