@@ -2,7 +2,7 @@
 //! that the two cannot disagree: a client reads [`Thread::allows`], or for the list [`ThreadSummary::allows`], and
 //! decides nothing of its own.
 
-use crate::{Item, ItemId, ItemKind, ItemState, Thread, ThreadState, ThreadSummary};
+use crate::{Item, ItemId, ItemKind, ItemState, OrganizeAction, Thread, ThreadState, ThreadSummary};
 use serde::{Deserialize, Serialize};
 
 /// A request a client may make of a thread, named for the [`crate::ClientMessage`] that makes it.
@@ -29,7 +29,7 @@ pub enum Action {
     MarkUnread,
     /// Into another project, as turning a thread without one into a project does.
     ChangeProject,
-    /// One of its pull requests.
+    /// One of its pull requests, as T3 Code offers to a thread that is not a child's, settled, or archived.
     Watch,
 }
 
@@ -45,6 +45,20 @@ impl Action {
         Action::MarkUnread,
         Action::ChangeProject,
     ];
+}
+
+impl OrganizeAction {
+    /// What the daemon must allow to carry it out; nothing for a rename, which any thread takes.
+    pub fn action(&self) -> Option<Action> {
+        Some(match self {
+            OrganizeAction::Rename(_) => return None,
+            OrganizeAction::Pin | OrganizeAction::Unpin => Action::Pin,
+            OrganizeAction::Settle => Action::Settle,
+            OrganizeAction::Unsettle => Action::Unsettle,
+            OrganizeAction::Archive => Action::Archive,
+            OrganizeAction::Unarchive => Action::Unarchive,
+        })
+    }
 }
 
 /// Also refused while the daemon hands the thread's next message to its agent, before the thread says a turn runs.
@@ -96,7 +110,11 @@ impl Thread {
                 "it has running delegated tasks. Wait for them or cancel them before archiving."
             }
             Action::MarkUnread if self.ended.is_none() => "none of its turns has ended",
-            Action::MarkUnread if self.seen.is_none() => "it is unread already",
+            // Marked or not while it runs, it shows as unread once it settles.
+            Action::MarkUnread if !matches!(self.state(), ThreadState::Idle | ThreadState::Failed) => {
+                "it is still running"
+            }
+            Action::MarkUnread if self.seen != self.ended => "it is unread already",
             Action::ChangeProject if works => "it still has work in progress. Finish or stop it first.",
             Action::Watch if self.delegated_from.is_some() => "A child thread does not watch pull requests.",
             Action::Watch if settled || archived => {

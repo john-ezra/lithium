@@ -864,21 +864,15 @@ impl State {
     fn organize(&mut self, change: OrganizeAction, now: u64) -> Result<(), String> {
         let thread = self.log.thread();
         let place = thread.place;
-        let action = match change {
-            OrganizeAction::Rename(_) => None,
-            OrganizeAction::Pin | OrganizeAction::Unpin => Some(Action::Pin),
-            OrganizeAction::Settle => Some(Action::Settle),
-            OrganizeAction::Unsettle => Some(Action::Unsettle),
-            OrganizeAction::Archive => Some(Action::Archive),
-            OrganizeAction::Unarchive => Some(Action::Unarchive),
+        let handing = |refused: &'static str| self.turn.running().then_some(refused);
+        let refused = match change.action() {
+            Some(action) if let Some(refused) = thread.refuses(action) => Some(refused),
+            Some(Action::Settle) => handing(SETTLING_WHILE_RUNNING),
+            Some(Action::Archive) => handing(ARCHIVING_WHILE_RUNNING),
+            _ => None,
         };
-        if let Some(refused) = action.and_then(|action| thread.refuses(action)) {
+        if let Some(refused) = refused {
             return Err(refused.to_owned());
-        }
-        match change {
-            OrganizeAction::Settle if self.turn.running() => return Err(SETTLING_WHILE_RUNNING.to_owned()),
-            OrganizeAction::Archive if self.turn.running() => return Err(ARCHIVING_WHILE_RUNNING.to_owned()),
-            _ => {}
         }
         let event = match change {
             OrganizeAction::Rename(title) => {

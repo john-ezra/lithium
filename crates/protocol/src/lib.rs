@@ -222,7 +222,8 @@ pub enum ClientMessage {
         thread: ThreadId,
         remove_worktree: bool,
     },
-    /// Only when no turn runs and the provider can rewind; otherwise [`DaemonMessage::NotRewound`] says why. Told as
+    /// Only where the thread [allows](Thread::allows) it and `message` is one of [`Thread::rewind_points`]; otherwise
+    /// [`DaemonMessage::NotRewound`] says why. Told as
     /// [`ThreadEvent::Rewound`]. With `files`, the folder is restored from the checkpoint before that turn, which only
     /// a thread alone in its worktree may ask; an idle side chat that has run no tool does not count against it.
     Rewind {
@@ -476,7 +477,7 @@ pub enum ClientMessage {
         thread: ThreadId,
         turn: ItemId,
     },
-    /// Only if one of its turns has ended. Told as [`ThreadEvent::Seen`] with no turn.
+    /// Only where the thread [allows](Thread::allows) it. Told as [`ThreadEvent::Seen`] with no turn.
     MarkUnread {
         thread: ThreadId,
     },
