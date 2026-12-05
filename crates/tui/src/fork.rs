@@ -12,7 +12,7 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, SendId, Thread, ThreadId};
+use lithium_protocol::{Action, ClientMessage, DaemonMessage, ItemId, SendId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -70,19 +70,10 @@ impl Fork {
     }
 
     pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
-        Self::forked_from(thread).map(|item| (item.id, item.text.clone())).collect()
-    }
-
-    /// The agent's replies whose turns have ended, those the thread was forked with among them. None for a subagent
-    /// that ran in its provider's own conversation, which the daemon does not fork.
-    fn forked_from(thread: &Thread) -> impl Iterator<Item = &Item> {
-        let native = thread.delegated_from.as_ref().is_some_and(|from| from.native);
-        let running = thread.running_turn.and_then(|turn| thread.items.iter().position(|item| item.id == turn));
-        let ended = if native { &[][..] } else { &thread.items[..running.unwrap_or(thread.items.len())] };
-        let reply = |item: &&Item| {
-            item.kind == ItemKind::AssistantText && item.state == ItemState::Complete && !item.text.trim().is_empty()
-        };
-        ended.iter().filter(reply)
+        if !thread.allows(Action::Fork) {
+            return Vec::new();
+        }
+        thread.fork_replies().map(|item| (item.id, item.text.clone())).collect()
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {
@@ -214,10 +205,9 @@ impl Dialog for Fork {
 }
 
 impl Feature for Fork {
-    /// Asked on every keystroke, so it stops at the first reply rather than gathering them all.
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
         let thread = model.shown().and_then(|shown| model.thread(shown));
-        model.reachable() && thread.is_some_and(|thread| Self::forked_from(&thread).next().is_some())
+        model.reachable() && thread.is_some_and(|thread| thread.allows(Action::Fork))
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut Context) {
@@ -247,7 +237,7 @@ impl Feature for Fork {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage, ForkedFrom, Item};
+    use lithium_protocol::{ClientMessage, DaemonMessage, ForkedFrom, Item, ItemKind};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();

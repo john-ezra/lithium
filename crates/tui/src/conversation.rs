@@ -23,8 +23,8 @@ use lithium_client::comments;
 use lithium_client::daemons::ThreadCopy;
 use lithium_client::machine::{ChildLocator, ThreadAt};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
+    Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
+    Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -2248,26 +2248,20 @@ impl Conversation {
         waiting.filter(|id| thread.users_waiting(*id)).collect()
     }
 
-    /// While no turn shows as running, the message answered next, which the daemon may be giving the agent.
-    fn interruptible(&self) -> Option<ItemId> {
-        let first = self.thread.read().next_waiting().map(|message| message.id);
-        self.thread.read().running_turn.or(first).filter(|_| self.reachable)
-    }
-
-    /// A side chat's pane interrupts its running turn. The page's thread is not stopped while a waiting message is
-    /// being edited, nor where it is a subagent's child, which runs only as its provider has it.
+    /// A side chat's pane interrupts its turn. The page's thread is not stopped while a waiting message is being
+    /// edited.
     fn stopping(&self, model: &Model) -> Option<ClientMessage> {
         let thread = self.thread.read();
-        if !self.on_page(model) {
-            return Some(ClientMessage::Interrupt { thread: thread.id, turn: thread.running_turn? });
+        let interrupt = || {
+            let turn = thread.interrupting().filter(|_| thread.allows(Action::Interrupt))?;
+            Some(ClientMessage::Interrupt { thread: thread.id, turn })
+        };
+        match thread.id {
+            _ if !self.on_page(model) => interrupt(),
+            _ if !self.reachable || self.editing.is_some() => None,
+            id if thread.allows(Action::Stop) => Some(ClientMessage::Stop { thread: id }),
+            _ => interrupt(),
         }
-        if self.editing.is_some() || thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-            return None;
-        }
-        if self.reachable && self.stops() {
-            return Some(ClientMessage::Stop { thread: thread.id });
-        }
-        Some(ClientMessage::Interrupt { thread: thread.id, turn: self.interruptible()? })
     }
 
     /// Or else in a side chat's pane.
@@ -2275,10 +2269,12 @@ impl Conversation {
         model.shown() == Some(ThreadAt::new(model.on(), self.thread.read().id))
     }
 
-    /// A subagent's task is its provider's to stop, and so no stop's.
+    fn interrupts(&self) -> bool {
+        self.reachable && self.thread.read().allows(Action::Interrupt)
+    }
+
     fn stops(&self) -> bool {
-        let running = self.thread.read().tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
-        running || self.thread.read().watched().next().is_some() || self.open_setup().is_some()
+        self.thread.read().allows(Action::Stop)
     }
 
     fn open_setup(&self) -> Option<ItemId> {
@@ -2301,7 +2297,7 @@ impl Feature for Conversation {
             Command::Stop if !self.on_page(model) => self.thread.read().running_turn.map(|_| INTERRUPT),
             Command::Stop if !model.reachable() || self.stopping(model).is_none() => None,
             Command::Stop if self.stops() => Some(entry_of(command).hint),
-            Command::Stop => self.interruptible().map(|_| INTERRUPT),
+            Command::Stop => self.interrupts().then_some(INTERRUPT),
             _ => None,
         }
     }
