@@ -718,6 +718,7 @@ version = "0.15.0"
 dependencies = [
  "inotify",
  "jiff 1.0.3",
+ "lithium-client",
  "lithium-protocol",
  "lithium-testing",
  "lithiumd",
@@ -742,6 +743,17 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-yaml",
  "unicode-normalization",
+]
+
+[[package]]
+name = "lithium-client"
+version = "0.15.0"
+dependencies = [
+ "lithium-protocol",
+ "lithium-testing",
+ "lithiumd",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

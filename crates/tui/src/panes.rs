@@ -2,9 +2,9 @@
 //! the split at the root, which splits only side by side, so that the thread keeps the whole height.
 
 use crate::frame;
-use crate::machine::ThreadAt;
 use crate::pull_request::PullRequestId;
 use crate::viewer::FileId;
+use lithium_client::machine::ThreadAt;
 use lithium_protocol::TerminalNumber;
 use serde::{Deserialize, Serialize};
 

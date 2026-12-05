@@ -6,12 +6,12 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
-use crate::machine::Machine;
 use crate::theme::Themed;
 use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
+use lithium_client::machine::Machine;
 use lithium_protocol::{
     ClientMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
 };

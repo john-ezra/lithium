@@ -5,8 +5,8 @@ use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::machine::{Machine, ProjectAt};
 use crate::window::Window;
+use lithium_client::machine::{Machine, ProjectAt};
 use lithium_protocol::{
     ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
     RuntimeMode, Selection,

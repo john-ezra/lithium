@@ -3,7 +3,7 @@
 //! name with `.comments` after it. The folder and each file are the user's alone. A draft is written nowhere else and
 //! never logged.
 
-use crate::comments::Comment;
+use lithium_client::comments::Comment;
 use lithium_protocol::SendId;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};

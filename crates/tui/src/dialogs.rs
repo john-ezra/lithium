@@ -13,9 +13,7 @@ use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
 use crate::keys_line::KeysLine;
-use crate::link::{Disconnected, Reach};
 use crate::list::List;
-use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::machines_page::MachinesPage;
 use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
@@ -24,6 +22,9 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
+use lithium_client::link::Disconnected;
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{Account, BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -125,7 +126,8 @@ pub trait DialogSurroundings {
     fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers in turn, and waits for that answer once sent.
     fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
-    fn reach(&mut self) -> &mut dyn Reach;
+    /// Asks this machine's daemon about the group, on a connection of its own.
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
 }
 
 /// What the daemon answers in turn to what a dialog asked of it.

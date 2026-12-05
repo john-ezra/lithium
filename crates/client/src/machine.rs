@@ -1,12 +1,13 @@
-//! A thread's or a project's id names it only within one daemon, so the interface names each by its machine as well. A
-//! machine is known by a number given as the interface first learns of it and never reused while it runs, so nothing
-//! held of a removed machine can be taken for another's. A machine stays the one it was while the daemon lists it under
-//! the same name: the daemon lists no key to its clients, and its name for a member never changes, while where the
-//! group dials it can.
+//! A thread's or a project's id names it only within one daemon, so a client names each by its machine as well. A
+//! machine is known by a number given as the client first learns of it and never reused while it runs, so nothing held
+//! of a removed machine can be taken for another's. A machine stays the one it was while the daemon lists it under the
+//! same name: the daemon lists no key to its clients, and its name for a member never changes, while where the group
+//! dials it can.
 
 use crate::models::Catalog;
 use lithium_protocol::machines::Member;
 use lithium_protocol::{ProjectId, Task, ThreadId};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,20 +17,29 @@ impl Machine {
     pub const HERE: Self = Self(0);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MachineScoped<Id> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThreadAt {
     pub machine: Machine,
-    pub id: Id,
+    pub id: ThreadId,
 }
 
-impl<Id> MachineScoped<Id> {
-    pub fn new(machine: Machine, id: Id) -> Self {
+impl ThreadAt {
+    pub fn new(machine: Machine, id: ThreadId) -> Self {
         Self { machine, id }
     }
 }
 
-pub type ThreadAt = MachineScoped<ThreadId>;
-pub type ProjectAt = MachineScoped<ProjectId>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProjectAt {
+    pub machine: Machine,
+    pub id: ProjectId,
+}
+
+impl ProjectAt {
+    pub fn new(machine: Machine, id: ProjectId) -> Self {
+        Self { machine, id }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ChildLocator {
@@ -43,13 +53,13 @@ impl ChildLocator {
         Self { on, machines, models }
     }
 
-    /// Whether the thread is on the interface's own machine.
+    /// Whether the thread is on the client's own machine.
     pub fn here(&self) -> bool {
         self.on == Machine::HERE
     }
 
     pub fn of(&self, task: &Task) -> Option<ThreadAt> {
-        Some(MachineScoped::new(self.machine_of(task)?, task.child))
+        Some(ThreadAt::new(self.machine_of(task)?, task.child))
     }
 
     /// A daemon's name for a member it learned of through the group is the group's name, so the name is this machine's
@@ -77,9 +87,13 @@ pub fn linked_to(members: &[Member]) -> impl Iterator<Item = String> {
 
 pub const THIS_MACHINE: &str = "this machine";
 
+/// Clones share the one registry, so whatever names a machine names it as the daemon last listed the group.
 #[derive(Clone, Debug)]
-pub struct Machines {
-    named: Rc<[(Machine, String)]>,
+pub struct Machines(Rc<RefCell<Registry>>);
+
+#[derive(Debug)]
+struct Registry {
+    named: Vec<(Machine, String)>,
     next: u32,
 }
 
@@ -91,20 +105,21 @@ pub struct MachinesChange {
 
 impl Machines {
     pub fn new(linked: impl IntoIterator<Item = String>) -> Self {
-        let mut machines = Self { named: Rc::new([(Machine::HERE, THIS_MACHINE.to_owned())]), next: 1 };
+        let machines =
+            Self(Rc::new(RefCell::new(Registry { named: vec![(Machine::HERE, THIS_MACHINE.to_owned())], next: 1 })));
         machines.pair_with(linked);
         machines
     }
 
-    #[cfg(test)]
     pub fn here_only() -> Self {
         Self::new([])
     }
 
-    pub fn pair_with(&mut self, linked: impl IntoIterator<Item = String>) -> MachinesChange {
+    pub fn pair_with(&self, linked: impl IntoIterator<Item = String>) -> MachinesChange {
+        let mut registry = self.0.borrow_mut();
         let mut linked: Vec<String> = linked.into_iter().collect();
         let (mut named, mut came, mut went) = (Vec::new(), Vec::new(), Vec::new());
-        for (machine, held) in self.named.iter().cloned() {
+        for (machine, held) in std::mem::take(&mut registry.named) {
             match linked.iter().position(|name| *name == held) {
                 _ if machine == Machine::HERE => named.push((machine, held)),
                 Some(at) => named.push((machine, linked.remove(at))),
@@ -112,37 +127,44 @@ impl Machines {
             }
         }
         for name in linked {
-            let machine = Machine(self.next);
-            self.next += 1;
+            let machine = Machine(registry.next);
+            registry.next += 1;
             came.push((machine, name.clone()));
             named.push((machine, name));
         }
-        self.named = named.into();
+        registry.named = named;
         MachinesChange { came, went }
     }
 
+    /// As the registry stood when asked, whatever changes it meanwhile.
     pub fn all(&self) -> impl Iterator<Item = Machine> + use<> {
-        let named = self.named.clone();
-        (0..named.len()).map(move |at| named[at].0)
+        let all: Vec<Machine> = self.0.borrow().named.iter().map(|(machine, _)| *machine).collect();
+        all.into_iter()
     }
 
     pub fn has(&self, machine: Machine) -> bool {
-        self.named.iter().any(|(held, _)| *held == machine)
+        self.0.borrow().named.iter().any(|(held, _)| *held == machine)
     }
 
     pub fn named(&self, name: &str) -> Option<Machine> {
-        self.named.iter().skip(1).find(|(_, held)| held == name).map(|(machine, _)| *machine)
+        self.0.borrow().named.iter().skip(1).find(|(_, held)| held == name).map(|(machine, _)| *machine)
     }
 
-    pub fn name(&self, machine: Machine) -> &str {
-        self.named.iter().find(|(held, _)| *held == machine).map_or("", |(_, name)| name)
+    /// Empty for a machine the group no longer has.
+    pub fn name(&self, machine: Machine) -> String {
+        self.0
+            .borrow()
+            .named
+            .iter()
+            .find(|(held, _)| *held == machine)
+            .map_or_else(String::new, |(_, name)| name.clone())
     }
 
-    pub fn paired_name(&self, machine: Machine) -> Option<&str> {
+    pub fn paired_name(&self, machine: Machine) -> Option<String> {
         (machine != Machine::HERE).then(|| self.name(machine))
     }
 
     pub fn several(&self) -> bool {
-        self.named.len() > 1
+        self.0.borrow().named.len() > 1
     }
 }

@@ -4,17 +4,14 @@
 
 use crate::actions::Actions;
 use crate::agents::{self, Agent, Lineage};
+use crate::asked::{PendingRequest, SideChatStart};
 use crate::attach;
 use crate::child::ChildPane;
 use crate::chooser::{self, ChooserSubject, Part};
 use crate::click::{Click, Clicks, PointerAction, RowClick};
-use crate::comments::{self, MessageContext};
 use crate::companions::{self, Companions, PaneDrawFacts};
 use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, ConversationKeyOutcome, DelegatedRequest, Scrolled};
-use crate::daemons::{
-    DaemonOffer, Daemons, DroppedConnection, PendingRequest, ReceiveOutcome, SideChatStart, SubmittedMessage,
-};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
@@ -30,16 +27,14 @@ use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys};
 use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, LauncherChoice, Offer};
 use crate::limits::{self, Form, LimitsText};
-use crate::link::{DROPPED, Disconnected, FromMachine, MachinesReply, Reach, Reconnected, UNREACHED, down_word};
 use crate::links::{self, Target};
 use crate::list::{
     List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, organizing, running_badge, standing_word,
 };
-use crate::machine::{self, ChildLocator, Machine, MachineScoped, Machines, MachinesChange, ProjectAt, ThreadAt};
+use crate::listener::FromMachine;
 use crate::machines_page;
 use crate::menu;
 use crate::message_box::{Draft, DraftLocation, Edit, EditOutcome, KeptMessage, MessageBox, above};
-use crate::models::Catalog;
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
 use crate::page;
@@ -56,6 +51,13 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::worktree::WorktreeChoice;
+use lithium_client::comments::{self, MessageContext};
+use lithium_client::daemons::{
+    DaemonOffer, Daemons, DroppedConnection, ReceiveOutcome, SubmittedMessage, ThreadCopy, Ticket,
+};
+use lithium_client::link::{DROPPED, Disconnected, MachinesReply, Reconnected, Transport, UNREACHED, down_word};
+use lithium_client::machine::{ChildLocator, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
+use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
@@ -123,8 +125,7 @@ pub fn build(
     interface: Interface,
     now: impl Fn() -> u64 + 'static,
     clipboard: impl Fn(&App, &str) -> bool + 'static,
-    send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
-    reach: Box<dyn Reach>,
+    transport: Box<dyn Transport>,
 ) {
     look.colors(app).apply(app);
     look.follow(app);
@@ -237,16 +238,16 @@ pub fn build(
     // Added last, over everything, as they ask only while it has the keyboard.
     app.root().add(&list.popup.view);
     app.root().add(&list.menu.view);
-    let models = Catalog::default();
-    let mut daemons = Daemons::new(send, models.clone());
+    let mut daemons = Daemons::new(transport, machines.clone());
+    let models = daemons.models().clone();
     let homing = matches!(start, StartPage::Home { .. });
     let shown = match start {
         StartPage::Thread(thread) => {
-            daemons.follow(MachineScoped::new(on, thread.id), (*thread).clone());
+            let copy = daemons.follow(ThreadAt::new(on, thread.id), *thread);
             PageContents::Thread(Conversation::new(
                 app,
                 &room,
-                *thread,
+                copy,
                 true,
                 ChildLocator::new(on, machines.clone(), models.clone()),
                 &clicks,
@@ -264,7 +265,7 @@ pub fn build(
             body.add(&conversation.view);
             let thread = conversation.thread();
             if let Some(Draft { text, files, contexts, .. }) =
-                message_box.draft_of(MachineScoped::new(on, thread.id), thread.started_by)
+                message_box.draft_of(ThreadAt::new(on, thread.id), thread.started_by)
             {
                 message_box.put_back(text, files, contexts);
             }
@@ -356,7 +357,7 @@ pub fn build(
             visibility,
             keys,
             named: page_keys,
-            reach,
+            asked: HashMap::new(),
             turn: 0,
         })
     });
@@ -846,7 +847,8 @@ struct Screen {
     visibility: visibility::StoredVisibility,
     keys: Rc<RefCell<Keys>>,
     named: KeysLine,
-    reach: Box<dyn Reach>,
+    /// What was asked of a daemon and awaits its answer, by the ticket the answer comes back under.
+    asked: HashMap<Ticket, PendingRequest>,
     /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
@@ -1065,6 +1067,20 @@ impl Screen {
         self.ask_models();
     }
 
+    /// Whether the daemon was asked, which then answers in turn.
+    fn ask_daemon(&mut self, machine: Machine, message: ClientMessage, asked: PendingRequest) -> bool {
+        let Some(ticket) = self.daemons.ask(machine, message) else { return false };
+        self.asked.insert(ticket, asked);
+        true
+    }
+
+    /// Whether the thread is being opened, asked now or before.
+    fn open_thread(&mut self, id: ThreadAt) -> bool {
+        let Some(ticket) = self.daemons.open(id) else { return false };
+        self.asked.insert(ticket, PendingRequest::Thread(id.id));
+        true
+    }
+
     fn apply_message(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
         // Sent by a link that ended when its machine was forgotten.
         if !self.machines.has(machine) {
@@ -1082,10 +1098,22 @@ impl Screen {
                 self.pass_to_views(app, machine, message);
                 self.refresh(app);
             }
-            ReceiveOutcome::Answered(asked) => self.answer_to(app, machine, asked, message),
+            ReceiveOutcome::Answered(ticket) => {
+                let asked = ticket.and_then(|ticket| self.asked.remove(&ticket));
+                self.answer_to(app, machine, asked, message);
+            }
             ReceiveOutcome::Replaced(id) => self.install(app, id),
             ReceiveOutcome::Reopened(id) => self.reopened(app, id),
             ReceiveOutcome::Another(id, thread) => self.another(app, id, *thread),
+            ReceiveOutcome::NotReopened(id, reason) => {
+                self.let_go(app, id, shown_reason(app, &reason));
+                self.list_changed(app);
+            }
+            ReceiveOutcome::Paired(change) => {
+                if let DaemonMessage::Machines { members, dialed_at, codes } = message {
+                    self.machines_listed(app, change, members, dialed_at, codes);
+                }
+            }
         }
         if !matches!(
             message,
@@ -1101,7 +1129,7 @@ impl Screen {
     /// Answers to what was asked, in the order asked.
     fn answer_to(&mut self, app: &App, machine: Machine, asked: Option<PendingRequest>, message: &DaemonMessage) {
         match message {
-            DaemonMessage::Opened { thread } => self.opened(app, MachineScoped::new(machine, thread.id), asked),
+            DaemonMessage::Opened { thread } => self.opened(app, ThreadAt::new(machine, thread.id), asked),
             DaemonMessage::Refused { reason } => {
                 if let Some(asked) = asked {
                     self.refused(app, machine, asked, reason);
@@ -1109,14 +1137,12 @@ impl Screen {
             }
             DaemonMessage::Project { project } => self.project_answered(app, machine, asked, project.clone()),
             DaemonMessage::ProjectRemoved { project } => {
-                self.project_gone(app, MachineScoped::new(machine, *project));
+                self.project_gone(app, ProjectAt::new(machine, *project));
                 match asked {
                     Some(PendingRequest::RemoveProject(asked)) if asked == *project => {
-                        self.list.removed(MachineScoped::new(machine, asked));
+                        self.list.removed(ProjectAt::new(machine, asked));
                     }
-                    Some(PendingRequest::RemoveProject(asked)) => {
-                        self.list.not_removed(MachineScoped::new(machine, asked))
-                    }
+                    Some(PendingRequest::RemoveProject(asked)) => self.list.not_removed(ProjectAt::new(machine, asked)),
                     _ => {}
                 }
                 self.list_changed(app);
@@ -1125,9 +1151,9 @@ impl Screen {
                 if let Some(PendingRequest::Organize(asked, change)) = asked
                     && asked == *thread
                 {
-                    self.list.organized(app, MachineScoped::new(machine, asked), &change);
+                    self.list.organized(app, ThreadAt::new(machine, asked), &change);
                     if matches!(change, OrganizeAction::Settle | OrganizeAction::Archive) {
-                        self.go_on(app, MachineScoped::new(machine, asked));
+                        self.go_on(app, ThreadAt::new(machine, asked));
                     }
                 }
                 self.list_changed(app);
@@ -1136,12 +1162,12 @@ impl Screen {
                 match asked {
                     Some(PendingRequest::Delete(asked)) if asked == *thread => {
                         if let Some(started_by) =
-                            self.list.deleted(app, MachineScoped::new(machine, asked), not_removed.as_deref())
+                            self.list.deleted(app, ThreadAt::new(machine, asked), not_removed.as_deref())
                         {
                             self.forget(started_by);
                         }
                     }
-                    Some(PendingRequest::Delete(asked)) => self.list.not_deleted(MachineScoped::new(machine, asked)),
+                    Some(PendingRequest::Delete(asked)) => self.list.not_deleted(ThreadAt::new(machine, asked)),
                     _ => {}
                 }
                 self.list_changed(app);
@@ -1163,14 +1189,14 @@ impl Screen {
             | DaemonMessage::AccountChanged { .. }
             | DaemonMessage::Deleted { .. } => {}
             DaemonMessage::Event { thread, event }
-                if let Some(conversation) = self.conversation_of(MachineScoped::new(machine, *thread)) =>
+                if let Some(conversation) = self.conversation_of(ThreadAt::new(machine, *thread)) =>
             {
                 conversation.borrow_mut().apply(app, event);
                 if let ThreadEvent::Rewound { message } = event {
-                    self.rewound(app, MachineScoped::new(machine, *thread), *message, None);
+                    self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
                 }
                 self.follow_edit(app);
-                self.answer_taken(MachineScoped::new(machine, *thread), event);
+                self.answer_taken(ThreadAt::new(machine, *thread), event);
                 self.refresh(app);
                 let (companions, around) = self.lend_panes();
                 for (companion, done) in companions.event(app, event, &around) {
@@ -1181,7 +1207,7 @@ impl Screen {
                 }
             }
             DaemonMessage::Event { thread, event } => {
-                let id = MachineScoped::new(machine, *thread);
+                let id = ThreadAt::new(machine, *thread);
                 if let Some(conversation) = self.child(id) {
                     conversation.borrow_mut().apply(app, event);
                     self.answer_taken(id, event);
@@ -1189,7 +1215,7 @@ impl Screen {
                     self.draw_companion(app, Companion::Child(id));
                 }
                 if let ThreadEvent::Rewound { message } = event {
-                    self.rewound(app, MachineScoped::new(machine, *thread), *message, None);
+                    self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
                 }
             }
             DaemonMessage::List { accounts, projects, threads, .. } => {
@@ -1216,8 +1242,8 @@ impl Screen {
                 self.list_changed(app);
             }
             DaemonMessage::ProjectUnlisted { project } => {
-                self.project_gone(app, MachineScoped::new(machine, *project));
-                self.list.remove_project(MachineScoped::new(machine, *project));
+                self.project_gone(app, ProjectAt::new(machine, *project));
+                self.list.remove_project(ProjectAt::new(machine, *project));
                 self.list_changed(app);
             }
             DaemonMessage::Accounts { accounts, .. } => self.accounts_listed(app, machine, accounts),
@@ -1278,25 +1304,25 @@ impl Screen {
             DaemonMessage::Content { sha256, text } => self.took_content(app, *sha256, Ok(text)),
             DaemonMessage::NoContent { sha256, reason } => self.took_content(app, *sha256, Err(reason)),
             DaemonMessage::Unlisted { thread } => {
-                self.list.remove(MachineScoped::new(machine, *thread));
+                self.list.remove(ThreadAt::new(machine, *thread));
                 self.list_changed(app);
             }
             DaemonMessage::Worktree { thread, removable } => {
-                self.list.offered(MachineScoped::new(machine, *thread), removable.clone());
+                self.list.offered(ThreadAt::new(machine, *thread), removable.clone());
                 self.list_changed(app);
             }
-            DaemonMessage::Gone { thread } => self.gone(app, MachineScoped::new(machine, *thread)),
+            DaemonMessage::Gone { thread } => self.gone(app, ThreadAt::new(machine, *thread)),
             DaemonMessage::NotRewound { thread, message, reason } => {
-                self.rewound(app, MachineScoped::new(machine, *thread), *message, Some(reason));
+                self.rewound(app, ThreadAt::new(machine, *thread), *message, Some(reason));
             }
             DaemonMessage::NotStopped { thread, task, reason } => {
-                self.not_stopped(app, MachineScoped::new(machine, *thread), *task, reason)
+                self.not_stopped(app, ThreadAt::new(machine, *thread), *task, reason)
             }
             DaemonMessage::NotKept { thread, send_id, reason } => {
-                self.not_kept(app, MachineScoped::new(machine, *thread), *send_id, reason);
+                self.not_kept(app, ThreadAt::new(machine, *thread), *send_id, reason);
             }
             DaemonMessage::NotChanged { thread, text, reason, .. } => {
-                self.not_changed(app, MachineScoped::new(machine, *thread), text.as_deref(), reason);
+                self.not_changed(app, ThreadAt::new(machine, *thread), text.as_deref(), reason);
             }
             DaemonMessage::Models { agent, models } => {
                 self.name_models(app);
@@ -1371,10 +1397,7 @@ impl Screen {
                 self.list.repositories(machine, *request, projects.clone());
                 self.list_changed(app);
             }
-            DaemonMessage::Machines { members, dialed_at, codes } if machine == Machine::HERE => {
-                self.machines_listed(app, members, dialed_at, codes);
-            }
-            // Of another machine's daemon's pairings, which this one has no say in.
+            // This machine's daemon's are the library's to pair with, and another's this one has no say in.
             DaemonMessage::Machines { .. } => {}
         }
     }
@@ -2051,7 +2074,8 @@ impl Screen {
 
     /// A thread without a project is one whose project is its daemon's scratch folder.
     fn alone(&self) -> bool {
-        let Some(scratch) = self.offered(self.on).and_then(|offered| offered.scratch.as_deref()) else { return false };
+        let offered = self.offered(self.on);
+        let Some(scratch) = offered.as_deref().and_then(|offered| offered.scratch.as_deref()) else { return false };
         match &*self.shown {
             PageContents::Thread(conversation) => {
                 let project = self.list.on(self.on).project(conversation.borrow().thread().project);
@@ -2095,7 +2119,7 @@ impl Screen {
             Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone() {
-                    self.daemons.ask(machine, ClientMessage::NoProject, PendingRequest::NoProject);
+                    self.ask_daemon(machine, ClientMessage::NoProject, PendingRequest::NoProject);
                 }
             }
             Command::Kept => self.take_kept(app),
@@ -2356,6 +2380,7 @@ impl Screen {
                 let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
                 let compacts = at_rest && !thread.items.is_empty();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
+                drop(thread);
                 drop(conversation);
                 menu::MenuContext { agent, folder, chooses, compacts, side_chats: self.side_chats() }
             }
@@ -2385,7 +2410,7 @@ impl Screen {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = match ThreadStanding::of(thread) {
+                let state = match ThreadStanding::of(&thread) {
                     _ if self.rewinding_shown() => REWINDING,
                     // The count of commands beside it says so in full.
                     ThreadStanding::Running => "",
@@ -2395,7 +2420,7 @@ impl Screen {
                 let project = self.list.on(self.on).project(thread.project);
                 let (project, agent) = (project.map(|project| project.title.clone()), thread.agent.clone());
                 let (title, branch) =
-                    (self.list.titled(self.on, thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
+                    (self.list.titled(self.on, &thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let badge = issues::badge(&thread.issues);
                 let pulls = thread.shown_pull_requests().iter().map(|link| pull_request_named(link, &theme));
                 let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
@@ -2438,7 +2463,7 @@ impl Screen {
         let status_color = match (&*self.shown, self.daemons.down(self.on).is_some()) {
             (_, true) => theme.warning,
             (PageContents::Thread(conversation), false) if !self.rewinding_shown() => {
-                ThreadStanding::of(conversation.borrow().thread()).word(&theme).1
+                ThreadStanding::of(&conversation.borrow().thread()).word(&theme).1
             }
             _ => theme.muted,
         };
@@ -2456,13 +2481,13 @@ impl Screen {
             }
         };
         let status = match self.machines.several() {
-            true => format!("on {} · {status}", one_line(app, self.machines.name(self.on))),
+            true => format!("on {} · {status}", one_line(app, &self.machines.name(self.on))),
             false => status,
         };
         let margins = usize::from(LEFT + RIGHT);
         let status = cut_end(app, &status, width.saturating_sub(margins));
-        let agent = self.offered(self.on).map_or(agent.as_str(), |offered| offered.name_of(&agent));
-        let (title, agent) = (one_line(app, &title), one_line(app, agent));
+        let agent = self.offered(self.on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
+        let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { "new thread" } else { &title };
         let project = one_line(app, &project.unwrap_or_default());
         // The bar's margins, and a gap before the status.
@@ -2602,7 +2627,7 @@ impl Screen {
             let thread = conversation.thread();
             let model = thread.selection.as_ref().and_then(|selection| selection.model.as_ref());
             let model = model.map(|model| self.daemons.models().name(self.on, &thread.agent, model));
-            let lead = format!("{} · {}", one_line(app, model.as_deref().unwrap_or("default model")), ran(thread));
+            let lead = format!("{} · {}", one_line(app, model.as_deref().unwrap_or("default model")), ran(&thread));
             // The box's border and margins, and a gap before the words at the row's end.
             let room = width.saturating_sub(5 + columns(app, RUNS_ALONE));
             self.subagent_lead.set_text(cut_end(app, &lead, room));
@@ -2664,13 +2689,15 @@ impl Screen {
             PageContents::Thread(conversation) => Some(conversation.borrow()),
             PageContents::New(_) => None,
         };
+        let thread = conversation.as_ref().map(|conversation| conversation.thread());
+        let offered = self.offered(self.on);
         let said = details::DetailsContent {
-            thread: conversation.as_ref().map(|conversation| conversation.thread()),
+            thread: thread.as_deref(),
             runs_on: self.runs_on(app).map(|runs_on| (runs_on.model_and_options(), runs_on.mode)),
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
             accounts: self
                 .shown_agent()
-                .zip(self.offered(self.on))
+                .zip(offered.as_deref())
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
             now: (self.now)(),
@@ -2821,7 +2848,7 @@ impl Screen {
         let shows_machine = self.on != Machine::HERE || self.run_on().len() > 1;
         let (mut left, mut right) = (Vec::new(), Vec::new());
         if shows_machine {
-            left.extend(label(self.machines.name(self.on), theme.muted, "", host, 0));
+            left.extend(label(&self.machines.name(self.on), theme.muted, "", host, 0));
         }
         if self.offers_workspace() {
             let worktree = self.choice.is_on();
@@ -2985,7 +3012,7 @@ impl Screen {
     /// The project the new thread shown is in, which is none while it has no folder.
     fn new_project(&self) -> Option<ProjectAt> {
         let PageContents::New(new) = &*self.shown else { return None };
-        self.list.project_in(self.on, &new.folder).map(|project| MachineScoped::new(self.on, project.id))
+        self.list.project_in(self.on, &new.folder).map(|project| ProjectAt::new(self.on, project.id))
     }
 
     /// With no project to choose, the headline adds one, as T3 Code's does.
@@ -3189,7 +3216,7 @@ impl Screen {
 
     fn shown_id(&self) -> Option<ThreadAt> {
         match &*self.shown {
-            PageContents::Thread(conversation) => Some(MachineScoped::new(self.on, conversation.borrow().thread().id)),
+            PageContents::Thread(conversation) => Some(ThreadAt::new(self.on, conversation.borrow().thread().id)),
             PageContents::New(_) => None,
         }
     }
@@ -3262,11 +3289,12 @@ impl Screen {
     }
 
     /// Held, where the page cannot be left.
-    fn show_thread(&mut self, app: &App, machine: Machine, thread: Thread) {
+    fn show_thread(&mut self, app: &App, machine: Machine, thread: ThreadCopy) {
+        let id = ThreadAt::new(machine, thread.read().id);
         let Some(leave) = self.shown.leave() else {
-            return self.show_child(app, MachineScoped::new(machine, thread.id));
+            return self.show_child(app, id);
         };
-        let reachable = self.daemons.follows(MachineScoped::new(machine, thread.id));
+        let reachable = self.daemons.follows(id);
         let children = self.children_on(machine);
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here early.
@@ -3306,7 +3334,7 @@ impl Screen {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 let thread = conversation.thread();
-                self.message_box.draft_of(MachineScoped::new(machine, thread.id), thread.started_by)
+                self.message_box.draft_of(ThreadAt::new(machine, thread.id), thread.started_by)
             }
             PageContents::New(_) => {
                 self.choice.reset();
@@ -3319,7 +3347,7 @@ impl Screen {
             PageContents::Thread(left) => {
                 let left = left.borrow();
                 let left = left.thread();
-                self.message_box.park(MachineScoped::new(left_on, left.id), left.started_by, typed);
+                self.message_box.park(ThreadAt::new(left_on, left.id), left.started_by, typed);
             }
             // Nothing else keeps a new thread's page, so what was typed on it is kept here.
             PageContents::New(new)
@@ -3655,7 +3683,7 @@ impl Screen {
             }
             DialogOutcome::Switch { branch, shown, create } => self.switch_folder(app, branch, shown, create),
             DialogOutcome::Rewind { thread, message, files, prompt } => {
-                let id = MachineScoped::new(self.on, thread);
+                let id = ThreadAt::new(self.on, thread);
                 if self.reachable() && self.daemons.rewind(id, message, files, prompt) {
                     let late = app.set_timeout(REWIND_WITHIN, move |cx| {
                         let _ = cx.app().proxy().send(RewindLate(id, message));
@@ -3759,7 +3787,7 @@ impl Screen {
     }
 
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
-        self.machines.several().then(|| one_line(app, self.machines.name(machine)))
+        self.machines.several().then(|| one_line(app, &self.machines.name(machine)))
     }
 
     fn show_issues(&mut self, app: &App, show: fn(&mut Issues) -> issues::IssuesRequest) {
@@ -3779,14 +3807,17 @@ impl Screen {
 
     /// A machine whose daemon refused this one's link is linked to again, as the change may be its learning that this
     /// one is a member.
-    fn machines_listed(&mut self, app: &App, members: &[Member], dialed_at: &[SocketAddr], codes: &[UnusedCode]) {
-        let mut machines = self.machines.clone();
-        let MachinesChange { came, went } = machines.pair_with(machine::linked_to(members));
-        for (machine, _) in went {
-            self.forget_machine(app, machine, &machines);
+    fn machines_listed(
+        &mut self,
+        app: &App,
+        MachinesChange { came, went }: MachinesChange,
+        members: &[Member],
+        dialed_at: &[SocketAddr],
+        codes: &[UnusedCode],
+    ) {
+        for (machine, name) in went {
+            self.forget_machine(app, machine, &name);
         }
-        self.machines = machines;
-        self.list.set_machines(self.machines.clone());
         if let PageContents::Thread(conversation) = &*self.shown {
             conversation.borrow_mut().set_children(app, self.children());
         }
@@ -3796,31 +3827,32 @@ impl Screen {
         let refused = self.machines.all().filter(|machine| {
             *machine != Machine::HERE && self.daemons.down(*machine).is_some_and(|down| !down.retrying)
         });
-        let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine).to_owned())).collect();
+        let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
         for (machine, name) in came.into_iter().chain(refused) {
-            self.reach.link(machine, &name);
+            self.daemons.link(machine, &name);
         }
         let listed = self.dialogs.borrow_mut().machines.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
         if let Some(machines_page::MachinesPageChoice::Ask(asks)) = listed {
             for (request, asked) in asks {
-                self.reach.ask(request, asked);
+                self.daemons.ask_machines(request, asked);
             }
         }
         self.redraw(app);
     }
 
-    fn forget_machine(&mut self, app: &App, machine: Machine, after: &Machines) {
-        self.reach.unlink(machine);
-        let why = format!("this machine no longer reaches {}", one_line(app, self.machines.name(machine)));
+    /// Of a machine the group no longer has, known here by `name`.
+    fn forget_machine(&mut self, app: &App, machine: Machine, name: &str) {
+        self.daemons.unlink(machine);
+        let why = format!("this machine no longer reaches {}", one_line(app, name));
         self.disconnect(app, machine, Disconnected { reason: why.clone(), retrying: false });
         let shown = self.shown_id().filter(|id| id.machine == machine);
-        let others = self.daemons.held_on(machine).into_iter().map(|id| MachineScoped::new(machine, id));
+        let others = self.daemons.held_on(machine).into_iter().map(|id| ThreadAt::new(machine, id));
         let mut held: Vec<ThreadAt> = others.filter(|id| Some(*id) != shown).collect();
         held.extend(shown);
         for id in held {
             self.let_go(app, id, why.clone());
         }
-        self.list.forget(app, machine, after.clone(), self.shown_id());
+        self.list.forget(app, machine, self.shown_id());
         if self.on == machine {
             let (listing, machines) =
                 (self.over.column() == Some(Column::Threads), self.over.dialog == Some(DialogKind::Machines));
@@ -3893,10 +3925,11 @@ impl Screen {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let defaults = project.defaults.clone();
         let title = self.list.project_named(app, id).map(|(title, on)| format!("{title}{on}")).unwrap_or_default();
-        let offered = self.offered(id.machine);
         let own = defaults.model.as_ref().map(|model| model.agent.as_str());
-        let agents = offered.map(|offered| offered.offered_to_choose(own)).unwrap_or_default();
-        let mode = offered.map(|offered| offered.default_mode).unwrap_or_default();
+        let (agents, mode) = match self.offered(id.machine) {
+            Some(offered) => (offered.offered_to_choose(own), offered.default_mode),
+            None => Default::default(),
+        };
         self.cover_with_chooser(app, Some(id), ChooserSubject::Defaults { title, agents, defaults, mode });
     }
 
@@ -3905,6 +3938,7 @@ impl Screen {
         let on = defaults.map_or(self.on, |project| project.machine);
         self.cover(app, DialogKind::Chooser);
         let offered = self.offered(on);
+        let offered = offered.as_deref();
         let remembered = offered.map(|offered| offered.remembered.clone()).unwrap_or_default();
         let names = offered.map(DaemonOffer::names).unwrap_or_default();
         let agents = {
@@ -3935,7 +3969,7 @@ impl Screen {
         match (self.shown.parts(), part) {
             (PageContentsMut::Thread(conversation), _) => {
                 let thread = conversation.borrow().thread().id;
-                self.daemons.choose(MachineScoped::new(self.on, thread), selection);
+                self.daemons.choose(ThreadAt::new(self.on, thread), selection);
             }
             (PageContentsMut::New(new), Part::Mode) => new.mode = Some(selection.mode),
             (PageContentsMut::New(new), Part::Plan) => new.plan = Some(selection.plan),
@@ -3954,7 +3988,7 @@ impl Screen {
                 let thread = conversation.thread();
                 let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
                 let held = thread.selection.as_ref()?;
-                Some(self.daemons.chosen(MachineScoped::new(self.on, thread.id)).or(waiting).unwrap_or(held).clone())
+                Some(self.daemons.chosen(ThreadAt::new(self.on, thread.id)).or(waiting).unwrap_or(held).clone())
             }
             PageContents::New(new) => {
                 let agent = self.new_agent(self.on, new)?;
@@ -3968,7 +4002,7 @@ impl Screen {
         }
     }
 
-    fn offered(&self, machine: Machine) -> Option<&DaemonOffer> {
+    fn offered(&self, machine: Machine) -> Option<Ref<'_, DaemonOffer>> {
         self.daemons.offered(machine)
     }
 
@@ -3984,12 +4018,13 @@ impl Screen {
         {
             let (children, conversation) = (self.children_on(machine), conversation.borrow());
             let chose = |task: &&Task| task.selection.as_ref().is_some_and(|selection| selection.model.is_some());
-            let tasks = conversation.thread().tasks.iter().filter(chose);
+            let thread = conversation.thread();
+            let tasks = thread.tasks.iter().filter(chose);
             named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
         }
         if self.over.dialog == Some(DialogKind::Settings) {
-            let writer = self.offered(self.on).and_then(|offered| offered.writer.as_ref());
-            named.extend(writer.map(|(writer, _)| (self.on, writer.agent.clone())));
+            let writer = self.offered(self.on).and_then(|offered| Some(offered.writer.as_ref()?.0.agent.clone()));
+            named.extend(writer.map(|agent| (self.on, agent)));
             let projects = self.machines.all().flat_map(|machine| {
                 let defaults =
                     self.list.on(machine).projects().into_iter().filter_map(|project| project.defaults.model);
@@ -4015,6 +4050,7 @@ impl Screen {
 
     fn new_agent(&self, machine: Machine, new: &UnstartedThread) -> Option<String> {
         let offered = self.offered(machine);
+        let offered = offered.as_deref();
         let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
         let known = |agent: &String| names.contains(agent);
         let default = self.project_defaults(machine, &new.folder).model.map(|model| model.agent);
@@ -4069,12 +4105,12 @@ impl Screen {
         let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
         // A subagent's child is not rewound: its conversation is its provider's.
         let own = self.subagent_parent().is_none();
-        self.reachable() && idle && own && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
+        self.reachable() && idle && own && !Rewind::messages(&thread).is_empty() && !self.rewinding_shown()
     }
 
     fn forks(&self) -> bool {
         let PageContents::Thread(conversation) = &*self.shown else { return false };
-        self.reachable() && !Fork::replies(conversation.borrow().thread()).is_empty()
+        self.reachable() && !Fork::replies(&conversation.borrow().thread()).is_empty()
     }
 
     /// A thread shown that is neither a side chat nor a subagent's own, whose conversation is its provider's.
@@ -4089,8 +4125,8 @@ impl Screen {
     /// The thread `id` is a side chat beside, as its summary or its copy here says.
     fn side_chat_parent(&self, id: ThreadAt) -> Option<ThreadAt> {
         let listed = self.list.summary(id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
-        let held = || self.daemons.thread(id).and_then(Thread::side_chat_of);
-        listed.or_else(held).map(|parent| MachineScoped::new(id.machine, parent))
+        let held = || self.daemons.thread(id).and_then(|thread| thread.side_chat_of());
+        listed.or_else(held).map(|parent| ThreadAt::new(id.machine, parent))
     }
 
     /// Yes while neither the list nor a copy of the thread has come, as they have not as the interface starts, so that
@@ -4109,7 +4145,7 @@ impl Screen {
     fn adds_to_chat(&self) -> Option<(ThreadAt, String)> {
         let Some(Companion::Child(id)) = self.keys_in() else { return None };
         let thread = self.child(id)?.borrow().thread().clone();
-        let parent = thread.side_chat_of().map(|parent| MachineScoped::new(id.machine, parent));
+        let parent = thread.side_chat_of().map(|parent| ThreadAt::new(id.machine, parent));
         let said = thread.items.iter().any(|item| item.kind == ItemKind::UserMessage);
         (said && parent == self.shown_id()).then(|| (id, thread.title().into_owned()))
     }
@@ -4158,7 +4194,7 @@ impl Screen {
     /// Of a side chat, whose deletion the list neither asked for nor tells of.
     fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
         let delete = ClientMessage::Delete { thread: id.id, remove_worktree: false };
-        self.up(id.machine) && self.daemons.ask(id.machine, delete, PendingRequest::Delete(id.id))
+        self.up(id.machine) && self.ask_daemon(id.machine, delete, PendingRequest::Delete(id.id))
     }
 
     /// Starts a side chat beside the thread shown, with `text`, and what the box carries, as its first message. The box
@@ -4184,7 +4220,7 @@ impl Screen {
             handed: false,
         });
         let asked = PendingRequest::SideChat(Box::new(SideChatStart { parent: parent.id, first }));
-        if !self.daemons.ask(parent.machine, ClientMessage::SideChat { thread: parent.id, send_id }, asked) {
+        if !self.ask_daemon(parent.machine, ClientMessage::SideChat { thread: parent.id, send_id }, asked) {
             return self.note("Cannot start a side chat: the daemon cannot be reached.".to_owned());
         }
         if self.editing().is_none() {
@@ -4262,16 +4298,15 @@ impl Screen {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let related = |id: ThreadId, state: &'static str| {
-            let summary = self.list.summary(MachineScoped::new(self.on, id))?;
+            let summary = self.list.summary(ThreadAt::new(self.on, id))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
-            let (thread, task, ran, stops, subagent) =
-                (Some(MachineScoped::new(self.on, id)), None, None, false, false);
+            let (thread, task, ran, stops, subagent) = (Some(ThreadAt::new(self.on, id)), None, None, false, false);
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         };
         let parent = thread.delegated_from.as_ref().and_then(|from| related(from.thread, "parent"));
         let source = thread.forked_from.as_ref().and_then(|from| related(from.thread, "forked from"));
         // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
-        let side_chats = self.list.side_chats(MachineScoped::new(self.on, thread.id));
+        let side_chats = self.list.side_chats(ThreadAt::new(self.on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
             let state = if summary.state == ThreadState::Asking { "side chat, asking" } else { "side chat" };
             related(at.id, state)
@@ -4334,14 +4369,14 @@ impl Screen {
     fn subagent_parent(&self) -> Option<ThreadAt> {
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let from = conversation.borrow().thread().delegated_from.clone()?;
-        from.native.then(|| MachineScoped::new(self.on, from.thread))
+        from.native.then(|| ThreadAt::new(self.on, from.thread))
     }
 
     fn has_agents(&self) -> bool {
         let PageContents::Thread(conversation) = &*self.shown else { return false };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
-        let side_chats = || !self.list.side_chats(MachineScoped::new(self.on, thread.id)).is_empty();
+        let side_chats = || !self.list.side_chats(ThreadAt::new(self.on, thread.id)).is_empty();
         thread.delegated_from.is_some() || thread.forked_from.is_some() || !thread.tasks.is_empty() || side_chats()
     }
 
@@ -4353,11 +4388,11 @@ impl Screen {
             let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
             thread.tasks.iter().filter(here).map(|task| task.child).collect()
         };
-        let mut under: VecDeque<ThreadId> = unended(conversation.borrow().thread()).into();
+        let mut under: VecDeque<ThreadId> = unended(&conversation.borrow().thread()).into();
         let mut delegated = Vec::new();
         while let Some(id) = under.pop_front() {
-            if let Some(child) = self.daemons.thread(MachineScoped::new(self.on, id)) {
-                under.extend(unended(child));
+            if let Some(child) = self.daemons.thread(ThreadAt::new(self.on, id)) {
+                under.extend(unended(&child));
             }
             delegated.push(id);
         }
@@ -4391,20 +4426,20 @@ impl Screen {
         let conversation = conversation.clone();
         let (mut delegated, mut unopened) = (Vec::new(), Vec::new());
         for id in under {
-            match self.daemons.thread(MachineScoped::new(self.on, id)) {
+            match self.daemons.thread(ThreadAt::new(self.on, id)) {
                 Some(child) => {
-                    if let Some(item) = conversation::asking(child) {
+                    if let Some(item) = conversation::asking(&child) {
                         let title = child.title().into_owned();
                         delegated.push(DelegatedRequest { thread: id, title, item: item.clone() });
                     }
                 }
-                None if !self.daemons.follows(MachineScoped::new(self.on, id)) => unopened.push(id),
+                None if !self.daemons.follows(ThreadAt::new(self.on, id)) => unopened.push(id),
                 None => {}
             }
         }
         let on = self.on;
         for id in unopened {
-            self.daemons.open(MachineScoped::new(on, id));
+            self.open_thread(ThreadAt::new(on, id));
         }
         if conversation.borrow_mut().set_delegated(app, delegated) {
             self.refresh(app);
@@ -4660,7 +4695,7 @@ impl Screen {
     fn open_child(&mut self, app: &App, id: ThreadAt) {
         if self.daemons.thread(id).is_some() {
             self.show_child(app, id);
-        } else if !self.daemons.open(id) {
+        } else if !self.open_thread(id) {
             self.unopened(app, id, "the daemon cannot be reached");
         }
     }
@@ -4676,13 +4711,13 @@ impl Screen {
             return Panes::default();
         };
         let (children, reachable) = (self.children(), self.reachable());
-        let here = MachineScoped::new(self.on, thread.id);
+        let here = ThreadAt::new(self.on, thread.id);
         kept.map(|companion| match companion {
             Companion::Terminal(number) if reachable && !thread.terminals.contains(&number) => None,
             companion => companion.map_child(|beside| {
                 let id = match beside {
                     StoredChild::Task(task) => children.of(thread.tasks.iter().find(|named| named.id == task)?)?,
-                    StoredChild::SideChat { side_chat } => MachineScoped::new(here.machine, ThreadId(side_chat)),
+                    StoredChild::SideChat { side_chat } => ThreadAt::new(here.machine, ThreadId(side_chat)),
                 };
                 let listed = !self.list.has_listed(id.machine) || self.list.summary(id).is_some();
                 let beside = matches!(beside, StoredChild::Task(_)) || self.may_be_side_chat_of(id, here);
@@ -4705,7 +4740,7 @@ impl Screen {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let Some(started_by) = thread.started_by else { return };
-        let (children, here) = (self.children(), MachineScoped::new(self.on, thread.id));
+        let (children, here) = (self.children(), ThreadAt::new(self.on, thread.id));
         let kept = self.panes.map(|companion| {
             companion.map_child(|id| match thread.tasks.iter().find(|task| children.of(task) == Some(id)) {
                 Some(task) => Some(StoredChild::Task(task.id)),
@@ -4713,6 +4748,7 @@ impl Screen {
             })
         });
         let kept = (!kept.companions().is_empty()).then_some(kept);
+        drop(thread);
         drop(conversation);
         self.interface.keep_panes(started_by, kept.as_ref());
     }
@@ -4720,13 +4756,12 @@ impl Screen {
     fn show_child(&mut self, app: &App, id: ThreadAt) {
         let reachable = self.up(id.machine) && self.daemons.follows(id);
         let has_keys = self.keys_in() == Some(Companion::Child(id));
-        let Some(thread) = self.daemons.thread(id) else { return };
-        let started_by = thread.started_by;
-        let takes = thread.side_chat_of().is_some()
-            && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
+        let Some(thread) = self.daemons.copy(id) else { return };
+        let (started_by, side_chat) = (thread.read().started_by, thread.read().side_chat_of().is_some());
+        let takes = side_chat && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
         // As the page's box takes the draft of the thread it shows.
         let draft = takes.then(|| self.message_box.draft_of(id, started_by).unwrap_or_default());
-        let (Some(pane), Some(thread)) = (self.companions.child_mut(id), self.daemons.thread(id)) else { return };
+        let Some(pane) = self.companions.child_mut(id) else { return };
         if let Some(Draft { text, notes, .. }) = draft {
             pane.take_messages(SIDE_CHAT_PLACEHOLDER);
             pane.writing.set_text(text);
@@ -4816,7 +4851,7 @@ impl Screen {
     fn unused_side_chat(&self, id: ThreadAt) -> bool {
         let unused =
             |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty() && thread.waiting.is_empty();
-        self.daemons.thread(id).is_some_and(unused)
+        self.daemons.thread(id).is_some_and(|thread| unused(&thread))
             && !self.daemons.unsettled(id)
             && self.box_text(Some(id)).trim().is_empty()
     }
@@ -4893,7 +4928,7 @@ impl Screen {
                     others.push(Offer { companion, name, aside: Aside::Kind("agent") });
                 }
             }
-            for (id, summary) in self.list.side_chats(MachineScoped::new(self.on, thread.id)) {
+            for (id, summary) in self.list.side_chats(ThreadAt::new(self.on, thread.id)) {
                 let (companion, name) = (Companion::Child(id), one_line(app, &summary.title));
                 others.push(Offer { companion, name, aside: Aside::Kind("side chat") });
             }
@@ -5136,7 +5171,7 @@ impl Screen {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                (thread.folder.clone(), Some(thread.agent.clone()), Some(MachineScoped::new(self.on, thread.project)))
+                (thread.folder.clone(), Some(thread.agent.clone()), Some(ProjectAt::new(self.on, thread.project)))
             }
             PageContents::New(new) => {
                 (new.folder.clone(), new.named.clone().or_else(|| Some(new.carried.as_ref()?.0.clone())), None)
@@ -5165,7 +5200,7 @@ impl Screen {
     /// Whether the daemon was asked.
     fn remove_project(&mut self, app: &App, project: ProjectAt) -> bool {
         let remove = ClientMessage::RemoveProject { project: project.id };
-        let asked = self.daemons.ask(project.machine, remove, PendingRequest::RemoveProject(project.id));
+        let asked = self.ask_daemon(project.machine, remove, PendingRequest::RemoveProject(project.id));
         if asked {
             self.list.removing(app, project);
         }
@@ -5183,7 +5218,7 @@ impl Screen {
             Some(ListChoice::Back) => self.reveal(app),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
             Some(ListChoice::Add { machine, folder }) => {
-                if self.daemons.ask(
+                if self.ask_daemon(
                     machine,
                     ClientMessage::AddProject { folder: folder.clone() },
                     PendingRequest::AddProject(folder),
@@ -5193,7 +5228,7 @@ impl Screen {
                 }
             }
             Some(ListChoice::Rename { project, title }) => {
-                if self.daemons.ask(
+                if self.ask_daemon(
                     project.machine,
                     ClientMessage::RenameProject { project: project.id, title },
                     PendingRequest::RenameProject,
@@ -5209,7 +5244,7 @@ impl Screen {
             }
             Some(ListChoice::Organize { thread, change }) => {
                 let organize = ClientMessage::Organize { thread: thread.id, change: change.clone() };
-                if self.daemons.ask(thread.machine, organize, PendingRequest::Organize(thread.id, change.clone())) {
+                if self.ask_daemon(thread.machine, organize, PendingRequest::Organize(thread.id, change.clone())) {
                     self.leave(thread, &change);
                 } else {
                     let (_, done) = organizing(&change);
@@ -5219,7 +5254,7 @@ impl Screen {
             Some(ListChoice::ArchiveSettled(threads)) => {
                 for thread in threads {
                     let archive = ClientMessage::Organize { thread: thread.id, change: OrganizeAction::Archive };
-                    if self.daemons.ask(
+                    if self.ask_daemon(
                         thread.machine,
                         archive,
                         PendingRequest::Organize(thread.id, OrganizeAction::Archive),
@@ -5232,7 +5267,7 @@ impl Screen {
             }
             Some(ListChoice::TurnIntoProject(thread, title)) => {
                 let asked = ClientMessage::ProjectFromThread { thread: thread.id };
-                if !self.daemons.ask(thread.machine, asked, PendingRequest::ProjectFromThread(title)) {
+                if !self.ask_daemon(thread.machine, asked, PendingRequest::ProjectFromThread(title)) {
                     self.list.tell("Not turned into a project, as the daemon could not be reached.".to_owned());
                 }
             }
@@ -5247,7 +5282,7 @@ impl Screen {
                 }
             }
             Some(ListChoice::Delete { thread: id, remove_worktree }) => {
-                if self.daemons.ask(
+                if self.ask_daemon(
                     id.machine,
                     ClientMessage::Delete { thread: id.id, remove_worktree },
                     PendingRequest::Delete(id.id),
@@ -5294,12 +5329,12 @@ impl Screen {
             if self.up(on) && self.daemons.follows(id) {
                 self.daemons.send(on, ClientMessage::Look { thread: id.id });
             }
-            return match self.daemons.thread(id).cloned().filter(|_| self.shown_id() != Some(id)) {
+            return match self.daemons.copy(id).filter(|_| self.shown_id() != Some(id)) {
                 Some(thread) => self.show_thread(app, on, thread),
                 None => self.reveal(app),
             };
         }
-        match self.daemons.open(id) {
+        match self.open_thread(id) {
             true => self.wanted = Some(id),
             false => self.refuse_open(app, "the daemon cannot be reached"),
         }
@@ -5308,7 +5343,7 @@ impl Screen {
     /// The copy of the thread opened is held by now.
     fn opened(&mut self, app: &App, id: ThreadAt, asked: Option<PendingRequest>) {
         let machine = id.machine;
-        let Some(thread) = self.daemons.thread(id).cloned() else { return };
+        let Some(thread) = self.daemons.copy(id) else { return };
         match asked {
             Some(PendingRequest::Start) => {
                 let Some(EndedStart { starting, folder, leave }) = self.shown.end_start() else {
@@ -5316,7 +5351,7 @@ impl Screen {
                 };
                 let PendingStart { first, files, contexts, first_id, selection, then_new, .. } = starting;
                 self.choice.reset();
-                let agent = thread.agent.clone();
+                let agent = thread.read().agent.clone();
                 let children = self.children_on(machine);
                 let conversation = Conversation::new(
                     app,
@@ -5357,7 +5392,7 @@ impl Screen {
                 }
             }
             // As T3 Code goes to a fork only from the thread it was forked from.
-            Some(PendingRequest::Fork(from)) if self.shown_id() == Some(MachineScoped::new(machine, from)) => {
+            Some(PendingRequest::Fork(from)) if self.shown_id() == Some(ThreadAt::new(machine, from)) => {
                 self.show_thread(app, machine, thread);
                 self.refresh(app);
             }
@@ -5366,7 +5401,7 @@ impl Screen {
                 if let Some(first) = first {
                     self.daemons.hand(id, first);
                 }
-                match self.shown_id() == Some(MachineScoped::new(machine, parent)) {
+                match self.shown_id() == Some(ThreadAt::new(machine, parent)) {
                     true => self.open_beside(app, id),
                     false => self.show_child(app, id),
                 }
@@ -5418,7 +5453,7 @@ impl Screen {
 
     /// Once the held copy is the daemon's whole copy, which settles any rewind asked here that it shows done.
     fn install(&mut self, app: &App, id: ThreadAt) {
-        let Some(thread) = self.daemons.thread(id).cloned() else { return };
+        let Some(thread) = self.daemons.copy(id) else { return };
         let rewound = self.daemons.rewinds_done(id);
         match self.conversation_of(id) {
             Some(conversation) => {
@@ -5434,7 +5469,7 @@ impl Screen {
     }
 
     fn project_answered(&mut self, app: &App, machine: Machine, asked: Option<PendingRequest>, project: Project) {
-        let (id, folder) = (MachineScoped::new(machine, project.id), project.folder.clone());
+        let (id, folder) = (ProjectAt::new(machine, project.id), project.folder.clone());
         self.list.update_project(machine, project);
         let (_, agent, _) = self.here();
         let drafted =
@@ -5538,7 +5573,7 @@ impl Screen {
             None => Machine::HERE,
         };
         let project = self.list.project_in(machine, &last.folder)?;
-        (Some(MachineScoped::new(machine, project.id)) != besides).then(|| (machine, last.folder.clone()))
+        (Some(ProjectAt::new(machine, project.id)) != besides).then(|| (machine, last.folder.clone()))
     }
 
     fn unlisted(&self) -> bool {
@@ -5558,21 +5593,20 @@ impl Screen {
             PendingRequest::SideChat(start) => {
                 self.note(format!("Cannot start a side chat: {}", shown_reason(app, reason)));
                 if let Some(SubmittedMessage { text, files, contexts, .. }) = start.first {
-                    self.put_in_box(Some(MachineScoped::new(machine, start.parent)), vec![text], files, contexts);
+                    self.put_in_box(Some(ThreadAt::new(machine, start.parent)), vec![text], files, contexts);
                 }
                 self.refresh(app);
             }
             PendingRequest::Thread(id) => {
-                let id = MachineScoped::new(machine, id);
+                let id = ThreadAt::new(machine, id);
                 self.unopened(app, id, reason);
                 if self.wanted == Some(id) {
                     self.wanted = None;
                     self.refuse_open(app, reason);
                 }
             }
-            PendingRequest::Again(id) => self.let_go(app, MachineScoped::new(machine, id), shown_reason(app, reason)),
             PendingRequest::Delete(id) => {
-                self.list.not_deleted(MachineScoped::new(machine, id));
+                self.list.not_deleted(ThreadAt::new(machine, id));
                 self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
             }
             PendingRequest::AddProject(folder) => {
@@ -5606,7 +5640,7 @@ impl Screen {
                 self.draw_over(app);
             }
             PendingRequest::RemoveProject(id) => {
-                self.list.not_removed(MachineScoped::new(machine, id));
+                self.list.not_removed(ProjectAt::new(machine, id));
                 let said = format!("Cannot remove it: {}", shown_reason(app, reason));
                 if self.over.dialog == Some(DialogKind::Settings) {
                     self.dialogs.borrow_mut().settings.tell(&said);
@@ -5615,7 +5649,7 @@ impl Screen {
                 self.list.tell(said);
             }
             PendingRequest::Organize(id, change) => {
-                self.not_organized(app, MachineScoped::new(machine, id), &change, reason)
+                self.not_organized(app, ThreadAt::new(machine, id), &change, reason)
             }
             PendingRequest::ChangeAccount if machine == self.dialogs.borrow().accounts.on() => {
                 self.dialogs.borrow_mut().accounts.tell(app, reason);
@@ -5683,7 +5717,7 @@ impl Screen {
     }
 
     fn holds_queue(&self, id: ThreadAt) -> bool {
-        self.daemons.thread(id).is_some_and(Thread::holds_queue)
+        self.daemons.thread(id).is_some_and(|thread| thread.holds_queue())
     }
 
     fn send_typed(&mut self, app: &App, text: &str, how: SendMode) {
@@ -5717,10 +5751,8 @@ impl Screen {
         };
         let alone = self.alone();
         // A thread without a project is in none to come back to.
-        let used = (!alone).then(|| LastProject {
-            machine: self.machines.paired_name(self.on).map(str::to_owned),
-            folder: self.project_here().0,
-        });
+        let used = (!alone)
+            .then(|| LastProject { machine: self.machines.paired_name(self.on), folder: self.project_here().0 });
         let (files, contexts) = self.message_box.carried();
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent
         // again.
@@ -5735,7 +5767,9 @@ impl Screen {
                 PendingStart::new(starts, worktree, text, (files, contexts)).map(|mut starting| {
                     starting.then_new = how == SendMode::ThenNew;
                     starting.alone = alone;
-                    self.daemons.ask(self.on, starting.message(&new.folder), PendingRequest::Start);
+                    if let Some(ticket) = self.daemons.ask(self.on, starting.message(&new.folder)) {
+                        self.asked.insert(ticket, PendingRequest::Start);
+                    }
                     new.start(starting);
                 })
             }
@@ -5745,7 +5779,7 @@ impl Screen {
                     (conversation.thread().id, conversation.thread().running_turn)
                 };
                 let steer = running.filter(|_| how != SendMode::Queued);
-                self.daemons.submit(MachineScoped::new(self.on, thread), text, files, contexts, steer)
+                self.daemons.submit(ThreadAt::new(self.on, thread), text, files, contexts, steer)
             }
         };
         match sent {
@@ -5954,7 +5988,7 @@ impl Screen {
     fn folder_on(&self, app: &App, machine: Machine, folder: &str) -> String {
         let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
         match self.machines.paired_name(machine) {
-            Some(name) => format!("{folder} on {}", one_line(app, name)),
+            Some(name) => format!("{folder} on {}", one_line(app, &name)),
             None => folder,
         }
     }
@@ -6014,7 +6048,7 @@ impl Screen {
                 files.extend(draft.files);
                 contexts.extend(draft.contexts);
                 let Some(thread) = held else { return };
-                thread
+                thread.read().clone()
             }
         };
         texts.retain(|text| !text.is_empty());
@@ -6046,12 +6080,14 @@ impl Screen {
         self.list.unlist(machine);
         if !retrying {
             for (thread, submitted) in unsent {
-                self.give_back(app, MachineScoped::new(machine, thread), submitted);
+                self.give_back(app, ThreadAt::new(machine, thread), submitted);
             }
             if self.on == machine {
                 self.start_refused(app, GAVE_UP.to_owned());
             }
         }
+        let unanswered: Vec<PendingRequest> =
+            unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
         for asked in unanswered {
             if let PendingRequest::Thread(_)
             | PendingRequest::Fork(_)
@@ -6117,7 +6153,7 @@ impl Screen {
             && let Some(starting) = new.starting()
             && self.on == machine
         {
-            self.daemons.ask(machine, starting.message(&new.folder), PendingRequest::Start);
+            self.ask_daemon(machine, starting.message(&new.folder), PendingRequest::Start);
         }
         self.redraw(app);
     }
@@ -6428,10 +6464,7 @@ impl DialogSurroundings for Screen {
     }
 
     fn thread(&self) -> Option<Ref<'_, Thread>> {
-        match &*self.shown {
-            PageContents::Thread(conversation) => Some(Ref::map(conversation.borrow(), Conversation::thread)),
-            PageContents::New(_) => None,
-        }
+        self.daemons.thread(self.shown_id()?)
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -6464,12 +6497,13 @@ impl DialogSurroundings for Screen {
 
     fn held(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
+        let offered = offered.as_deref();
         let projects = self.machines.all().flat_map(|machine| {
             let on = Screen::machine_named(self, app, machine).map(|name| format!(" on {name}"));
             let projects = self.list.on(machine).projects().into_iter();
             projects.map(move |project| {
                 let name = format!("{}{}", one_line(app, &project.title), on.as_deref().unwrap_or_default());
-                (MachineScoped::new(machine, project.id), name, project)
+                (ProjectAt::new(machine, project.id), name, project)
             })
         });
         settings::SettingsValues {
@@ -6507,11 +6541,11 @@ impl DialogSurroundings for Screen {
             DialogRequest::SetActions => PendingRequest::SetActions,
             DialogRequest::ChangeAccount => PendingRequest::ChangeAccount,
         };
-        self.daemons.ask(machine, message, asked)
+        self.ask_daemon(machine, message, asked)
     }
 
-    fn reach(&mut self) -> &mut dyn Reach {
-        &mut *self.reach
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
+        self.daemons.ask_machines(request, asked);
     }
 }
 

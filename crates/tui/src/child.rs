@@ -12,10 +12,10 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::ThreadStanding;
-use crate::machine::ThreadAt;
 use crate::page;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
+use lithium_client::machine::ThreadAt;
 use lithium_protocol::ItemKind;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -291,17 +291,20 @@ impl ChildPane {
         let theme = app.theme();
         let conversation = self.conversation().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        let (title, agent) = match (thread, around.list.summary(self.id)) {
+        let (title, agent) = match (thread.as_deref(), around.list.summary(self.id)) {
             (Some(thread), _) => (around.list.titled(around.on, thread), thread.agent.as_str()),
             (None, Some(summary)) => {
                 (around.list.titled_for(around.on, &summary.title, summary.parent), summary.agent.as_str())
             }
             (None, None) => (String::new(), ""),
         };
-        let agent = around.daemons.offered(self.id.machine).map_or(agent, |offered| offered.name_of(agent));
-        let named = [one_line(app, &title), one_line(app, agent)].into_iter().filter(|part| !part.is_empty());
+        let agent = around
+            .daemons
+            .offered(self.id.machine)
+            .map_or(agent.to_owned(), |offered| offered.name_of(agent).to_owned());
+        let named = [one_line(app, &title), one_line(app, &agent)].into_iter().filter(|part| !part.is_empty());
         let named = named.collect::<Vec<_>>().join(" · ");
-        let status = match (around.down(self.id.machine), thread) {
+        let status = match (around.down(self.id.machine), thread.as_deref()) {
             (Some(down), _) => down,
             (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0,
             (None, None) => "",
@@ -339,6 +342,7 @@ impl ChildPane {
             }
         };
         // The pane fits it to its rows.
+        drop(thread);
         drop(conversation);
         self.draw(app, &named, status, around.has_keys(Companion::Child(self.id)), hints);
     }

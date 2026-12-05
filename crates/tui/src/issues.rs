@@ -9,9 +9,9 @@ use crate::frame::Room;
 use crate::keys::key_named;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::link::DROPPED;
-use crate::machine::Machine;
 use crate::window::Window;
+use lithium_client::link::DROPPED;
+use lithium_client::machine::Machine;
 use lithium_protocol::{
     ClientMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
     ThreadId,

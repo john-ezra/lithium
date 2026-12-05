@@ -5,7 +5,6 @@
 use crate::agents::elapsed;
 use crate::blocks::code_blocks;
 use crate::click::{Clicks, RowClick};
-use crate::comments;
 use crate::find::{self, FindStyles};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
@@ -14,12 +13,14 @@ use crate::frame::Room;
 use crate::keys::{Hint, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
-use crate::machine::{ChildLocator, ThreadAt};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
+use lithium_client::comments;
+use lithium_client::daemons::ThreadCopy;
+use lithium_client::machine::{ChildLocator, ThreadAt};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
     TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
@@ -29,9 +30,10 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::{InlineSpan, MarkdownColors};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::iter;
+use std::ops::Deref;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -61,7 +63,7 @@ pub type Clipboard = Rc<dyn Fn(&App, &str) -> bool>;
 pub struct Conversation {
     /// For the timer that has the answer keys act.
     me: Weak<RefCell<Conversation>>,
-    thread: Thread,
+    thread: ThreadCopy,
     reachable: bool,
     /// On screen with the keyboard. The answer keys' moment counts only while it is.
     showing: bool,
@@ -150,7 +152,7 @@ impl Conversation {
     pub fn new(
         app: &App,
         room: &Room,
-        thread: Thread,
+        thread: ThreadCopy,
         reachable: bool,
         children: ChildLocator,
         clicks: &Clicks,
@@ -169,7 +171,7 @@ impl Conversation {
         let panel = Panel::new(app, clicks);
         let around = View::new(app).child(&scroll);
         let view = View::new(app).column().child(&around).child(&panel.view);
-        let linking = Rc::new(RefCell::new(LinkContext::new(thread.folder.clone(), children.here())));
+        let linking = Rc::new(RefCell::new(LinkContext::new(thread.read().folder.clone(), children.here())));
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
@@ -244,8 +246,8 @@ impl Conversation {
         conversation
     }
 
-    pub fn thread(&self) -> &Thread {
-        &self.thread
+    pub fn thread(&self) -> Ref<'_, Thread> {
+        self.thread.read()
     }
 
     pub fn set_typed(&mut self, app: &App, typed: String) {
@@ -257,7 +259,7 @@ impl Conversation {
 
     pub fn takes_words(&self) -> bool {
         let takes = |item: &Item| item.request.as_ref().is_some_and(|request| request.takes.words);
-        self.reachable && self.asking_item().is_some_and(|(_, item)| takes(item))
+        self.reachable && self.asking_item().is_some_and(|(_, item)| takes(&item))
     }
 
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
@@ -276,7 +278,7 @@ impl Conversation {
     }
 
     fn child(&self, id: u32) -> Option<ThreadAt> {
-        self.children.of(self.thread.task(id)?)
+        self.children.of(self.thread.read().task(id)?)
     }
 
     fn panel_room(&self) -> usize {
@@ -298,7 +300,7 @@ impl Conversation {
 
     pub fn answer_hints(&self) -> &'static [Hint] {
         match self.asking_item() {
-            Some((OpenRequest { answering: RequestKind::Request, .. }, item)) => request_hints(item),
+            Some((OpenRequest { answering: RequestKind::Request, .. }, item)) => request_hints(&item),
             Some((OpenRequest { answering: RequestKind::Question(_), .. }, _)) => QUESTION_HINTS,
             None => &[],
         }
@@ -311,10 +313,10 @@ impl Conversation {
         let (line, glanced, named, choices) = match &asking.answering {
             RequestKind::Request => {
                 let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
-                (request_line(item), glanced, request_hints(item), 0)
+                (request_line(&*item), glanced, request_hints(&*item), 0)
             }
             RequestKind::Question(_) => {
-                let (at, question, count) = shown_question(item)?;
+                let (at, question, count) = shown_question(&*item)?;
                 (question_line(question, at, count), 0, QUESTION_HINTS, choice_rows(question).len())
             }
         };
@@ -356,7 +358,8 @@ impl Conversation {
         }
     }
 
-    pub fn show(&mut self, app: &App, thread: Thread) {
+    /// Drawn afresh from `thread`, which may be the copy shown before, now the daemon's whole copy.
+    pub fn show(&mut self, app: &App, thread: ThreadCopy) {
         self.thread = thread;
         let sought = self.finding.take().map(|finding| finding.marking.borrow().sought.iter().collect::<String>());
         self.draw_afresh(app);
@@ -369,7 +372,7 @@ impl Conversation {
     fn refit(&mut self, app: &App) {
         let theme = app.theme();
         self.width = self.room.width();
-        let thread = &self.thread;
+        let thread = &self.thread.read();
         let mut drawing = Drawing {
             room: 0,
             asking: asking(thread).map(|request| request.id),
@@ -457,8 +460,8 @@ impl Conversation {
         self.draw_panel(app);
     }
 
+    /// The thread's copy already holds the event.
     pub fn apply(&mut self, app: &App, event: &ThreadEvent) {
-        self.thread.apply(event);
         if let ThreadEvent::Rewound { .. } = event {
             self.marked = None;
             self.draw_afresh(app);
@@ -485,7 +488,9 @@ impl Conversation {
 
     fn add_new(&mut self, app: &App) {
         let theme = app.theme();
-        let waiting = &self.thread.waiting;
+        let copy = self.thread.clone();
+        let thread = copy.read();
+        let waiting = &thread.waiting;
         self.waiting_messages.retain(|row| {
             let waits = waiting.iter().any(|message| message.id == row.id);
             if !waits {
@@ -511,11 +516,10 @@ impl Conversation {
             self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, shown: None });
         }
         let editing = self.editing.as_ref().map(|editing| editing.message);
-        let (running, starting) = (self.thread.running_turn, self.thread.starting.as_deref());
-        let given = self.thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
+        let (running, starting) = (thread.running_turn, thread.starting.as_deref());
+        let given = thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let text =
-                wake_line(app, &self.thread, message.id).unwrap_or_else(|| comments::shown(&message.text).to_owned());
+            let text = wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text).to_owned());
             let edited = editing == Some(row.id);
             let label = match (edited, message.held, starting) {
                 (true, ..) => "editing",
@@ -538,7 +542,7 @@ impl Conversation {
             self.starting.set_text(vec![call_mark(ItemState::Open, &theme), format!(" {starting}").into()]);
         }
         self.starting.visible(live.is_some());
-        while let Some(item) = self.thread.items.get(self.drawn) {
+        while let Some(item) = thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
             if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
                 let under = View::new(app).column().padding_edge(Edge::Left, INDENT).visible(false);
@@ -558,8 +562,8 @@ impl Conversation {
         let theme = app.theme();
         let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
         let tasks: Vec<(u32, Option<ItemId>)> =
-            self.thread.tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
-        let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread) };
+            self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
+        let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread.read()) };
         for (task, after) in tasks {
             let after = steps::card_after(&delegations, after);
             let card = Card::new(app, &theme);
@@ -585,7 +589,8 @@ impl Conversation {
         let mut at = 0;
         while at < self.groups.len() {
             for task in self.groups[at].tasks.clone() {
-                let after = steps::card_after(&self.delegations, self.thread.task(task).and_then(|task| task.after));
+                let after =
+                    steps::card_after(&self.delegations, self.thread.read().task(task).and_then(|task| task.after));
                 if after == self.groups[at].after {
                     continue;
                 }
@@ -612,7 +617,8 @@ impl Conversation {
 
     fn draw_card(&self, app: &App, id: u32) {
         let theme = app.theme();
-        let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
+        let thread = self.thread.read();
+        let (Some(card), Some(task)) = (self.cards.get(&id), thread.task(id)) else { return };
         card.view.visible(!self.card_folded(id));
         let chosen = self.marked == Some(Mark::Card(id));
         card.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
@@ -668,7 +674,7 @@ impl Conversation {
     }
 
     fn draw_answering(&self, app: &App) {
-        let thread = &self.thread;
+        let thread = &self.thread.read();
         let live = self.in_force() == Visibility::Zen && thread.running_turn.is_some() && thread.starting.is_none();
         self.answering.visible(live);
         if !live {
@@ -686,7 +692,8 @@ impl Conversation {
     fn draw_group(&self, app: &App, at: usize) {
         let theme = app.theme();
         let (Some(group), theme) = (self.groups.get(at), &theme) else { return };
-        let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| self.thread.task(*id)).collect();
+        let thread = self.thread.read();
+        let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| thread.task(*id)).collect();
         group.view.visible(!group.tasks.iter().all(|id| self.card_folded(*id)));
         let together = tasks.len() > 1;
         let opened = !together || self.opened_groups.contains(&group.lead());
@@ -722,7 +729,7 @@ impl Conversation {
 
     pub fn tick(&self, app: &App) {
         let running: Vec<u32> =
-            self.thread.tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.id).collect();
+            self.thread.read().tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.id).collect();
         for task in running {
             self.draw_card(app, task);
         }
@@ -737,17 +744,17 @@ impl Conversation {
             return ItemDisplay::Through(call);
         }
         let column = match item.kind {
-            ItemKind::UserMessage if !self.thread.is_wake(item.id) => said(app, theme.accent),
+            ItemKind::UserMessage if !self.thread.read().is_wake(item.id) => said(app, theme.accent),
             _ => View::new(app).column().padding_edge(Edge::Left, INDENT),
         };
         let body = match item.kind {
-            ItemKind::UserMessage if self.thread.is_wake(item.id) => {
+            ItemKind::UserMessage if self.thread.read().is_wake(item.id) => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Wake(words)
             }
             ItemKind::UserMessage => {
-                if self.thread.parent_task() == Some(item.id) {
+                if self.thread.read().parent_task() == Some(item.id) {
                     column.add(&Text::new(app, "Task from its parent").fg(theme.muted).italic());
                 }
                 let typed = Text::new(app, "");
@@ -837,7 +844,7 @@ impl Conversation {
 
     fn draw_item(&mut self, app: &App, id: ItemId) {
         let theme = app.theme();
-        let (thread, theme, room) = (&self.thread, &theme, self.step_room(id));
+        let (thread, theme, room) = (&self.thread.read(), &theme, self.step_room(id));
         let Some(item) = item(thread, id) else { return };
         let Some(ItemDisplay::Own { column, body, attached }) = self.items.get_mut(&id) else { return };
         #[cfg(test)]
@@ -914,7 +921,7 @@ impl Conversation {
         let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) = (self.items.get(&id), self.item_at(id)) else {
             return;
         };
-        let shows = self.gathered.get(&id).map_or(body.shows(item), |head| *head == id);
+        let shows = self.gathered.get(&id).map_or(body.shows(&*item), |head| *head == id);
         column.visible(shows && !self.hidden(id) && !self.delegations.contains_key(&id));
     }
 
@@ -937,7 +944,7 @@ impl Conversation {
     fn lay_out(&mut self, app: &App) {
         let visibility = self.in_force();
         let steps::Layout { folds, runs, delegations, left_out } =
-            steps::layout(&self.thread, &self.opened_folds, visibility);
+            steps::layout(&self.thread.read(), &self.opened_folds, visibility);
         let held = self.place_held(&folds);
         let came_or_went: Vec<ItemId> = (self.delegations.keys())
             .filter(|id| !delegations.contains_key(id))
@@ -1046,7 +1053,7 @@ impl Conversation {
             return None;
         }
         let top = self.scroll.rect().screen_y;
-        self.thread.items[from..].iter().find_map(|item| {
+        self.thread.read().items[from..].iter().find_map(|item| {
             let Some(ItemDisplay::Own { column, .. }) = self.items.get(&item.id) else { return None };
             let rect = column.rect();
             (rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > top)
@@ -1173,7 +1180,8 @@ impl Conversation {
     fn draw_run(&self, app: &App, head: ItemId) {
         let theme = app.theme();
         let (Some(line), theme) = (self.run_lines.get(&head), &theme) else { return };
-        let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| self.item_at(*step)).collect();
+        let thread = self.thread.read();
+        let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| item_at(&thread, &self.at, *step)).collect();
         let chosen = self.marked == Some(Mark::Run(head));
         line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         let room = line.lines.choose(self.conversation_room(), chosen);
@@ -1200,8 +1208,8 @@ impl Conversation {
         line.lines.under.set_text(rows.join("\n").fg(theme.muted)).visible(!rows.is_empty());
     }
 
-    fn item_at(&self, id: ItemId) -> Option<&Item> {
-        self.thread.items.get(*self.at.get(&id)?).filter(|item| item.id == id)
+    fn item_at(&self, id: ItemId) -> Option<Ref<'_, Item>> {
+        Ref::filter_map(self.thread.read(), |thread| item_at(thread, &self.at, id)).ok()
     }
 
     fn follow_asking(&mut self, app: &App) {
@@ -1209,7 +1217,9 @@ impl Conversation {
             let replied = item.questions.as_ref().map_or(0, |questions| questions.replies.len());
             (item.text.clone(), item.attachments.len(), replied)
         };
-        let own = asking(&self.thread).map(|item| (self.thread.id, item));
+        let copy = self.thread.clone();
+        let thread = copy.read();
+        let own = asking(&thread).map(|item| (thread.id, item));
         let delegated = self.delegated.iter().map(|delegated| (delegated.thread, &delegated.item));
         let now = own.or(delegated.into_iter().next()).map(|(thread, item)| (thread, item.id, item.kind, shown(item)));
         let before = self.asking.as_ref().map(|asking| (asking.thread, asking.item));
@@ -1237,7 +1247,7 @@ impl Conversation {
                 self.arm(app);
             }
             if after != before {
-                let own = self.thread.id;
+                let own = self.thread.read().id;
                 for (_, item) in before.into_iter().chain(after).filter(|(thread, _)| *thread == own) {
                     self.draw(app, item);
                 }
@@ -1269,9 +1279,17 @@ impl Conversation {
         });
     }
 
-    fn asking_item(&self) -> Option<(&OpenRequest, &Item)> {
+    fn asking_item(&self) -> Option<(&OpenRequest, AskedItem<'_>)> {
         let asking = self.asking.as_ref()?;
-        Some((asking, asked_in(&self.thread, &self.delegated, asking.thread, asking.item)?))
+        let own = Ref::filter_map(self.thread.read(), |thread| match asking.thread == thread.id {
+            true => item(thread, asking.item),
+            false => None,
+        });
+        let item = match own {
+            Ok(own) => AskedItem::Own(own),
+            Err(_) => AskedItem::Delegated(asked_in(None, &self.delegated, asking.thread, asking.item)?),
+        };
+        Some((asking, item))
     }
 
     /// Each is the first that asks in its thread. Says whether that changed anything.
@@ -1303,9 +1321,9 @@ impl Conversation {
         panel.choices.clear();
         panel.rows.afresh();
         let (line, attachments, hints) = match &asking.answering {
-            RequestKind::Request => (request_line(item), &item.attachments[..], request_hints(item)),
+            RequestKind::Request => (request_line(&*item), &item.attachments[..], request_hints(&*item)),
             RequestKind::Question(choosing) => {
-                let Some((at, question, count)) = shown_question(item) else {
+                let Some((at, question, count)) = shown_question(&*item) else {
                     panel.view.visible(false);
                     return;
                 };
@@ -1377,6 +1395,7 @@ impl Conversation {
             return ConversationKeyOutcome::Passed;
         };
         let takes = item.request.as_ref().map(|request| request.takes).unwrap_or_default();
+        drop(item);
         let words = takes.words && key.matches("enter") && !self.typed.trim().is_empty();
         let answer = match () {
             () if key.matches("ctrl+y") => Answer::Allow,
@@ -1422,16 +1441,19 @@ impl Conversation {
             return ConversationKeyOutcome::Taken;
         };
         let RequestKind::Question(choosing) = &mut asking.answering else { return ConversationKeyOutcome::Taken };
-        let item = asked_in(thread, delegated, asking.thread, asking.item);
+        let thread = thread.read();
+        let item = asked_in(Some(&thread), delegated, asking.thread, asking.item);
         let Some((at, question, _)) = item.and_then(shown_question) else { return ConversationKeyOutcome::Taken };
         let rows = choice_rows(question);
+        let several = question.several;
+        drop(thread);
         let QuestionPicks { mark, picked } = choosing;
         let reply = match rows[*mark] {
             _ if !choose => {
                 *mark = if back { (*mark + rows.len() - 1) % rows.len() } else { (*mark + 1) % rows.len() };
                 None
             }
-            Row::Choice(choice) if question.several => {
+            Row::Choice(choice) if several => {
                 match picked.binary_search(&choice) {
                     Ok(at) => _ = picked.remove(at),
                     Err(at) => picked.insert(at, choice),
@@ -1542,7 +1564,7 @@ impl Conversation {
     /// In the order they read.
     fn marks(&self) -> Vec<Mark> {
         let mut marks = Vec::new();
-        for item in &self.thread.items {
+        for item in &self.thread.read().items {
             if let Some(line) = self.run_lines.get(&item.id) {
                 marks.push(Mark::Run(item.id));
                 if self.opened_runs.contains(&item.id) {
@@ -1765,7 +1787,9 @@ impl Conversation {
             return ConversationKeyOutcome::Taken;
         }
         self.opened.insert(call);
-        let held = item(&self.thread, call);
+        let thread = self.thread.clone();
+        let thread = thread.read();
+        let held = item(&thread, call);
         let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
         let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
         for attachment in given.into_iter().chain(attachments) {
@@ -1788,9 +1812,9 @@ impl Conversation {
 
     fn copy(&mut self, app: &App, mark: Mark) -> ConversationKeyOutcome {
         let text = match mark {
-            Mark::Message(id) => item(&self.thread, id).map(|item| shown_text(item).to_owned()),
+            Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).to_owned()),
             Mark::Code(id, at) => {
-                item(&self.thread, id).and_then(|item| Some(code_blocks(&item.text).into_iter().nth(at)?.code))
+                item(&self.thread.read(), id).and_then(|item| Some(code_blocks(&item.text).into_iter().nth(at)?.code))
             }
             _ => None,
         };
@@ -1814,7 +1838,7 @@ impl Conversation {
                 .any(|attachment| matches!(attachment, Attachment::Stored { sha256: kept, .. } if *kept == sha256))
         };
         let calls: Vec<ItemId> =
-            self.opened.iter().copied().filter(|call| item(&self.thread, *call).is_some_and(holds)).collect();
+            self.opened.iter().copied().filter(|call| item(&self.thread.read(), *call).is_some_and(holds)).collect();
         // What a call opened was waiting for comes after the frame that held its line, so its line is held again,
         // unless the user has since gone where it is out of sight.
         let held = calls.iter().map(|call| Mark::Step(*call)).find(|call| self.in_sight(*call));
@@ -1865,7 +1889,7 @@ impl Conversation {
             self.mark(app, None);
         }
         let mut found = Vec::new();
-        for item in &self.thread.items {
+        for item in &self.thread.read().items {
             let reply = item.kind == ItemKind::AssistantText && item.state != ItemState::Open && !self.hidden(item.id);
             let Some(ItemDisplay::Own { body: Body::Markdown(markdown, _), .. }) =
                 self.items.get(&item.id).filter(|_| reply)
@@ -1998,7 +2022,7 @@ impl Conversation {
     /// `draft` is what the box held before any edit.
     fn edit(&mut self, app: &App, message: ItemId, draft: String) -> String {
         let original =
-            self.thread.waiting.iter().find(|waiting| waiting.id == message).map(|waiting| waiting.text.clone());
+            self.thread.read().waiting.iter().find(|waiting| waiting.id == message).map(|waiting| waiting.text.clone());
         let original = original.unwrap_or_default();
         let draft = self.editing.take().map_or(draft, |editing| editing.draft);
         self.editing = Some(ActiveEdit { message, original: original.clone(), draft });
@@ -2024,7 +2048,7 @@ impl Conversation {
 
     pub fn edit_gone(&mut self, app: &App) -> Option<ActiveEdit> {
         let message = self.editing.as_ref()?.message;
-        if self.thread.users_waiting(message) {
+        if self.thread.read().users_waiting(message) {
             return None;
         }
         self.end_edit(app)
@@ -2044,7 +2068,7 @@ impl Conversation {
         let look = FindStyles::new(&theme);
         let marking = Rc::new(RefCell::new(Marking { sought, active: None, look, counting: None }));
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
-        for item in &self.thread.items {
+        for item in &self.thread.read().items {
             // Text holding no match holds none as it reads.
             let ranges = find::occurrences(shown_text(item), &finding.marking.borrow().sought);
             if ranges.is_empty() {
@@ -2073,7 +2097,7 @@ impl Conversation {
             }
         }
         let order: HashMap<ItemId, usize> =
-            self.thread.items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
+            self.thread.read().items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
         let start = match from.and_then(|from| order.get(&from)) {
             Some(&from) => {
                 finding.matches.iter().position(|found| order.get(&found.item).is_some_and(|at| *at >= from))
@@ -2133,7 +2157,7 @@ impl Conversation {
         }
         for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
             if let (Some(ItemDisplay::Own { body: Body::Plain(text), .. }), Some(item)) =
-                (self.items.get(&found), item(&self.thread, found))
+                (self.items.get(&found), item(&self.thread.read(), found))
             {
                 text.set_text(shown_text(item));
             }
@@ -2158,7 +2182,8 @@ impl Conversation {
     }
 
     fn mark_found(&self, id: ItemId) {
-        let (Some(finding), Some(item)) = (&self.finding, item(&self.thread, id)) else { return };
+        let thread = self.thread.read();
+        let (Some(finding), Some(item)) = (&self.finding, item(&thread, id)) else { return };
         match self.items.get(&id) {
             Some(ItemDisplay::Own { body: Body::Plain(text), .. }) => {
                 let marking = finding.marking.borrow();
@@ -2197,7 +2222,8 @@ impl Conversation {
         if let Some(under) = self.folded.get(&found.item).filter(|_| self.hidden(found.item)) {
             return Some(self.fold_lines.get(under)?.lines.line.rect().screen_y - top);
         }
-        let item = item(&self.thread, found.item)?;
+        let thread = self.thread.read();
+        let item = item(&thread, found.item)?;
         match self.items.get(&found.item)? {
             ItemDisplay::Own { body: Body::Plain(text), .. } => {
                 let rect = text.rect();
@@ -2217,14 +2243,15 @@ impl Conversation {
 
     /// Oldest first.
     pub fn users_waiting(&self) -> Vec<ItemId> {
-        let waiting = self.thread.waiting.iter().map(|message| message.id);
-        waiting.filter(|id| self.thread.users_waiting(*id)).collect()
+        let thread = self.thread.read();
+        let waiting = thread.waiting.iter().map(|message| message.id);
+        waiting.filter(|id| thread.users_waiting(*id)).collect()
     }
 
     /// While no turn shows as running, the message answered next, which the daemon may be giving the agent.
     fn interruptible(&self) -> Option<ItemId> {
-        let first = self.thread.next_waiting().map(|message| message.id);
-        self.thread.running_turn.or(first).filter(|_| self.reachable)
+        let first = self.thread.read().next_waiting().map(|message| message.id);
+        self.thread.read().running_turn.or(first).filter(|_| self.reachable)
     }
 
     pub fn interrupts(&self) -> bool {
@@ -2233,20 +2260,20 @@ impl Conversation {
 
     pub fn stopping(&self) -> Option<ClientMessage> {
         if self.reachable && self.stops() {
-            return Some(ClientMessage::Stop { thread: self.thread.id });
+            return Some(ClientMessage::Stop { thread: self.thread.read().id });
         }
-        Some(ClientMessage::Interrupt { thread: self.thread.id, turn: self.interruptible()? })
+        Some(ClientMessage::Interrupt { thread: self.thread.read().id, turn: self.interruptible()? })
     }
 
     /// A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
-        let running = self.thread.tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
-        running || self.thread.watched().next().is_some() || self.open_setup().is_some()
+        let running = self.thread.read().tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
+        running || self.thread.read().watched().next().is_some() || self.open_setup().is_some()
     }
 
     fn open_setup(&self) -> Option<ItemId> {
         let open = |item: &&Item| item.kind == ItemKind::Setup && item.state == ItemState::Open;
-        self.thread.items.iter().rev().find(open).map(|item| item.id)
+        self.thread.read().items.iter().rev().find(open).map(|item| item.id)
     }
 }
 
@@ -2535,14 +2562,41 @@ pub struct DelegatedRequest {
     pub item: Item,
 }
 
-fn asked_in<'a>(thread: &'a Thread, delegated: &'a [DelegatedRequest], of: ThreadId, id: ItemId) -> Option<&'a Item> {
-    if of == thread.id {
+fn item_at<'a>(thread: &'a Thread, at: &HashMap<ItemId, usize>, id: ItemId) -> Option<&'a Item> {
+    thread.items.get(*at.get(&id)?).filter(|item| item.id == id)
+}
+
+/// `thread` is the one shown, where it is to be looked in.
+fn asked_in<'a>(
+    thread: Option<&'a Thread>,
+    delegated: &'a [DelegatedRequest],
+    of: ThreadId,
+    id: ItemId,
+) -> Option<&'a Item> {
+    if let Some(thread) = thread.filter(|thread| thread.id == of) {
         return item(thread, id);
     }
     delegated
         .iter()
         .find(|delegated| delegated.thread == of && delegated.item.id == id)
         .map(|delegated| &delegated.item)
+}
+
+/// Asked in the thread shown, and read from its copy, or in one under it.
+enum AskedItem<'a> {
+    Own(Ref<'a, Item>),
+    Delegated(&'a Item),
+}
+
+impl Deref for AskedItem<'_> {
+    type Target = Item;
+
+    fn deref(&self) -> &Item {
+        match self {
+            AskedItem::Own(item) => item,
+            AskedItem::Delegated(item) => item,
+        }
+    }
 }
 
 struct OpenRequest {

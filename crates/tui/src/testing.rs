@@ -2,11 +2,11 @@ use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
 use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
-use crate::link::{Disconnected, Reach};
-use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
+use lithium_client::link::{Disconnected, Transport};
+use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     AcceptedAnswers, Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project,
@@ -188,7 +188,7 @@ fn built(
     drafts: Drafts,
     machines: Machines,
     on: Machine,
-    mut sent: impl FnMut(Machine, ClientMessage) + 'static,
+    sent: impl FnMut(Machine, ClientMessage) + 'static,
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
     let notifications = Notifications::kept_nowhere(Box::new(RecordingNotifier));
@@ -214,31 +214,35 @@ fn built(
             COPIED.with_borrow_mut(|copied| copied.push(text.to_owned()));
             true
         },
-        move |machine, message| {
-            let taken = LINK_TAKES.get();
-            match message {
-                ClientMessage::Repositories { request } if taken => {
-                    REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, request)));
-                }
-                ClientMessage::Head { .. } | ClientMessage::Branches { .. } => {}
-                message if taken => sent(machine, message),
-                _ => {}
-            }
-            taken
-        },
-        Box::new(NoLinks),
+        Box::new(Sent(Box::new(sent))),
     );
     app
 }
 
-struct NoLinks;
+/// Records what the screen sends, and takes it while [`LINK_TAKES`] says the link does.
+struct Sent(Box<dyn FnMut(Machine, ClientMessage)>);
 
-impl Reach for NoLinks {
+impl Transport for Sent {
+    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
+        let taken = LINK_TAKES.get();
+        match message {
+            ClientMessage::Repositories { request } if taken => {
+                REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, request)));
+            }
+            ClientMessage::Head { .. } | ClientMessage::Branches { .. } => {}
+            message if taken => (self.0)(machine, message),
+            _ => {}
+        }
+        taken
+    }
+
     fn link(&mut self, _: Machine, _: &str) {}
 
     fn unlink(&mut self, _: Machine) {}
 
-    fn ask(&mut self, request: u64, asked: MachinesRequest) {
+    fn reconnected(&mut self, _: Machine) {}
+
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
         ASKED.with_borrow_mut(|all| all.push((request, asked)));
     }
 }

@@ -3,7 +3,7 @@
 //! `notifications` in Lithium's state directory.
 
 use crate::fit::one_line;
-use crate::machine::ThreadAt;
+use lithium_client::machine::ThreadAt;
 use lithium_protocol::ThreadState;
 use opentui::native::CapabilityFlags;
 use opentui::prelude::*;
