@@ -224,7 +224,9 @@ impl Dialog for BranchPicker {
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let Some(chose) = BranchPicker::key(self, key, around.branches(), back) else { return DialogOutcome::Passed };
+        let Some(chose) = BranchPicker::key(self, key, around.branches().as_ref(), back) else {
+            return DialogOutcome::Passed;
+        };
         match chose {
             None => DialogOutcome::Draw,
             Some(BranchChoice::Back) => DialogOutcome::Close,
@@ -245,6 +247,6 @@ impl Dialog for BranchPicker {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        BranchPicker::draw(self, app, around.branches());
+        BranchPicker::draw(self, app, around.branches().as_ref());
     }
 }

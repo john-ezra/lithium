@@ -100,14 +100,14 @@ pub struct Point {
 }
 
 /// A line of a file's change, as a comment quotes it.
-pub struct QuotedLine<'a> {
+pub struct QuotedLine {
     pub sign: char,
     pub old: Option<u64>,
     pub new: Option<u64>,
-    pub text: &'a str,
+    pub text: String,
 }
 
-impl QuotedLine<'_> {
+impl QuotedLine {
     pub fn point(&self) -> Option<Point> {
         match (self.sign, self.old, self.new) {
             ('-', Some(number), _) | (_, Some(number), None) => Some(Point { side: Side::Old, number }),

@@ -64,7 +64,7 @@ fn task_of(
             return None;
         }
     };
-    let models = Box::pin(daemon.models(task.agent.clone()));
+    let models = Box::pin(daemon.agents().models(task.agent.clone()));
     tokio::spawn(follow(daemon.store().clone(), parent, thread.clone(), task.id, models));
     Some(task.id)
 }

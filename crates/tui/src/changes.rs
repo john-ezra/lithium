@@ -375,7 +375,7 @@ impl CompanionPane for Changes {
         let down = around.down(around.on);
         let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
         let lit = around.has_keys(Companion::Changes);
-        Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(around.contexts));
+        Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(&around.page.contexts));
     }
 
     /// As closing it with its own key does.

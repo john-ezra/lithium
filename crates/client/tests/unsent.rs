@@ -107,7 +107,7 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     let folder = Folder(std::env::temp_dir().join(format!("lithium-unsent-{}", std::process::id())));
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let thread = Thread { started_by: Some(SendId::new().unwrap()), ..Thread::new(id.id, "test", PROJECT) };
-    let line = QuotedLine { sign: '+', old: None, new: Some(2), text: "    run();" };
+    let line = QuotedLine { sign: '+', old: None, new: Some(2), text: "    run();".to_owned() };
     let comment = Comment::new("src/lib.rs", "Changes", (1, 1), &[line], "Call it once").unwrap();
     let opened = || {
         let mut client = Client::new(Drafts::in_state(&folder.0));

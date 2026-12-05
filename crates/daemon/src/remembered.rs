@@ -1,9 +1,81 @@
+//! What the user chose for the threads they start and for the text written for them, kept over a restart.
+
+use crate::agents::Agents;
+use crate::store::Store;
+use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{RememberedChoice, RuntimeMode, Selection, Writer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+/// Each change is told to the list.
+pub(crate) struct Remembered {
+    choices: RememberedChoices,
+    writer: RememberedWriter,
+    mode: DefaultMode,
+    list: ListSender,
+}
+
+impl Remembered {
+    pub(crate) fn open(store: &Store, list: ListSender) -> Self {
+        Self {
+            choices: RememberedChoices::open(store.remembered().to_owned()),
+            writer: RememberedWriter::open(store.writer().to_owned()),
+            mode: DefaultMode::open(store.defaults().to_owned()),
+            list,
+        }
+    }
+
+    /// By agent.
+    pub(crate) fn choices(&self) -> BTreeMap<String, RememberedChoice> {
+        self.choices.all()
+    }
+
+    /// The agent of the last message the user sent with a choice.
+    pub(crate) fn last_agent(&self) -> Option<String> {
+        self.choices.last()
+    }
+
+    pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
+        if let Some(remembered) = self.choices.take(agent, selection) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
+        }
+    }
+
+    /// For new threads.
+    pub(crate) fn default_mode(&self) -> RuntimeMode {
+        self.mode.get()
+    }
+
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
+        if self.mode.set(mode) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::NewThreads(mode, self.choices.last()));
+        }
+    }
+
+    /// Who writes text for the user.
+    pub(crate) fn writer(&self) -> Writer {
+        self.writer.get()
+    }
+
+    /// One whose agent writes nothing is not taken.
+    pub(crate) fn set_writer(&self, writer: Writer, agents: &Agents) {
+        if agents.writes(&writer.agent) && self.writer.set(writer.clone()) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::Writer(writer));
+        }
+    }
+
+    /// As the agents that write change.
+    pub(crate) fn tell_writer(&self) {
+        // Fails only where no one follows the list.
+        let _ = self.list.send(ListChange::Writer(self.writer.get()));
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct RememberedFile {
@@ -21,14 +93,14 @@ enum Read {
     Agents(BTreeMap<String, RememberedChoice>),
 }
 
-pub(crate) struct RememberedChoices {
+struct RememberedChoices {
     path: PathBuf,
     held: Mutex<RememberedFile>,
 }
 
 impl RememberedChoices {
     /// A file that cannot be read is taken as remembering nothing, and the next choice sent replaces it.
-    pub(crate) fn open(path: PathBuf) -> Self {
+    fn open(path: PathBuf) -> Self {
         let held = match read(&path, "the choices remembered for new threads") {
             Some(Read::Held(held)) => held,
             Some(Read::Agents(agents)) => RememberedFile { agents, last: None },
@@ -37,15 +109,15 @@ impl RememberedChoices {
         Self { path, held: Mutex::new(held) }
     }
 
-    pub(crate) fn all(&self) -> BTreeMap<String, RememberedChoice> {
+    fn all(&self) -> BTreeMap<String, RememberedChoice> {
         self.lock().agents.clone()
     }
 
-    pub(crate) fn last(&self) -> Option<String> {
+    fn last(&self) -> Option<String> {
         self.lock().last.clone()
     }
 
-    pub(crate) fn take(&self, agent: &str, selection: &Selection) -> Option<RememberedChoice> {
+    fn take(&self, agent: &str, selection: &Selection) -> Option<RememberedChoice> {
         let mut held = self.lock();
         let taken = held.agents.entry(agent.to_owned()).or_default().take(selection);
         if !taken && held.last.as_deref() == Some(agent) {
@@ -64,7 +136,7 @@ impl RememberedChoices {
     }
 }
 
-pub(crate) struct DefaultMode {
+struct DefaultMode {
     path: PathBuf,
     mode: Mutex<RuntimeMode>,
 }
@@ -76,17 +148,17 @@ struct ModeFile {
 }
 
 impl DefaultMode {
-    pub(crate) fn open(path: PathBuf) -> Self {
+    fn open(path: PathBuf) -> Self {
         let ModeFile { mode } = read(&path, "the permission mode for new threads").unwrap_or_default();
         Self { path, mode: Mutex::new(mode) }
     }
 
-    pub(crate) fn get(&self) -> RuntimeMode {
+    fn get(&self) -> RuntimeMode {
         *self.mode.lock().expect("the default mode is consistent")
     }
 
     /// Where the file cannot keep it, the daemon holds it until it stops.
-    pub(crate) fn set(&self, mode: RuntimeMode) -> bool {
+    fn set(&self, mode: RuntimeMode) -> bool {
         let mut held = self.mode.lock().expect("the default mode is consistent");
         if *held == mode {
             return false;
@@ -113,23 +185,23 @@ fn read<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
     }
 }
 
-pub(crate) struct RememberedWriter {
+struct RememberedWriter {
     path: PathBuf,
     writer: Mutex<Writer>,
 }
 
 impl RememberedWriter {
     /// A file that cannot be read is replaced by the next choice.
-    pub(crate) fn open(path: PathBuf) -> Self {
+    fn open(path: PathBuf) -> Self {
         let writer = read(&path, "who writes text for the user").unwrap_or_default();
         Self { path, writer: Mutex::new(writer) }
     }
 
-    pub(crate) fn get(&self) -> Writer {
+    fn get(&self) -> Writer {
         self.lock().clone()
     }
 
-    pub(crate) fn set(&self, writer: Writer) -> bool {
+    fn set(&self, writer: Writer) -> bool {
         let mut held = self.lock();
         if *held == writer {
             return false;

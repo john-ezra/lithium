@@ -996,7 +996,7 @@ impl MachinesPage {
     }
 
     /// `now` is seconds since the Unix epoch.
-    pub fn draw<'a>(&mut self, app: &App, now: u64, down: impl Fn(&str) -> Option<&'a Disconnected>) {
+    pub fn draw(&mut self, app: &App, now: u64, down: impl Fn(&str) -> Option<Disconnected>) {
         let theme = app.theme();
         dialog::apply_theme(app, &self.title, None, &self.keys);
         self.notice.fg(theme.muted);
@@ -1059,7 +1059,7 @@ impl MachinesPage {
         }
     }
 
-    fn list_lines<'a>(&self, lines: &mut Lines, members: &[Member], down: &impl Fn(&str) -> Option<&'a Disconnected>) {
+    fn list_lines(&self, lines: &mut Lines, members: &[Member], down: &impl Fn(&str) -> Option<Disconnected>) {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
         lines.text("This machine");
         let chosen = Some(self.cursor == Some(Row::Reachable));
@@ -1099,7 +1099,7 @@ impl MachinesPage {
         for (member, [name, addresses]) in reached.iter().zip(named) {
             let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
             let disconnected = down(&member.name);
-            let (word, color) = stands(lines.theme, member, disconnected);
+            let (word, color) = stands(lines.theme, member, disconnected.as_ref());
             let why = disconnected.map(|disconnected| format!(": {}", shown_reason(app, &disconnected.reason)));
             let parts = [
                 (pad(app, &name, widths[0]), None),
@@ -1328,14 +1328,15 @@ impl MachinesPage {
         }
     }
 
-    fn view_lines<'a>(&self, lines: &mut Lines, member: &Member, down: &impl Fn(&str) -> Option<&'a Disconnected>) {
+    fn view_lines(&self, lines: &mut Lines, member: &Member, down: &impl Fn(&str) -> Option<Disconnected>) {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
         let name = one_line(app, &member.name);
         let reached = can_reach(member);
         // A link this machine tries to one that lets no machine in is refused, which says nothing of it.
         let disconnected = down(&member.name).filter(|_| reached);
-        let stood =
-            reached.then(|| [(addresses_or(&member.addresses, ""), muted), stands(lines.theme, member, disconnected)]);
+        let stood = reached.then(|| {
+            [(addresses_or(&member.addresses, ""), muted), stands(lines.theme, member, disconnected.as_ref())]
+        });
         let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
         lines.add(None, &heading.collect::<Vec<_>>(), None);
         if let Some(disconnected) = disconnected {

@@ -370,7 +370,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 async fn paired(path: &Path) -> io::Result<Vec<String>> {
     let mut link = Link::connect_for_machines(path).await?;
     match link.ask(&MachinesRequest::List).await? {
-        MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members).collect()),
+        MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members)),
         _ => Err(io::Error::other("the daemon answered with what was not asked")),
     }
 }

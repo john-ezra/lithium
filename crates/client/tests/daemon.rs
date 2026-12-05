@@ -226,6 +226,6 @@ fn a_followed_thread_and_a_message_sent_while_the_daemon_is_down_carry_over_to_t
         held.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str()).collect();
     assert_eq!(messages, ["first", "second"]);
     assert!(!client.daemons.unsettled(id));
-    assert_eq!(held, client.daemons_copy(id));
+    assert_eq!(*held, client.daemons_copy(id));
     daemon.stop();
 }
