@@ -25,12 +25,12 @@ pub const ROWS: u16 = 3;
 const FOUND: f32 = 0.3;
 
 #[derive(Clone, Copy)]
-pub struct Look {
+pub struct FindStyles {
     pub found: Style,
     pub active: Style,
 }
 
-impl Look {
+impl FindStyles {
     pub fn new(theme: &Theme) -> Self {
         Self {
             found: Style::new().fg(theme.foreground).bg(mixed(theme.background, theme.warning, FOUND)),
@@ -69,7 +69,7 @@ pub fn marked<P: Clone>(
     span: impl Fn(&mut P) -> &mut Span<'static>,
     ranges: &[Range<usize>],
     active: Option<usize>,
-    look: &Look,
+    look: &FindStyles,
 ) -> Vec<P> {
     let mut marked = Vec::with_capacity(pieces.len() + ranges.len() * 2);
     let mut start = 0;

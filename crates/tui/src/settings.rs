@@ -1,8 +1,8 @@
 use crate::accounts::provider_name;
-use crate::chooser::{Drawn, draw_choices, mode_description, mode_name};
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -40,7 +40,7 @@ const GROUPS: [(Option<&str>, &[Section]); 5] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Apart {
+pub enum SeparatePage {
     Keys,
     Schedules,
     Linear,
@@ -124,13 +124,13 @@ impl Section {
         }
     }
 
-    fn apart(self) -> Option<Apart> {
+    fn apart(self) -> Option<SeparatePage> {
         match self {
-            Section::Keybindings => Some(Apart::Keys),
-            Section::ScheduledTasks => Some(Apart::Schedules),
-            Section::SourceControl => Some(Apart::Linear),
-            Section::Environments => Some(Apart::Machines),
-            Section::Archive => Some(Apart::Archived),
+            Section::Keybindings => Some(SeparatePage::Keys),
+            Section::ScheduledTasks => Some(SeparatePage::Schedules),
+            Section::SourceControl => Some(SeparatePage::Linear),
+            Section::Environments => Some(SeparatePage::Machines),
+            Section::Archive => Some(SeparatePage::Archived),
             Section::General | Section::Providers | Section::Threads | Section::Projects => None,
         }
     }
@@ -142,7 +142,7 @@ impl Section {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    Theme(theme::Choice),
+    Theme(theme::ThemeChoice),
     Notify(notify::Mode),
     Visibility(Visibility),
     EveryProject(bool),
@@ -163,19 +163,19 @@ impl Act {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum SettingsChoice {
     Close,
-    Show(Apart),
+    Show(SeparatePage),
     Act(Act),
 }
 
-pub struct Held {
+pub struct SettingsValues {
     /// The machine whose daemon holds what is not a project's.
     pub on: Machine,
     pub models: Catalog,
     pub machine: Option<String>,
-    pub theme: theme::Choice,
-    pub themes: Vec<theme::Choice>,
+    pub theme: theme::ThemeChoice,
+    pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
     pub visibility: Visibility,
     pub every_project: bool,
@@ -249,10 +249,10 @@ impl Settings {
         self.window.to_first();
     }
 
-    pub fn enter(&mut self, section: Section) -> Option<Chosen> {
+    pub fn enter(&mut self, section: Section) -> Option<SettingsChoice> {
         self.at = section;
         if let Some(apart) = section.apart() {
-            return Some(Chosen::Show(apart));
+            return Some(SettingsChoice::Show(apart));
         }
         (self.page, self.cursor) = (Some(section), None);
         self.window.to_first();
@@ -268,13 +268,13 @@ impl Settings {
     }
 
     /// What the screen does once Settings has taken a key, or been opened at a section.
-    pub fn chose(&self, chosen: Option<Chosen>) -> Done {
+    pub fn chose(&self, chosen: Option<SettingsChoice>) -> DialogOutcome {
         match chosen {
-            Some(Chosen::Close) if self.from_list => Done::List,
-            Some(Chosen::Close) => Done::Close,
-            Some(Chosen::Show(apart)) => Done::Apart(apart),
-            Some(Chosen::Act(act)) => Done::Act(act),
-            None => Done::Draw,
+            Some(SettingsChoice::Close) if self.from_list => DialogOutcome::List,
+            Some(SettingsChoice::Close) => DialogOutcome::Close,
+            Some(SettingsChoice::Show(apart)) => DialogOutcome::Apart(apart),
+            Some(SettingsChoice::Act(act)) => DialogOutcome::Act(act),
+            None => DialogOutcome::Draw,
         }
     }
 
@@ -282,27 +282,27 @@ impl Settings {
         self.notice.set_text(said).visible(true);
     }
 
-    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<Chosen> {
+    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
         self.notice.visible(false);
         let at = self.marks.iter().position(|mark| Some(*mark) == self.mark());
         let by = match () {
-            () if back => return Some(Chosen::Close),
+            () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
                 return match self.page.take() {
                     Some(_) => {
                         self.cursor = None;
                         None
                     }
-                    None => Some(Chosen::Close),
+                    None => Some(SettingsChoice::Close),
                 };
             }
             () if key.matches("enter") => {
                 return match self.mark()? {
                     Mark::Section(section) => self.enter(section),
-                    Mark::Act(act) => Some(Chosen::Act(act)),
+                    Mark::Act(act) => Some(SettingsChoice::Act(act)),
                 };
             }
             () if key.matches("up") => -1,
@@ -330,9 +330,9 @@ impl Settings {
         }
     }
 
-    pub fn draw(&mut self, app: &App, held: &Held) {
+    pub fn draw(&mut self, app: &App, held: &SettingsValues) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.notice.fg(theme.warning);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -370,13 +370,13 @@ impl Settings {
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
         let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         self.keys.set_text(self.named.row(app, hints.collect(), usize::from(width)));
-        let drawn: Vec<Drawn> = lines
+        let drawn: Vec<ChooserLine> = lines
             .into_iter()
             .map(|line| match line {
-                Line::Heading(heading) => Drawn::Heading(heading),
-                Line::Said(said) => Drawn::Said(said),
+                Line::Heading(heading) => ChooserLine::Heading(heading),
+                Line::Said(said) => ChooserLine::Said(said),
                 Line::Choice { mark: at, name, said, chosen } => {
-                    Drawn::Choice { name, description: said, chosen, on_cursor: Some(at) == mark }
+                    ChooserLine::Choice { name, description: said, chosen, on_cursor: Some(at) == mark }
                 }
             })
             .collect();
@@ -384,7 +384,7 @@ impl Settings {
         draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &theme);
     }
 
-    fn lines(&self, app: &App, held: &Held) -> Vec<Line> {
+    fn lines(&self, app: &App, held: &SettingsValues) -> Vec<Line> {
         let choice = |act: Act, name: &str, said: String, chosen: bool| Line::Choice {
             mark: Mark::Act(act),
             name: name.to_owned(),
@@ -412,8 +412,8 @@ impl Settings {
                 lines.push(Line::Heading("Theme".to_owned()));
                 lines.extend(held.themes.iter().map(|look| {
                     let said = match look {
-                        theme::Choice::Terminal => "The terminal's own colors",
-                        theme::Choice::Omarchy => "Omarchy's current theme, as it switches",
+                        theme::ThemeChoice::Terminal => "The terminal's own colors",
+                        theme::ThemeChoice::Omarchy => "Omarchy's current theme, as it switches",
                     };
                     choice(Act::Theme(*look), look.label(), said.to_owned(), held.theme == *look)
                 }));
@@ -473,7 +473,7 @@ impl Settings {
     }
 }
 
-fn writes(app: &App, held: &Held) -> String {
+fn writes(app: &App, held: &SettingsValues) -> String {
     let Some(writer) = &held.writer else { return "Asking the daemon".to_owned() };
     let account = held.accounts.iter().find(|account| account.id == writer.agent);
     let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| one_line(app, &account.name));
@@ -483,7 +483,7 @@ fn writes(app: &App, held: &Held) -> String {
     }
 }
 
-fn starts_on(app: &App, held: &Held, machine: Machine, defaults: &Defaults) -> String {
+fn starts_on(app: &App, held: &SettingsValues, machine: Machine, defaults: &Defaults) -> String {
     let named = |model: &DefaultModel| one_line(app, &held.models.name(machine, &model.agent, &model.model));
     let model = defaults.model.as_ref().map(named);
     let said: Vec<String> = model.into_iter().chain(defaults.mode.map(|mode| mode_name(mode).to_owned())).collect();
@@ -503,7 +503,7 @@ impl Dialog for Settings {
         Some(Command::Settings)
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.view.visible(true);
         Dialog::draw(self, app, around);
     }
@@ -512,18 +512,18 @@ impl Dialog for Settings {
         self.view.visible(false);
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, _: &mut dyn Around) -> Done {
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         let chosen = Settings::key(self, key, back);
         self.chose(chosen)
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
         self.put(mark);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         Settings::draw(self, app, &around.held(app));
     }
 }

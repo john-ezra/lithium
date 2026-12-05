@@ -1,6 +1,6 @@
 //! Shared by the daemon, which finds threads by it, and the interface, which ranks its commands and projects by it.
 
-use crate::{Hint, HintField, Marked, folded};
+use crate::{Hint, HintField, MarkedSpan, folded};
 
 pub const WHOLE_WORD: f64 = 1.0;
 pub const WHOLE_NAME: f64 = 1.5;
@@ -410,9 +410,9 @@ pub fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
-pub fn marked(ranges: &[(usize, usize)]) -> Vec<Marked> {
+pub fn marked(ranges: &[(usize, usize)]) -> Vec<MarkedSpan> {
     let at = |index: usize| u32::try_from(index).unwrap_or(u32::MAX);
-    ranges.iter().map(|&(start, end)| Marked { start: at(start), end: at(end) }).collect()
+    ranges.iter().map(|&(start, end)| MarkedSpan { start: at(start), end: at(end) }).collect()
 }
 
 /// So that its words never start or end with a quote.

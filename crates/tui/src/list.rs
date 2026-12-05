@@ -3,25 +3,25 @@
 //! none.
 
 use crate::browse::{Browser, NEEDS_PROJECT, Step};
-use crate::chooser::{Drawn, draw_choices};
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::chooser::{ChooserLine, draw_choices};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
-use crate::dialog::{self, Held, Layer};
+use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::family::Family;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::group::{self, Group, Grouping, Key};
-use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
+use crate::group::{self, Group, GroupKey, Grouping};
+use crate::keys::{Command, CommandPlace, Hint, KeyResolution, Keys, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
-use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
+use crate::machine::{Machine, MachineScoped, Machines, ProjectAt, ThreadAt};
 use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::{
-    ClientMessage, Head, Listed, Organize, Project, ProjectId, ProjectRepository, PullRequestBadge,
-    PullRequestStanding, Removable, Retitled, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState, ThreadSummary,
-    Uncommitted,
+    ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository, PullRequestBadge,
+    PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
+    ThreadSummary, UncommittedCounts,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -34,7 +34,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum ListChoice {
     Open(ThreadAt),
     New { machine: Machine, agent: Option<String>, folder: String },
     Back,
@@ -45,7 +45,7 @@ pub enum Chosen {
     Remove(ProjectAt),
     Defaults(ProjectAt),
     MarkUnread(ThreadAt),
-    Organize { thread: ThreadAt, change: Organize },
+    Organize { thread: ThreadAt, change: OrganizeAction },
     ArchiveSettled(Vec<ThreadAt>),
     LeftArchive,
     Retitle(ThreadAt),
@@ -54,22 +54,22 @@ pub enum Chosen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
-    Project(Key),
+    Project(GroupKey),
     Thread(ThreadAt),
     Settled,
 }
 
-enum Asking {
+enum ListPrompt {
     /// The machine under the cursor.
     Machine(Machine),
     Folder(Browser),
     Name(Target),
-    Actions(Actions),
+    Actions(ThreadActionsMenu),
 }
 
 /// What can be done to the thread under the mark, which goes when the mark leaves it.
 #[derive(Clone, Copy)]
-struct Actions {
+struct ThreadActionsMenu {
     thread: ThreadAt,
     /// The entry under the menu's own mark.
     on: Command,
@@ -85,15 +85,15 @@ pub struct List {
     status: Text,
     rows: View,
     foot: View,
-    said: Option<Said>,
+    said: Option<StatusLine>,
     confirming: Option<Confirmation>,
     deleting: HashMap<ThreadAt, Deletion>,
     /// Each named as when its removal was confirmed.
     removing: HashMap<ProjectAt, String>,
     shelving: Option<Shelving>,
-    asking: Option<Asking>,
+    asking: Option<ListPrompt>,
     pub popup: Layer,
-    pub menu: Held,
+    pub menu: AnchoredPopup,
     /// The menu's entries as drawn.
     offered: Window<Command>,
     heading: Text,
@@ -138,7 +138,7 @@ pub struct List {
     bindings: Rc<RefCell<Keys>>,
     turn: usize,
     /// The turning marks drawn, which a turn of the spinner changes without drawing the rows again.
-    spinning: Vec<(Text, Stands)>,
+    spinning: Vec<(Text, ThreadStanding)>,
 }
 
 struct Deletion {
@@ -149,7 +149,7 @@ struct Deletion {
     started_by: Option<SendId>,
 }
 
-struct Said {
+struct StatusLine {
     text: String,
     refusing: bool,
 }
@@ -165,7 +165,7 @@ struct Shelving {
 }
 
 impl Shelving {
-    fn said(&self) -> Said {
+    fn said(&self) -> StatusLine {
         let threads = |count: usize| match count {
             1 => "1 settled thread".to_owned(),
             count => format!("{count} settled threads"),
@@ -182,7 +182,7 @@ impl Shelving {
                 threads(self.dropped)
             ));
         }
-        Said { text: said.join(" "), refusing: !self.refused.is_empty() || self.dropped > 0 }
+        StatusLine { text: said.join(" "), refusing: !self.refused.is_empty() || self.dropped > 0 }
     }
 }
 
@@ -202,23 +202,23 @@ enum Offer {
     /// No key confirms until the daemon says what deleting the thread could remove of its worktree.
     Asking,
     Nothing,
-    Worktree(Removable),
+    Worktree(RemovableWorktree),
 }
 
 /// Made afresh whenever what shows changes, so that the timer of what showed before, which holds only a weak reference
 /// to it, reaches nothing.
 struct Showing {
-    asked: Asked,
+    asked: ConfirmQuestion,
     armed: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, PartialEq)]
-struct Asked {
+struct ConfirmQuestion {
     question: Vec<String>,
     says: Vec<(String, Color)>,
 }
 
-impl Asked {
+impl ConfirmQuestion {
     fn rows(&self) -> usize {
         self.question.len() + self.says.len()
     }
@@ -257,14 +257,14 @@ impl Row<'_> {
     fn spot(&self) -> Spot {
         match self {
             Row::Project(group) => Spot::Project(group.key),
-            Row::Thread { machine, thread, .. } => Spot::Thread(At::new(*machine, thread.id)),
+            Row::Thread { machine, thread, .. } => Spot::Thread(MachineScoped::new(*machine, thread.id)),
             Row::Settled { .. } => Spot::Settled,
         }
     }
 }
 
 #[derive(Clone, Copy)]
-pub enum Stands {
+pub enum ThreadStanding {
     Deleting,
     Done,
     /// Its agent has nothing left to do and a command it left running still runs, which no [`ThreadState`] tells: the
@@ -273,44 +273,46 @@ pub enum Stands {
     In(ThreadState),
 }
 
-impl Stands {
+impl ThreadStanding {
     pub fn word(self, theme: &Theme) -> (&'static str, Color) {
         match self {
-            Stands::Deleting => ("deleting", theme.muted),
-            Stands::Done => ("done", theme.success),
-            Stands::Running => ("running", theme.muted),
-            Stands::In(state) => state_word(state, theme),
+            ThreadStanding::Deleting => ("deleting", theme.muted),
+            ThreadStanding::Done => ("done", theme.success),
+            ThreadStanding::Running => ("running", theme.muted),
+            ThreadStanding::In(state) => state_word(state, theme),
         }
     }
 
     /// `turn` counts the spinner's steps, so that every turning mark drawn turns in step with the rest.
     pub fn mark(self, turn: usize) -> &'static str {
         match self {
-            Stands::Deleting => "·",
-            Stands::Done => "●",
-            Stands::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
-            Stands::In(ThreadState::Asking) => "◆",
-            Stands::In(ThreadState::Failed) => "✕",
-            Stands::Running | Stands::In(ThreadState::Waiting) => WAITING[turn / WAITING_HOLDS % WAITING.len()],
-            Stands::In(ThreadState::Idle) => "",
+            ThreadStanding::Deleting => "·",
+            ThreadStanding::Done => "●",
+            ThreadStanding::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
+            ThreadStanding::In(ThreadState::Asking) => "◆",
+            ThreadStanding::In(ThreadState::Failed) => "✕",
+            ThreadStanding::Running | ThreadStanding::In(ThreadState::Waiting) => {
+                WAITING[turn / WAITING_HOLDS % WAITING.len()]
+            }
+            ThreadStanding::In(ThreadState::Idle) => "",
         }
     }
 
     /// Whether its mark changes with the spinner's steps.
     pub fn turns(self) -> bool {
-        matches!(self, Stands::Running | Stands::In(ThreadState::Working | ThreadState::Waiting))
+        matches!(self, ThreadStanding::Running | ThreadStanding::In(ThreadState::Working | ThreadState::Waiting))
     }
 
     /// How a thread stands by its own state alone, as its page tells it.
     pub fn of(thread: &Thread) -> Self {
         match thread.state() {
             ThreadState::Idle => Self::at_rest(thread.commands_running()),
-            state => Stands::In(state),
+            state => ThreadStanding::In(state),
         }
     }
 
     fn at_rest(commands: u32) -> Self {
-        if commands > 0 { Stands::Running } else { Stands::In(ThreadState::Idle) }
+        if commands > 0 { ThreadStanding::Running } else { ThreadStanding::In(ThreadState::Idle) }
     }
 }
 
@@ -368,14 +370,14 @@ const TITLE_LEAST: usize = 12;
 const MENU_SIDES: usize = 4;
 
 #[derive(Clone, Copy)]
-enum Named {
+enum EntryName {
     Own(&'static str, &'static str),
     Command(Command),
 }
 
-use Named::{Command as Run, Own};
+use EntryName::{Command as Run, Own};
 
-const PROJECT_KEYS: &[Named] = &[
+const PROJECT_KEYS: &[EntryName] = &[
     Own("enter", "new thread"),
     Own("esc", "back"),
     Run(Command::AddProject),
@@ -386,14 +388,14 @@ const PROJECT_KEYS: &[Named] = &[
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
-const NO_PROJECT_KEYS: &[Named] = &[
+const NO_PROJECT_KEYS: &[EntryName] = &[
     Run(Command::AddProject),
     Run(Command::NewWithoutProject),
     Own("esc", "back"),
     Run(Command::Settings),
     Own("ctrl+c", "quit"),
 ];
-const SHUT_KEYS: &[Named] = &[
+const SHUT_KEYS: &[EntryName] = &[
     Own("enter", "show settled"),
     Own("esc", "back"),
     Run(Command::ArchiveSettled),
@@ -402,7 +404,7 @@ const SHUT_KEYS: &[Named] = &[
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
-const OPEN_KEYS: &[Named] = &[
+const OPEN_KEYS: &[EntryName] = &[
     Own("enter", "hide settled"),
     Own("esc", "back"),
     Run(Command::ArchiveSettled),
@@ -411,7 +413,7 @@ const OPEN_KEYS: &[Named] = &[
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
-const THREAD_KEYS: &[Named] = &[
+const THREAD_KEYS: &[EntryName] = &[
     Run(Command::NewThread),
     Own("enter", "open"),
     Own("esc", "back"),
@@ -430,7 +432,7 @@ const THREAD_KEYS: &[Named] = &[
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
-const ARCHIVED_KEYS: &[Named] = &[
+const ARCHIVED_KEYS: &[EntryName] = &[
     Run(Command::ThreadActions),
     Run(Command::Unarchive),
     Run(Command::Delete),
@@ -438,7 +440,7 @@ const ARCHIVED_KEYS: &[Named] = &[
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
-const ARCHIVE_KEYS: &[Named] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
+const ARCHIVE_KEYS: &[EntryName] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
 /// In T3 Code's order; the menu offers those that work.
 const ACTIONS: &[Command] = &[
     Command::Pin,
@@ -467,11 +469,11 @@ pub struct OnMachine<'a> {
 
 impl<'a> OnMachine<'a> {
     pub fn summary(&self, id: ThreadId) -> Option<&'a ThreadSummary> {
-        self.list.summary(At::new(self.machine, id))
+        self.list.summary(MachineScoped::new(self.machine, id))
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&'a Project> {
-        self.list.projects.get(&At::new(self.machine, id))
+        self.list.projects.get(&MachineScoped::new(self.machine, id))
     }
 
     pub fn projects(&self) -> Vec<Project> {
@@ -481,7 +483,7 @@ impl<'a> OnMachine<'a> {
     }
 
     /// Every machine's, as [`List::pickable`] gives them from this machine.
-    pub fn pickable(&self) -> Vec<Pickable> {
+    pub fn pickable(&self) -> Vec<PickableProject> {
         self.list.pickable(self.machine, None)
     }
 
@@ -497,8 +499,8 @@ impl<'a> OnMachine<'a> {
 
 /// A group of projects as the palette and a new thread's project picker offer it, by the project it acts on.
 #[derive(Clone)]
-pub struct Pickable {
-    pub key: Key,
+pub struct PickableProject {
+    pub key: GroupKey,
     pub at: ProjectAt,
     pub title: String,
     pub folder: String,
@@ -508,7 +510,7 @@ pub struct Pickable {
     pub names: Vec<String>,
 }
 
-pub struct Here<'a> {
+pub struct PageContext<'a> {
     pub machine: Machine,
     pub thread: Option<ThreadAt>,
     pub folder: &'a str,
@@ -595,7 +597,7 @@ impl List {
         let dialog = dialog::content(app, &heading, Some(&aside), &body, &answers);
         let popup = Layer::new(app, clicks, dialog::QUESTION);
         popup.add(&dialog.visible(true));
-        let menu = Held::new(app, clicks);
+        let menu = AnchoredPopup::new(app, clicks);
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
         let (window, asked) = (Window::over(clicks, &view), Window::over(clicks, &folders));
@@ -686,8 +688,8 @@ impl List {
     ) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
-        self.projects.extend(projects.into_iter().map(|project| (At::new(machine, project.id), project)));
-        self.threads.extend(threads.into_iter().map(|thread| (At::new(machine, thread.id), thread)));
+        self.projects.extend(projects.into_iter().map(|project| (MachineScoped::new(machine, project.id), project)));
+        self.threads.extend(threads.into_iter().map(|thread| (MachineScoped::new(machine, thread.id), thread)));
         self.listed.insert(machine);
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
@@ -704,7 +706,7 @@ impl List {
     pub fn unlist(&mut self, machine: Machine) {
         self.listed.remove(&machine);
         self.not_loaded.remove(&machine);
-        if let Some(Asking::Folder(browser)) = &mut self.asking
+        if let Some(ListPrompt::Folder(browser)) = &mut self.asking
             && browser.machine() == machine
         {
             browser.unasked();
@@ -743,10 +745,10 @@ impl List {
         };
         self.confirming.take_if(|confirming| of_it(confirming.target));
         let asked = match &self.asking {
-            Some(Asking::Folder(browser)) => browser.machine() == machine,
-            Some(Asking::Name(target)) => of_it(*target),
-            Some(Asking::Actions(actions)) => actions.thread.machine == machine,
-            Some(Asking::Machine(_)) | None => false,
+            Some(ListPrompt::Folder(browser)) => browser.machine() == machine,
+            Some(ListPrompt::Name(target)) => of_it(*target),
+            Some(ListPrompt::Actions(actions)) => actions.thread.machine == machine,
+            Some(ListPrompt::Machine(_)) | None => false,
         };
         if asked {
             self.asking = None;
@@ -774,7 +776,7 @@ impl List {
         machines.sort_unstable();
         let said = |machine: &Machine| {
             let named = self.machines.paired_name(*machine);
-            not_loaded::said(app, &self.not_loaded[machine], self.home.as_deref(), named)
+            not_loaded::message(app, &self.not_loaded[machine], self.home.as_deref(), named)
         };
         machines.into_iter().filter_map(said).collect()
     }
@@ -792,7 +794,7 @@ impl List {
 
     pub fn update(&mut self, machine: Machine, thread: ThreadSummary) {
         let before = self.order();
-        let (id, place) = (At::new(machine, thread.id), thread.place);
+        let (id, place) = (MachineScoped::new(machine, thread.id), thread.place);
         let held = self.threads.get(&id).map(|held| held.place);
         self.threads.insert(id, thread);
         let Some(cursor) = self.cursor else { return };
@@ -818,7 +820,7 @@ impl List {
     }
 
     pub fn update_project(&mut self, machine: Machine, project: Project) {
-        self.projects.insert(At::new(machine, project.id), project);
+        self.projects.insert(MachineScoped::new(machine, project.id), project);
     }
 
     pub fn remove(&mut self, id: ThreadAt) {
@@ -880,7 +882,7 @@ impl List {
     }
 
     pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        match parent.and_then(|parent| self.summary(At::new(on, parent))) {
+        match parent.and_then(|parent| self.summary(MachineScoped::new(on, parent))) {
             Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
             _ => title.to_owned(),
         }
@@ -900,10 +902,10 @@ impl List {
         chats
     }
 
-    pub fn settle(&self, thread: ThreadAt) -> Option<Chosen> {
+    pub fn settle(&self, thread: ThreadAt) -> Option<ListChoice> {
         let settled = self.threads.get(&thread)?.place.settled.is_some();
-        let change = if settled { Organize::Unsettle } else { Organize::Settle };
-        Some(Chosen::Organize { thread, change })
+        let change = if settled { OrganizeAction::Unsettle } else { OrganizeAction::Settle };
+        Some(ListChoice::Organize { thread, change })
     }
 
     pub fn on(&self, machine: Machine) -> OnMachine<'_> {
@@ -931,22 +933,22 @@ impl List {
         self.cursor = self.key_of(id).map(Spot::Project);
     }
 
-    fn key_of(&self, id: ProjectAt) -> Option<Key> {
+    fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
         self.projects.get(&id).map(|project| self.grouping.key_of(id, project))
     }
 
-    fn group(&self, key: Key) -> Option<Group<'_>> {
+    fn group(&self, key: GroupKey) -> Option<Group<'_>> {
         self.groups().into_iter().find(|group| group.key == key)
     }
 
-    fn acts_on(&self, key: Key, machine: Machine) -> Option<(ProjectAt, &Project)> {
+    fn acts_on(&self, key: GroupKey, machine: Machine) -> Option<(ProjectAt, &Project)> {
         self.group(key).map(|group| group.acts_on(machine))
     }
 
     /// A row for each group, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
     /// every machine's projects, whether or not the list shows their folder. Each acts on its project on `machine`
     /// where it has one.
-    pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<Pickable> {
+    pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<PickableProject> {
         let current = current.and_then(|at| self.key_of(at));
         let pick = |group: Group| {
             let (at, project) = group.acts_on(machine);
@@ -962,9 +964,9 @@ impl List {
             };
             let (title, folder) = (group.title().to_owned(), project.folder.clone());
             let names = group.members().iter().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
-            Pickable { key: group.key, at, title, folder, on, names: names.collect() }
+            PickableProject { key: group.key, at, title, folder, on, names: names.collect() }
         };
-        let mut pickable: Vec<Pickable> = self.groups().into_iter().map(pick).collect();
+        let mut pickable: Vec<PickableProject> = self.groups().into_iter().map(pick).collect();
         if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
             let current = pickable.remove(at);
             pickable.insert(0, current);
@@ -1007,7 +1009,8 @@ impl List {
         let group = self.group(self.key_of(id)?)?;
         let family = self.family();
         let open = self.threads.iter().filter(|(at, thread)| {
-            let member = group.members().iter().any(|(project, _)| *project == At::new(at.machine, thread.project));
+            let member =
+                group.members().iter().any(|(project, _)| *project == MachineScoped::new(at.machine, thread.project));
             member && family.parent(**at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
         });
         let last = open.max_by_key(|(at, thread)| (thread.active, at.machine == id.machine, at.id.0));
@@ -1023,16 +1026,16 @@ impl List {
         self.row_stands(&self.family(), machine, thread).word(theme)
     }
 
-    fn row_stands(&self, family: &Family, machine: Machine, thread: &ThreadSummary) -> Stands {
-        let at = At::new(machine, thread.id);
+    fn row_stands(&self, family: &Family, machine: Machine, thread: &ThreadSummary) -> ThreadStanding {
+        let at = MachineScoped::new(machine, thread.id);
         match thread.state {
-            _ if self.deleting.contains_key(&at) => Stands::Deleting,
-            _ if self.asks(family, at) => Stands::In(ThreadState::Asking),
-            ThreadState::Idle if thread.unseen => Stands::Done,
-            ThreadState::Failed if thread.unseen => Stands::In(ThreadState::Failed),
-            ThreadState::Failed if thread.tasks_running > 0 => Stands::In(ThreadState::Waiting),
-            ThreadState::Idle | ThreadState::Failed => Stands::at_rest(thread.commands_running),
-            state => Stands::In(state),
+            _ if self.deleting.contains_key(&at) => ThreadStanding::Deleting,
+            _ if self.asks(family, at) => ThreadStanding::In(ThreadState::Asking),
+            ThreadState::Idle if thread.unseen => ThreadStanding::Done,
+            ThreadState::Failed if thread.unseen => ThreadStanding::In(ThreadState::Failed),
+            ThreadState::Failed if thread.tasks_running > 0 => ThreadStanding::In(ThreadState::Waiting),
+            ThreadState::Idle | ThreadState::Failed => ThreadStanding::at_rest(thread.commands_running),
+            state => ThreadStanding::In(state),
         }
     }
 
@@ -1060,21 +1063,21 @@ impl List {
         self.family().children(id).iter().filter(running).count()
     }
 
-    pub fn show(&mut self, here: &Here) {
+    pub fn show(&mut self, here: &PageContext) {
         self.keyboard = true;
         self.window.follow();
         self.take_here(here);
     }
 
-    pub fn choose(&mut self, here: &Here) {
+    pub fn choose(&mut self, here: &PageContext) {
         self.take_here(here);
         self.choose_for(here.thread);
     }
 
-    fn take_here(&mut self, here: &Here) {
+    fn take_here(&mut self, here: &PageContext) {
         self.here = here.thread;
         let drafting = here.thread.is_none().then(|| self.project_in(here.machine, here.folder)).flatten();
-        self.drafting = drafting.map(|project| At::new(here.machine, project.id));
+        self.drafting = drafting.map(|project| MachineScoped::new(here.machine, project.id));
     }
 
     pub fn show_archived(&mut self) {
@@ -1106,7 +1109,7 @@ impl List {
         }
     }
 
-    pub fn offered(&mut self, thread: ThreadAt, removable: Option<Removable>) {
+    pub fn offered(&mut self, thread: ThreadAt, removable: Option<RemovableWorktree>) {
         if let Some(confirming) =
             self.confirming.as_mut().filter(|confirming| confirming.target == Target::Thread(thread))
             && matches!(confirming.offer, Offer::Asking)
@@ -1131,7 +1134,7 @@ impl List {
         if let Some(why) = not_removed {
             said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
         }
-        self.said = Some(Said { text: said, refusing: not_removed.is_some() });
+        self.said = Some(StatusLine { text: said, refusing: not_removed.is_some() });
         started_by
     }
 
@@ -1152,27 +1155,35 @@ impl List {
     pub fn removed(&mut self, id: ProjectAt) {
         let Some(named) = self.removing.remove(&id) else { return };
         self.remove_project(id);
-        self.said = Some(Said { text: format!("Removed {named}."), refusing: false });
+        self.said = Some(StatusLine { text: format!("Removed {named}."), refusing: false });
     }
 
     pub fn not_removed(&mut self, id: ProjectAt) {
         self.removing.remove(&id);
     }
 
-    pub fn organized(&mut self, app: &App, thread: ThreadAt, change: &Organize) {
+    pub fn organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction) {
         if self.answered_on_shelf(app, thread, change, None) {
             return;
         }
-        if let (Organize::Archive | Organize::Unarchive, Some(summary)) = (change, self.threads.get(&thread)) {
+        if let (OrganizeAction::Archive | OrganizeAction::Unarchive, Some(summary)) =
+            (change, self.threads.get(&thread))
+        {
             let (_, done) = organizing(change);
             let text = format!("{} {}.", capitalized(done), named(app, &summary.title));
-            self.said = Some(Said { text, refusing: false });
+            self.said = Some(StatusLine { text, refusing: false });
         }
     }
 
     /// `reason` comes from outside, so it goes through [`shown_reason`] and nothing in it reaches past it.
     /// What is left to say of a refusal once the Settled shelf has taken its own.
-    pub fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &Organize, reason: &str) -> Option<String> {
+    pub fn not_organized(
+        &mut self,
+        app: &App,
+        thread: ThreadAt,
+        change: &OrganizeAction,
+        reason: &str,
+    ) -> Option<String> {
         if self.answered_on_shelf(app, thread, change, Some(reason)) {
             return None;
         }
@@ -1181,8 +1192,16 @@ impl List {
     }
 
     /// Whether the answer was for a thread archived with the shelf, which is told of with the rest.
-    fn answered_on_shelf(&mut self, app: &App, thread: ThreadAt, change: &Organize, refused: Option<&str>) -> bool {
-        let Some(shelving) = self.shelving.as_mut().filter(|_| *change == Organize::Archive) else { return false };
+    fn answered_on_shelf(
+        &mut self,
+        app: &App,
+        thread: ThreadAt,
+        change: &OrganizeAction,
+        refused: Option<&str>,
+    ) -> bool {
+        let Some(shelving) = self.shelving.as_mut().filter(|_| *change == OrganizeAction::Archive) else {
+            return false;
+        };
         let Some(title) = shelving.left.remove(&thread) else { return false };
         match refused {
             None => shelving.archived += 1,
@@ -1212,14 +1231,14 @@ impl List {
             .collect()
     }
 
-    pub fn retitled(&mut self, app: &App, retitled: &Retitled) {
+    pub fn retitled(&mut self, app: &App, retitled: &RetitleOutcome) {
         self.said = match retitled {
-            Retitled::Renamed { .. } => return,
-            Retitled::Kept => Some(Said {
+            RetitleOutcome::Renamed { .. } => return,
+            RetitleOutcome::Kept => Some(StatusLine {
                 text: "Title kept: the current title already fits this thread.".to_owned(),
                 refusing: false,
             }),
-            Retitled::Failed { reason } => Some(Said {
+            RetitleOutcome::Failed { reason } => Some(StatusLine {
                 text: format!("Failed to regenerate the thread's title: {}", shown_reason(app, reason)),
                 refusing: true,
             }),
@@ -1249,15 +1268,15 @@ impl List {
     }
 
     fn alone(&self, thread: ThreadAt) -> bool {
-        let project = self.threads.get(&thread).map(|held| At::new(thread.machine, held.project));
-        project.and_then(|project| self.key_of(project)) == Some(Key::NoProject)
+        let project = self.threads.get(&thread).map(|held| MachineScoped::new(thread.machine, held.project));
+        project.and_then(|project| self.key_of(project)) == Some(GroupKey::NoProject)
     }
 
     pub fn turned(&mut self, app: &App, title: &str) {
         self.say(format!("Project created: {}", one_line(app, title)));
     }
 
-    pub fn add_again(&mut self, machine: Machine, folder: &str, here: &Here) {
+    pub fn add_again(&mut self, machine: Machine, folder: &str, here: &PageContext) {
         self.ask_folder(machine, folder, here);
     }
 
@@ -1321,11 +1340,11 @@ impl List {
     }
 
     pub fn tell(&mut self, said: String) {
-        self.said = Some(Said { text: said, refusing: true });
+        self.said = Some(StatusLine { text: said, refusing: true });
     }
 
     pub fn say(&mut self, said: String) {
-        self.said = Some(Said { text: said, refusing: false });
+        self.said = Some(StatusLine { text: said, refusing: false });
     }
 
     pub fn unsay(&mut self) {
@@ -1345,15 +1364,15 @@ impl List {
     }
 
     pub fn passes(&self, key: &KeyEvent) -> bool {
-        let browses = matches!(self.asking, Some(Asking::Folder(_))) && Browser::takes(key);
+        let browses = matches!(self.asking, Some(ListPrompt::Folder(_))) && Browser::takes(key);
         self.types() && self.confirming.is_none() && !key.matches("enter") && !key.matches("escape") && !browses
     }
 
     fn types(&self) -> bool {
-        matches!(self.asking, Some(Asking::Folder(_) | Asking::Name(_)))
+        matches!(self.asking, Some(ListPrompt::Folder(_) | ListPrompt::Name(_)))
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, here: &Here) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, here: &PageContext) -> Option<ListChoice> {
         if self.confirming.is_some() {
             return self.confirm(key);
         }
@@ -1374,14 +1393,14 @@ impl List {
             return None;
         }
         if self.archive && key.matches("escape") {
-            return Some(Chosen::LeftArchive);
+            return Some(ListChoice::LeftArchive);
         }
         if key.matches("escape") {
             return self.run(app, Command::Threads, here);
         }
         if key.matches("enter") && !self.archive {
             return match self.chosen(app) {
-                Some(Spot::Thread(id)) => Some(Chosen::Open(id)),
+                Some(Spot::Thread(id)) => Some(ListChoice::Open(id)),
                 Some(Spot::Project(_)) => self.run(app, Command::NewThread, here),
                 Some(Spot::Settled) => {
                     self.settled_open = !self.settled_open;
@@ -1391,34 +1410,38 @@ impl List {
             };
         }
         let bindings = self.bindings.clone();
-        let pressed =
-            bindings.borrow().pressed(key, Place::List, |command| Some(self.works(app, command, here)), |_| false);
+        let pressed = bindings.borrow().pressed(
+            key,
+            CommandPlace::List,
+            |command| Some(self.works(app, command, here)),
+            |_| false,
+        );
         match pressed {
-            Pressed::Runs(command) => self.run(app, command, here),
-            Pressed::Idle | Pressed::Unbound => None,
+            KeyResolution::Runs(command) => self.run(app, command, here),
+            KeyResolution::Idle | KeyResolution::Unbound => None,
         }
     }
 
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
         if let Some(spot) = self.window.pointed(row).filter(|_| !self.asks_the_user()) {
             self.cursor = Some(spot);
-            return Some(Pointed::enter());
+            return Some(PointerAction::enter());
         }
-        if let (Some(command), Some(Asking::Actions(actions))) = (self.offered.pointed(row), &mut self.asking) {
+        if let (Some(command), Some(ListPrompt::Actions(actions))) = (self.offered.pointed(row), &mut self.asking) {
             actions.on = command;
-            return Some(Pointed::enter());
+            return Some(PointerAction::enter());
         }
         let (at, machines) = (self.asked.pointed(row)?, self.can_add_on());
         match &mut self.asking {
-            Some(Asking::Machine(on)) => *on = *machines.get(at)?,
-            Some(Asking::Folder(browser)) => browser.highlight(at),
+            Some(ListPrompt::Machine(on)) => *on = *machines.get(at)?,
+            Some(ListPrompt::Folder(browser)) => browser.highlight(at),
             _ => return None,
         }
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
     /// Whether the row is a thread's, which then takes the mark.
-    pub fn mark_thread(&mut self, row: Clicked) -> bool {
+    pub fn mark_thread(&mut self, row: RowClick) -> bool {
         let thread = self.window.pointed(row).filter(|spot| matches!(spot, Spot::Thread(_)) && !self.asks_the_user());
         self.cursor = thread.or(self.cursor);
         thread.is_some()
@@ -1449,7 +1472,7 @@ impl List {
         }
     }
 
-    pub fn works(&self, app: &App, command: Command, here: &Here) -> bool {
+    pub fn works(&self, app: &App, command: Command, here: &PageContext) -> bool {
         let chosen = self.chosen(app);
         let thread = self.chosen_thread(app).map(|(_, thread)| thread);
         let project = matches!(chosen, Some(Spot::Project(_)));
@@ -1493,26 +1516,26 @@ impl List {
         }
     }
 
-    pub fn run(&mut self, app: &App, command: Command, here: &Here) -> Option<Chosen> {
+    pub fn run(&mut self, app: &App, command: Command, here: &PageContext) -> Option<ListChoice> {
         let chosen = self.chosen(app);
-        let new = |machine: Machine, agent: Option<&str>, folder: &str| Chosen::New {
+        let new = |machine: Machine, agent: Option<&str>, folder: &str| ListChoice::New {
             machine,
             agent: agent.map(str::to_owned),
             folder: folder.to_owned(),
         };
         match (command, chosen) {
-            (Command::Threads, _) => Some(Chosen::Back),
+            (Command::Threads, _) => Some(ListChoice::Back),
             (Command::AddProject, _) => {
                 match self.can_add_on()[..] {
                     [only] => self.ask_folder(only, ADD_FROM, here),
-                    _ => self.asking = Some(Asking::Machine(Machine::HERE)),
+                    _ => self.asking = Some(ListPrompt::Machine(Machine::HERE)),
                 }
                 None
             }
-            (Command::Jump(row), _) => self.nth_thread(row, self.here).map(Chosen::Open),
+            (Command::Jump(row), _) => self.nth_thread(row, self.here).map(ListChoice::Open),
             (Command::NewThread, Some(Spot::Thread(id))) => {
                 let thread = self.threads.get(&id)?;
-                let project = self.projects.get(&At::new(id.machine, thread.project));
+                let project = self.projects.get(&MachineScoped::new(id.machine, thread.project));
                 let folder = project.map_or(&thread.folder, |project| &project.folder);
                 Some(new(id.machine, here.agent, folder))
             }
@@ -1521,31 +1544,36 @@ impl List {
                 Some(new(id.machine, here.agent, &project.folder))
             }
             (Command::NewThread, None) => Some(new(here.machine, here.agent, here.folder)),
-            (Command::Defaults, Some(Spot::Project(key))) => Some(Chosen::Defaults(self.acts_on(key, here.machine)?.0)),
+            (Command::Defaults, Some(Spot::Project(key))) => {
+                Some(ListChoice::Defaults(self.acts_on(key, here.machine)?.0))
+            }
             (Command::Rename, Some(Spot::Project(key))) => {
                 let (id, project) = self.acts_on(key, here.machine)?;
                 let title = project.title.clone();
-                self.ask(Asking::Name(Target::Project(id)), &title);
+                self.ask(ListPrompt::Name(Target::Project(id)), &title);
                 None
             }
             (Command::Rename, Some(Spot::Thread(id))) => {
                 let title = self.threads.get(&id)?.title.clone();
-                self.ask(Asking::Name(Target::Thread(id)), &title);
+                self.ask(ListPrompt::Name(Target::Thread(id)), &title);
                 None
             }
-            (Command::Retitle, Some(Spot::Thread(id))) => Some(Chosen::Retitle(id)),
-            (Command::Unread, Some(Spot::Thread(id))) => Some(Chosen::MarkUnread(id)),
+            (Command::Retitle, Some(Spot::Thread(id))) => Some(ListChoice::Retitle(id)),
+            (Command::Unread, Some(Spot::Thread(id))) => Some(ListChoice::MarkUnread(id)),
             (Command::TurnIntoProject, Some(Spot::Thread(id))) => {
-                Some(Chosen::TurnIntoProject(id, self.threads.get(&id)?.title.clone()))
+                Some(ListChoice::TurnIntoProject(id, self.threads.get(&id)?.title.clone()))
             }
             (Command::Pin, Some(Spot::Thread(thread))) => {
-                let change =
-                    if self.threads.get(&thread)?.place.pinned.is_some() { Organize::Unpin } else { Organize::Pin };
-                Some(Chosen::Organize { thread, change })
+                let change = if self.threads.get(&thread)?.place.pinned.is_some() {
+                    OrganizeAction::Unpin
+                } else {
+                    OrganizeAction::Pin
+                };
+                Some(ListChoice::Organize { thread, change })
             }
             (Command::Settle, Some(Spot::Thread(thread))) => self.settle(thread),
             (Command::Archive, Some(Spot::Thread(thread))) => {
-                Some(Chosen::Organize { thread, change: Organize::Archive })
+                Some(ListChoice::Organize { thread, change: OrganizeAction::Archive })
             }
             (Command::ArchiveSettled, _) if self.shelving.is_some() => {
                 self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
@@ -1555,14 +1583,14 @@ impl List {
                 let threads = self.on_shelf();
                 let left = threads.iter().filter_map(|at| Some((*at, self.threads.get(at)?.title.clone()))).collect();
                 self.shelving = Some(Shelving { left, ..Shelving::default() });
-                Some(Chosen::ArchiveSettled(threads))
+                Some(ListChoice::ArchiveSettled(threads))
             }
             (Command::Unarchive, Some(Spot::Thread(thread))) => {
-                Some(Chosen::Organize { thread, change: Organize::Unarchive })
+                Some(ListChoice::Organize { thread, change: OrganizeAction::Unarchive })
             }
             (Command::ThreadActions, Some(Spot::Thread(thread))) => {
                 let on = *self.actions(app, here).first()?;
-                self.asking = Some(Asking::Actions(Actions { thread, on }));
+                self.asking = Some(ListPrompt::Actions(ThreadActionsMenu { thread, on }));
                 None
             }
             (Command::Delete, Some(Spot::Thread(id))) => self.ask_delete(app, Target::Thread(id)),
@@ -1574,16 +1602,16 @@ impl List {
         }
     }
 
-    fn actions(&self, app: &App, here: &Here) -> Vec<Command> {
+    fn actions(&self, app: &App, here: &PageContext) -> Vec<Command> {
         ACTIONS.iter().copied().filter(|command| self.works(app, *command, here)).collect()
     }
 
     /// The command chosen runs as its key would, the menu gone.
-    fn act(&mut self, app: &App, key: &KeyEvent, actions: Actions, here: &Here) -> Option<Chosen> {
+    fn act(&mut self, app: &App, key: &KeyEvent, actions: ThreadActionsMenu, here: &PageContext) -> Option<ListChoice> {
         let offered = self.actions(app, here);
         let bindings = self.bindings.clone();
         let entry = |command| offered.contains(&command).then_some(true);
-        if let Pressed::Runs(command) = bindings.borrow().pressed(key, Place::List, entry, |_| false) {
+        if let KeyResolution::Runs(command) = bindings.borrow().pressed(key, CommandPlace::List, entry, |_| false) {
             return self.run(app, command, here);
         }
         let at = offered.iter().position(|command| *command == actions.on).unwrap_or(0);
@@ -1594,11 +1622,11 @@ impl List {
             () => 0,
         };
         let on = offered.get(at.saturating_add_signed(by).min(offered.len().saturating_sub(1)));
-        self.asking = on.map(|on| Asking::Actions(Actions { on: *on, ..actions }));
+        self.asking = on.map(|on| ListPrompt::Actions(ThreadActionsMenu { on: *on, ..actions }));
         None
     }
 
-    fn ask_delete(&mut self, app: &App, target: Target) -> Option<Chosen> {
+    fn ask_delete(&mut self, app: &App, target: Target) -> Option<ListChoice> {
         let offer = match target {
             Target::Thread(id) if self.threads.get(&id)?.worktree => Offer::Asking,
             _ => Offer::Nothing,
@@ -1615,7 +1643,7 @@ impl List {
             self.tell(too_small(&confirmation));
         } else {
             let asks = match (target, &confirmation.offer) {
-                (Target::Thread(id), Offer::Asking) => Some(Chosen::Ask(id)),
+                (Target::Thread(id), Offer::Asking) => Some(ListChoice::Ask(id)),
                 _ => None,
             };
             self.confirming = Some(confirmation);
@@ -1640,7 +1668,7 @@ impl List {
         (machines, place)
     }
 
-    fn choose_machine(&mut self, key: &KeyEvent, at: Machine, here: &Here) -> Option<Chosen> {
+    fn choose_machine(&mut self, key: &KeyEvent, at: Machine, here: &PageContext) -> Option<ListChoice> {
         let (machines, place) = self.machine_choices(at);
         let by = match () {
             () if key.matches("enter") => {
@@ -1652,11 +1680,17 @@ impl List {
             () => 0,
         };
         let place = place.saturating_add_signed(by).min(machines.len() - 1);
-        self.asking = Some(Asking::Machine(machines[place]));
+        self.asking = Some(ListPrompt::Machine(machines[place]));
         None
     }
 
-    fn answered(&mut self, app: &App, key: &KeyEvent, mut asking: Asking, here: &Here) -> Option<Chosen> {
+    fn answered(
+        &mut self,
+        app: &App,
+        key: &KeyEvent,
+        mut asking: ListPrompt,
+        here: &PageContext,
+    ) -> Option<ListChoice> {
         self.said = None;
         if key.matches("escape") {
             self.hide_question(app);
@@ -1665,9 +1699,9 @@ impl List {
         let value = self.input.value();
         let (typed, title) = (value.trim(), value.trim().to_owned());
         let chosen = match &mut asking {
-            Asking::Machine(at) => return self.choose_machine(key, *at, here),
-            Asking::Actions(actions) => return self.act(app, key, *actions, here),
-            Asking::Folder(browser) => {
+            ListPrompt::Machine(at) => return self.choose_machine(key, *at, here),
+            ListPrompt::Actions(actions) => return self.act(app, key, *actions, here),
+            ListPrompt::Folder(browser) => {
                 let machine = browser.machine();
                 match browser.key(key, &value) {
                     Step::Stays => Err(None),
@@ -1677,22 +1711,22 @@ impl List {
                     }
                     Step::Adds(path) => self
                         .folder_from(machine, &path, here)
-                        .map(|folder| Some(Chosen::Add { machine, folder }))
+                        .map(|folder| Some(ListChoice::Add { machine, folder }))
                         .map_err(Some),
                 }
             }
-            Asking::Name(Target::Thread(_)) if typed.is_empty() => {
+            ListPrompt::Name(Target::Thread(_)) if typed.is_empty() => {
                 Err(Some("A thread's title cannot be empty.".to_owned()))
             }
-            Asking::Name(Target::Project(_)) if typed.is_empty() => {
+            ListPrompt::Name(Target::Project(_)) if typed.is_empty() => {
                 Err(Some("A project's name cannot be empty.".to_owned()))
             }
-            Asking::Name(Target::Thread(thread)) => Ok(self
+            ListPrompt::Name(Target::Thread(thread)) => Ok(self
                 .threads
                 .get(thread)
                 .filter(|listed| listed.title != typed)
-                .map(|_| Chosen::Organize { thread: *thread, change: Organize::Rename(title) })),
-            Asking::Name(Target::Project(project)) => Ok(Some(Chosen::Rename { project: *project, title })),
+                .map(|_| ListChoice::Organize { thread: *thread, change: OrganizeAction::Rename(title) })),
+            ListPrompt::Name(Target::Project(project)) => Ok(Some(ListChoice::Rename { project: *project, title })),
         };
         match chosen {
             Ok(chosen) => {
@@ -1710,7 +1744,7 @@ impl List {
     }
 
     /// Any path not from `.` goes as typed: only the daemon knows its home directory.
-    fn folder_from(&self, machine: Machine, typed: &str, here: &Here) -> Result<String, String> {
+    fn folder_from(&self, machine: Machine, typed: &str, here: &PageContext) -> Result<String, String> {
         let typed = typed.trim();
         let relative = matches!(typed, "." | "..") || typed.starts_with("./") || typed.starts_with("../");
         if !relative {
@@ -1720,7 +1754,7 @@ impl List {
         Ok(format!("{}/{typed}", from.trim_end_matches('/')))
     }
 
-    fn start_from(&self, machine: Machine, here: &Here) -> Option<&str> {
+    fn start_from(&self, machine: Machine, here: &PageContext) -> Option<&str> {
         let project = match here.machine == machine {
             true => {
                 here.project.and_then(|id| self.projects.get(&id)).or_else(|| self.project_in(machine, here.folder))
@@ -1730,14 +1764,14 @@ impl List {
         project.map(|project| project.folder.as_str())
     }
 
-    fn ask_folder(&mut self, machine: Machine, value: &str, here: &Here) {
+    fn ask_folder(&mut self, machine: Machine, value: &str, here: &PageContext) {
         let from = self.start_from(machine, here).map(str::to_owned);
         self.asked.to_first();
-        self.ask(Asking::Folder(Browser::new(machine, from)), value);
+        self.ask(ListPrompt::Folder(Browser::new(machine, from)), value);
     }
 
     pub fn browse(&mut self) -> Option<(Machine, ClientMessage)> {
-        let Some(Asking::Folder(browser)) = &mut self.asking else { return None };
+        let Some(ListPrompt::Folder(browser)) = &mut self.asking else { return None };
         let requests = &mut self.requests;
         let asks = browser.asks(&self.input.value(), || {
             *requests += 1;
@@ -1747,14 +1781,14 @@ impl List {
     }
 
     pub fn not_browsed(&mut self) {
-        if let Some(Asking::Folder(browser)) = &mut self.asking {
+        if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
             browser.unasked();
         }
     }
 
-    pub fn browsed(&mut self, machine: Machine, request: u64, listed: Listed) -> bool {
+    pub fn browsed(&mut self, machine: Machine, request: u64, listed: FolderListing) -> bool {
         match &mut self.asking {
-            Some(Asking::Folder(browser)) => browser.listed(machine, request, listed),
+            Some(ListPrompt::Folder(browser)) => browser.listed(machine, request, listed),
             _ => false,
         }
     }
@@ -1764,12 +1798,12 @@ impl List {
     }
 
     pub fn typed_anew(&mut self) {
-        if let Some(Asking::Folder(browser)) = &mut self.asking {
+        if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
             browser.typed_anew();
         }
     }
 
-    fn ask(&mut self, asking: Asking, value: &str) {
+    fn ask(&mut self, asking: ListPrompt, value: &str) {
         self.asking = Some(asking);
         self.input.set_value(value);
         self.take_typing();
@@ -1793,7 +1827,7 @@ impl List {
 
     /// Ctrl+Y and Ctrl+W are never text. Either pressed before the confirmation is armed keeps the thread, so a key
     /// held down from then finds nothing to confirm.
-    fn confirm(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    fn confirm(&mut self, key: &KeyEvent) -> Option<ListChoice> {
         if key.kind == KeyEventKind::Repeat {
             return None;
         }
@@ -1806,14 +1840,14 @@ impl List {
         };
         if armed {
             return Some(match confirmation.target {
-                Target::Thread(thread) => Chosen::Delete { thread, remove_worktree },
-                Target::Project(project) => Chosen::Remove(project),
+                Target::Thread(thread) => ListChoice::Delete { thread, remove_worktree },
+                Target::Project(project) => ListChoice::Remove(project),
             });
         }
         let acts = if confirmation.is_removal() { "removes" } else { "deletes" };
         let early =
             format!("Kept: {named} {acts} only once the question has shown for half a second, and names itself then.");
-        self.said = Some(Said { text: early, refusing: false });
+        self.said = Some(StatusLine { text: early, refusing: false });
         None
     }
 
@@ -1878,14 +1912,14 @@ impl List {
     }
 
     /// None where too little of what it names fits to tell it by.
-    fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<Asked> {
+    fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<ConfirmQuestion> {
         match confirming.target {
             Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
             Target::Project(project) => self.removal(app, project),
         }
     }
 
-    fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Asked> {
+    fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<ConfirmQuestion> {
         let theme = app.theme();
         let (inside, muted) = (self.asked_inside(), theme.muted);
         let question = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
@@ -1904,7 +1938,7 @@ impl List {
             )),
         };
         says.extend(with.iter().chain(&running).flat_map(|line| colored(app, line, inside, muted)));
-        if let Offer::Worktree(Removable { folder, uncommitted }) = offer {
+        if let Offer::Worktree(RemovableWorktree { folder, uncommitted }) = offer {
             let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
             let offer = format!(
                 "It is the only thread in its worktree, {name}, which ctrl+w removes with it. Its branch stays either way."
@@ -1914,10 +1948,10 @@ impl List {
                 says.extend(colored(app, &losing, inside, theme.warning));
             }
         }
-        Some(Asked { question, says })
+        Some(ConfirmQuestion { question, says })
     }
 
-    fn removal(&self, app: &App, id: ProjectAt) -> Option<Asked> {
+    fn removal(&self, app: &App, id: ProjectAt) -> Option<ConfirmQuestion> {
         let theme = app.theme();
         let (inside, muted) = (self.asked_inside(), theme.muted);
         let project = self.projects.get(&id)?;
@@ -1937,10 +1971,10 @@ impl List {
         let mut says = vec![(path, muted)];
         let said = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(REMOVES.iter().copied());
         says.extend(said.flat_map(|said| colored(app, said, inside, muted)));
-        Some(Asked { question, says })
+        Some(ConfirmQuestion { question, says })
     }
 
-    fn whole(&self, app: &App, confirming: &Confirmation) -> Option<Asked> {
+    fn whole(&self, app: &App, confirming: &Confirmation) -> Option<ConfirmQuestion> {
         let keys = confirming.keys();
         let room = self.popup.room();
         let shown = keys_line::lines(app, keys, usize::from(room.width()), usize::MAX);
@@ -1949,7 +1983,7 @@ impl List {
         self.confirmation(app, confirming).filter(|asked| named && asked.rows() + shown.len() <= rows)
     }
 
-    pub fn draw(&mut self, app: &App, here: &Here) {
+    pub fn draw(&mut self, app: &App, here: &PageContext) {
         self.take_here(here);
         if !self.covered {
             return self.draw_now(app, here);
@@ -1962,7 +1996,7 @@ impl List {
         (self.confirming, self.asking) = asked;
     }
 
-    fn draw_now(&mut self, app: &App, here: &Here) {
+    fn draw_now(&mut self, app: &App, here: &PageContext) {
         let theme = app.theme();
         let fill = if self.column { theme.surface } else { theme.background };
         self.view.bg(fill);
@@ -1971,7 +2005,7 @@ impl List {
         self.keys.fg(theme.muted);
         self.says.fg(theme.foreground);
         self.input.in_theme(&theme);
-        dialog::dress(app, &self.heading, Some(&self.aside), &self.answers);
+        dialog::apply_theme(app, &self.heading, Some(&self.aside), &self.answers);
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
@@ -2189,8 +2223,8 @@ impl List {
 
     /// `marked` counts from the first row drawn. The list's view is at the screen's top left, where the menu is held
     /// from.
-    fn draw_menu(&self, app: &App, here: &Here, marked: Option<usize>) {
-        let Some((Asking::Actions(actions), marked)) = self.asking.as_ref().zip(marked) else { return };
+    fn draw_menu(&self, app: &App, here: &PageContext, marked: Option<usize>) {
+        let Some((ListPrompt::Actions(actions), marked)) = self.asking.as_ref().zip(marked) else { return };
         let on = actions.on;
         let theme = app.theme();
         let bindings = self.bindings.borrow();
@@ -2267,7 +2301,7 @@ impl List {
             self.confirming = None;
             self.tell(ended);
         }
-        if let Some(Asking::Actions(actions)) = &self.asking
+        if let Some(ListPrompt::Actions(actions)) = &self.asking
             && self.cursor != Some(Spot::Thread(actions.thread))
         {
             self.asking = None;
@@ -2275,7 +2309,7 @@ impl List {
     }
 
     fn draw_question(&mut self, app: &App) {
-        let menu = matches!(self.asking, Some(Asking::Actions(_)));
+        let menu = matches!(self.asking, Some(ListPrompt::Actions(_)));
         if !self.keyboard || !self.asks_the_user() || menu {
             self.popup.view.visible(false);
             return;
@@ -2289,7 +2323,7 @@ impl List {
     }
 
     /// Until the key acts, blank rows hold the keys' place, so nothing moves as they come and no key shows to click.
-    fn draw_confirmation(&mut self, app: &App, asked: Asked) {
+    fn draw_confirmation(&mut self, app: &App, asked: ConfirmQuestion) {
         let width = usize::from(self.popup.room().width());
         self.heading.set_text(asked.question.join("\n"));
         self.aside.set_text("");
@@ -2325,17 +2359,17 @@ impl List {
         let (width, height) = (usize::from(self.popup.room().width()), usize::from(self.popup.room().height()));
         let inside = self.asked_inside();
         let (heading, aside, keys) = match &self.asking {
-            Some(Asking::Machine(_)) => ("Add project", None, MACHINE_KEYS.to_vec()),
-            Some(Asking::Folder(browser)) => {
+            Some(ListPrompt::Machine(_)) => ("Add project", None, MACHINE_KEYS.to_vec()),
+            Some(ListPrompt::Folder(browser)) => {
                 let on = self.machines.paired_name(browser.machine()).map(|name| format!("on {}", one_line(app, name)));
                 ("Add project", on, browser.keys(&self.input.value()))
             }
-            Some(Asking::Name(Target::Project(id))) => {
+            Some(ListPrompt::Name(Target::Project(id))) => {
                 let on = self.project_named(app, *id).map(|(_, on)| on.trim().to_owned()).filter(|on| !on.is_empty());
                 ("Rename project", on, RENAME_KEYS.to_vec())
             }
-            Some(Asking::Name(Target::Thread(_))) => ("Rename thread", None, RENAME_KEYS.to_vec()),
-            Some(Asking::Actions(_)) | None => return,
+            Some(ListPrompt::Name(Target::Thread(_))) => ("Rename thread", None, RENAME_KEYS.to_vec()),
+            Some(ListPrompt::Actions(_)) | None => return,
         };
         let aside = aside.map(|aside| cut_end(app, &aside, inside.saturating_sub(columns(app, heading) + 1)));
         self.heading.set_text(cut_end(app, heading, inside));
@@ -2344,7 +2378,7 @@ impl List {
         self.answers.set_text(self.named.asked(app, &keys, width));
         let mut left = height.saturating_sub(1 + self.named.rows());
         let machines = match self.asking {
-            Some(Asking::Machine(at)) => Some(self.machine_choices(at)),
+            Some(ListPrompt::Machine(at)) => Some(self.machine_choices(at)),
             _ => None,
         };
         self.choices.visible(machines.is_some());
@@ -2354,9 +2388,9 @@ impl List {
                     .machines
                     .paired_name(*machine)
                     .map_or_else(|| "This machine".to_owned(), |name| one_line(app, name));
-                Drawn::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
+                ChooserLine::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
             });
-            let lines: Vec<Drawn> = named.collect();
+            let lines: Vec<ChooserLine> = named.collect();
             self.asked.to_first();
             draw_choices(app, &self.choices, &lines, &self.asked, lines.len().min(left), inside, &theme);
         }
@@ -2369,7 +2403,7 @@ impl List {
         let refusing = said.is_none_or(|said| said.refusing);
         self.refusal.fg(if refusing { theme.error } else { theme.muted }).visible(!refusal.is_empty());
         self.refusal.set_text(refusal.join("\n"));
-        let Some(Asking::Folder(browser)) = &self.asking else {
+        let Some(ListPrompt::Folder(browser)) = &self.asking else {
             self.folders.visible(false);
             return;
         };
@@ -2379,7 +2413,7 @@ impl List {
         self.folders.visible(rows > 0);
     }
 
-    fn keys_now(&self, app: &App, here: &Here) -> Vec<Hint> {
+    fn keys_now(&self, app: &App, here: &PageContext) -> Vec<Hint> {
         let named = match self.cursor {
             Some(Spot::Thread(_)) if self.archive => ARCHIVED_KEYS,
             _ if self.archive => ARCHIVE_KEYS,
@@ -2413,7 +2447,7 @@ impl List {
     }
 
     /// While the list asks, its rows of keys stay, empty, so nothing under the dialog moves.
-    fn draw_foot(&mut self, app: &App, here: &Here) -> usize {
+    fn draw_foot(&mut self, app: &App, here: &PageContext) -> usize {
         let theme = app.theme();
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
@@ -2484,8 +2518,8 @@ fn colored(app: &App, text: &str, inside: usize, color: Color) -> Vec<(String, C
     wrapped(app, text, inside).into_iter().map(|line| (line, color)).collect()
 }
 
-fn losing(uncommitted: Option<Uncommitted>) -> Option<String> {
-    let Some(Uncommitted { changed, untracked }) = uncommitted else {
+fn losing(uncommitted: Option<UncommittedCounts>) -> Option<String> {
+    let Some(UncommittedCounts { changed, untracked }) = uncommitted else {
         return Some("Git could not say what removing it would lose.".to_owned());
     };
     let counted = |count: u64, one: &str, many: &str| match count {
@@ -2526,15 +2560,15 @@ fn first(rows: &[Row]) -> Option<Spot> {
     thread.or(rows.first()).map(Row::spot)
 }
 
-pub fn organizing(change: &Organize) -> (&'static str, &'static str) {
+pub fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
     match change {
-        Organize::Rename(_) => ("rename", "renamed"),
-        Organize::Pin => ("pin", "pinned"),
-        Organize::Unpin => ("unpin", "unpinned"),
-        Organize::Settle => ("settle", "settled"),
-        Organize::Unsettle => ("un-settle", "un-settled"),
-        Organize::Archive => ("archive", "archived"),
-        Organize::Unarchive => ("unarchive", "unarchived"),
+        OrganizeAction::Rename(_) => ("rename", "renamed"),
+        OrganizeAction::Pin => ("pin", "pinned"),
+        OrganizeAction::Unpin => ("unpin", "unpinned"),
+        OrganizeAction::Settle => ("settle", "settled"),
+        OrganizeAction::Unsettle => ("un-settle", "un-settled"),
+        OrganizeAction::Archive => ("archive", "archived"),
+        OrganizeAction::Unarchive => ("unarchive", "unarchived"),
     }
 }
 
@@ -2554,7 +2588,7 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     let shown = |(at, _): &(&ThreadAt, &ThreadSummary)| family.parent(**at).is_none();
     let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
     for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
-        under.entry(At::new(at.machine, thread.project)).or_default().push((at.machine, thread));
+        under.entry(MachineScoped::new(at.machine, thread.project)).or_default().push((at.machine, thread));
     }
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
@@ -2609,7 +2643,7 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
         settled.sort_unstable_by_key(|(machine, thread, ..)| {
             (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
         });
-        settled.retain(|(machine, thread, ..)| open || Some(At::new(*machine, thread.id)) == here);
+        settled.retain(|(machine, thread, ..)| open || Some(MachineScoped::new(*machine, thread.id)) == here);
         rows.extend(settled.into_iter().map(apart));
     }
     rows
@@ -2620,7 +2654,9 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, Place, Removable, ThreadEvent, Uncommitted};
+    use lithium_protocol::{
+        ClientMessage, DaemonMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts,
+    };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;
@@ -2716,10 +2752,20 @@ mod tests {
     fn archiving_the_settled_threads_archives_every_settled_thread_and_no_other_whatever_row_is_marked() {
         let mut threads = threads();
         let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
-        threads.push(kept(5, PROJECT, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
-        threads.push(kept(6, PROJECT, "Settled work", Place { settled: Some(1), ..Place::default() }));
-        threads.push(kept(7, PROJECT, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
-        threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
+        threads.push(kept(5, PROJECT, "Pinned work", ThreadPlace { pinned: Some(1), ..ThreadPlace::default() }));
+        threads.push(kept(6, PROJECT, "Settled work", ThreadPlace { settled: Some(1), ..ThreadPlace::default() }));
+        threads.push(kept(
+            7,
+            PROJECT,
+            "Archived work",
+            ThreadPlace { archived: Some(1), settled: Some(1), pinned: None },
+        ));
+        threads.push(kept(
+            9,
+            "/srv/quiet",
+            "Settled aside",
+            ThreadPlace { settled: Some(2), ..ThreadPlace::default() },
+        ));
         let (app, sent) = listing(100, 24, threads);
         app.press("alt+l");
         sent.borrow_mut().clear();
@@ -2727,7 +2773,7 @@ mod tests {
 
         let mut archived: Vec<u64> = (sent.borrow().iter())
             .filter_map(|message| match message {
-                ClientMessage::Organize { thread, change: Organize::Archive } => Some(thread.0),
+                ClientMessage::Organize { thread, change: OrganizeAction::Archive } => Some(thread.0),
                 _ => None,
             })
             .collect();
@@ -2739,11 +2785,21 @@ mod tests {
     fn every_thread_shows_pinned_above_the_projects_active_in_its_folder_and_settled_under_their_row() {
         let mut threads = threads();
         let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
-        threads.push(kept(5, PROJECT, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
-        threads.push(kept(6, PROJECT, "Settled work", Place { settled: Some(1), ..Place::default() }));
-        threads.push(kept(7, PROJECT, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
-        threads.push(kept(8, "/srv/quiet", "Pinned aside", Place { pinned: Some(2), ..Place::default() }));
-        threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
+        threads.push(kept(5, PROJECT, "Pinned work", ThreadPlace { pinned: Some(1), ..ThreadPlace::default() }));
+        threads.push(kept(6, PROJECT, "Settled work", ThreadPlace { settled: Some(1), ..ThreadPlace::default() }));
+        threads.push(kept(
+            7,
+            PROJECT,
+            "Archived work",
+            ThreadPlace { archived: Some(1), settled: Some(1), pinned: None },
+        ));
+        threads.push(kept(8, "/srv/quiet", "Pinned aside", ThreadPlace { pinned: Some(2), ..ThreadPlace::default() }));
+        threads.push(kept(
+            9,
+            "/srv/quiet",
+            "Settled aside",
+            ThreadPlace { settled: Some(2), ..ThreadPlace::default() },
+        ));
         let (app, _) = listing(100, 24, threads);
         app.press("alt+l");
         let listed = settled(&app);
@@ -2941,7 +2997,7 @@ mod tests {
         assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
     }
 
-    fn confirming_worktree(removable: Option<Removable>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    fn confirming_worktree(removable: Option<RemovableWorktree>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let mut threads = threads();
         threads[3].worktree = true;
         let (app, sent) = listing(80, 24, threads);
@@ -2952,9 +3008,9 @@ mod tests {
         (app, sent)
     }
 
-    fn worktree(uncommitted: Option<Uncommitted>) -> Option<Removable> {
+    fn worktree(uncommitted: Option<UncommittedCounts>) -> Option<RemovableWorktree> {
         let folder = "/home/someone/.lithium/worktrees/project/lithium-1".to_owned();
-        Some(Removable { folder, uncommitted })
+        Some(RemovableWorktree { folder, uncommitted })
     }
 
     fn deletions(sent: &RefCell<Vec<ClientMessage>>) -> Vec<(u64, bool)> {
@@ -2969,12 +3025,12 @@ mod tests {
 
     #[test]
     fn a_thread_alone_in_its_worktree_offers_ctrl_w_to_delete_the_worktree_too_saying_what_it_would_lose() {
-        let (app, sent) = confirming_worktree(worktree(Some(Uncommitted { changed: 2, untracked: 1 })));
+        let (app, sent) = confirming_worktree(worktree(Some(UncommittedCounts { changed: 2, untracked: 1 })));
         let asked: Vec<ClientMessage> = sent.borrow().clone();
         app.advance(ARM_AFTER);
         let offered = rows(&settled(&app)).join(" ");
         app.press("ctrl+w");
-        let (again, again_sent) = confirming_worktree(worktree(Some(Uncommitted::default())));
+        let (again, again_sent) = confirming_worktree(worktree(Some(UncommittedCounts::default())));
         again.advance(ARM_AFTER);
         let clean = rows(&settled(&again)).join(" ");
         again.press("ctrl+y");
@@ -3006,7 +3062,7 @@ mod tests {
 
     #[test]
     fn a_deletion_whose_worktree_was_not_removed_says_why() {
-        let (app, _) = confirming_worktree(worktree(Some(Uncommitted::default())));
+        let (app, _) = confirming_worktree(worktree(Some(UncommittedCounts::default())));
         app.advance(ARM_AFTER);
         app.press("ctrl+w");
         let not_removed = Some("Git would not remove the worktree".to_owned());

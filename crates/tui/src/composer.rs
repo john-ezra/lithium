@@ -1,6 +1,6 @@
 use crate::click::Clicks;
 use crate::fit::{columns, cut_end};
-use crate::keys_line::{Line, Named};
+use crate::keys_line::{Line, NamedKeys};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -23,15 +23,15 @@ pub struct Row {
     pub view: View,
     left: Text,
     right: Text,
-    left_keys: Named,
-    right_keys: Named,
+    left_keys: NamedKeys,
+    right_keys: NamedKeys,
 }
 
 impl Row {
     pub fn new(app: &App, clicks: &Clicks) -> Self {
         let (left, right) = (Text::new(app, "").wrap(WrapMode::None), Text::new(app, "").wrap(WrapMode::None));
         let view = View::new(app).row().justify(Justify::SpaceBetween).child(&left).child(&right);
-        let (left_keys, right_keys) = (Named::new(clicks), Named::new(clicks));
+        let (left_keys, right_keys) = (NamedKeys::new(clicks), NamedKeys::new(clicks));
         left_keys.clicked_in(&left);
         right_keys.clicked_in(&right);
         Self { view, left, right, left_keys, right_keys }

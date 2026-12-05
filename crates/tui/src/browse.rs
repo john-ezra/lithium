@@ -1,12 +1,12 @@
 //! A listing is taken, shown, and acted on only as the answer to the folder asked for last, of the machine asked, and
 //! only while that is the folder typed, so that Enter never adds a folder another's listing made it seem to name.
 
-use crate::chooser::Drawn;
+use crate::chooser::ChooserLine;
 use crate::fit::one_line;
 use crate::keys::Hint;
 use crate::machine::Machine;
 use crate::menu::matching;
-use lithium_protocol::{ClientMessage, Folder, Listed};
+use lithium_protocol::{ClientMessage, Folder, FolderListing};
 use opentui::input::KeyEvent;
 use opentui::prelude::App;
 use unicode_normalization::UnicodeNormalization;
@@ -29,7 +29,7 @@ pub struct Browser {
     from: Option<String>,
     /// The request's number, and the folder.
     asked: Option<(u64, String)>,
-    listed: Option<Listed>,
+    listed: Option<FolderListing>,
     /// Counts `..` where it shows.
     highlighted: Option<usize>,
 }
@@ -84,7 +84,7 @@ impl Browser {
         self.highlighted = None;
     }
 
-    pub fn listed(&mut self, machine: Machine, request: u64, listed: Listed) -> bool {
+    pub fn listed(&mut self, machine: Machine, request: u64, listed: FolderListing) -> bool {
         if machine != self.machine || self.asked.as_ref().is_none_or(|(asked, _)| *asked != request) {
             return false;
         }
@@ -139,7 +139,7 @@ impl Browser {
         let as_typed = value.trim().to_owned();
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return as_typed };
         match (typed.part, self.listing(value)) {
-            ("", Some(Listed::Folders { parent, .. })) => parent.clone(),
+            ("", Some(FolderListing::Folders { parent, .. })) => parent.clone(),
             ("", _) => as_typed,
             (part, _) => visible(self.folders(value), part).1.map_or(as_typed, |folder| folder.path.clone()),
         }
@@ -151,7 +151,7 @@ impl Browser {
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return false };
         let Some(listing) = self.listing(value) else { return false };
         match typed.part {
-            "" => matches!(listing, Listed::Unread { .. }),
+            "" => matches!(listing, FolderListing::Unread { .. }),
             part => visible(self.folders(value), part).1.is_none(),
         }
     }
@@ -169,20 +169,20 @@ impl Browser {
         keys.into_iter().chain([Hint::own("esc", "cancel")]).collect()
     }
 
-    pub fn lines(&self, app: &App, value: &str) -> Vec<Drawn> {
+    pub fn lines(&self, app: &App, value: &str) -> Vec<ChooserLine> {
         if typed(value).is_none() {
             return Vec::new();
         }
         if !self.can_list(value) {
-            return vec![Drawn::Said(NEEDS_PROJECT.to_owned())];
+            return vec![ChooserLine::Said(NEEDS_PROJECT.to_owned())];
         }
         let mut lines = Vec::new();
         if self.listing(value).is_none() && self.asked.is_some() {
-            lines.push(Drawn::Said(LOADING.to_owned()));
+            lines.push(ChooserLine::Said(LOADING.to_owned()));
         }
         let rows = self.rows(value);
         if !rows.is_empty() {
-            lines.push(Drawn::Heading(HEADING.to_owned()));
+            lines.push(ChooserLine::Heading(HEADING.to_owned()));
         }
         for (at, row) in rows.into_iter().enumerate() {
             let name = match row {
@@ -190,10 +190,10 @@ impl Browser {
                 Row::Folder(folder) => one_line(app, &folder.name),
             };
             let on_cursor = self.highlighted == Some(at);
-            lines.push(Drawn::Choice { name, description: String::new(), chosen: false, on_cursor });
+            lines.push(ChooserLine::Choice { name, description: String::new(), chosen: false, on_cursor });
         }
         if lines.is_empty() && self.creates(value) {
-            lines.push(Drawn::Said(CREATES.to_owned()));
+            lines.push(ChooserLine::Said(CREATES.to_owned()));
         }
         lines
     }
@@ -202,7 +202,7 @@ impl Browser {
         self.from.is_some() || !relative(value)
     }
 
-    fn listing(&self, value: &str) -> Option<&Listed> {
+    fn listing(&self, value: &str) -> Option<&FolderListing> {
         let typed = typed(value)?;
         self.asked.as_ref().filter(|(_, folder)| folder == typed.folder)?;
         self.listed.as_ref()
@@ -210,7 +210,7 @@ impl Browser {
 
     fn folders(&self, value: &str) -> &[Folder] {
         match self.listing(value) {
-            Some(Listed::Folders { folders, .. }) => folders,
+            Some(FolderListing::Folders { folders, .. }) => folders,
             _ => &[],
         }
     }

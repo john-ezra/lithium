@@ -1,6 +1,6 @@
 use crate::link::Link;
 use crate::machine::{Machine, Machines};
-use crate::screen::Start;
+use crate::screen::StartPage;
 use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
@@ -72,7 +72,7 @@ impl Places {
 struct Stalls;
 
 impl Agent for Stalls {
-    fn run_turn<'a>(&'a mut self, _start: lithiumd::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: lithiumd::TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");
             turn.append(&reply, &format!("{REPLY_STARTS} agent that stalls, "));
@@ -91,9 +91,9 @@ struct Noting {
 }
 
 impl Noting {
-    fn hand_over(&self, start: lithiumd::Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+    fn hand_over(&self, start: lithiumd::TurnStart<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
         turn.handing_over()?;
-        if let lithiumd::Start::Message(text) = start {
+        if let lithiumd::TurnStart::Message(text) = start {
             self.given.lock().unwrap().push(text.to_owned());
         }
         Ok(())
@@ -101,7 +101,7 @@ impl Noting {
 }
 
 impl Agent for Noting {
-    fn run_turn<'a>(&'a mut self, start: lithiumd::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: lithiumd::TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.hand_over(start, turn)?;
             self.agent.run_turn(start, turn).await
@@ -177,7 +177,7 @@ impl Interface {
     }
 
     fn new_thread_at(places: &Places, socket: PathBuf) -> Self {
-        Self::showing(socket, |_, _| Start::New { agent: Some("test".to_owned()), folder: places.folder() })
+        Self::showing(socket, |_, _| StartPage::New { agent: Some("test".to_owned()), folder: places.folder() })
     }
 
     fn after_one_exchange(places: &Places, relay: &Relay) -> Self {
@@ -188,17 +188,17 @@ impl Interface {
     }
 
     fn thread(socket: PathBuf, thread: ThreadId) -> Self {
-        Self::showing(socket, |runtime, link| Start::Thread(Box::new(runtime.block_on(link.open(thread)).unwrap())))
+        Self::showing(socket, |runtime, link| StartPage::Thread(Box::new(runtime.block_on(link.open(thread)).unwrap())))
     }
 
-    fn showing(socket: PathBuf, start: impl FnOnce(&Runtime, &mut Link) -> Start) -> Self {
+    fn showing(socket: PathBuf, start: impl FnOnce(&Runtime, &mut Link) -> StartPage) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let entered = runtime.enter();
         let mut link = runtime.block_on(Link::connect(&socket)).unwrap();
         let start = start(&runtime, &mut link);
         let app = TestApp::new(100, 60);
         // So that it reads and keeps nothing of the user's own.
-        let own = crate::Own { home: None, state: None, interface: crate::Interface::kept_nowhere() };
+        let own = crate::UserPlaces { home: None, state: None, interface: crate::Interface::kept_nowhere() };
         crate::show(&app, vec![(Machine::HERE, link)], Machines::here_only(), Machine::HERE, socket, start, own);
         drop(entered);
         Self { app, _runtime: runtime }
@@ -654,8 +654,8 @@ struct Holding {
 }
 
 impl Agent for Holding {
-    fn run_turn<'a>(&'a mut self, start: lithiumd::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        if start != lithiumd::Start::Message(STOPPED_ON) {
+    fn run_turn<'a>(&'a mut self, start: lithiumd::TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if start != lithiumd::TurnStart::Message(STOPPED_ON) {
             return self.noting.run_turn(start, turn);
         }
         Box::pin(async move {
@@ -788,7 +788,7 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
 }
 
 fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
-    let start = || Start::New { agent: Some("test".to_owned()), folder: places.folder() };
+    let start = || StartPage::New { agent: Some("test".to_owned()), folder: places.folder() };
     let interface = Interface::showing(socket, |_, _| start());
     interface.send("First question");
     interface.stands("idle", 1);

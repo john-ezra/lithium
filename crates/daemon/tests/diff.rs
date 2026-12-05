@@ -7,7 +7,7 @@ use lithium_protocol::{
     Change, ClientMessage, Contents, Cut, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, SendId, Since, Thread,
     ThreadId,
 };
-use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use repository::{empty_repository, folder_beside, git, repository, text};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::path::Path;
 struct Quiet;
 
 impl Agent for Quiet {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async { Ok(()) })
     }
 }

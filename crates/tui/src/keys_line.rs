@@ -15,11 +15,11 @@ use std::rc::Rc;
 pub struct KeysLine {
     bindings: Rc<RefCell<Keys>>,
     named: Rc<RefCell<Vec<Hint>>>,
-    shown: Named,
+    shown: NamedKeys,
 }
 
 #[derive(Clone)]
-pub struct Named {
+pub struct NamedKeys {
     clicks: Clicks,
     lines: Rc<RefCell<Vec<Line>>>,
 }
@@ -56,7 +56,7 @@ impl Line {
     }
 }
 
-impl Named {
+impl NamedKeys {
     pub fn new(clicks: &Clicks) -> Self {
         Self { clicks: clicks.clone(), lines: Rc::default() }
     }
@@ -82,7 +82,7 @@ impl Named {
 
 impl KeysLine {
     pub fn new(bindings: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
-        Self { bindings: bindings.clone(), named: Rc::default(), shown: Named::new(clicks) }
+        Self { bindings: bindings.clone(), named: Rc::default(), shown: NamedKeys::new(clicks) }
     }
 
     pub fn row(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {

@@ -4,7 +4,7 @@
 
 use super::translate::{self, CallAnswer, Each, lenient};
 use crate::account::Account;
-use lithium_protocol::{Limit, Models, Used, Window};
+use lithium_protocol::{Limit, Models, UsedPercent, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
@@ -114,6 +114,6 @@ impl UsageWindow {
     fn limit(self, window: Window) -> Option<Limit> {
         let resets = self.resets_at.and_then(|at| at.parse::<jiff::Timestamp>().ok());
         let resets = resets.and_then(|at| u64::try_from(at.as_second()).ok());
-        Limit::new(window, self.utilization.and_then(Used::of_percent), resets)
+        Limit::new(window, self.utilization.and_then(UsedPercent::of_percent), resets)
     }
 }

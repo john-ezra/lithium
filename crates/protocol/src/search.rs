@@ -23,7 +23,7 @@ pub fn folded(character: char) -> char {
 
 /// Counting characters, not bytes, from 0, with `end` excluded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Marked {
+pub struct MarkedSpan {
     pub start: u32,
     pub end: u32,
 }
@@ -41,7 +41,7 @@ pub struct Hint {
     pub field: HintField,
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub marks: Vec<Marked>,
+    pub marks: Vec<MarkedSpan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ pub struct FoundMessage {
     pub snippet: String,
     /// In the snippet, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub marks: Vec<Marked>,
+    pub marks: Vec<MarkedSpan>,
     /// The words searched for as they stand together in the snippet, or else the longest of them.
     pub find: String,
 }

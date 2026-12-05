@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "listed", rename_all = "snake_case")]
-pub enum Listed {
+pub enum FolderListing {
     /// `parent` is absolute, its `~` read and its `.` and `..` taken away. `folders` is sorted by name, and empty where
     /// the daemon may not read the folder.
     Folders {

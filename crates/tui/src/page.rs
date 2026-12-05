@@ -2,9 +2,9 @@
 //! on every terminal and the keys that answer a request can know that they are on screen.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Wants {
+pub struct WantedRows {
     pub session: bool,
-    pub request: Option<Request>,
+    pub request: Option<RequestRows>,
     pub refusal: u16,
     pub choice: u16,
     pub notice: bool,
@@ -15,7 +15,7 @@ pub struct Wants {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Request {
+pub struct RequestRows {
     pub line: u16,
     pub glance: u16,
     /// None while they cannot act.
@@ -53,7 +53,7 @@ pub const CONVERSATION_LEAST: u16 = 5;
 pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 
 /// Each part takes its rows in turn, so the order of the steps is their order of priority.
-pub fn share(height: u16, wants: Wants) -> Rows {
+pub fn share(height: u16, wants: WantedRows) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
     let footer = if wants.footer { FOOTER_ROWS } else { 0 };
@@ -121,9 +121,9 @@ mod tests {
 
     #[test]
     fn the_rows_given_never_come_to_more_than_the_page_has() {
-        let asks = |line, glance, keys| Some(Request { line, glance, keys });
-        let little = Wants { message: 1, ..Wants::default() };
-        let much = Wants {
+        let asks = |line, glance, keys| Some(RequestRows { line, glance, keys });
+        let little = WantedRows { message: 1, ..WantedRows::default() };
+        let much = WantedRows {
             session: true,
             refusal: 3,
             choice: 1,
@@ -134,7 +134,7 @@ mod tests {
             request: None,
         };
         for request in [None, asks(2, 1, 2), asks(3, 0, 4), asks(1, 6, 1)] {
-            for wants in [Wants { request, ..little }, Wants { request, ..much }] {
+            for wants in [WantedRows { request, ..little }, WantedRows { request, ..much }] {
                 for height in 0..=40 {
                     let given = share(height, wants);
 
@@ -150,17 +150,17 @@ mod tests {
 
     #[test]
     fn the_session_row_shows_only_where_the_conversation_keeps_three_rows_of_its_own() {
-        let page = |request, notice| Wants { session: true, request, notice, message: 1, ..Wants::default() };
+        let page = |request, notice| WantedRows { session: true, request, notice, message: 1, ..WantedRows::default() };
         let pages = [
             page(None, false),
-            page(Some(Request { line: 2, glance: 3, keys: 1 }), false),
-            page(Some(Request { line: 3, glance: 0, keys: 4 }), false),
+            page(Some(RequestRows { line: 2, glance: 3, keys: 1 }), false),
+            page(Some(RequestRows { line: 3, glance: 0, keys: 4 }), false),
             page(None, true),
-            page(Some(Request { line: 1, glance: 6, keys: 1 }), true),
+            page(Some(RequestRows { line: 1, glance: 6, keys: 1 }), true),
         ];
         for wants in pages {
             for height in 0..=24 {
-                let (given, without) = (share(height, wants), share(height, Wants { session: false, ..wants }));
+                let (given, without) = (share(height, wants), share(height, WantedRows { session: false, ..wants }));
 
                 let rows = |given: Rows| Rows { session: 0, conversation: 0, ..given };
                 assert_eq!(rows(given), rows(without), "{height} rows for {wants:?}");

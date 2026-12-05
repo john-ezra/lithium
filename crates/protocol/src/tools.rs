@@ -3,7 +3,7 @@
 //! version whose token it issued to a program that still runs. It refuses every other alike, saying no more than that,
 //! and closes the connection having read nothing after the hello. Once accepted, each line either way is one Model
 //! Context Protocol message over JSON-RPC 2.0, which the bridge passes on unchanged. A first line that is no kind of
-//! [`crate::machines::Opening`] is not answered: the daemon closes the connection.
+//! [`crate::machines::ConnectionHello`] is not answered: the daemon closes the connection.
 
 use crate::hex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

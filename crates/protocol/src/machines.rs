@@ -1,6 +1,6 @@
 //! The machines protocol has a version of its own, [`MACHINES_VERSION`], so that pairing leaves the thread protocol's
-//! version as it is. A local client chooses it with its first line, an [`Opening`]. A connection that came over a link
-//! speaks only the thread protocol, so that no link is made from the far end of another.
+//! version as it is. A local client chooses it with its first line, a [`ConnectionHello`]. A connection that came over
+//! a link speaks only the thread protocol, so that no link is made from the far end of another.
 //!
 //! Membership runs both ways: every member reaches and allows every other, on the word of the member that added it.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
@@ -56,7 +56,7 @@ impl MachinesHello {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-pub enum Opening {
+pub enum ConnectionHello {
     Threads(crate::Hello),
     Machines(MachinesHello),
     Tools(crate::tools::ToolsHello),
@@ -147,7 +147,7 @@ pub enum MachinesAnswer {
         by: ReachableBy,
         listening: Vec<SocketAddr>,
     },
-    AgentLinks(AgentLinksOf),
+    AgentLinks(MachineAgentLinks),
     Done,
     /// In words for the user.
     Refused {
@@ -198,22 +198,22 @@ impl Member {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentLinksOf {
+pub struct MachineAgentLinks {
     /// `None` is this machine.
     pub machine: Option<String>,
     #[serde(flatten)]
-    pub held: Held,
+    pub held: AgentLinksState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "held", rename_all = "snake_case")]
-pub enum Held {
+pub enum AgentLinksState {
     /// Its link to each of its members that this daemon knows too, this machine first.
     Known {
         links: Vec<AgentLink>,
     },
     NotKnown {
-        why: NotKnown,
+        why: UnknownLinksReason,
     },
 }
 
@@ -226,7 +226,7 @@ pub struct AgentLink {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NotKnown {
+pub enum UnknownLinksReason {
     SwitchedOff,
     CannotBeDialed,
     NoAnswer,

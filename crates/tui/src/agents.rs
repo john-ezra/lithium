@@ -1,6 +1,6 @@
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -71,11 +71,11 @@ impl Lineage {
         }
     }
 
-    fn of(&self, group: Group) -> &[Agent] {
+    fn of(&self, group: AgentGroup) -> &[Agent] {
         match group {
-            Group::Related => &self.related,
-            Group::Active => &self.active,
-            Group::Previous => &self.previous,
+            AgentGroup::Related => &self.related,
+            AgentGroup::Active => &self.active,
+            AgentGroup::Previous => &self.previous,
         }
     }
 }
@@ -109,7 +109,7 @@ pub fn elapsed_short(ms: u64) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum AgentsChoice {
     /// As the thread shown.
     Open(ThreadAt),
     OpenBeside(ThreadAt),
@@ -124,27 +124,27 @@ pub fn not_stopped(reason: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Group {
+pub enum AgentGroup {
     Related,
     Active,
     Previous,
 }
 
-const GROUPS: [Group; 3] = [Group::Related, Group::Active, Group::Previous];
+const GROUPS: [AgentGroup; 3] = [AgentGroup::Related, AgentGroup::Active, AgentGroup::Previous];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
-    Agent(Group, usize),
+    Agent(AgentGroup, usize),
     Previous,
-    More(Group),
+    More(AgentGroup),
 }
 
 /// Keeps the mark on its row as the rows change.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Marked {
+enum MarkedRow {
     Agent(Option<ThreadAt>, Option<u32>),
     Previous,
-    More(Group),
+    More(AgentGroup),
 }
 
 pub struct Agents {
@@ -231,18 +231,22 @@ impl Agents {
         self.not_stopped = Some((task, not_stopped(reason)));
     }
 
-    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<Chosen> {
+    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<AgentsChoice> {
         self.not_stopped = None;
         let last = self.drawn.len().saturating_sub(1);
         match () {
             () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
-            () if key.matches("escape") || back => return Some(Chosen::Back),
-            () if key.matches("ctrl+enter") => return self.chosen().and_then(|agent| agent.thread).map(Chosen::Open),
+            () if key.matches("escape") || back => return Some(AgentsChoice::Back),
+            () if key.matches("ctrl+enter") => {
+                return self.chosen().and_then(|agent| agent.thread).map(AgentsChoice::Open);
+            }
             () if key.matches("enter") => match self.drawn.get(self.cursor).copied()? {
                 // Panes show what belongs to the thread shown, which the thread it was delegated from does not.
-                Row::Agent(Group::Related, _) => return self.chosen().and_then(|agent| agent.thread).map(Chosen::Open),
-                Row::Agent(..) => return self.chosen().and_then(|agent| agent.thread).map(Chosen::OpenBeside),
+                Row::Agent(AgentGroup::Related, _) => {
+                    return self.chosen().and_then(|agent| agent.thread).map(AgentsChoice::Open);
+                }
+                Row::Agent(..) => return self.chosen().and_then(|agent| agent.thread).map(AgentsChoice::OpenBeside),
                 Row::Previous => self.previous_open = !self.previous_open,
                 Row::More(group) => self.showing[group as usize] += MORE_SHOWN,
             },
@@ -251,9 +255,9 @@ impl Agents {
                 let (subagent, task, thread) = (chosen.subagent, chosen.task, chosen.thread);
                 if subagent {
                     self.stopping = task;
-                    return task.map(Chosen::StopSubagent);
+                    return task.map(AgentsChoice::StopSubagent);
                 }
-                return thread.map(Chosen::Stop);
+                return thread.map(AgentsChoice::Stop);
             }
             () => {}
         }
@@ -261,13 +265,13 @@ impl Agents {
     }
 
     /// Shows every agent of the group, none behind a row that counts them, with the mark where the group starts.
-    pub fn show_whole(&mut self, group: Group) {
+    pub fn show_whole(&mut self, group: AgentGroup) {
         self.showing[group as usize] = usize::MAX;
-        self.previous_open |= group == Group::Previous;
+        self.previous_open |= group == AgentGroup::Previous;
         self.drawn = self.rows();
         let starts = |row: &Row| match *row {
             Row::Agent(of, _) | Row::More(of) => of == group,
-            Row::Previous => group == Group::Previous,
+            Row::Previous => group == AgentGroup::Previous,
         };
         self.cursor = self.drawn.iter().position(starts).unwrap_or(0);
     }
@@ -279,15 +283,15 @@ impl Agents {
         }
     }
 
-    fn marked(&self, row: Row) -> Marked {
+    fn marked(&self, row: Row) -> MarkedRow {
         match row {
             Row::Agent(group, at) => {
                 let agent = &self.shown.of(group)[at];
                 // A child reached by its thread stays one row as it runs again.
-                Marked::Agent(agent.thread, agent.thread.is_none().then_some(agent.task).flatten())
+                MarkedRow::Agent(agent.thread, agent.thread.is_none().then_some(agent.task).flatten())
             }
-            Row::Previous => Marked::Previous,
-            Row::More(group) => Marked::More(group),
+            Row::Previous => MarkedRow::Previous,
+            Row::More(group) => MarkedRow::More(group),
         }
     }
 
@@ -295,7 +299,7 @@ impl Agents {
         let mut rows = Vec::new();
         for group in GROUPS {
             let agents = self.shown.of(group).len();
-            if group == Group::Previous {
+            if group == AgentGroup::Previous {
                 if agents == 0 {
                     continue;
                 }
@@ -315,7 +319,7 @@ impl Agents {
 
     pub fn draw(&mut self, app: &App, title: &str, agents: Lineage) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.note.fg(theme.error);
         let chosen = self.drawn.get(self.cursor).map(|row| self.marked(*row));
         self.shown = agents;
@@ -438,7 +442,7 @@ impl Dialog for Agents {
         true
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         let (title, agents) = around.agents().unwrap_or_default();
         self.show(app, &title, agents);
     }
@@ -447,15 +451,15 @@ impl Dialog for Agents {
         self.view.visible(false);
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Agents::key(self, key, back) {
-            Some(Chosen::Open(thread)) => Done::Open(thread),
-            Some(Chosen::OpenBeside(thread)) => Done::OpenBeside(thread),
-            Some(Chosen::Stop(thread)) if around.up(thread.machine) => {
+            Some(AgentsChoice::Open(thread)) => DialogOutcome::Open(thread),
+            Some(AgentsChoice::OpenBeside(thread)) => DialogOutcome::OpenBeside(thread),
+            Some(AgentsChoice::Stop(thread)) if around.up(thread.machine) => {
                 around.send(thread.machine, ClientMessage::Stop { thread: thread.id });
-                Done::Draw
+                DialogOutcome::Draw
             }
-            Some(Chosen::StopSubagent(task)) => {
+            Some(AgentsChoice::StopSubagent(task)) => {
                 let (on, shown) = (around.on(), around.thread().map(|thread| thread.id));
                 let sent = shown.is_some_and(|thread| {
                     around.up(on) && around.send(on, ClientMessage::StopSubagent { thread, task })
@@ -463,19 +467,19 @@ impl Dialog for Agents {
                 if !sent {
                     self.not_stopped(task, "The daemon cannot be reached.");
                 }
-                Done::Draw
+                DialogOutcome::Draw
             }
-            Some(Chosen::Back) => Done::Close,
-            _ => Done::Draw,
+            Some(AgentsChoice::Back) => DialogOutcome::Close,
+            _ => DialogOutcome::Draw,
         }
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = self.window.pointed(row)?;
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let (title, agents) = around.agents().unwrap_or_default();
         Agents::draw(self, app, &title, agents);
     }

@@ -10,8 +10,8 @@ pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, ProjectId, SendId, Thread, ThreadEvent,
-    ThreadId, ThreadNotLoaded, Unloadable, Upload, decode, encode,
+    Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId, Thread,
+    ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -82,7 +82,7 @@ pub(crate) struct LoadedThread {
 
 impl LoadedThread {
     /// For a thread the daemon reads and does not load.
-    pub(crate) fn not_loaded(&self, why: Unloadable) -> ThreadNotLoaded {
+    pub(crate) fn not_loaded(&self, why: NotLoadedReason) -> ThreadNotLoaded {
         ThreadNotLoaded { file: self.file.path.display().to_string(), why }
     }
 }
@@ -135,9 +135,9 @@ pub(crate) struct LoadError {
 impl LoadError {
     pub(crate) fn not_loaded(&self) -> ThreadNotLoaded {
         let why = match self.refusal {
-            Refusal::Version(version) if version > VERSION => Unloadable::Newer,
-            Refusal::Version(_) => Unloadable::Older,
-            Refusal::Other(_) => Unloadable::Unreadable,
+            Refusal::Version(version) if version > VERSION => NotLoadedReason::Newer,
+            Refusal::Version(_) => NotLoadedReason::Older,
+            Refusal::Other(_) => NotLoadedReason::Unreadable,
         };
         ThreadNotLoaded { file: self.path.display().to_string(), why }
     }

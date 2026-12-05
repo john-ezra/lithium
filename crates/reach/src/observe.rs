@@ -4,7 +4,7 @@
 //! the program holds is judged only as the descriptor was when opened, or as the check started it.
 
 use crate::calls::{self, Flags, PathArg, Treatment};
-use crate::reach::{Address, Named, Reach, Reached};
+use crate::reach::{Address, NamedPath, ProgramReach, Reach};
 use libc::{c_int, c_long, c_uint, c_void, pid_t};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 const BACKSTOP: Duration = Duration::from_secs(5);
 
-pub struct Observed {
+pub struct ObservedProcess {
     /// A pidfd, so a signal can never reach another process that takes its number.
     process: OwnedFd,
     result: Option<Report>,
@@ -32,13 +32,13 @@ type Report = mpsc::Receiver<io::Result<Observation>>;
 
 #[derive(Debug)]
 pub struct Observation {
-    pub reaches: Vec<Reached>,
+    pub reaches: Vec<ProgramReach>,
     pub status: ExitStatus,
     /// The first call refused or unseen, which the kernel never ran; nothing after it could be trusted to be seen.
-    pub ended_at: Option<Reached>,
+    pub ended_at: Option<ProgramReach>,
 }
 
-impl Observed {
+impl ObservedProcess {
     /// The command's standard streams should be files or terminals: a pipe it was given to make is closed.
     pub fn start(mut command: Command) -> io::Result<Self> {
         // SAFETY: the closure runs in the forked child, and only makes one system call.
@@ -92,7 +92,7 @@ impl Observed {
     }
 }
 
-impl Drop for Observed {
+impl Drop for ObservedProcess {
     fn drop(&mut self) {
         if let Some(result) = self.result.take()
             && let Err(mpsc::TryRecvError::Empty) = result.try_recv()
@@ -145,8 +145,8 @@ fn send_signal(process: &OwnedFd, signal: c_int) -> io::Result<()> {
 struct Tracer {
     root: pid_t,
     ended: Option<ExitStatus>,
-    ended_at: Option<Reached>,
-    reaches: Vec<Reached>,
+    ended_at: Option<ProgramReach>,
+    reaches: Vec<ProgramReach>,
     programs: HashMap<pid_t, PathBuf>,
     /// Threads in a call `skip_call` emptied, to be failed at its exit.
     denying: HashSet<pid_t>,
@@ -238,7 +238,7 @@ impl Tracer {
                 None
             }
         };
-        let reaches: Vec<_> = reaches.into_iter().map(|reach| Reached { by: by.clone(), reach }).collect();
+        let reaches: Vec<_> = reaches.into_iter().map(|reach| ProgramReach { by: by.clone(), reach }).collect();
         let ends = reaches.iter().find(|reached| matches!(reached.reach, Reach::Refused { .. } | Reach::Unseen { .. }));
         if let Some(ends) = ends
             && self.ended_at.is_none()
@@ -390,7 +390,7 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
 
 /// `None` for a null pointer or an empty path, but for a program's start, where an empty path names the file of the
 /// directory descriptor beside it.
-fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool) -> Result<Option<Named>, Reach> {
+fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool) -> Result<Option<NamedPath>, Reach> {
     if args[arg.path] == 0 {
         return Ok(None);
     }
@@ -403,7 +403,7 @@ fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool
     name(thread, call, directory, path).map(Some)
 }
 
-fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Named, Reach> {
+fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<NamedPath, Reach> {
     let path = PathBuf::from(OsString::from_vec(path));
     let path = if path.is_absolute() {
         path
@@ -421,18 +421,18 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     };
     let leads_to =
         walk(thread, &path).map_err(|part| unlooked(&part, format_args!("on the way along the path {call} names")))?;
-    Ok(Named { written: by_name(&path), leads_to })
+    Ok(NamedPath { written: by_name(&path), leads_to })
 }
 
 #[derive(Debug)]
-struct Unlooked {
+struct LookupFailure {
     at: PathBuf,
     /// "part", or "link".
     what: &'static str,
     error: io::Error,
 }
 
-fn unlooked(part: &Unlooked, place: impl fmt::Display) -> Reach {
+fn unlooked(part: &LookupFailure, place: impl fmt::Display) -> Reach {
     unread(format!("the {} at {} {place}", part.what, part.at.display()), &part.error)
 }
 
@@ -442,7 +442,7 @@ const MOST_LINKS: usize = 40;
 /// Follows the absolute `path` as the kernel does for `thread`: each `..` goes up from where the walk has got to. Past
 /// a missing part, or a file where a directory should be, the rest is taken as written. The walk stops at a link the
 /// kernel will not follow: one too many, or one in a process's `/proc` entry that names no path, as a socket's does.
-fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
+fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, LookupFailure> {
     let mut at = PathBuf::from("/");
     let mut links = 0;
     let mut rest: Vec<OsString> = parts(path);
@@ -457,7 +457,7 @@ fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
                 return Ok(rest.iter().rev().fold(at, |at, part| by_name(&at.join(part))));
             }
-            Err(error) => return Err(Unlooked { at, what: "part", error }),
+            Err(error) => return Err(LookupFailure { at, what: "part", error }),
         };
         if !metadata.file_type().is_symlink() {
             continue;
@@ -465,7 +465,7 @@ fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
         if links == MOST_LINKS {
             break;
         }
-        let target = std::fs::read_link(&at).map_err(|error| Unlooked { at: at.clone(), what: "link", error })?;
+        let target = std::fs::read_link(&at).map_err(|error| LookupFailure { at: at.clone(), what: "link", error })?;
         links += 1;
         if target.is_absolute() {
             at = PathBuf::from("/");
@@ -538,31 +538,31 @@ fn socket_address(thread: pid_t, call: &'static str, address: u64, length: u64) 
     read(thread, address, &mut bytes).map_err(|error| unread(what(), error))?;
     let decoded = decode_address(&bytes).ok_or_else(|| unread(what(), "it is too short for its family"));
     let address = match decoded? {
-        Laid::Path(path) => Address::Unix(name(thread, call, libc::AT_FDCWD, path)?),
-        Laid::Other(address) => address,
+        RawAddress::Path(path) => Address::Unix(name(thread, call, libc::AT_FDCWD, path)?),
+        RawAddress::Other(address) => address,
     };
     Ok(Reach::Address { call, address })
 }
 
 /// A Unix socket's path is as the program wrote it, not yet followed.
 #[derive(Debug, PartialEq, Eq)]
-enum Laid {
+enum RawAddress {
     Path(Vec<u8>),
     Other(Address),
 }
 
 /// `None` when the bytes are too short for their family.
-fn decode_address(bytes: &[u8]) -> Option<Laid> {
+fn decode_address(bytes: &[u8]) -> Option<RawAddress> {
     let field = |at: usize| -> Option<[u8; 4]> { bytes.get(at..at + 4)?.try_into().ok() };
     let family = c_int::from(u16::from_ne_bytes(bytes.get(..2)?.try_into().ok()?));
     let port = || Some(u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?));
-    Some(Laid::Other(match family {
+    Some(RawAddress::Other(match family {
         libc::AF_UNIX => match &bytes[2..] {
             [0, name @ ..] => Address::Abstract(name.to_vec()),
             [] => Address::Abstract(Vec::new()),
             path => {
                 let end = path.iter().position(|&byte| byte == 0).unwrap_or(path.len());
-                return Some(Laid::Path(path[..end].to_vec()));
+                return Some(RawAddress::Path(path[..end].to_vec()));
             }
         },
         libc::AF_INET => Address::Inet(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(field(4)?), port()?))),
@@ -721,9 +721,12 @@ mod tests {
     fn each_kind_of_socket_address_decodes_as_the_kernel_lays_it_out() {
         let port = 9u16.to_be_bytes();
         let ipv6 = [&port[..], &[0; 4], &Ipv6Addr::LOCALHOST.octets(), &[0; 4]].concat();
-        let address = |address| Some(Laid::Other(address));
+        let address = |address| Some(RawAddress::Other(address));
 
-        assert_eq!(decode_address(&sockaddr(libc::AF_UNIX, b"run/x.sock\0")), Some(Laid::Path(b"run/x.sock".to_vec())));
+        assert_eq!(
+            decode_address(&sockaddr(libc::AF_UNIX, b"run/x.sock\0")),
+            Some(RawAddress::Path(b"run/x.sock".to_vec()))
+        );
         assert_eq!(decode_address(&sockaddr(libc::AF_UNIX, b"\0name")), address(Address::Abstract(b"name".to_vec())));
         assert_eq!(decode_address(&sockaddr(libc::AF_UNIX, b"")), address(Address::Abstract(Vec::new())));
         assert_eq!(

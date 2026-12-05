@@ -26,9 +26,10 @@ use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, ItemKind, Model, ModelList, NewWorktree, Organize, Project, ProjectAction, ProjectId,
-    ProjectRepository, PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId,
-    TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary, Unloadable,
+    GitStatus, ItemId, ItemKind, Model, ModelList, NewWorktree, NotLoadedReason, OrganizeAction, Project,
+    ProjectAction, ProjectId, ProjectRepository, PullRequestDetail, RememberedChoice, RemovableWorktree, RuntimeMode,
+    Selection, SendId, Task, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadNotLoaded,
+    ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -505,7 +506,7 @@ impl Daemon {
                     "lithiumd: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
-                not_loaded.push(loaded.not_loaded(Unloadable::NoAgent));
+                not_loaded.push(loaded.not_loaded(NotLoadedReason::NoAgent));
                 return;
             }
             stored.push(store.resume(loaded));
@@ -1447,15 +1448,15 @@ impl Daemon {
 
     /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
     /// not one archived before it.
-    pub(crate) fn organize(&self, id: ThreadId, change: Organize) -> Result<(), String> {
+    pub(crate) fn organize(&self, id: ThreadId, change: OrganizeAction) -> Result<(), String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         let archived = thread.glance(|thread| thread.place.archived).flatten();
         self.organize_one(&thread, change.clone())?;
         for chat in self.side_chats_of(id) {
             let took = chat.glance(|chat| chat.place.archived).flatten();
             let follows = match &change {
-                Organize::Archive => took.is_none(),
-                Organize::Unarchive => took.zip(archived).is_some_and(|(took, archived)| took >= archived),
+                OrganizeAction::Archive => took.is_none(),
+                OrganizeAction::Unarchive => took.zip(archived).is_some_and(|(took, archived)| took >= archived),
                 _ => false,
             };
             if follows {
@@ -1467,8 +1468,8 @@ impl Daemon {
     }
 
     /// As T3 Code tears down an archived thread's terminals: each ends, and every history the thread kept goes.
-    fn organize_one(&self, thread: &Thread, change: Organize) -> Result<(), String> {
-        let archiving = change == Organize::Archive;
+    fn organize_one(&self, thread: &Thread, change: OrganizeAction) -> Result<(), String> {
+        let archiving = change == OrganizeAction::Archive;
         thread.organize(change)?;
         let id = thread.id();
         if archiving && let Some(served) = self.lock().get_mut(&id) {
@@ -1492,12 +1493,12 @@ impl Daemon {
         self.lock().values().for_each(|served| served.head.read());
     }
 
-    pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<Removable>> + Send + 'static {
+    pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<RemovableWorktree>> + Send + 'static {
         let (worktree, git) = (self.unshared_worktree(id), self.git.clone());
         async move {
             let folder = worktree?.path;
             let uncommitted = git.uncommitted(Path::new(&folder)).await;
-            Some(Removable { folder, uncommitted })
+            Some(RemovableWorktree { folder, uncommitted })
         }
     }
 
@@ -1590,7 +1591,7 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn remembered(&self) -> BTreeMap<String, Remembered> {
+    pub(crate) fn remembered(&self) -> BTreeMap<String, RememberedChoice> {
         self.remembering.all()
     }
 
@@ -1868,7 +1869,7 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::accounts::Setup;
-    use crate::agent::{Start, Turn, TurnFailed, TurnFuture};
+    use crate::agent::{Turn, TurnFailed, TurnFuture, TurnStart};
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
@@ -1938,7 +1939,7 @@ mod tests {
     struct Quiet;
 
     impl Agent for Quiet {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -2321,7 +2322,7 @@ mod tests {
     struct Echoing(LaunchSetup);
 
     impl Agent for Echoing {
-        fn run_turn<'a>(&'a mut self, _: Start<'a>, _: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _: TurnStart<'a>, _: &'a mut Turn) -> TurnFuture<'a> {
             let Setup { variables, key, .. } = self.0.now();
             let said: Vec<String> =
                 variables.iter().map(|(name, value)| format!("{name}={value}")).chain(key).collect();

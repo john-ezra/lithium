@@ -6,10 +6,10 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Removable, SendId, Thread, ThreadId, ThreadSummary,
-    Uncommitted, Writer,
+    ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId,
+    ThreadSummary, UncommittedCounts, Writer,
 };
-use lithiumd::{Agent, Agents, Start, Turn, TurnFuture, WriteFn, WriteInput};
+use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ use std::time::Duration;
 struct Where(PathBuf);
 
 impl Agent for Where {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, &format!("Working in {}", self.0.display()));
             turn.complete(reply);
@@ -212,7 +212,7 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
 }
 
-async fn removable(client: &mut Client, thread: ThreadId) -> Option<Removable> {
+async fn removable(client: &mut Client, thread: ThreadId) -> Option<RemovableWorktree> {
     client.send(ClientMessage::Worktree { thread }).await;
     loop {
         match client.message().await.expect("the daemon answers the question") {
@@ -265,9 +265,12 @@ async fn a_delete_could_remove_only_a_worktree_no_other_thread_works_in_and_says
 
     let folder = made.folder.clone();
     assert_eq!(in_plain, None);
-    assert_eq!(clean, Some(Removable { folder: folder.clone(), uncommitted: Some(Uncommitted::default()) }));
-    let uncommitted = Some(Uncommitted { changed: 1, untracked: 2 });
-    assert_eq!(changed, Some(Removable { folder, uncommitted }));
+    assert_eq!(
+        clean,
+        Some(RemovableWorktree { folder: folder.clone(), uncommitted: Some(UncommittedCounts::default()) })
+    );
+    let uncommitted = Some(UncommittedCounts { changed: 1, untracked: 2 });
+    assert_eq!(changed, Some(RemovableWorktree { folder, uncommitted }));
     assert_eq!(shared, None, "offered a worktree another thread works in");
     assert_eq!(of_beside, None, "offered a worktree the daemon made for another thread");
     assert_eq!(unknown, None);

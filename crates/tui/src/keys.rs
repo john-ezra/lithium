@@ -1,4 +1,4 @@
-use crate::panes::Toward;
+use crate::panes::PaneDirection;
 use crate::terminal::Scroll;
 use opentui::input::{KeyEvent, Modifiers, Shortcut};
 use serde::Deserialize;
@@ -33,9 +33,9 @@ pub enum Command {
     SplitDown,
     ClosePane,
     ZoomPane,
-    ResizePane(Toward),
+    ResizePane(PaneDirection),
     /// To the pane or the column on that side.
-    Focus(Toward),
+    Focus(PaneDirection),
     Rewind,
     Fork,
     SideChat,
@@ -82,7 +82,7 @@ pub enum Command {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
+pub enum CommandPlace {
     /// Everywhere but the terminal.
     Anywhere,
     Page,
@@ -90,15 +90,15 @@ pub enum Place {
     PageOrList,
 }
 
-impl Place {
-    pub fn holds(self, place: Place) -> bool {
+impl CommandPlace {
+    pub fn holds(self, place: CommandPlace) -> bool {
         self == place
-            || self == Place::Anywhere
-            || (self == Place::PageOrList && matches!(place, Place::Page | Place::List))
+            || self == CommandPlace::Anywhere
+            || (self == CommandPlace::PageOrList && matches!(place, CommandPlace::Page | CommandPlace::List))
     }
 }
 
-pub struct Entry {
+pub struct CommandEntry {
     pub command: Command,
     /// The command's name in a keybindings file.
     pub name: &'static str,
@@ -106,15 +106,15 @@ pub struct Entry {
     pub keywords: &'static [&'static str],
     pub hint: &'static str,
     keys: &'static [&'static str],
-    pub place: Place,
+    pub place: CommandPlace,
     pub listed: bool,
     /// Offered over a page too, where its key is typed as text and runs nothing.
     pub from_page: bool,
 }
 
-impl Entry {
-    pub fn offered(&self, place: Place) -> bool {
-        self.listed && (self.place.holds(place) || (self.from_page && place == Place::Page))
+impl CommandEntry {
+    pub fn offered(&self, place: CommandPlace) -> bool {
+        self.listed && (self.place.holds(place) || (self.from_page && place == CommandPlace::Page))
     }
 }
 
@@ -122,115 +122,115 @@ const fn entry(
     command: Command,
     name: &'static str,
     keys: &'static [&'static str],
-    place: Place,
+    place: CommandPlace,
     hint: &'static str,
     title: &'static str,
     keywords: &'static [&'static str],
-) -> Entry {
-    Entry { command, name, title, keywords, hint, keys, place, listed: true, from_page: false }
+) -> CommandEntry {
+    CommandEntry { command, name, title, keywords, hint, keys, place, listed: true, from_page: false }
 }
 
-const fn unlisted(entry: Entry) -> Entry {
-    Entry { listed: false, ..entry }
+const fn unlisted(entry: CommandEntry) -> CommandEntry {
+    CommandEntry { listed: false, ..entry }
 }
 
-const fn from_page(entry: Entry) -> Entry {
-    Entry { from_page: true, ..entry }
+const fn from_page(entry: CommandEntry) -> CommandEntry {
+    CommandEntry { from_page: true, ..entry }
 }
 
 /// In the order the palette lists them.
 #[rustfmt::skip]
-pub const COMMANDS: &[Entry] = &[
-    unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[])),
-    entry(Command::Threads, "sidebar.toggle", &["alt+l"], Place::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]),
-    entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
-    entry(Command::NewLocal, "chat.newLocal", &["alt+n"], Place::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
-    entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
-    entry(Command::Stop, "thread.stop", &["ctrl+alt+x"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
-    entry(Command::Kept, "composer.restoreKept", &["alt+r"], Place::PageOrList, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
-    unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"])),
-    unlisted(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], Place::Page, "background", "Start in background", &["background", "send", "start"])),
-    unlisted(entry(Command::SendAndNew, "composer.sendAndNewThread", &["ctrl+alt+enter"], Place::Page, "send and new", "Send and start new thread", &["send", "new thread"])),
-    unlisted(entry(Command::SendNow, "thread.steerQueuedMessage", &["alt+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"])),
-    unlisted(entry(Command::EditQueued, "thread.editQueuedMessage", &["alt+q"], Place::PageOrList, "edit", "Edit waiting message", &["edit", "queued"])),
-    entry(Command::Changes, "diff.toggle", &["alt+c"], Place::PageOrList, "changes", "Show changes", &["diff", "changes", "files"]),
-    entry(Command::PullRequest, "pullRequest.toggle", &["alt+p"], Place::PageOrList, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]),
-    entry(Command::Rewind, "thread.rewind", &["alt+e"], Place::PageOrList, "edit from here", "Edit from here", &["rewind", "revert", "undo"]),
-    entry(Command::Fork, "thread.fork", &["ctrl+alt+e"], Place::PageOrList, "fork", "Fork from a reply", &["fork", "branch", "copy", "conversation"]),
-    entry(Command::SideChat, "thread.sideChat", &["ctrl+alt+a"], Place::Page, "side chat", "Start a side chat", &["side chat", "btw", "aside", "question"]),
-    entry(Command::AddToChat, "sideChat.addToChat", &["ctrl+alt+a"], Place::Page, "add to chat", "Add side chat to the thread's message", &["side chat", "add to chat", "context", "reference"]),
-    entry(Command::DeleteSideChat, "sideChat.delete", &["ctrl+alt+d"], Place::Page, "delete", "Delete side chat", &["side chat", "delete", "remove"]),
-    entry(Command::Agents, "thread.agents", &["alt+a"], Place::PageOrList, "agents", "Show agents", &["agents", "tasks", "delegated"]),
-    entry(Command::PreviousAgents, "thread.previousAgents", &[], Place::PageOrList, "previous agents", "Show previous agents", &["previous agents", "ended", "finished", "subagents", "details"]),
-    entry(Command::Model, "modelPicker.toggle", &["alt+m"], Place::PageOrList, "model", "Choose model", &["model", "provider", "options", "fast"]),
-    entry(Command::Effort, "composer.effort", &[], Place::PageOrList, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]),
-    entry(Command::Mode, "composer.mode", &["alt+y"], Place::PageOrList, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]),
-    entry(Command::Project, "composer.project", &["ctrl+alt+k"], Place::PageOrList, "project", "Choose project", &["project", "folder", "repository", "move", "switch"]),
-    entry(Command::Host, "composer.host", &["alt+h"], Place::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"]),
-    entry(Command::CycleHost, "composer.cycleHost", &[], Place::PageOrList, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"]),
-    entry(Command::Branch, "composer.branch", &["alt+j"], Place::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"]),
-    entry(Command::Worktree, "composer.workspace", &["alt+w"], Place::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
-    entry(Command::Terminal, "terminal.toggle", &["alt+t"], Place::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"]),
-    entry(Command::SplitRight, "pane.splitRight", &["alt+\\"], Place::PageOrList, "split", "Split pane left and right", &["split", "pane", "new", "side by side", "vertical"]),
-    entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+\\"], Place::PageOrList, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"]),
+pub const COMMANDS: &[CommandEntry] = &[
+    unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
+    entry(Command::Threads, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]),
+    entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
+    entry(Command::NewLocal, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
+    entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
+    entry(Command::Stop, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
+    entry(Command::Kept, "composer.restoreKept", &["alt+r"], CommandPlace::PageOrList, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
+    unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], CommandPlace::Page, "queue", "Queue message", &["queue", "send later"])),
+    unlisted(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], CommandPlace::Page, "background", "Start in background", &["background", "send", "start"])),
+    unlisted(entry(Command::SendAndNew, "composer.sendAndNewThread", &["ctrl+alt+enter"], CommandPlace::Page, "send and new", "Send and start new thread", &["send", "new thread"])),
+    unlisted(entry(Command::SendNow, "thread.steerQueuedMessage", &["alt+shift+enter"], CommandPlace::Page, "send now", "Send waiting message now", &["steer", "send now"])),
+    unlisted(entry(Command::EditQueued, "thread.editQueuedMessage", &["alt+q"], CommandPlace::PageOrList, "edit", "Edit waiting message", &["edit", "queued"])),
+    entry(Command::Changes, "diff.toggle", &["alt+c"], CommandPlace::PageOrList, "changes", "Show changes", &["diff", "changes", "files"]),
+    entry(Command::PullRequest, "pullRequest.toggle", &["alt+p"], CommandPlace::PageOrList, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]),
+    entry(Command::Rewind, "thread.rewind", &["alt+e"], CommandPlace::PageOrList, "edit from here", "Edit from here", &["rewind", "revert", "undo"]),
+    entry(Command::Fork, "thread.fork", &["ctrl+alt+e"], CommandPlace::PageOrList, "fork", "Fork from a reply", &["fork", "branch", "copy", "conversation"]),
+    entry(Command::SideChat, "thread.sideChat", &["ctrl+alt+a"], CommandPlace::Page, "side chat", "Start a side chat", &["side chat", "btw", "aside", "question"]),
+    entry(Command::AddToChat, "sideChat.addToChat", &["ctrl+alt+a"], CommandPlace::Page, "add to chat", "Add side chat to the thread's message", &["side chat", "add to chat", "context", "reference"]),
+    entry(Command::DeleteSideChat, "sideChat.delete", &["ctrl+alt+d"], CommandPlace::Page, "delete", "Delete side chat", &["side chat", "delete", "remove"]),
+    entry(Command::Agents, "thread.agents", &["alt+a"], CommandPlace::PageOrList, "agents", "Show agents", &["agents", "tasks", "delegated"]),
+    entry(Command::PreviousAgents, "thread.previousAgents", &[], CommandPlace::PageOrList, "previous agents", "Show previous agents", &["previous agents", "ended", "finished", "subagents", "details"]),
+    entry(Command::Model, "modelPicker.toggle", &["alt+m"], CommandPlace::PageOrList, "model", "Choose model", &["model", "provider", "options", "fast"]),
+    entry(Command::Effort, "composer.effort", &[], CommandPlace::PageOrList, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]),
+    entry(Command::Mode, "composer.mode", &["alt+y"], CommandPlace::PageOrList, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]),
+    entry(Command::Project, "composer.project", &["ctrl+alt+k"], CommandPlace::PageOrList, "project", "Choose project", &["project", "folder", "repository", "move", "switch"]),
+    entry(Command::Host, "composer.host", &["alt+h"], CommandPlace::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"]),
+    entry(Command::CycleHost, "composer.cycleHost", &[], CommandPlace::PageOrList, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"]),
+    entry(Command::Branch, "composer.branch", &["alt+j"], CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"]),
+    entry(Command::Worktree, "composer.workspace", &["alt+w"], CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
+    entry(Command::Terminal, "terminal.toggle", &["alt+t"], CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"]),
+    entry(Command::SplitRight, "pane.splitRight", &["alt+\\"], CommandPlace::PageOrList, "split", "Split pane left and right", &["split", "pane", "new", "side by side", "vertical"]),
+    entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+\\"], CommandPlace::PageOrList, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"]),
     // Before the terminal's own close, which takes its key in the terminal.
-    entry(Command::ClosePane, "rightPanel.close", &["alt+x"], Place::PageOrList, "close pane", "Close pane", &["close", "pane"]),
-    unlisted(entry(Command::TerminalNew, "terminal.new", &["alt+n"], Place::Page, "new terminal", "New terminal", &["terminal", "shell", "new", "split"])),
-    unlisted(entry(Command::TerminalClose, "terminal.close", &["alt+x"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
-    unlisted(entry(Command::TerminalScroll(Scroll::PageUp), "terminal.scrollPageUp", &["shift+pageup"], Place::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"])),
-    unlisted(entry(Command::TerminalScroll(Scroll::PageDown), "terminal.scrollPageDown", &["shift+pagedown"], Place::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"])),
-    unlisted(entry(Command::TerminalScroll(Scroll::Top), "terminal.scrollToTop", &["ctrl+shift+home"], Place::Page, "start", "Scroll terminal to its start", &["terminal", "scroll", "history", "top"])),
-    unlisted(entry(Command::TerminalScroll(Scroll::Bottom), "terminal.scrollToBottom", &["ctrl+shift+end"], Place::Page, "latest", "Scroll terminal to its latest output", &["terminal", "scroll", "history", "bottom"])),
-    entry(Command::ZoomPane, "rightPanel.toggleMaximized", &["alt+z"], Place::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]),
-    entry(Command::ResizePane(Toward::Left), "pane.resizeLeft", &["ctrl+alt+left"], Place::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"]),
-    entry(Command::ResizePane(Toward::Right), "pane.resizeRight", &["ctrl+alt+right"], Place::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"]),
-    entry(Command::ResizePane(Toward::Up), "pane.resizeUp", &["ctrl+alt+up"], Place::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"]),
-    entry(Command::ResizePane(Toward::Down), "pane.resizeDown", &["ctrl+alt+down"], Place::PageOrList, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"]),
-    entry(Command::Focus(Toward::Left), "workspace.focusLeft", &["alt+left"], Place::PageOrList, "left", "Focus left", &["focus", "pane", "column", "projects", "left", "switch", "navigation"]),
-    entry(Command::Focus(Toward::Right), "workspace.focusRight", &["alt+right"], Place::PageOrList, "right", "Focus right", &["focus", "pane", "column", "details", "right", "switch", "navigation"]),
-    entry(Command::Focus(Toward::Up), "workspace.focusUp", &["alt+up"], Place::PageOrList, "up", "Focus pane above", &["focus", "pane", "above", "up", "switch", "navigation"]),
-    entry(Command::Focus(Toward::Down), "workspace.focusDown", &["alt+down"], Place::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"]),
-    entry(Command::NextPane, "workspace.focusNext", &["alt+o"], Place::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]),
-    entry(Command::PreviousPane, "workspace.focusPrevious", &["ctrl+alt+o"], Place::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]),
-    entry(Command::Steps, "thread.calls", &["alt+v"], Place::PageOrList, "choose", "Choose messages and steps", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard"]),
-    entry(Command::Links, "thread.links", &["alt+u"], Place::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]),
-    entry(Command::Git, "git.actions", &["alt+g"], Place::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"]),
-    entry(Command::Issues, "issues.open", &["alt+i"], Place::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]),
-    entry(Command::Image, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]),
-    entry(Command::Find, "chat.find", &["ctrl+f"], Place::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]),
-    entry(Command::SettleCurrent, "thread.settleCurrent", &["alt+s"], Place::Page, "settle", "Settle thread", &["settle", "done"]),
-    entry(Command::Back, "navigation.back", &["alt+-"], Place::PageOrList, "back", "Go back", &["back", "previous", "history"]),
-    entry(Command::Forward, "navigation.forward", &["alt+="], Place::PageOrList, "forward", "Go forward", &["forward", "next", "history"]),
-    unlisted(entry(Command::Jump(1), "thread.jump.1", &["ctrl+1"], Place::PageOrList, "jump", "Jump to thread 1", &[])),
-    unlisted(entry(Command::Jump(2), "thread.jump.2", &["ctrl+2"], Place::PageOrList, "jump", "Jump to thread 2", &[])),
-    unlisted(entry(Command::Jump(3), "thread.jump.3", &["ctrl+3"], Place::PageOrList, "jump", "Jump to thread 3", &[])),
-    unlisted(entry(Command::Jump(4), "thread.jump.4", &["ctrl+4"], Place::PageOrList, "jump", "Jump to thread 4", &[])),
-    unlisted(entry(Command::Jump(5), "thread.jump.5", &["ctrl+5"], Place::PageOrList, "jump", "Jump to thread 5", &[])),
-    unlisted(entry(Command::Jump(6), "thread.jump.6", &["ctrl+6"], Place::PageOrList, "jump", "Jump to thread 6", &[])),
-    unlisted(entry(Command::Jump(7), "thread.jump.7", &["ctrl+7"], Place::PageOrList, "jump", "Jump to thread 7", &[])),
-    unlisted(entry(Command::Jump(8), "thread.jump.8", &["ctrl+8"], Place::PageOrList, "jump", "Jump to thread 8", &[])),
-    unlisted(entry(Command::Jump(9), "thread.jump.9", &["ctrl+9"], Place::PageOrList, "jump", "Jump to thread 9", &[])),
-    entry(Command::ThreadActions, "thread.actions", &["."], Place::List, "actions", "Thread actions", &["actions", "menu"]),
-    entry(Command::ThreadActionsCurrent, "thread.actionsCurrent", &["alt+."], Place::Page, "actions", "Thread actions", &["actions", "menu", "rename", "pin", "archive", "delete"]),
-    entry(Command::Delete, "thread.delete", &["d"], Place::List, "delete", "Delete thread", &["delete", "remove"]),
-    entry(Command::Rename, "thread.rename", &["r"], Place::List, "rename", "Rename", &["rename", "title"]),
-    entry(Command::Retitle, "thread.regenerateTitle", &["g"], Place::List, "regenerate title", "Regenerate title", &["regenerate", "title"]),
-    entry(Command::Pin, "thread.pin", &["p"], Place::List, "pin", "Pin thread", &["pin", "unpin", "favorite"]),
-    entry(Command::Settle, "thread.settle", &["s"], Place::List, "settle", "Settle thread", &["settle", "done"]),
-    entry(Command::Defaults, "project.defaults", &["s"], Place::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]),
-    entry(Command::Archive, "thread.archive", &["e"], Place::List, "archive", "Archive thread", &["archive", "settled"]),
-    entry(Command::ArchiveSettled, "thread.archiveSettled", &["shift+e"], Place::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"]),
-    entry(Command::Unread, "thread.markUnread", &["u"], Place::List, "mark unread", "Mark unread", &["unread"]),
-    entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], Place::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]),
-    entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
-    from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
-    entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+;"], Place::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]),
-    entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+'"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
-    entry(Command::Settings, "settings.open", &["alt+,"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
-    entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
+    entry(Command::ClosePane, "rightPanel.close", &["alt+x"], CommandPlace::PageOrList, "close pane", "Close pane", &["close", "pane"]),
+    unlisted(entry(Command::TerminalNew, "terminal.new", &["alt+n"], CommandPlace::Page, "new terminal", "New terminal", &["terminal", "shell", "new", "split"])),
+    unlisted(entry(Command::TerminalClose, "terminal.close", &["alt+x"], CommandPlace::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::PageUp), "terminal.scrollPageUp", &["shift+pageup"], CommandPlace::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::PageDown), "terminal.scrollPageDown", &["shift+pagedown"], CommandPlace::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::Top), "terminal.scrollToTop", &["ctrl+shift+home"], CommandPlace::Page, "start", "Scroll terminal to its start", &["terminal", "scroll", "history", "top"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::Bottom), "terminal.scrollToBottom", &["ctrl+shift+end"], CommandPlace::Page, "latest", "Scroll terminal to its latest output", &["terminal", "scroll", "history", "bottom"])),
+    entry(Command::ZoomPane, "rightPanel.toggleMaximized", &["alt+z"], CommandPlace::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]),
+    entry(Command::ResizePane(PaneDirection::Left), "pane.resizeLeft", &["ctrl+alt+left"], CommandPlace::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"]),
+    entry(Command::ResizePane(PaneDirection::Right), "pane.resizeRight", &["ctrl+alt+right"], CommandPlace::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"]),
+    entry(Command::ResizePane(PaneDirection::Up), "pane.resizeUp", &["ctrl+alt+up"], CommandPlace::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"]),
+    entry(Command::ResizePane(PaneDirection::Down), "pane.resizeDown", &["ctrl+alt+down"], CommandPlace::PageOrList, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"]),
+    entry(Command::Focus(PaneDirection::Left), "workspace.focusLeft", &["alt+left"], CommandPlace::PageOrList, "left", "Focus left", &["focus", "pane", "column", "projects", "left", "switch", "navigation"]),
+    entry(Command::Focus(PaneDirection::Right), "workspace.focusRight", &["alt+right"], CommandPlace::PageOrList, "right", "Focus right", &["focus", "pane", "column", "details", "right", "switch", "navigation"]),
+    entry(Command::Focus(PaneDirection::Up), "workspace.focusUp", &["alt+up"], CommandPlace::PageOrList, "up", "Focus pane above", &["focus", "pane", "above", "up", "switch", "navigation"]),
+    entry(Command::Focus(PaneDirection::Down), "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"]),
+    entry(Command::NextPane, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]),
+    entry(Command::PreviousPane, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]),
+    entry(Command::Steps, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages and steps", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard"]),
+    entry(Command::Links, "thread.links", &["alt+u"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]),
+    entry(Command::Git, "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"]),
+    entry(Command::Issues, "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]),
+    entry(Command::Image, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]),
+    entry(Command::Find, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]),
+    entry(Command::SettleCurrent, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"]),
+    entry(Command::Back, "navigation.back", &["alt+-"], CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"]),
+    entry(Command::Forward, "navigation.forward", &["alt+="], CommandPlace::PageOrList, "forward", "Go forward", &["forward", "next", "history"]),
+    unlisted(entry(Command::Jump(1), "thread.jump.1", &["ctrl+1"], CommandPlace::PageOrList, "jump", "Jump to thread 1", &[])),
+    unlisted(entry(Command::Jump(2), "thread.jump.2", &["ctrl+2"], CommandPlace::PageOrList, "jump", "Jump to thread 2", &[])),
+    unlisted(entry(Command::Jump(3), "thread.jump.3", &["ctrl+3"], CommandPlace::PageOrList, "jump", "Jump to thread 3", &[])),
+    unlisted(entry(Command::Jump(4), "thread.jump.4", &["ctrl+4"], CommandPlace::PageOrList, "jump", "Jump to thread 4", &[])),
+    unlisted(entry(Command::Jump(5), "thread.jump.5", &["ctrl+5"], CommandPlace::PageOrList, "jump", "Jump to thread 5", &[])),
+    unlisted(entry(Command::Jump(6), "thread.jump.6", &["ctrl+6"], CommandPlace::PageOrList, "jump", "Jump to thread 6", &[])),
+    unlisted(entry(Command::Jump(7), "thread.jump.7", &["ctrl+7"], CommandPlace::PageOrList, "jump", "Jump to thread 7", &[])),
+    unlisted(entry(Command::Jump(8), "thread.jump.8", &["ctrl+8"], CommandPlace::PageOrList, "jump", "Jump to thread 8", &[])),
+    unlisted(entry(Command::Jump(9), "thread.jump.9", &["ctrl+9"], CommandPlace::PageOrList, "jump", "Jump to thread 9", &[])),
+    entry(Command::ThreadActions, "thread.actions", &["."], CommandPlace::List, "actions", "Thread actions", &["actions", "menu"]),
+    entry(Command::ThreadActionsCurrent, "thread.actionsCurrent", &["alt+."], CommandPlace::Page, "actions", "Thread actions", &["actions", "menu", "rename", "pin", "archive", "delete"]),
+    entry(Command::Delete, "thread.delete", &["d"], CommandPlace::List, "delete", "Delete thread", &["delete", "remove"]),
+    entry(Command::Rename, "thread.rename", &["r"], CommandPlace::List, "rename", "Rename", &["rename", "title"]),
+    entry(Command::Retitle, "thread.regenerateTitle", &["g"], CommandPlace::List, "regenerate title", "Regenerate title", &["regenerate", "title"]),
+    entry(Command::Pin, "thread.pin", &["p"], CommandPlace::List, "pin", "Pin thread", &["pin", "unpin", "favorite"]),
+    entry(Command::Settle, "thread.settle", &["s"], CommandPlace::List, "settle", "Settle thread", &["settle", "done"]),
+    entry(Command::Defaults, "project.defaults", &["s"], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]),
+    entry(Command::Archive, "thread.archive", &["e"], CommandPlace::List, "archive", "Archive thread", &["archive", "settled"]),
+    entry(Command::ArchiveSettled, "thread.archiveSettled", &["shift+e"], CommandPlace::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"]),
+    entry(Command::Unread, "thread.markUnread", &["u"], CommandPlace::List, "mark unread", "Mark unread", &["unread"]),
+    entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], CommandPlace::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]),
+    entry(Command::Unarchive, "thread.unarchive", &["u"], CommandPlace::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
+    from_page(entry(Command::AddProject, "project.add", &["a"], CommandPlace::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
+    entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]),
+    entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
+    entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
+    entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 
-pub fn entry_of(command: Command) -> &'static Entry {
+pub fn entry_of(command: Command) -> &'static CommandEntry {
     COMMANDS.iter().find(|entry| entry.command == command).expect("every command is in the table")
 }
 
@@ -294,10 +294,10 @@ impl Keys {
     pub fn pressed(
         &self,
         key: &KeyEvent,
-        place: Place,
+        place: CommandPlace,
         works: impl Fn(Command) -> Option<bool>,
         context: impl Fn(&str) -> bool,
-    ) -> Pressed {
+    ) -> KeyResolution {
         let mut bound = false;
         for binding in self.bindings.iter().rev() {
             if !binding.shortcut.matches(key) || !entry_of(binding.command).place.holds(place) {
@@ -307,15 +307,15 @@ impl Keys {
                 continue;
             }
             match works(binding.command) {
-                Some(true) => return Pressed::Runs(binding.command),
+                Some(true) => return KeyResolution::Runs(binding.command),
                 Some(false) => bound = true,
                 None => {}
             }
         }
-        if bound { Pressed::Idle } else { Pressed::Unbound }
+        if bound { KeyResolution::Idle } else { KeyResolution::Unbound }
     }
 
-    pub fn bounds(&self, command: Command, works: impl Fn(Command) -> bool) -> Vec<Bound> {
+    pub fn bounds(&self, command: Command, works: impl Fn(Command) -> bool) -> Vec<BoundKey> {
         let place = entry_of(command).place;
         let mut taken: Vec<Shortcut> = Vec::new();
         let mut bounds = Vec::new();
@@ -330,13 +330,13 @@ impl Keys {
             taken.push(binding.shortcut);
             if binding.command == command {
                 let when = binding.when.as_ref().map(|(_, written)| written.clone());
-                bounds.push(Bound { key: shown(binding.shortcut), when });
+                bounds.push(BoundKey { key: shown(binding.shortcut), when });
             }
         }
         bounds
     }
 
-    pub fn bound(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<Bound> {
+    pub fn bound(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<BoundKey> {
         self.bounds(command, works).into_iter().next()
     }
 
@@ -351,7 +351,7 @@ impl Keys {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Bound {
+pub struct BoundKey {
     pub key: String,
     pub when: Option<String>,
 }
@@ -388,7 +388,7 @@ impl std::fmt::Display for Hint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pressed {
+pub enum KeyResolution {
     Runs(Command),
     /// Bound, but to nothing that works now: the key then does nothing, rather than what an unbound key would.
     Idle,
@@ -609,7 +609,7 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Context {
+pub struct KeyContext {
     pub terminal_focus: bool,
     pub terminal_open: bool,
     pub composer: bool,
@@ -619,7 +619,7 @@ pub struct Context {
     pub empty: bool,
 }
 
-impl Context {
+impl KeyContext {
     pub fn holds(&self, name: &str) -> bool {
         match name {
             "terminalFocus" => self.terminal_focus,

@@ -1,6 +1,6 @@
 //! What an agent says of its subagents must be done in the order said, which [`run`] keeps.
 
-use crate::agent::{Agent, ItemInput, OpenItem, Start, Turn, TurnFailed, TurnFuture};
+use crate::agent::{Agent, ItemInput, OpenItem, Turn, TurnFailed, TurnFuture, TurnStart};
 use crate::daemon::Daemon;
 use crate::delegation;
 use crate::thread::{Record, SentMessage, TaskStart, Thread};
@@ -223,7 +223,7 @@ pub(crate) struct Relay {
 }
 
 impl Agent for Relay {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             // What it showed before is spent once its subagent's session no longer tells of it, as when that ended.
             let spent = self.relayed.as_ref().is_none_or(|relayed| relayed.is_closed() && relayed.is_empty());

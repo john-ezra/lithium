@@ -40,8 +40,8 @@ pub mod tools;
 
 pub use account::{Account, AccountChange, SignIn};
 pub use attachment::{Attachment, ContentHash, Upload};
-pub use browse::{Folder, Listed};
-pub use choice::{ModelOption, OptionValue, Options, Remembered, Writer};
+pub use browse::{Folder, FolderListing};
+pub use choice::{ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{Branch, BranchList, ChangedFile, GitAct, GitAction, GitDone, GitStatus};
@@ -57,12 +57,13 @@ pub use local::{
 pub use log::log_panics_by_place_only;
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
-    PullRequestActed, PullRequestAt, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict, checks_standing,
+    PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
+    checks_standing,
 };
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
 };
-pub use search::{FoundMessage, FoundThread, Hint, HintField, Marked, folded};
+pub use search::{FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
@@ -481,7 +482,7 @@ pub enum ClientMessage {
     /// [`DaemonMessage::Refused`] when nothing changes.
     Organize {
         thread: ThreadId,
-        change: Organize,
+        change: OrganizeAction,
     },
     /// Answered with [`DaemonMessage::AccountChanged`] once the daemon's file of accounts holds the change, or
     /// [`DaemonMessage::Refused`] when nothing changes.
@@ -516,7 +517,7 @@ pub enum ClientMessage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Retitled {
+pub enum RetitleOutcome {
     Renamed {
         title: String,
     },
@@ -532,7 +533,7 @@ pub enum Retitled {
 /// change nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Organize {
+pub enum OrganizeAction {
     /// Trimmed, and must not be empty.
     Rename(String),
     /// Also makes a settled thread active again.
@@ -593,7 +594,7 @@ impl Answer {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Takes {
+pub struct AcceptedAnswers {
     /// [`Answer::AllowForSession`].
     pub session: bool,
     /// [`Answer::DenyWith`].
@@ -631,7 +632,7 @@ pub enum DaemonMessage {
         accounts: Vec<Account>,
         projects: Vec<Project>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        remembered: BTreeMap<String, Remembered>,
+        remembered: BTreeMap<String, RememberedChoice>,
         threads: Vec<ThreadSummary>,
     },
     /// Sent to list followers after the [`DaemonMessage::List`] that answers them, and again whenever it changes.
@@ -654,7 +655,7 @@ pub enum DaemonMessage {
     /// a message on.
     Remembered {
         agent: String,
-        remembered: Remembered,
+        remembered: RememberedChoice,
     },
     /// Sent to list followers after each [`DaemonMessage::List`] and whenever it changes. `agent` is the one the user
     /// last sent a message on, if the daemon remembers one.
@@ -689,7 +690,7 @@ pub enum DaemonMessage {
     },
     Browsed {
         request: u64,
-        listed: Listed,
+        listed: FolderListing,
     },
     Project {
         project: Project,
@@ -703,7 +704,7 @@ pub enum DaemonMessage {
     },
     Retitled {
         thread: ThreadId,
-        retitled: Retitled,
+        retitled: RetitleOutcome,
     },
     Models {
         agent: String,
@@ -790,7 +791,7 @@ pub enum DaemonMessage {
     PullRequestActed {
         thread: ThreadId,
         request: u64,
-        acted: PullRequestActed,
+        acted: PullRequestActOutcome,
     },
     PullRequestNotActed {
         thread: ThreadId,
@@ -867,7 +868,7 @@ pub enum DaemonMessage {
     /// has no such thread.
     Worktree {
         thread: ThreadId,
-        removable: Option<Removable>,
+        removable: Option<RemovableWorktree>,
     },
     /// Sent after the thread's last event. Nothing more of it comes but its terminal's own end, if followed, and the
     /// answer to a diff asked before.
@@ -936,16 +937,16 @@ pub struct ProjectRepository {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Removable {
+pub struct RemovableWorktree {
     /// Absolute, on the daemon's machine.
     pub folder: String,
     /// `None` where Git could not say.
-    pub uncommitted: Option<Uncommitted>,
+    pub uncommitted: Option<UncommittedCounts>,
 }
 
 /// Counted as `git status` lists it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Uncommitted {
+pub struct UncommittedCounts {
     /// Staged or not.
     pub changed: u64,
     /// Neither tracked nor ignored; a folder of them counts as one.
@@ -1061,8 +1062,8 @@ pub struct ThreadSummary {
     #[serde(default)]
     pub unseen: bool,
     /// As [`Thread::place`] gives it.
-    #[serde(default, skip_serializing_if = "Place::is_active")]
-    pub place: Place,
+    #[serde(default, skip_serializing_if = "ThreadPlace::is_active")]
+    pub place: ThreadPlace,
     /// As [`Thread::titling`] gives it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub titling: bool,
@@ -1090,12 +1091,12 @@ pub struct ThreadSummary {
 pub struct ThreadNotLoaded {
     /// Absolute on the daemon's machine. Every thread's file is in the same folder.
     pub file: String,
-    pub why: Unloadable,
+    pub why: NotLoadedReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Unloadable {
+pub enum NotLoadedReason {
     /// Written in a later thread format than the daemon reads.
     Newer,
     /// Written in an earlier thread format than the daemon reads.
@@ -1118,7 +1119,7 @@ pub struct RemoteChild {
 /// Each holds when it came to be so, in milliseconds since the Unix epoch by the daemon's clock. A thread is never both
 /// pinned and settled; archived, it keeps which it was, for when it comes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Place {
+pub struct ThreadPlace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1127,7 +1128,7 @@ pub struct Place {
     pub archived: Option<u64>,
 }
 
-impl Place {
+impl ThreadPlace {
     pub fn is_active(&self) -> bool {
         *self == Self::default()
     }
@@ -1236,7 +1237,7 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<Attachment>,
         #[serde(default)]
-        takes: Takes,
+        takes: AcceptedAnswers,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<u64>,
     },
@@ -1285,7 +1286,7 @@ pub enum ThreadEvent {
     },
     /// The daemon does not keep it.
     ContextChanged {
-        context: Context,
+        context: ContextUsage,
     },
     /// `starting` says, in words for the user, what the provider is doing before the turn has taken up its message;
     /// `None` once it has started. Not recorded in the thread's file, since a provider starts only while the daemon
@@ -1646,7 +1647,7 @@ pub struct Thread {
     pub limits: Limits,
     /// As the provider last said during a turn. Not kept: unknown after a restart until a turn says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<Context>,
+    pub context: Option<ContextUsage>,
     /// In words for the user, before the provider has answered anything; `None` once it has, and while no turn runs.
     /// Not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1696,8 +1697,8 @@ pub struct Thread {
     pub titled: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub titling: bool,
-    #[serde(default, skip_serializing_if = "Place::is_active")]
-    pub place: Place,
+    #[serde(default, skip_serializing_if = "ThreadPlace::is_active")]
+    pub place: ThreadPlace,
     /// In the order linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<PullRequestLink>,
@@ -2018,7 +2019,7 @@ pub struct FileEntry {
 /// As the provider's own program last said, never what Lithium asked it to run on: each part is there only once the
 /// program has said it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "SettingsSaid")]
+#[serde(from = "RawSettings")]
 pub struct Settings {
     /// As the provider names it, such as `gpt-6.2-sol`.
     pub model: Option<Setting>,
@@ -2034,7 +2035,7 @@ pub struct Settings {
 }
 
 #[derive(Deserialize)]
-struct SettingsSaid {
+struct RawSettings {
     model: Option<String>,
     mode: Option<String>,
     #[serde(default)]
@@ -2043,8 +2044,8 @@ struct SettingsSaid {
     plan: bool,
 }
 
-impl From<SettingsSaid> for Settings {
-    fn from(SettingsSaid { model, mode, runtime_mode, plan }: SettingsSaid) -> Self {
+impl From<RawSettings> for Settings {
+    fn from(RawSettings { model, mode, runtime_mode, plan }: RawSettings) -> Self {
         let mode = mode.and_then(Setting::new);
         let (runtime_mode, plan) = (runtime_mode.filter(|_| mode.is_some()), plan && mode.is_some());
         Self { model: model.and_then(Setting::new), mode, runtime_mode, plan }
@@ -2073,7 +2074,7 @@ impl Deref for Setting {
 
 /// In tokens: what the provider said the last request used, and the window's size where the provider says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Context {
+pub struct ContextUsage {
     pub used: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
@@ -2091,23 +2092,23 @@ pub enum Limits {
     Unavailable,
     /// In the order first heard, each as last heard.
     Heard {
-        windows: Vec<Heard>,
+        windows: Vec<LimitReading>,
     },
 }
 
 /// Says at least one of how much is used and when it resets, since a window said with neither tells nothing; so it is
 /// made only by [`Limit::new`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "LimitSaid")]
+#[serde(try_from = "RawLimit")]
 pub struct Limit {
     window: Window,
-    used: Option<Used>,
+    used: Option<UsedPercent>,
     resets: Option<u64>,
 }
 
 impl Limit {
     /// `resets` is in seconds since the Unix epoch. `None` if the provider said neither.
-    pub fn new(window: Window, used: Option<Used>, resets: Option<u64>) -> Option<Self> {
+    pub fn new(window: Window, used: Option<UsedPercent>, resets: Option<u64>) -> Option<Self> {
         (used.is_some() || resets.is_some()).then_some(Self { window, used, resets })
     }
 
@@ -2115,7 +2116,7 @@ impl Limit {
         self.window
     }
 
-    pub fn used(&self) -> Option<Used> {
+    pub fn used(&self) -> Option<UsedPercent> {
         self.used
     }
 
@@ -2125,18 +2126,18 @@ impl Limit {
 }
 
 #[derive(Deserialize)]
-struct LimitSaid {
+struct RawLimit {
     window: Window,
     #[serde(default)]
-    used: Option<Used>,
+    used: Option<UsedPercent>,
     #[serde(default)]
     resets: Option<u64>,
 }
 
-impl TryFrom<LimitSaid> for Limit {
+impl TryFrom<RawLimit> for Limit {
     type Error = &'static str;
 
-    fn try_from(LimitSaid { window, used, resets }: LimitSaid) -> Result<Self, Self::Error> {
+    fn try_from(RawLimit { window, used, resets }: RawLimit) -> Result<Self, Self::Error> {
         Self::new(window, used, resets).ok_or("a limit says neither how much is used nor when it resets")
     }
 }
@@ -2166,9 +2167,9 @@ pub enum Models {
 /// A whole percentage from 0 to 100, which is 100 only once all of the window is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8")]
-pub struct Used(u8);
+pub struct UsedPercent(u8);
 
-impl Used {
+impl UsedPercent {
     /// Rounded, but to 100 only once all is used; a use past all of it is all of it, and a negative or NaN is not said.
     pub fn of_percent(percent: f64) -> Option<Self> {
         if percent.is_nan() || percent < 0.0 {
@@ -2182,7 +2183,7 @@ impl Used {
     }
 }
 
-impl TryFrom<u8> for Used {
+impl TryFrom<u8> for UsedPercent {
     type Error = &'static str;
 
     fn try_from(percent: u8) -> Result<Self, Self::Error> {
@@ -2191,7 +2192,7 @@ impl TryFrom<u8> for Used {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Heard {
+pub struct LimitReading {
     #[serde(flatten)]
     pub limit: Limit,
     /// Seconds since the Unix epoch by the daemon's clock.
@@ -2391,7 +2392,7 @@ pub struct Request {
     pub call: Option<ItemId>,
     pub answer: Option<Answer>,
     #[serde(default)]
-    pub takes: Takes,
+    pub takes: AcceptedAnswers,
 }
 
 /// An item starts open, and ends once, complete or failed.
@@ -2493,7 +2494,7 @@ impl Thread {
             renamed: None,
             titled: None,
             titling: false,
-            place: Place::default(),
+            place: ThreadPlace::default(),
             pull_requests: Vec::new(),
             branch_pull_request: None,
             watch_wakes: Vec::new(),
@@ -2541,9 +2542,9 @@ impl Thread {
             ThreadEvent::Renamed { title } => self.renamed = Some(title.clone()),
             ThreadEvent::Titled { title } => (self.titled, self.renamed) = (Some(title.clone()), None),
             ThreadEvent::Titling { running } => self.titling = *running,
-            ThreadEvent::Pinned { at } => self.place = Place { pinned: Some(*at), settled: None, ..self.place },
+            ThreadEvent::Pinned { at } => self.place = ThreadPlace { pinned: Some(*at), settled: None, ..self.place },
             ThreadEvent::Unpinned => self.place.pinned = None,
-            ThreadEvent::Settled { at } => self.place = Place { pinned: None, settled: Some(*at), ..self.place },
+            ThreadEvent::Settled { at } => self.place = ThreadPlace { pinned: None, settled: Some(*at), ..self.place },
             ThreadEvent::Unsettled => self.place.settled = None,
             ThreadEvent::Archived { at } => self.place.archived = Some(*at),
             ThreadEvent::Unarchived => self.place.archived = None,
@@ -2996,7 +2997,7 @@ mod tests {
             text: "Bash ls".to_owned(),
             call: None,
             input: None,
-            takes: Takes::default(),
+            takes: AcceptedAnswers::default(),
             at: None,
         }
     }

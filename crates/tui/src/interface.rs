@@ -10,7 +10,7 @@
 
 use crate::drafts::write_whole;
 use crate::frame::Column;
-use crate::panes::{Beside, Panes};
+use crate::panes::{Panes, StoredChild};
 use lithium_protocol::SendId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -20,7 +20,7 @@ const FILE: &str = "interface.json";
 
 /// Whatever else is in it is written back as it was.
 #[derive(Serialize, Deserialize)]
-struct Kept {
+struct InterfaceFile {
     #[serde(default = "shown")]
     threads_column: bool,
     #[serde(default = "shown")]
@@ -60,7 +60,7 @@ fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Las
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
-impl Default for Kept {
+impl Default for InterfaceFile {
     fn default() -> Self {
         Self {
             threads_column: true,
@@ -73,7 +73,7 @@ impl Default for Kept {
     }
 }
 
-impl Kept {
+impl InterfaceFile {
     fn read(state: &Path) -> Self {
         let text = std::fs::read_to_string(state.join(FILE)).ok();
         text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
@@ -102,18 +102,18 @@ impl Kept {
 }
 
 pub struct Interface {
-    kept: Kept,
+    kept: InterfaceFile,
     state: Option<PathBuf>,
 }
 
 impl Interface {
     pub fn in_state(state: &Path) -> Self {
-        Self { kept: Kept::read(state), state: Some(state.to_owned()) }
+        Self { kept: InterfaceFile::read(state), state: Some(state.to_owned()) }
     }
 
     /// For where no state directory can be named.
     pub fn kept_nowhere() -> Self {
-        Self { kept: Kept::default(), state: None }
+        Self { kept: InterfaceFile::default(), state: None }
     }
 
     /// The user's choice, which holds only where the terminal has room for the column.
@@ -138,12 +138,12 @@ impl Interface {
     }
 
     /// A child's pane names the child by the number of its task.
-    pub fn panes(&self, thread: SendId) -> Option<Panes<Beside>> {
+    pub fn panes(&self, thread: SendId) -> Option<Panes<StoredChild>> {
         serde_json::from_value(self.kept.panes.get(&thread.to_string())?.clone()).ok()
     }
 
     /// `None` keeps none for the thread.
-    pub fn keep_panes(&mut self, thread: SendId, panes: Option<&Panes<Beside>>) {
+    pub fn keep_panes(&mut self, thread: SendId, panes: Option<&Panes<StoredChild>>) {
         let (thread, panes) = (thread.to_string(), panes.and_then(|panes| serde_json::to_value(panes).ok()));
         if self.kept.panes.get(&thread) != panes.as_ref() {
             self.kept.set_panes(&thread, panes.as_ref());
@@ -163,9 +163,9 @@ impl Interface {
     }
 
     /// A write that fails is dropped, and what changed holds until the interface ends.
-    fn write(&self, change: impl FnOnce(&mut Kept)) {
+    fn write(&self, change: impl FnOnce(&mut InterfaceFile)) {
         let Some(state) = &self.state else { return };
-        let mut kept = Kept::read(state);
+        let mut kept = InterfaceFile::read(state);
         change(&mut kept);
         let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
         let text = serde_json::to_string_pretty(&kept).map(|text| text + "\n");

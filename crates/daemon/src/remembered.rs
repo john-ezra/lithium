@@ -1,4 +1,4 @@
-use lithium_protocol::{Remembered, RuntimeMode, Selection, Writer};
+use lithium_protocol::{RememberedChoice, RuntimeMode, Selection, Writer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct RememberedFile {
-    agents: BTreeMap<String, Remembered>,
+    agents: BTreeMap<String, RememberedChoice>,
     /// The agent of the last message the user sent with a choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<String>,
@@ -18,7 +18,7 @@ struct RememberedFile {
 #[serde(untagged)]
 enum Read {
     Held(RememberedFile),
-    Agents(BTreeMap<String, Remembered>),
+    Agents(BTreeMap<String, RememberedChoice>),
 }
 
 pub(crate) struct RememberedChoices {
@@ -37,7 +37,7 @@ impl RememberedChoices {
         Self { path, held: Mutex::new(held) }
     }
 
-    pub(crate) fn all(&self) -> BTreeMap<String, Remembered> {
+    pub(crate) fn all(&self) -> BTreeMap<String, RememberedChoice> {
         self.lock().agents.clone()
     }
 
@@ -45,7 +45,7 @@ impl RememberedChoices {
         self.lock().last.clone()
     }
 
-    pub(crate) fn take(&self, agent: &str, selection: &Selection) -> Option<Remembered> {
+    pub(crate) fn take(&self, agent: &str, selection: &Selection) -> Option<RememberedChoice> {
         let mut held = self.lock();
         let taken = held.agents.entry(agent.to_owned()).or_default().take(selection);
         if !taken && held.last.as_deref() == Some(agent) {

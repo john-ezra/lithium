@@ -3,12 +3,12 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
-    Question, Reply, Request, SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadState,
-    ThreadSummary, Unloadable, decode, encode,
+    AcceptedAnswers, Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind,
+    ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadNotLoaded, ThreadState, ThreadSummary, decode, encode,
 };
 use lithiumd::{
-    Agent, Agents, FromUser, LocalSocket, REPLY, Start, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture,
+    Agent, Agents, FromUser, LocalSocket, REPLY, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture, TurnStart,
     WakeFuture,
 };
 use std::io;
@@ -44,7 +44,7 @@ impl Flaky {
 }
 
 impl Agent for Flaky {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
             let reply = turn.start_item(ItemKind::AssistantText, "Working");
@@ -66,9 +66,9 @@ struct Asking {
 }
 
 impl Agent for Asking {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let request = turn.ask("Write notes.txt", None, None, Takes::default()).await;
+            let request = turn.ask("Write notes.txt", None, None, AcceptedAnswers::default()).await;
             if !self.waits {
                 return Ok(());
             }
@@ -132,7 +132,10 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
     late.settle(&mut seen_late).await;
 
     assert_eq!(answered(&opened_late)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", ItemState::Open, None)]);
-    assert_eq!(opened_late.items[1].request, Some(Request { call: None, answer: None, takes: Takes::default() }));
+    assert_eq!(
+        opened_late.items[1].request,
+        Some(Request { call: None, answer: None, takes: AcceptedAnswers::default() })
+    );
     assert_eq!(
         answered(&thread),
         [
@@ -895,8 +898,11 @@ fn a_list_says_which_stored_threads_the_daemon_did_not_load_and_why() {
     assert_eq!(listed, [loaded]);
     not_loaded.sort_unstable_by(|one, other| one.file.cmp(&other.file));
     let said = |id, why| ThreadNotLoaded { file: file(id).display().to_string(), why };
-    let mut expected =
-        vec![said(damaged, Unloadable::Unreadable), said(newer, Unloadable::Newer), said(orphan, Unloadable::NoAgent)];
+    let mut expected = vec![
+        said(damaged, NotLoadedReason::Unreadable),
+        said(newer, NotLoadedReason::Newer),
+        said(orphan, NotLoadedReason::NoAgent),
+    ];
     expected.sort_unstable_by(|one, other| one.file.cmp(&other.file));
     assert_eq!(not_loaded, expected);
 }
@@ -957,7 +963,7 @@ struct Attaching {
 }
 
 impl Agent for Attaching {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
             let item = turn.start_item(ItemKind::AssistantText, "");
@@ -1035,16 +1041,16 @@ struct Waking {
 }
 
 impl Agent for Waking {
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let opened = match start {
-                Start::Message(prompt) => format!("Answering {prompt}"),
-                Start::Woke if self.fails => return Err(TurnFailed("The task's output was lost.".to_owned())),
-                Start::Woke => "Woken".to_owned(),
+                TurnStart::Message(prompt) => format!("Answering {prompt}"),
+                TurnStart::Woke if self.fails => return Err(TurnFailed("The task's output was lost.".to_owned())),
+                TurnStart::Woke => "Woken".to_owned(),
             };
             let reply = turn.start_item(ItemKind::AssistantText, &opened);
             turn.complete(reply);
-            let request = turn.ask("Bash ls", None, None, Takes::default()).await;
+            let request = turn.ask("Bash ls", None, None, AcceptedAnswers::default()).await;
             loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => {
@@ -1194,7 +1200,7 @@ struct Relay {
 const RELAY_STEPS: usize = 6;
 
 impl Agent for Relay {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");
             for step in 0..RELAY_STEPS {
@@ -1400,7 +1406,7 @@ fn a_turn_the_agent_starts_with_no_client_watching_is_kept_and_one_the_daemon_st
 struct Questioning;
 
 impl Agent for Questioning {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let choice = |label: &str| Choice { label: label.to_owned(), description: String::new() };
             let question = Question {

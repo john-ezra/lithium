@@ -1,17 +1,17 @@
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{self, Command, Hint, Keys, Place, entry_of};
+use crate::keys::{self, Command, CommandPlace, Hint, Keys, entry_of};
 use crate::keys_line::KeysLine;
-use crate::list::{OnMachine, Pickable, branch_shown};
-use crate::machine::{At, ProjectAt};
+use crate::list::{OnMachine, PickableProject, branch_shown};
+use crate::machine::{MachineScoped, ProjectAt};
 use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-use lithium_protocol::{ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, Marked, ThreadId};
+use lithium_protocol::{ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -42,14 +42,14 @@ const KEYS_VIEW_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", 
 
 const KEY_MOST: usize = 20;
 
-pub struct Listed {
+pub struct KeyEntry {
     pub does: String,
     pub key: Option<String>,
     pub place: String,
     pub words: Vec<&'static str>,
 }
 
-impl Listed {
+impl KeyEntry {
     /// `query` must already be in lower case.
     fn matches(&self, query: &str) -> bool {
         let found = |text: &str| text.to_lowercase().contains(query);
@@ -60,20 +60,20 @@ impl Listed {
 
 const UNASSIGNED: &str = "unassigned";
 
-pub type Section = (&'static str, Vec<Listed>);
+pub type Section = (&'static str, Vec<KeyEntry>);
 
 /// Where the keys view was asked for: what to call it, and the keys it had of its own, which no command names.
-pub struct KeysFrom {
+pub struct KeysOrigin {
     pub heading: &'static str,
     /// Including those the keys line had no room for.
     pub own: Vec<Hint>,
 }
 
-const PLACES: [(Place, &str); 4] = [
-    (Place::Anywhere, "Anywhere but the terminal"),
-    (Place::Page, "On a thread's page"),
-    (Place::PageOrList, "On the page and in the list"),
-    (Place::List, "In the projects list"),
+const PLACES: [(CommandPlace, &str); 4] = [
+    (CommandPlace::Anywhere, "Anywhere but the terminal"),
+    (CommandPlace::Page, "On a thread's page"),
+    (CommandPlace::PageOrList, "On the page and in the list"),
+    (CommandPlace::List, "In the projects list"),
 ];
 
 fn capitalized(text: &str) -> String {
@@ -82,11 +82,11 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The keys of where the view was asked for, then every command's, by where it works.
-fn keys_listed(from: &KeysFrom, bindings: &Keys) -> Vec<Section> {
-    let listed = |entry: &'static keys::Entry| {
-        let row = move |bound: Option<keys::Bound>| {
+fn keys_listed(from: &KeysOrigin, bindings: &Keys) -> Vec<Section> {
+    let listed = |entry: &'static keys::CommandEntry| {
+        let row = move |bound: Option<keys::BoundKey>| {
             let (key, when) = bound.map(|bound| (bound.key, bound.when)).unzip();
-            Listed {
+            KeyEntry {
                 does: entry.title.to_owned(),
                 key,
                 place: when.flatten().map(|when| format!("when {when}")).unwrap_or_default(),
@@ -100,7 +100,7 @@ fn keys_listed(from: &KeysFrom, bindings: &Keys) -> Vec<Section> {
             false => bounds.into_iter().map(|bound| row(Some(bound))).collect(),
         }
     };
-    let own = from.own.iter().map(|hint| Listed {
+    let own = from.own.iter().map(|hint| KeyEntry {
         does: capitalized(hint.does),
         key: Some(hint.key.to_string()),
         place: String::new(),
@@ -114,14 +114,14 @@ fn keys_listed(from: &KeysFrom, bindings: &Keys) -> Vec<Section> {
     sections
 }
 
-pub struct Offered {
+pub struct OfferedCommand {
     pub command: Command,
     pub title: &'static str,
     pub key: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum SearchChoice {
     Run(Command),
     Settings(settings::Section),
     Project(ProjectAt),
@@ -130,7 +130,7 @@ pub enum Chosen {
     Back,
 }
 
-struct Answer {
+struct SearchResults {
     threads: Vec<FoundThread>,
     messages: Vec<FoundMessage>,
 }
@@ -139,7 +139,7 @@ struct Answer {
 enum Choice {
     Command(usize),
     Section(settings::Section),
-    Project(Box<Pickable>),
+    Project(Box<PickableProject>),
     Thread(ThreadId, Option<lithium_protocol::Hint>),
     Message(FoundMessage),
     Key(usize, usize),
@@ -189,19 +189,19 @@ pub struct Search {
     listed: Option<Vec<Section>>,
     asked: Option<u64>,
     requests: u64,
-    answer: Option<Answer>,
+    answer: Option<SearchResults>,
     /// Counts each change of what is typed, so that only the last one sends once typing pauses.
     typed: u64,
     said: Option<String>,
     shown: Option<ThreadId>,
-    offered: Vec<Offered>,
+    offered: Vec<OfferedCommand>,
     settings: bool,
     chosen: Option<ChoiceKey>,
     window: Window<ChoiceKey>,
     home: Option<String>,
     room: Room,
     /// While the keys view shows.
-    keys_from: Option<KeysFrom>,
+    keys_from: Option<KeysOrigin>,
 }
 
 impl Search {
@@ -243,7 +243,7 @@ impl Search {
         }
     }
 
-    pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<Offered>, settings: bool) {
+    pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<OfferedCommand>, settings: bool) {
         self.shown = shown;
         (self.offered, self.settings) = (offered, settings);
         self.listed = None;
@@ -251,7 +251,7 @@ impl Search {
         self.shown_anew();
     }
 
-    pub fn show_keys(&mut self, from: KeysFrom, bindings: &Keys) {
+    pub fn show_keys(&mut self, from: KeysOrigin, bindings: &Keys) {
         self.listed = Some(keys_listed(&from, bindings));
         self.keys_from = Some(from);
         self.input.placeholder(KEYS_ASK);
@@ -299,7 +299,7 @@ impl Search {
             return false;
         }
         self.asked = None;
-        self.answer = Some(Answer { threads: threads.to_vec(), messages: messages.to_vec() });
+        self.answer = Some(SearchResults { threads: threads.to_vec(), messages: messages.to_vec() });
         true
     }
 
@@ -313,7 +313,7 @@ impl Search {
         self.said = Some(said);
     }
 
-    pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<Chosen>> {
+    pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<SearchChoice>> {
         let choices = self.choices(list);
         let at = self.at(&choices);
         let chosen = match () {
@@ -327,15 +327,15 @@ impl Search {
                 self.chosen = choices.get(next).map(|choice| self.choice_key(choice));
                 None
             }
-            () if key.matches("escape") || back => Some(Chosen::Back),
+            () if key.matches("escape") || back => Some(SearchChoice::Back),
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
-                Some(Choice::Command(at)) => Some(Chosen::Run(self.offered[*at].command)),
-                Some(Choice::Section(section)) => Some(Chosen::Settings(*section)),
-                Some(Choice::Project(project)) => Some(Chosen::Project(project.at)),
-                Some(Choice::Thread(thread, _)) => Some(Chosen::Open(*thread)),
+                Some(Choice::Command(at)) => Some(SearchChoice::Run(self.offered[*at].command)),
+                Some(Choice::Section(section)) => Some(SearchChoice::Settings(*section)),
+                Some(Choice::Project(project)) => Some(SearchChoice::Project(project.at)),
+                Some(Choice::Thread(thread, _)) => Some(SearchChoice::Open(*thread)),
                 Some(Choice::Message(found)) => {
                     let find = found.find.clone();
-                    Some(Chosen::Find { thread: found.thread, item: found.item, find })
+                    Some(SearchChoice::Find { thread: found.thread, item: found.item, find })
                 }
                 Some(Choice::Key(..)) | None => None,
             },
@@ -493,7 +493,7 @@ impl Search {
 
     pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, Some(&self.status), &self.keys);
+        dialog::apply_theme(app, &self.title, Some(&self.status), &self.keys);
         self.notice.fg(theme.error);
         self.input.in_theme(&theme);
         let (width, height) = self.room.size();
@@ -653,7 +653,7 @@ impl Search {
         line
     }
 
-    fn key_line(&self, app: &App, listed: &Listed, chosen: bool) -> View {
+    fn key_line(&self, app: &App, listed: &KeyEntry, chosen: bool) -> View {
         let theme = app.theme();
         let room = usize::from(self.room.width()).saturating_sub(4);
         let keys = self.listed.iter().flatten().flat_map(|(_, keys)| keys);
@@ -681,7 +681,7 @@ impl Search {
 }
 
 /// Control characters are dropped from each piece rather than from `text`, so the marks stay where they were made.
-fn marked(text: &str, marks: &[Marked], theme: &Theme) -> Vec<Span<'static>> {
+fn marked(text: &str, marks: &[MarkedSpan], theme: &Theme) -> Vec<Span<'static>> {
     let characters: Vec<char> = text.chars().collect();
     let piece = |from: usize, to: usize| -> String {
         characters[from..to].iter().filter(|character| !character.is_control()).collect()
@@ -720,38 +720,40 @@ impl Dialog for Search {
         self.keys_from = None;
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let on = around.on();
-        let Some(chosen) = Search::key(self, key, &around.list().on(on), back) else { return Done::Passed };
+        let Some(chosen) = Search::key(self, key, &around.list().on(on), back) else { return DialogOutcome::Passed };
         match chosen {
-            Some(Chosen::Back) => Done::Close,
-            Some(Chosen::Run(command)) => Done::Run(command),
-            Some(Chosen::Settings(section)) => Done::OpenSettings(section),
+            Some(SearchChoice::Back) => DialogOutcome::Close,
+            Some(SearchChoice::Run(command)) => DialogOutcome::Run(command),
+            Some(SearchChoice::Settings(section)) => DialogOutcome::OpenSettings(section),
             // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
-            Some(Chosen::Open(_) | Chosen::Find { .. } | Chosen::Project(_)) if around.starting() => Done::Draw,
-            Some(Chosen::Project(project)) => {
+            Some(SearchChoice::Open(_) | SearchChoice::Find { .. } | SearchChoice::Project(_)) if around.starting() => {
+                DialogOutcome::Draw
+            }
+            Some(SearchChoice::Project(project)) => {
                 let list = around.list();
                 let folder = list.on(project.machine).project(project.id).map(|project| project.folder.clone());
                 match (list.newest_open_among(project), folder) {
-                    (Some(thread), _) => Done::Found { thread, find: None },
-                    (None, Some(folder)) => Done::New { machine: project.machine, folder, text: None },
-                    (None, None) => Done::Draw,
+                    (Some(thread), _) => DialogOutcome::Found { thread, find: None },
+                    (None, Some(folder)) => DialogOutcome::New { machine: project.machine, folder, text: None },
+                    (None, None) => DialogOutcome::Draw,
                 }
             }
-            Some(Chosen::Open(id)) => Done::Found { thread: At::new(on, id), find: None },
-            Some(Chosen::Find { thread, item, find }) => {
-                Done::Found { thread: At::new(on, thread), find: Some((find, item)) }
+            Some(SearchChoice::Open(id)) => DialogOutcome::Found { thread: MachineScoped::new(on, id), find: None },
+            Some(SearchChoice::Find { thread, item, find }) => {
+                DialogOutcome::Found { thread: MachineScoped::new(on, thread), find: Some((find, item)) }
             }
-            None => Done::Draw,
+            None => DialogOutcome::Draw,
         }
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.chosen = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         // Listed anew, so that a key the keybindings file has just rebound is named as it is bound now.
         if let Some(from) = &self.keys_from {
             self.listed = Some(keys_listed(from, &around.bindings()));

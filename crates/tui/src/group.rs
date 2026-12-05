@@ -1,7 +1,7 @@
 //! [`Grouping`] holds the whole of the rule. A project's repository is what its daemon last said of it; until it says,
 //! the project is a group of its own.
 
-use crate::machine::{At, Machine, ProjectAt};
+use crate::machine::{Machine, MachineScoped, ProjectAt};
 use lithium_protocol::{Project, ProjectRepository};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 pub const NO_PROJECT: &str = "No project";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Key {
+pub enum GroupKey {
     Own(ProjectAt),
     Repository(Repository),
     /// The project that holds its machine's threads without a project; every machine's shares this key.
@@ -33,11 +33,11 @@ pub struct Grouping {
 }
 
 impl Grouping {
-    pub fn key_of(&self, at: ProjectAt, project: &Project) -> Key {
+    pub fn key_of(&self, at: ProjectAt, project: &Project) -> GroupKey {
         if self.scratch.get(&at.machine) == Some(&project.folder) {
-            return Key::NoProject;
+            return GroupKey::NoProject;
         }
-        self.repositories.get(&at).map_or(Key::Own(at), |repository| Key::Repository(*repository))
+        self.repositories.get(&at).map_or(GroupKey::Own(at), |repository| GroupKey::Repository(*repository))
     }
 
     pub fn scratch(&mut self, machine: Machine, folder: Option<String>) {
@@ -62,7 +62,7 @@ impl Grouping {
             let Some(repository) = repository else { continue };
             let next = Repository(self.named.len());
             let repository = *self.named.entry(repository).or_insert(next);
-            self.repositories.insert(At::new(machine, project), repository);
+            self.repositories.insert(MachineScoped::new(machine, project), repository);
         }
         true
     }
@@ -76,15 +76,15 @@ impl Grouping {
 
 /// This machine's projects first, then each paired machine's.
 pub struct Group<'a> {
-    pub key: Key,
+    pub key: GroupKey,
     members: Vec<(ProjectAt, &'a Project)>,
 }
 
 impl<'a> Group<'a> {
     pub fn title(&self) -> &'a str {
         match self.key {
-            Key::NoProject => NO_PROJECT,
-            Key::Own(_) | Key::Repository(_) => &self.members[0].1.title,
+            GroupKey::NoProject => NO_PROJECT,
+            GroupKey::Own(_) | GroupKey::Repository(_) => &self.members[0].1.title,
         }
     }
 
@@ -114,7 +114,7 @@ impl<'a> Group<'a> {
 }
 
 pub fn groups<'a>(projects: &'a HashMap<ProjectAt, Project>, grouping: &Grouping) -> Vec<Group<'a>> {
-    let mut members: HashMap<Key, Vec<(ProjectAt, &Project)>> = HashMap::new();
+    let mut members: HashMap<GroupKey, Vec<(ProjectAt, &Project)>> = HashMap::new();
     for (at, project) in projects {
         members.entry(grouping.key_of(*at, project)).or_default().push((*at, project));
     }

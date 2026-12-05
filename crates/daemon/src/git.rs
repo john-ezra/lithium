@@ -10,7 +10,7 @@ mod upstream;
 
 use crate::child::group::{CapturedOutput, Groups, OutputLimits};
 use crate::store::Worktree;
-use lithium_protocol::{Head, Uncommitted};
+use lithium_protocol::{Head, UncommittedCounts};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -380,7 +380,7 @@ impl Git {
         Ok(target)
     }
 
-    pub(crate) async fn uncommitted(&self, worktree: &Path) -> Option<Uncommitted> {
+    pub(crate) async fn uncommitted(&self, worktree: &Path) -> Option<UncommittedCounts> {
         let _reading = self.reading.acquire().await.expect("the reads are never closed");
         let status = self.run(worktree, Purpose::Read, STATUS_PRINTED, ["status", "--porcelain"]).await.ok()?;
         if status.code != Some(0) {
@@ -389,7 +389,7 @@ impl Git {
         // A path per line, quoted where its name holds a line break, and one Git does not track marked `??`.
         let (untracked, changed): (Vec<&str>, Vec<&str>) =
             status.stdout.lines().partition(|line| line.starts_with("??"));
-        Some(Uncommitted { changed: changed.len() as u64, untracked: untracked.len() as u64 })
+        Some(UncommittedCounts { changed: changed.len() as u64, untracked: untracked.len() as u64 })
     }
 
     pub(crate) async fn remove_worktree(&self, worktree: &Worktree) -> Result<(), String> {

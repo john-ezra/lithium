@@ -2,7 +2,7 @@
 //! its code spans that read as a path. Each is found in the spans a reply's Markdown draws, through its inline hook, so
 //! what is chosen is what shows; a file becomes a link the terminal itself can follow where it is on this machine.
 
-use lithium_protocol::{ItemId, PullRequestAt};
+use lithium_protocol::{ItemId, PullRequestAddress};
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
 use std::cell::RefCell;
@@ -14,31 +14,31 @@ pub enum Target {
     /// As the reply names it: absolute, under `~/`, or from the thread's folder.
     File { path: String, line: Option<u32> },
     /// A pull request's address, which shows in its own pane.
-    PullRequest { url: String, at: PullRequestAt },
+    PullRequest { url: String, at: PullRequestAddress },
     /// Any other `http` or `https` address, the only others opened.
     Web(String),
 }
 
 /// What a reply's hook reads: the thread's folder and whether it is on this machine, for the terminal's own links, and
 /// the link chosen.
-pub struct Linking {
+pub struct LinkContext {
     folder: String,
     here: bool,
-    chosen: Option<Place>,
+    chosen: Option<LinkPlace>,
     counting: Option<Counting>,
     look: Style,
 }
 
 /// A link by where it shows: its reply, the inline source of the paragraph holding it, and its number there.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Place {
+pub struct LinkPlace {
     pub item: ItemId,
     source: String,
     nth: usize,
 }
 
-pub struct Found {
-    pub place: Place,
+pub struct FoundLink {
+    pub place: LinkPlace,
     /// In bytes into the reply's text, of the paragraph holding it.
     pub offset: usize,
     pub target: Target,
@@ -50,10 +50,10 @@ struct Counting {
     item: ItemId,
     text: String,
     from: usize,
-    found: Vec<Found>,
+    found: Vec<FoundLink>,
 }
 
-impl Linking {
+impl LinkContext {
     pub fn new(folder: String, here: bool) -> Self {
         Self { folder, here, chosen: None, counting: None, look: Style::new() }
     }
@@ -63,11 +63,11 @@ impl Linking {
         self.here
     }
 
-    pub fn choose(&mut self, chosen: Option<Place>, look: Style) {
+    pub fn choose(&mut self, chosen: Option<LinkPlace>, look: Style) {
         (self.chosen, self.look) = (chosen, look);
     }
 
-    pub fn chosen(&self) -> Option<&Place> {
+    pub fn chosen(&self) -> Option<&LinkPlace> {
         self.chosen.as_ref()
     }
 
@@ -76,12 +76,12 @@ impl Linking {
         self.counting = Some(Counting { item, text: text.to_owned(), from: 0, found: Vec::new() });
     }
 
-    pub fn counted(&mut self) -> Vec<Found> {
+    pub fn counted(&mut self) -> Vec<FoundLink> {
         self.counting.take().map(|counting| counting.found).unwrap_or_default()
     }
 
     /// Only the paragraph's own source, as the hook gets it, picks it out to be drawn again.
-    pub fn holds(place: &Place, source: &str) -> bool {
+    pub fn holds(place: &LinkPlace, source: &str) -> bool {
         place.source == source
     }
 }
@@ -89,7 +89,7 @@ impl Linking {
 /// A reply's inline hook: each link found is a link the terminal can follow, or none where it could not, and the link
 /// chosen is marked. Pieces of one link, such as a label partly bold, are one link.
 pub fn linked(
-    linking: &Weak<RefCell<Linking>>,
+    linking: &Weak<RefCell<LinkContext>>,
     item: ItemId,
     pieces: Vec<InlineSpan>,
     source: &str,
@@ -117,15 +117,15 @@ pub fn linked(
             if before.as_ref() != Some(target) {
                 links += 1;
                 if let (Some(counting), Some(offset)) = (&mut linking.counting, offset) {
-                    let place = Place { item, source: source.to_owned(), nth: links - 1 };
-                    counting.found.push(Found { place, offset, target: target.clone() });
+                    let place = LinkPlace { item, source: source.to_owned(), nth: links - 1 };
+                    counting.found.push(FoundLink { place, offset, target: target.clone() });
                 }
             }
             piece.span.link = match target {
                 Target::Web(url) | Target::PullRequest { url, .. } => Some(url.clone().into()),
                 Target::File { path, .. } => linking.here.then(|| file_url(&linking.folder, path).into()),
             };
-            let place = Place { item, source: source.to_owned(), nth: links - 1 };
+            let place = LinkPlace { item, source: source.to_owned(), nth: links - 1 };
             if linking.chosen.as_ref() == Some(&place) {
                 piece.span.style = piece.span.style.patch(linking.look);
             }
@@ -170,7 +170,7 @@ pub fn address(url: &str) -> Option<Target> {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
     }
-    Some(match PullRequestAt::parse(url) {
+    Some(match PullRequestAddress::parse(url) {
         Some(at) => Target::PullRequest { url: url.to_owned(), at },
         None => Target::Web(url.to_owned()),
     })
