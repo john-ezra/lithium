@@ -361,14 +361,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Contents::TooLarge => Some(Contents::Repository),
         Contents::Repository => Some(Contents::Unread),
         Contents::Unread => Some(Contents::Unreadable),
-        Contents::Unreadable => None,
+        Contents::Unreadable => Some(Contents::Withheld),
+        Contents::Withheld => None,
     });
     let cuts = every(Cut::Long { bytes: 4 << 20, every_file: false }, |cut| match cut {
         Cut::Long { every_file: false, .. } => Some(Cut::Long { bytes: 4 << 20, every_file: true }),
         Cut::Long { every_file: true, .. } => Some(Cut::Untracked { listed: 1000 }),
         Cut::Untracked { .. } => None,
     });
-    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 6, 3));
+    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 7, 3));
     let files = changes
         .into_iter()
         .zip(contents.iter().cycle().cloned())
@@ -389,7 +390,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
     round_trip(&DaemonMessage::Diff { thread, request: 1, diff: diff.clone() });
-    round_trip(&DaemonMessage::PullRequestDiff { thread, request: 1, diff });
+    round_trip(&DaemonMessage::PullRequestDiff { thread, request: 1, diff: diff.clone(), more: None });
+    round_trip(&DaemonMessage::PullRequestDiff { thread, request: 1, diff, more: Some(2) });
     round_trip(&DaemonMessage::NoPullRequestDiff { thread, request: u64::MAX, reason: text.clone() });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
     let (host, repository) = (text.clone(), text.clone());
@@ -400,7 +402,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         repository: repository.clone(),
         number: u64::MAX,
     });
-    round_trip(&ClientMessage::PullRequestDiff { thread, request: 0, host, repository, number: 1 });
+    round_trip(&ClientMessage::PullRequestDiff {
+        thread,
+        request: 0,
+        host: host.clone(),
+        repository: repository.clone(),
+        number: 1,
+        page: None,
+    });
+    round_trip(&ClientMessage::PullRequestDiff { thread, request: 0, host, repository, number: 1, page: Some(2) });
     let remark = |review: Option<String>| Remark {
         author: Some(text.clone()),
         bot: true,

@@ -1,8 +1,8 @@
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{
-    CheckRerun, CheckStatus, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestCheck, PullRequestDetail,
-    PullRequestSnapshot, PullRequestState, Remark, Reviewer, Verdict,
+    Change, CheckRerun, CheckStatus, Contents, Diff, Discussion, FileDiff, Lines, MergeMethod, PullRequestAccess,
+    PullRequestCheck, PullRequestDetail, PullRequestSnapshot, PullRequestState, Remark, Reviewer, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -590,28 +590,85 @@ pub(crate) async fn diff(git: &Git, folder: &Path, target: &Target) -> Result<(S
     Ok((text, cut))
 }
 
-/// For the user to read, bounded as a thread's own changes are.
-pub(crate) async fn changes(git: &Git, folder: &Path, target: &Target) -> Result<Diff, String> {
-    match patch(git, folder, target, crate::git::diff::LONGEST).await {
-        Ok(Printed { text, cut }) => Ok(crate::git::diff::pull_request_diff(text.as_bytes(), cut)),
-        Err(failed) => Err(refused_whole(&failed).unwrap_or(failed)),
+/// As T3 Code asks for them: the more files GitHub lists in one answer, the more of them it leaves the lines out of.
+const FILES_A_PAGE: usize = 30;
+
+/// For the user to read, bounded as a thread's own changes are, with the page that holds the files after these. GitHub
+/// answers 406 for the patch of a pull request of more than 300 files or about 20,000 lines, whose files it still
+/// lists a page at a time. With no `page` the patch is asked for first, and the first page only if GitHub refuses it.
+pub(crate) async fn changes(
+    git: &Git,
+    folder: &Path,
+    target: &Target,
+    page: Option<u32>,
+) -> Result<(Diff, Option<u32>), String> {
+    let Some(page) = page else {
+        return match patch(git, folder, target, crate::git::diff::LONGEST).await {
+            Ok(Printed { text, cut }) => Ok((crate::git::diff::pull_request_diff(text.as_bytes(), cut), None)),
+            Err(refused) => files(git, folder, target, 1).await.map_err(|_| refused),
+        };
+    };
+    files(git, folder, target, page).await
+}
+
+async fn files(git: &Git, folder: &Path, target: &Target, page: u32) -> Result<(Diff, Option<u32>), String> {
+    let Target { owner, name, number, .. } = target;
+    let path = format!("repos/{owner}/{name}/pulls/{number}/files?per_page={FILES_A_PAGE}&page={page}");
+    let Printed { text, cut } = rest(git, folder, &target.host, "GET", &path, None, crate::git::diff::LONGEST).await?;
+    if cut {
+        return Err(format!("Page {page} of the pull request's files is longer than the daemon reads."));
+    }
+    listed_page(&text, page)
+}
+
+fn listed_page(text: &str, page: u32) -> Result<(Diff, Option<u32>), String> {
+    let listed: Vec<ListedFile> = serde_json::from_str(text).map_err(|_| "GitHub CLI returned invalid JSON.")?;
+    let more = (listed.len() >= FILES_A_PAGE).then_some(page + 1);
+    let files = listed.into_iter().map(ListedFile::changed).collect();
+    Ok((crate::git::diff::pull_request_files(files), more))
+}
+
+/// A file as GitHub lists it among a pull request's, its hunks in `patch` from their `@@` line.
+#[derive(Deserialize)]
+struct ListedFile {
+    filename: String,
+    status: String,
+    previous_filename: Option<String>,
+    patch: Option<String>,
+    additions: u64,
+    deletions: u64,
+}
+
+impl ListedFile {
+    fn changed(self) -> FileDiff {
+        let change = match self.status.as_str() {
+            "added" => Change::Added,
+            "removed" => Change::Deleted,
+            "renamed" => Change::Renamed,
+            "copied" => Change::Copied,
+            _ => Change::Modified,
+        };
+        let from = self.previous_filename.filter(|_| matches!(change, Change::Renamed | Change::Copied));
+        let counted = Lines { added: self.additions, removed: self.deletions };
+        let unchanged = counted == Lines { added: 0, removed: 0 };
+        let (lines, contents) = match self.patch.filter(|patch| !patch.is_empty()) {
+            Some(mut hunks) => {
+                if !hunks.ends_with('\n') {
+                    hunks.push('\n');
+                }
+                (Some(counted), Contents::Hunks(hunks))
+            }
+            // Renamed or copied and no more, which has no lines to list.
+            None if from.is_some() && unchanged => (Some(counted), Contents::Hunks(String::new())),
+            None => ((!unchanged).then_some(counted), Contents::Withheld),
+        };
+        FileDiff { path: self.filename, from, change, lines, contents }
     }
 }
 
 async fn patch(git: &Git, folder: &Path, target: &Target, kept: usize) -> Result<Printed, String> {
     let asked = ["pr", "diff", &target.url, "--color", "never"];
     super::gh_given(git, folder, &asked, None, kept).await
-}
-
-/// GitHub answers 406 for the patch of a pull request of more than 300 files or about 20,000 lines, saying which, as
-/// "Sorry, the diff exceeded the maximum number of files (300)."
-fn refused_whole(failed: &str) -> Option<String> {
-    let (_, after) = failed.split_once("HTTP 406")?;
-    let which = after.split_once("Sorry, ").and_then(|(_, said)| said.split_once('.')).map(|(said, _)| said);
-    Some(match which {
-        Some(which) => format!("GitHub gives no diff of a pull request this large, as {which}."),
-        None => "GitHub gives no diff of a pull request this large.".to_owned(),
-    })
 }
 
 #[derive(Serialize)]
@@ -1025,4 +1082,46 @@ pub(crate) async fn rerun(git: &Git, folder: &Path, target: &Target, checks: Vec
             Rerun { name: check.name, rerun: detail.is_none(), detail }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_of_a_pull_requests_files_shows_each_files_change_and_says_which_github_gave_no_lines_of() {
+        let file = |name: &str, status: &str, (added, removed): (u64, u64), patch: Option<&str>| json!({"filename": name, "status": status, "additions": added, "deletions": removed, "patch": patch});
+        let mut moved = file("new.rs", "renamed", (0, 0), None);
+        moved["previous_filename"] = json!("old.rs");
+        let listed = json!([
+            file("changed.rs", "modified", (1, 1), Some("@@ -1 +1 @@\n-was\n+is")),
+            file("vendor/api.go", "added", (19245, 0), None),
+            moved,
+            file("logo.png", "added", (0, 0), None),
+            file("gone.txt", "removed", (0, 1), Some("@@ -1 +0,0 @@\n-bye")),
+        ]);
+
+        let (diff, more) = listed_page(&listed.to_string(), 3).unwrap();
+
+        let lines = |added, removed| Some(Lines { added, removed });
+        let hunks = |hunks: &str| Contents::Hunks(hunks.to_owned());
+        let shown: Vec<_> = diff
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.from.as_deref(), file.change, file.lines, &file.contents))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("changed.rs", None, Change::Modified, lines(1, 1), &hunks("@@ -1 +1 @@\n-was\n+is\n")),
+                ("vendor/api.go", None, Change::Added, lines(19245, 0), &Contents::Withheld),
+                ("new.rs", Some("old.rs"), Change::Renamed, lines(0, 0), &hunks("")),
+                ("logo.png", None, Change::Added, None, &Contents::Withheld),
+                ("gone.txt", None, Change::Deleted, lines(0, 1), &hunks("@@ -1 +0,0 @@\n-bye\n")),
+            ]
+        );
+        assert_eq!(more, None);
+        let full = json!(vec![file("a.rs", "added", (0, 0), None); FILES_A_PAGE]).to_string();
+        assert_eq!(listed_page(&full, 3).unwrap().1, Some(4));
+    }
 }
