@@ -218,9 +218,10 @@ impl Translator {
             return;
         }
         let failed = matches!(update.status, Some(Status::Failed));
+        let returned = update.raw_output.as_ref().and_then(Returned::words);
         if let Some(ended) = self.launches.get_mut(&update.id) {
             if failed && !std::mem::replace(ended, true) {
-                steps.push(Step::LaunchFailed { call: update.id, why: update.raw_output });
+                steps.push(Step::LaunchFailed { call: update.id, why: returned.map(str::to_owned) });
             }
             return;
         }
@@ -228,18 +229,19 @@ impl Translator {
             let mcp = update.meta.as_ref().is_some_and(|meta| meta.is_mcp_tool_call == Some(true));
             let input = update.raw_input.as_ref().map(|input| input.json.as_str());
             let title = update.title.as_deref().unwrap_or("").trim();
-            let launch = subagents::launch(title, update.kind.as_deref(), mcp, input, update.raw_output.as_deref());
+            let launch = subagents::launch(title, update.kind.as_deref(), mcp, input, returned);
             if let Some(launch) = launch {
                 self.launches.insert(update.id.clone(), failed);
                 steps.push(Step::Launched { call: update.id.clone(), launch });
                 if failed {
-                    steps.push(Step::LaunchFailed { call: update.id, why: update.raw_output });
+                    steps.push(Step::LaunchFailed { call: update.id, why: returned.map(str::to_owned) });
                 }
                 return;
             }
         }
+        let exit = update.raw_output.as_ref().and_then(Returned::exit);
         let content = match update.content {
-            Some(Maybe::Expected(content)) => Some(parts(content, steps)),
+            Some(Maybe::Expected(content)) => Some(parts(content, exit, steps)),
             Some(Maybe::Unexpected(_)) => {
                 steps.push(Step::Skipped("what a tool returned, which is not of the expected shape".to_owned()));
                 None
@@ -249,11 +251,18 @@ impl Translator {
         let title = update.title.filter(|title| !title.trim().is_empty());
         if !self.calls.contains_key(&update.id) {
             let key = self.key();
-            let text = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
-            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: text.clone() });
+            let runs = update.raw_input.as_ref().is_some_and(|input| runs(update.kind.as_deref(), input).is_some());
+            let text = match &title {
+                // Antigravity titles a command with the command alone, and every other call with what it does.
+                Some(command) if runs => format!("Run {command}"),
+                Some(title) => title.clone(),
+                None => UNTITLED.to_owned(),
+            };
+            let title = title.clone().unwrap_or_else(|| UNTITLED.to_owned());
+            steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
             let call = Call {
                 key,
-                title: text,
+                title,
                 input: None,
                 kind: None,
                 paths: Vec::new(),
@@ -289,7 +298,8 @@ impl Translator {
             call.content = content;
         }
         let failed = match update.status {
-            Some(Status::Completed) => false,
+            // Antigravity calls a command completed however it exited.
+            Some(Status::Completed) => exit.is_some_and(|code| code != 0),
             Some(Status::Failed) => true,
             _ => return,
         };
@@ -388,25 +398,39 @@ impl Translator {
 
 impl Call {
     fn given(&self) -> Option<Given> {
-        let command = self.input.as_ref().and_then(|input| {
-            ["CommandLine", "command_line", "commandLine", "command"].iter().find_map(|wanted| {
-                let (_, text) = input.texts.iter().find(|(name, _)| name == wanted)?;
-                Some(text.clone()).filter(|text| !text.trim().is_empty())
-            })
-        });
+        let command = self.input.as_ref().and_then(|input| runs(self.kind.as_deref(), input));
         match (self.kind.as_deref(), command) {
-            (Some("execute") | None, Some(command)) => Some(Given::Command(command)),
+            (_, Some(command)) => Some(Given::Command(command)),
             (Some("edit" | "delete" | "move"), _) if !self.paths.is_empty() => Some(Given::Edit(self.paths.clone())),
             _ => self.input.as_ref().map(|input| Given::Tool(input.json.clone())),
         }
     }
 }
 
-fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
+/// The command a call of `kind` given `input` runs, if it runs one.
+fn runs(kind: Option<&str>, input: &Input) -> Option<String> {
+    if !matches!(kind, Some("execute") | None) {
+        return None;
+    }
+    ["CommandLine", "command_line", "commandLine", "command"].iter().find_map(|wanted| {
+        let (_, text) = input.texts.iter().find(|(name, _)| name == wanted)?;
+        Some(text.clone()).filter(|text| !text.trim().is_empty())
+    })
+}
+
+/// What a command printed, where Antigravity opens it by saying how the command exited, which the call's ending says.
+fn printed(text: &str, exit: i64) -> &str {
+    text.strip_prefix(&format!("Command exited with code {exit}.\n\nCommand output:\n")).unwrap_or(text)
+}
+
+fn parts(content: Each<ToolContent>, exit: Option<i64>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
     let mut parts = Vec::new();
     for (number, part) in content.0.into_iter().enumerate() {
         let part = match part {
-            Maybe::Expected(ToolContent::Content { content: Block::Text { text } }) => ("text/plain".to_owned(), text),
+            Maybe::Expected(ToolContent::Content { content: Block::Text { text } }) => {
+                let text = exit.map_or(text.as_str(), |exit| printed(&text, exit)).to_owned();
+                ("text/plain".to_owned(), text)
+            }
             Maybe::Expected(ToolContent::Diff { path, new_text }) => {
                 ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}"))
             }
@@ -895,11 +919,36 @@ struct CallUpdate {
     /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
     #[serde(default)]
     content: Option<Maybe<Each<ToolContent>>>,
-    /// Where it is text, as Antigravity says why a call failed.
     #[serde(default, deserialize_with = "lenient")]
-    raw_output: Option<String>,
+    raw_output: Option<Returned>,
     #[serde(default, rename = "_meta", deserialize_with = "lenient")]
     meta: Option<CallMeta>,
+}
+
+/// What Antigravity says a call returned, beside its content.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Returned {
+    /// As it says why a call failed.
+    Words(String),
+    /// As it says how a command exited.
+    Exited { exit_code: i64 },
+}
+
+impl Returned {
+    fn words(&self) -> Option<&str> {
+        match self {
+            Returned::Words(words) => Some(words),
+            Returned::Exited { .. } => None,
+        }
+    }
+
+    fn exit(&self) -> Option<i64> {
+        match self {
+            Returned::Words(_) => None,
+            Returned::Exited { exit_code } => Some(*exit_code),
+        }
+    }
 }
 
 #[derive(Deserialize)]
