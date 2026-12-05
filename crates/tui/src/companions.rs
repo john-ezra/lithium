@@ -7,7 +7,8 @@
 use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation::{Conversation, ConversationKeyOutcome};
+use crate::conversation::Conversation;
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
@@ -79,18 +80,18 @@ pub trait CompanionPane {
     fn focus(&self, _app: &App) {}
 
     /// A question the pane asks takes its keys before any command does.
-    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &PaneSurroundings) -> Option<PaneOutcome> {
+    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         None
     }
 
     /// Whether the pane took the key, and what then. `back` is the key of [`CompanionPane::opened_by`].
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome);
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome);
 
     fn point(
         &mut self,
         _app: &App,
         _row: RowClick,
-        _around: &PaneSurroundings,
+        _around: &mut PaneSurroundings,
     ) -> (Option<PointerAction>, PaneOutcome) {
         (None, PaneOutcome::Nothing)
     }
@@ -121,6 +122,15 @@ pub trait CompanionPane {
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts);
 
+    /// Of a pane that owns commands.
+    fn feature(&self) -> Option<&dyn Feature> {
+        None
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        None
+    }
+
     /// Once it is no longer among the panes.
     fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
         PaneOutcome::Nothing
@@ -146,8 +156,6 @@ pub enum PaneOutcome {
     HideTerminals,
     /// The terminal's pane closes, and the keys go to the terminal beside it.
     CloseTerminal(TerminalNumber),
-    /// The side chat is deleted, and its pane closes.
-    DeleteSideChat(ThreadAt),
     Launch(Option<LauncherChoice>),
     /// The file opens in the editor at the line, and its pane is drawn again.
     Edit(PathBuf, u32),
@@ -155,10 +163,6 @@ pub enum PaneOutcome {
     Comment(Comment),
     /// The comment comes off the thread's next message.
     Uncomment(Comment),
-    /// What a conversation of a thread on that machine did, after which every pane is drawn again.
-    Act(Machine, ConversationKeyOutcome),
-    /// The thread shows on the page, after which every pane is drawn again.
-    Open(ThreadAt),
     /// What is typed in the side chat's box is sent, steering the turn running, after which every pane is drawn again.
     Send {
         thread: ThreadAt,
@@ -170,7 +174,8 @@ pub enum PaneOutcome {
 }
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
-/// other than the panes, so that a pane can be lent it while the panes are held.
+/// other than the panes, so that a pane can be lent it while the panes are held. It is the context a pane acts through
+/// as it takes a key or a click.
 pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
     pub on: Machine,
@@ -184,6 +189,17 @@ pub struct PaneSurroundings<'a> {
     pub home: Option<&'a str>,
     /// Those on the thread's next message.
     pub contexts: &'a [MessageContext],
+    pub asks: Vec<Ask>,
+}
+
+impl Context for PaneSurroundings<'_> {
+    fn model(&self) -> Model<'_> {
+        Model::new(self.daemons, self.on, self.shown_id())
+    }
+
+    fn queue(&mut self, ask: Ask) {
+        self.asks.push(ask);
+    }
 }
 
 impl PaneSurroundings<'_> {

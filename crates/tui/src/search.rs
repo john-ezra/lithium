@@ -78,7 +78,7 @@ const PLACES: [(CommandPlace, &str); 4] = [
     (CommandPlace::List, "In the projects list"),
 ];
 
-fn capitalized(text: &str) -> String {
+pub fn capitalized(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
 }

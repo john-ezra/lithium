@@ -1257,7 +1257,7 @@ impl CompanionPane for PullRequestPane {
         app: &App,
         key: &KeyEvent,
         back: bool,
-        around: &companions::PaneSurroundings,
+        around: &mut companions::PaneSurroundings,
     ) -> (bool, PaneOutcome) {
         if back {
             return (true, PaneOutcome::Close);
@@ -1278,7 +1278,7 @@ impl CompanionPane for PullRequestPane {
         &mut self,
         app: &App,
         row: RowClick,
-        around: &companions::PaneSurroundings,
+        around: &mut companions::PaneSurroundings,
     ) -> (Option<PointerAction>, PaneOutcome) {
         let pointed = PullRequestPane::point(self, row);
         self.read_more(app, around);

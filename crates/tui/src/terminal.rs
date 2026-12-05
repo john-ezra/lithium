@@ -545,7 +545,7 @@ impl CompanionPane for TerminalPage {
         TerminalPage::focus(self);
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &PaneSurroundings) -> Option<PaneOutcome> {
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         let closes = TerminalPage::answer(self, key)?;
         let close = self.close().filter(|_| closes);
         Some(match close.is_some_and(|close| around.send(around.on, close)) {
@@ -555,7 +555,7 @@ impl CompanionPane for TerminalPage {
     }
 
     /// The terminal's escape is its shell's, and the key that showed the terminals hides them.
-    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         match back {
             true => (true, PaneOutcome::HideTerminals),
             false => (TerminalPage::key(self, key), PaneOutcome::Nothing),
