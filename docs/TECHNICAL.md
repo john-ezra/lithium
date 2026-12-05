@@ -168,6 +168,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
 | Choose reasoning effort | `composer.effort` | None | The page and the list |
 | Choose permissions | `composer.mode` | Alt+Y | The page and the list |
+| Choose project | `composer.project` | Ctrl+Alt+K | A new thread's page and the list |
 | Choose machine | `composer.host` | Alt+H | A new thread's page and the list |
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page and the list |
 | Choose branch | `composer.branch` | Alt+J | A new thread's page and the list |

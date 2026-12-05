@@ -474,6 +474,11 @@ impl<'a> OnMachine<'a> {
         projects_in_order(own).into_iter().cloned().collect()
     }
 
+    /// Every machine's, as [`List::pickable`] gives them from this machine.
+    pub fn pickable(&self) -> Vec<Pickable> {
+        self.list.pickable(self.machine, None)
+    }
+
     pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
         self.list.row_word(self.machine, thread, theme)
     }
@@ -482,6 +487,17 @@ impl<'a> OnMachine<'a> {
         let machine = self.machine;
         self.list.row_threads().filter(move |(at, ..)| at.machine == machine).map(|(_, thread, _)| thread)
     }
+}
+
+/// A group of projects as the palette and a new thread's project picker offer it, by the project it acts on.
+#[derive(Clone)]
+pub struct Pickable {
+    pub key: Key,
+    pub at: ProjectAt,
+    pub title: String,
+    pub folder: String,
+    /// The other machines its projects are on, as T3 Code's badge says them, or empty where all are on this one.
+    pub on: String,
 }
 
 pub struct Here<'a> {
@@ -876,11 +892,43 @@ impl List {
     }
 
     fn group(&self, key: Key) -> Option<Group<'_>> {
-        group::groups(&self.projects, &self.grouping).into_iter().find(|group| group.key == key)
+        self.groups().into_iter().find(|group| group.key == key)
     }
 
     fn acts_on(&self, key: Key, machine: Machine) -> Option<(ProjectAt, &Project)> {
         self.group(key).map(|group| group.acts_on(machine))
+    }
+
+    /// A row for each group, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
+    /// every machine's projects, whether or not the list shows their folder. Each acts on its project on `machine`
+    /// where it has one.
+    pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<Pickable> {
+        let current = current.and_then(|at| self.key_of(at));
+        let pick = |group: Group| {
+            let (at, project) = group.acts_on(machine);
+            let mut elsewhere: Vec<&str> =
+                group.members().iter().filter_map(|(at, _)| self.machines.paired_name(at.machine)).collect();
+            let (remote, here) = (elsewhere.len(), group.members().len());
+            elsewhere.sort_by_cached_key(|name| name.to_lowercase());
+            elsewhere.dedup();
+            let on = match () {
+                () if elsewhere.is_empty() => String::new(),
+                () if remote < here => format!("also on {}", elsewhere.join(", ")),
+                () => format!("on {}", elsewhere.join(", ")),
+            };
+            let (title, folder) = (group.title().to_owned(), project.folder.clone());
+            Pickable { key: group.key, at, title, folder, on }
+        };
+        let mut pickable: Vec<Pickable> = self.groups().into_iter().map(pick).collect();
+        if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
+            let current = pickable.remove(at);
+            pickable.insert(0, current);
+        }
+        pickable
+    }
+
+    fn groups(&self) -> Vec<Group<'_>> {
+        group::groups(&self.projects, &self.grouping)
     }
 
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
@@ -907,6 +955,14 @@ impl List {
     /// T3 Code takes the latest by the user's last message; here the newer thread is taken.
     pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
         self.newest_where(id, |thread| thread.place.settled.is_none())
+    }
+
+    /// The newest open thread in any project of its group, as T3 Code opens a project from its palette. A thread's
+    /// number says which is newer only among its own daemon's, so between machines the one active last is taken.
+    pub fn newest_open_among(&self, id: ProjectAt) -> Option<ThreadAt> {
+        let group = self.group(self.key_of(id)?)?;
+        let newest = group.members().iter().filter_map(|(at, _)| self.newest_open_in(*at));
+        newest.max_by_key(|at| (self.threads.get(at).and_then(|thread| thread.active), at.machine == id.machine))
     }
 
     fn newest_where(&self, id: ProjectAt, keep: impl Fn(&ThreadSummary) -> bool) -> Option<ThreadAt> {
