@@ -1447,6 +1447,10 @@ impl Screen {
                 (self.send)(machine, self.list.ask_repositories(machine));
                 self.list_changed(app);
             }
+            DaemonMessage::NotLoaded { threads } => {
+                self.list.not_loaded(machine, threads.clone());
+                self.refresh(app);
+            }
             DaemonMessage::Scratch { folder } => {
                 self.offered.entry(machine).or_default().scratch.clone_from(folder);
                 self.list.scratch(machine, folder.clone());
@@ -3594,7 +3598,8 @@ impl Screen {
             };
             format!("Kept: what you had typed for {whose}.{puts}{more}")
         });
-        let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(kept).collect();
+        let about: Vec<String> =
+            link.into_iter().chain(self.list.not_listed(app)).chain(self.notes.iter().cloned()).chain(kept).collect();
         (!about.is_empty()).then(|| about.join("\n"))
     }
 

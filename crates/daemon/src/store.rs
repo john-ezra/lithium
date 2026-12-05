@@ -11,7 +11,7 @@ use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
     Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, ProjectId, SendId, Thread, ThreadEvent,
-    ThreadId, Upload, decode, encode,
+    ThreadId, ThreadNotLoaded, Unloadable, Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -80,6 +80,13 @@ pub(crate) struct LoadedThread {
     file: ThreadFile,
 }
 
+impl LoadedThread {
+    /// For a thread the daemon reads and does not load.
+    pub(crate) fn not_loaded(&self, why: Unloadable) -> ThreadNotLoaded {
+        ThreadNotLoaded { file: self.file.path.display().to_string(), why }
+    }
+}
+
 pub(crate) struct StoredThread {
     pub thread: Thread,
     pub next_item: u64,
@@ -122,12 +129,49 @@ pub(crate) struct Worktree {
 #[derive(Debug)]
 pub(crate) struct LoadError {
     path: PathBuf,
-    reason: String,
+    refusal: Refusal,
+}
+
+impl LoadError {
+    pub(crate) fn not_loaded(&self) -> ThreadNotLoaded {
+        let why = match self.refusal {
+            Refusal::Version(version) if version > VERSION => Unloadable::Newer,
+            Refusal::Version(_) => Unloadable::Older,
+            Refusal::Other(_) => Unloadable::Unreadable,
+        };
+        ThreadNotLoaded { file: self.path.display().to_string(), why }
+    }
 }
 
 impl std::fmt::Display for LoadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "not loading {}, which is left as it is: {}", self.path.display(), self.reason)
+        write!(formatter, "not loading {}, which is left as it is: {}", self.path.display(), self.refusal)
+    }
+}
+
+/// Why a thread file cannot be read. Holds nothing of the conversation.
+#[derive(Debug)]
+enum Refusal {
+    /// The format version its header names.
+    Version(u32),
+    Other(String),
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version(version) => write!(
+                formatter,
+                "it is written in thread format version {version}, and this lithiumd reads only version {VERSION}"
+            ),
+            Self::Other(reason) => formatter.write_str(reason),
+        }
     }
 }
 
@@ -335,7 +379,7 @@ impl Store {
             self.0.content.note(id, referred);
             let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
-                Err(error) => Err(LoadError { path, reason: error.to_string() }),
+                Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
             };
             each(loaded.map(|mut loaded| {
                 loaded.rested = loaded.thread.rest();
@@ -530,7 +574,7 @@ impl Store {
         let path = self.thread_path(id);
         match self.read(&path) {
             Ok(bytes) => Self::loaded(id, path, bytes),
-            Err(error) => Err(LoadError { path, reason: error.to_string() }),
+            Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
         }
     }
 
@@ -541,9 +585,9 @@ impl Store {
 
     /// A last line cut short by a crash is passed over, and cut away once the thread records a change.
     fn loaded(id: ThreadId, path: PathBuf, contents: Vec<u8>) -> Result<LoadedThread, LoadError> {
-        let refuse = |reason: String| LoadError { path: path.clone(), reason };
+        let refuse = |refusal: Refusal| LoadError { path: path.clone(), refusal };
         if id.0 > MAX_ID {
-            return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
+            return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
         let Replayed { thread, next_item, kept, origin, handed, activity, whole } =
             replay(id, &contents).map_err(refuse)?;
@@ -556,7 +600,7 @@ impl Store {
     /// nothing of the conversation, says why they could not be. Blocks on the disk.
     pub(crate) fn conversation(id: ThreadId, lines: &WholeLines) -> Result<Vec<Item>, String> {
         let lines = lines.read().map_err(|error| error.to_string())?;
-        replay(id, &lines).map(|replayed| replayed.thread.items)
+        replay(id, &lines).map(|replayed| replayed.thread.items).map_err(|refusal| refusal.to_string())
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
@@ -706,7 +750,7 @@ fn thread_id(name: &std::ffi::OsStr) -> Option<ThreadId> {
 
 /// For a tool that follows a thread the daemon is writing; a last line the daemon has yet to finish is passed over.
 pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
-    replay(id, contents).map(|replayed| replayed.thread)
+    replay(id, contents).map(|replayed| replayed.thread).map_err(|refusal| refusal.to_string())
 }
 
 struct Replayed {
@@ -720,7 +764,7 @@ struct Replayed {
     whole: usize,
 }
 
-fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
+fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, Refusal> {
     let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
     let text = std::str::from_utf8(&contents[..whole]).map_err(|_| "it is not UTF-8 text".to_owned())?;
     let mut lines = text.lines();
@@ -728,17 +772,14 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let first = lines.next().ok_or_else(|| "it has no header".to_owned())?;
     let identity: Identity = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
     if identity.format != FORMAT {
-        return Err("its header, line 1, names a format other than a Lithium thread's".to_owned());
+        return Err("its header, line 1, names a format other than a Lithium thread's".to_owned().into());
     }
     if identity.version != VERSION {
-        return Err(format!(
-            "it is written in thread format version {}, and this lithiumd reads only version {VERSION}",
-            identity.version
-        ));
+        return Err(Refusal::Version(identity.version));
     }
     let header: Header = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
     if header.id != id {
-        return Err(format!("its header names thread {}", header.id.0));
+        return Err(format!("its header names thread {}", header.id.0).into());
     }
 
     let origin = Origin { worktree: header.worktree, started_at: header.started_at, project: header.project };
@@ -770,7 +811,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
                 return Err(format!(
                     "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
                     item.0
-                ));
+                )
+                .into());
             }
             Change::Thread(
                 ref event @ (ThreadEvent::ItemStarted { item, .. }

@@ -28,7 +28,7 @@ use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
     GitStatus, ItemId, ItemKind, Model, ModelList, NewWorktree, Organize, Project, ProjectAction, ProjectId,
     ProjectRepository, PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId,
-    TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary, Unloadable,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -265,6 +265,8 @@ pub(crate) struct Daemon {
     syncing: Arc<Syncing>,
     natives: Natives,
     heard: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Said>>>,
+    /// Found as it started, and told to every list so that no thread goes missing from it unsaid.
+    not_loaded: Vec<ThreadNotLoaded>,
 }
 
 pub(crate) struct Launch<'a> {
@@ -474,7 +476,7 @@ impl Served {
 
 impl Daemon {
     /// Must be called inside a Tokio runtime. A thread file that cannot be read, or whose agent is not among `agents`,
-    /// is reported on stderr and left as it is.
+    /// is reported on stderr and to every list, and left as it is.
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
@@ -487,12 +489,13 @@ impl Daemon {
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();
         let (natives, heard) = Natives::channel();
-        let mut stored = Vec::new();
+        let (mut stored, mut not_loaded) = (Vec::new(), Vec::new());
         store.load_threads(|loaded| {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("lithiumd: {error}");
+                    not_loaded.push(error.not_loaded());
                     return;
                 }
             };
@@ -502,6 +505,7 @@ impl Daemon {
                     "lithiumd: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
+                not_loaded.push(loaded.not_loaded(Unloadable::NoAgent));
                 return;
             }
             stored.push(store.resume(loaded));
@@ -567,6 +571,7 @@ impl Daemon {
             syncing,
             natives,
             heard: Mutex::new(Some(heard)),
+            not_loaded,
         })
     }
 
@@ -1658,6 +1663,10 @@ impl Daemon {
         drop(held);
         summaries.sort_unstable_by_key(|summary| summary.id.0);
         (summaries, changes, projects)
+    }
+
+    pub(crate) fn not_loaded(&self) -> Vec<ThreadNotLoaded> {
+        self.not_loaded.clone()
     }
 
     /// Not those being deleted.

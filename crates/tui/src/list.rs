@@ -15,11 +15,13 @@ use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
+use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::{
     ClientMessage, Head, Listed, Organize, Project, ProjectId, ProjectRepository, PullRequestBadge,
-    PullRequestStanding, Removable, Retitled, SendId, Thread, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    PullRequestStanding, Removable, Retitled, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState, ThreadSummary,
+    Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -131,6 +133,8 @@ pub struct List {
     home: Option<String>,
     machines: Machines,
     down: HashMap<Machine, &'static str>,
+    /// What each daemon has on disk and does not list.
+    not_loaded: HashMap<Machine, Vec<ThreadNotLoaded>>,
     bindings: Rc<RefCell<Keys>>,
     turn: usize,
     /// The turning marks drawn, which a turn of the spinner changes without drawing the rows again.
@@ -644,6 +648,7 @@ impl List {
             home,
             machines,
             down: HashMap::new(),
+            not_loaded: HashMap::new(),
             named,
             foot_rows: 1,
             bindings,
@@ -698,6 +703,7 @@ impl List {
 
     pub fn unlist(&mut self, machine: Machine) {
         self.listed.remove(&machine);
+        self.not_loaded.remove(&machine);
         if let Some(Asking::Folder(browser)) = &mut self.asking
             && browser.machine() == machine
         {
@@ -730,6 +736,7 @@ impl List {
         self.grouping.forget(machine);
         self.listed.remove(&machine);
         self.down.remove(&machine);
+        self.not_loaded.remove(&machine);
         let of_it = |target: Target| match target {
             Target::Thread(at) => at.machine == machine,
             Target::Project(at) => at.machine == machine,
@@ -755,6 +762,21 @@ impl List {
 
     pub fn set_machines(&mut self, machines: Machines) {
         self.machines = machines;
+    }
+
+    pub fn not_loaded(&mut self, machine: Machine, threads: Vec<ThreadNotLoaded>) {
+        self.not_loaded.insert(machine, threads);
+    }
+
+    /// A line for each machine whose daemon has threads on disk that it does not list.
+    pub fn not_listed(&self, app: &App) -> Vec<String> {
+        let mut machines: Vec<&Machine> = self.not_loaded.keys().collect();
+        machines.sort_unstable();
+        let said = |machine: &Machine| {
+            let named = self.machines.paired_name(*machine);
+            not_loaded::said(app, &self.not_loaded[machine], self.home.as_deref(), named)
+        };
+        machines.into_iter().filter_map(said).collect()
     }
 
     pub fn has_listed(&self, machine: Machine) -> bool {
