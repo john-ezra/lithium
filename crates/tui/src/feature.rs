@@ -13,7 +13,7 @@ use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
 use opentui::prelude::App;
-use std::cell::Ref;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -106,7 +106,7 @@ impl<'a> Model<'a> {
         self.daemons.follows(id)
     }
 
-    pub fn thread(&self, id: ThreadAt) -> Option<Ref<'a, Thread>> {
+    pub fn thread(&self, id: ThreadAt) -> Option<Arc<Thread>> {
         self.daemons.thread(id)
     }
 

@@ -15,7 +15,6 @@ use lithium_protocol::{
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::Ref;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -356,7 +355,7 @@ impl Chooser {
             return Some((agent, model.clone()));
         }
         let list = self.list(&agent);
-        let Some(ModelList::Listed { models, default, .. }) = list.as_deref() else { return None };
+        let Some(ModelList::Listed { models, default, .. }) = list.as_ref() else { return None };
         let id = |id: Option<&String>| id.filter(|id| models.iter().any(|model| model.id == **id)).cloned();
         let model = (!self.defaults()).then(|| id(self.reported.as_ref()).or_else(|| id(default.as_ref())));
         Some((agent, model.flatten()?))
@@ -367,21 +366,21 @@ impl Chooser {
     }
 
     /// `None` until the agent's models are listed since the chooser showed.
-    fn list(&self, agent: &str) -> Option<Ref<'_, ModelList>> {
+    fn list(&self, agent: &str) -> Option<ModelList> {
         self.heard.contains(agent).then(|| self.models.list(self.on, agent)).flatten()
     }
 
     fn listed_models(&self, agent: &str) -> Vec<Model> {
-        match self.list(agent).as_deref() {
-            Some(ModelList::Listed { models, .. }) => models.clone(),
+        match self.list(agent) {
+            Some(ModelList::Listed { models, .. }) => models,
             _ => Vec::new(),
         }
     }
 
     fn offered(&self) -> Vec<ModelOption> {
         let Some((agent, model)) = self.current() else { return Vec::new() };
-        match self.list(&agent).as_deref() {
-            Some(ModelList::Listed { options, .. }) => options.get(&model).cloned().unwrap_or_default(),
+        match self.list(&agent) {
+            Some(ModelList::Listed { mut options, .. }) => options.remove(&model).unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -437,7 +436,7 @@ impl Chooser {
         }
         let several = self.agents.len() > 1;
         for agent in &self.agents {
-            let said = match self.list(agent).as_deref() {
+            let said = match self.list(agent).as_ref() {
                 None => Some("Asking the agent which models it offers.".to_owned()),
                 Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
                 Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The agent lists none.".to_owned()),

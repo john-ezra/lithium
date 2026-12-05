@@ -1,11 +1,11 @@
 use crate::conversation::ARM_AFTER;
-use crate::drafts::Drafts;
 use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use crate::waker::AppWaker;
+use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
@@ -178,7 +178,7 @@ pub(crate) fn among(
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
-    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()));
+    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()).collect());
     let sent = Rc::new(RefCell::new(Vec::new()));
     let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
         let sent = sent.clone();

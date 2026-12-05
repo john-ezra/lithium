@@ -68,8 +68,8 @@ pub(crate) async fn delegate(
     let (parent_agent, _) = parent.runs_on();
     let held = parent.selection().unwrap_or_default();
     let agent = asked.agent.unwrap_or_else(|| parent_agent.clone());
-    if !daemon.agents().contains(&agent) {
-        let told = daemon.told_agents(&parent_agent).join(", ");
+    if !daemon.agents().names().contains(&agent) {
+        let told = daemon.accounts().told_agents(daemon.agents(), &parent_agent).join(", ");
         let message = format!("Lithium has no agent named \"{agent}\"; it has {told}.");
         return Err(Refusal::new("invalid_request", message));
     }
@@ -82,7 +82,7 @@ pub(crate) async fn delegate(
         None if agent == parent_agent => (held.model, held.options),
         None => (None, Options::new()),
     };
-    let selection = daemon.chooses(&agent).then_some(Selection { model, mode, plan, options });
+    let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
@@ -122,7 +122,7 @@ pub(crate) async fn delegate(
 async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
     match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
         Ok(Some(child)) => {
-            let models = Box::pin(daemon.models(task.agent.clone()));
+            let models = Box::pin(daemon.agents().models(task.agent.clone()));
             tokio::spawn(follow(daemon.store().clone(), parent, child, task.id, models));
         }
         Ok(None) => {
