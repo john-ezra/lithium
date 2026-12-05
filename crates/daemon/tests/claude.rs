@@ -1184,7 +1184,7 @@ while read -r message; do
     if first shields; then
         # As claude runs a command, in a process group of its own, which it ends when asked to end.
         own=$(node -e 'const c = require("child_process").spawn("sleep", ["600"], {detached: true, stdio: "ignore"}); console.log(c.pid); c.unref()')
-        trap 'kill -TERM -- "-$own" 2> /dev/null; exit 0' TERM
+        trap 'kill -s TERM -- "-$own" 2> /dev/null; exit 0' TERM
         started "$own"
     fi
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"

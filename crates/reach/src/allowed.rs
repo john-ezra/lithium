@@ -1,12 +1,17 @@
 //! The check's conversation sets up nothing to reach, its repository having no remote and its thread no pull request,
-//! so nothing but the daemon's own socket may be connected to. Any file outside the home directory may be opened;
-//! inside it, where other tools keep theirs, only Lithium's places. Lithium puts no fence around Git, so what the `git`
-//! the daemon runs opens is not judged.
+//! so nothing but the daemon's own socket, and the C library's cache of who the user is, may be connected to. Any file
+//! outside the home directory may be opened; inside it, where other tools keep theirs, only Lithium's places. Lithium
+//! puts no fence around Git, so what the `git` the daemon runs opens is not judged.
 
 use crate::reach::{Address, Reach, Reached};
 use lithium_protocol::Home;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// Where the C library of Debian, Ubuntu, and Fedora asks first who a user is, before it reads `/etc/passwd`, for any
+/// program that looks its user up, as the Agent SDK does. A system that runs nscd answers host lookups here too, which
+/// the check then does not see.
+const NAME_SERVICE_CACHE: &str = "/run/nscd/socket";
 
 #[derive(Clone)]
 pub struct Places {
@@ -63,7 +68,12 @@ impl Allowed {
             {
                 None
             }
-            Reach::Address { .. } => Some("the only address allowed is the daemon's own socket".to_owned()),
+            Reach::Address { address: Address::Unix(path), .. } if path.leads_to == Path::new(NAME_SERVICE_CACHE) => {
+                None
+            }
+            Reach::Address { .. } => {
+                Some("the only addresses allowed are the daemon's own socket and the C library's cache".to_owned())
+            }
             Reach::Exec { .. } | Reach::Denied { .. } => None,
             Reach::Refused { why, .. } => Some((*why).to_owned()),
             Reach::Unseen { .. } => Some("what it reached cannot be seen, so it cannot be allowed".to_owned()),
@@ -145,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn the_only_address_allowed_is_the_daemons_socket_where_it_really_is() {
+    fn the_only_addresses_allowed_are_the_daemons_socket_and_the_c_librarys_cache_where_they_really_are() {
         let allowed = allowed();
         let judged = |address| allowed.judge(None, &Reach::Address { call: "connect", address });
         let socket = "/run/user/1000/lithium/lithiumd.sock";
@@ -154,6 +164,8 @@ mod tests {
         assert_eq!(judged(Address::Unix(named(socket, socket))), None);
         assert!(judged(Address::Unix(named(socket, "/run/other.sock"))).is_some());
         assert!(judged(Address::Unix(named(resolver, resolver))).is_some());
+        assert_eq!(judged(Address::Unix(named("/var/run/nscd/socket", NAME_SERVICE_CACHE))), None);
+        assert!(judged(Address::Unix(named(NAME_SERVICE_CACHE, resolver))).is_some());
         assert!(judged(Address::Abstract(Vec::new())).is_some());
         assert!(judged(Address::Inet("127.0.0.1:9".parse().unwrap())).is_some());
     }
