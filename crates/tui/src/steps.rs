@@ -1,6 +1,7 @@
 //! Drawn only from the thread and the folds the user opened, so a client that opens a thread late shows what one that
 //! watched it shows.
 
+use crate::visibility::Visibility;
 use lithium_protocol::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -9,14 +10,81 @@ pub struct Layout {
     pub folds: Vec<Fold>,
     pub runs: Vec<Run>,
     pub delegations: Delegations,
+    /// What `visibility` leaves out, open fold or closed.
+    pub left_out: HashSet<ItemId>,
 }
 
-pub fn layout(thread: &Thread, opened: &HashSet<ItemId>) -> Layout {
+pub fn layout(thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility) -> Layout {
     let delegations = delegations(thread);
-    let folds = folds(thread, &delegations);
+    let left_out = left_out(thread, visibility);
+    // Zen leaves nothing to fold.
+    let folds = if visibility == Visibility::Zen { Vec::new() } else { folds(thread, &delegations, &left_out) };
     let closed = folds.iter().filter(|fold| !opened.contains(&fold.under));
     let hidden: HashSet<ItemId> = closed.flat_map(|fold| fold.hides.iter().copied()).collect();
-    Layout { runs: runs(thread, &hidden, &delegations), folds, delegations }
+    Layout { runs: runs(thread, &hidden, &left_out, &delegations), folds, delegations, left_out }
+}
+
+/// The calls an open request asks about, which show whatever the mode so that the request does.
+fn asked_about(thread: &Thread) -> HashSet<ItemId> {
+    let open = thread.items.iter().filter(|item| item.state == ItemState::Open);
+    open.filter_map(|item| item.request.as_ref()?.call).collect()
+}
+
+/// T3 Code's `timelineRowEntries`. Its kinds of tool call that a mode can hide are all [`ItemKind::ToolCall`] here.
+fn left_out(thread: &Thread, visibility: Visibility) -> HashSet<ItemId> {
+    let asked_about = asked_about(thread);
+    let answers = if visibility == Visibility::Zen { answers(thread) } else { HashSet::new() };
+    let shows = |item: &Item| match (visibility, item.kind) {
+        (Visibility::ShowAll, _) => true,
+        (_, ItemKind::ToolCall) if asked_about.contains(&item.id) => true,
+        (Visibility::HideSuccessful, ItemKind::ToolCall) => item.state != ItemState::Complete,
+        (Visibility::HideAll, ItemKind::ToolCall) => false,
+        (Visibility::HideSuccessful | Visibility::HideAll, _) => true,
+        (Visibility::Zen, ItemKind::AssistantText) => answers.contains(&item.id),
+        (Visibility::Zen, ItemKind::PermissionRequest) => item.state == ItemState::Open,
+        (Visibility::Zen, ItemKind::Question) => {
+            item.state == ItemState::Open
+                || item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty())
+        }
+        (Visibility::Zen, ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos) => false,
+        (Visibility::Zen, _) => true,
+    };
+    thread.items.iter().filter(|item| !shows(item)).map(|item| item.id).collect()
+}
+
+/// The replies Zen shows: the last of each turn that has ended, and the first reply to a message sent into a turn
+/// where the next thing the agent said was another reply, as T3 Code's `deriveInFlightSteerAnswerIds` keeps it.
+fn answers(thread: &Thread) -> HashSet<ItemId> {
+    let opens: HashSet<ItemId> = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+    let mut answers = HashSet::new();
+    let (mut last, mut running) = (None, false);
+    let (mut awaited, mut candidate) = (false, None);
+    for item in thread.items.iter().filter(|item| item.kind != ItemKind::Thinking && shows(item)) {
+        let reply = item.kind == ItemKind::AssistantText;
+        if opens.contains(&item.id) {
+            answers.extend(last.take().filter(|_| !running));
+            running = thread.running_turn == Some(item.id);
+            awaited = false;
+        } else if item.kind == ItemKind::UserMessage {
+            awaited = true;
+        }
+        answers.extend(candidate.take().filter(|_| reply));
+        if reply {
+            last = Some(item.id);
+            candidate = std::mem::take(&mut awaited).then_some(item.id);
+        }
+    }
+    answers.extend(last.filter(|_| !running));
+    answers
+}
+
+/// One line of what the agent last thought or said in the running turn, which Zen shows while the turn's answer is
+/// still to come, as T3 Code's `liveAnswerPreview`.
+pub fn live_answer(thread: &Thread) -> Option<String> {
+    let opener = thread.running_turn?;
+    let turn = thread.items.iter().rev().take_while(|item| item.id != opener);
+    let said = turn.filter(|item| matches!(item.kind, ItemKind::AssistantText | ItemKind::Thinking));
+    said.map(|item| first_sentence(&item.text)).find(|line| !line.is_empty())
 }
 
 /// Each delegating call, mapped to the item its task's card shows after: the last item before it that is no such call,
@@ -110,7 +178,7 @@ fn duration(millis: u64) -> String {
 }
 
 /// A failed turn never folds, so the failure reads in place.
-fn folds(thread: &Thread, delegations: &Delegations) -> Vec<Fold> {
+fn folds(thread: &Thread, delegations: &Delegations, left_out: &HashSet<ItemId>) -> Vec<Fold> {
     let opens: HashSet<ItemId> = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
     let latest = thread.turns.last().or(thread.inherited_turns.last()).copied();
     let mut cards: HashMap<ItemId, Vec<&Task>> = HashMap::new();
@@ -129,7 +197,8 @@ fn folds(thread: &Thread, delegations: &Delegations) -> Vec<Fold> {
         if Some(opener.id) != thread.running_turn {
             let end = thread.turn_ends.iter().find(|end| end.turn == opener.id);
             let took = opener.started.zip(end).map(|(start, end)| end.at.saturating_sub(start));
-            folds.extend(turn_folds(opener.id, took, turn, latest == Some(opener.id), &cards, delegations));
+            let latest = latest == Some(opener.id);
+            folds.extend(turn_folds(opener.id, took, turn, latest, &cards, delegations, left_out));
         }
     }
     folds
@@ -142,6 +211,7 @@ fn turn_folds(
     latest: bool,
     cards: &HashMap<ItemId, Vec<&Task>>,
     delegations: &Delegations,
+    left_out: &HashSet<ItemId>,
 ) -> Vec<Fold> {
     let has = |kind| turn.iter().any(|item: &Item| item.kind == kind);
     let stopped = has(ItemKind::Interruption);
@@ -153,6 +223,8 @@ fn turn_folds(
     let before_reply = |at: usize| reply.is_none_or(|reply| at < reply);
     let hidden = |at: usize, item: &Item| match item.kind {
         _ if !is_work(item) || Some(at) == reply || delegations.contains_key(&item.id) => false,
+        // What the mode leaves out is no fold's to hide, so a turn with nothing else to fold has no fold.
+        _ if left_out.contains(&item.id) => false,
         _ if item.kind.asks_the_user() && item.state == ItemState::Open => false,
         _ if item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty()) => false,
         // A setup that failed reads in place, as T3 Code warns of one beside the thread.
@@ -253,13 +325,8 @@ enum Place {
     Nothing,
 }
 
-fn runs(thread: &Thread, hidden: &HashSet<ItemId>, delegations: &Delegations) -> Vec<Run> {
-    let asked_about: HashSet<ItemId> = thread
-        .items
-        .iter()
-        .filter(|item| item.state == ItemState::Open)
-        .filter_map(|item| item.request.as_ref()?.call)
-        .collect();
+fn runs(thread: &Thread, hidden: &HashSet<ItemId>, left_out: &HashSet<ItemId>, delegations: &Delegations) -> Vec<Run> {
+    let asked_about = asked_about(thread);
     let cards: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| card_after(delegations, task.after)).collect();
     let running = thread.running_turn.is_some();
     let mut calls = HashSet::new();
@@ -273,7 +340,7 @@ fn runs(thread: &Thread, hidden: &HashSet<ItemId>, delegations: &Delegations) ->
     };
     for item in &thread.items {
         let place = match item.kind {
-            _ if !shows(item) || delegations.contains_key(&item.id) => Place::Nothing,
+            _ if !shows(item) || delegations.contains_key(&item.id) || left_out.contains(&item.id) => Place::Nothing,
             ItemKind::ToolCall | ItemKind::Thinking if hidden.contains(&item.id) => Place::Ends,
             ItemKind::ToolCall if asked_about.contains(&item.id) => Place::Ends,
             ItemKind::ToolCall | ItemKind::Thinking => Place::Step,

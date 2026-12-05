@@ -10,6 +10,7 @@ use crate::machine::{Machine, ProjectAt};
 use crate::models::Catalog;
 use crate::notify;
 use crate::theme;
+use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_protocol::{Account, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -67,7 +68,7 @@ impl Section {
 
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Theme and thread notifications",
+            Section::General => "Theme, thread notifications, and tool calls in chat",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -81,9 +82,21 @@ impl Section {
 
     pub fn words(self) -> &'static [&'static str] {
         match self {
-            Section::General => {
-                &["theme", "colors", "appearance", "omarchy", "notifications", "notify", "sound", "bell", "desktop"]
-            }
+            Section::General => &[
+                "theme",
+                "colors",
+                "appearance",
+                "omarchy",
+                "notifications",
+                "notify",
+                "sound",
+                "bell",
+                "desktop",
+                "tool calls",
+                "activity",
+                "hide",
+                "zen",
+            ],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
                 "accounts",
@@ -127,6 +140,7 @@ impl Section {
 pub enum Act {
     Theme(theme::Choice),
     Notify(notify::Mode),
+    Visibility(Visibility),
     Accounts,
     Writer,
     Mode(RuntimeMode),
@@ -137,7 +151,7 @@ pub enum Act {
 impl Act {
     fn does(self) -> &'static str {
         match self {
-            Act::Theme(_) | Act::Notify(_) | Act::Mode(_) => "choose",
+            Act::Theme(_) | Act::Notify(_) | Act::Visibility(_) | Act::Mode(_) => "choose",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) => "open",
         }
     }
@@ -158,6 +172,7 @@ pub struct Held {
     pub theme: theme::Choice,
     pub themes: Vec<theme::Choice>,
     pub notify: notify::Mode,
+    pub visibility: Visibility,
     pub accounts: Vec<Account>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
@@ -396,6 +411,18 @@ impl Settings {
                 lines.extend(
                     modes.map(|mode| choice(Act::Notify(mode), mode.label(), String::new(), held.notify == mode)),
                 );
+                lines.push(Line::Heading("Tool calls in chat".to_owned()));
+                lines.push(Line::Said("Hide the commands, edits, and searches agents run.".to_owned()));
+                lines.push(Line::Said("Approvals, questions, and errors always show.".to_owned()));
+                lines.extend(Visibility::ALL.into_iter().map(|shown| {
+                    let said = match shown {
+                        Visibility::ShowAll => "The default",
+                        Visibility::HideSuccessful => "Keeps failures",
+                        Visibility::HideAll => "",
+                        Visibility::Zen => "Shows only final answers",
+                    };
+                    choice(Act::Visibility(shown), shown.label(), said.to_owned(), held.visibility == shown)
+                }));
             }
             Some(Section::Providers) => {
                 let accounts = held.accounts.iter().map(|account| one_line(app, &account.name)).collect::<Vec<_>>();

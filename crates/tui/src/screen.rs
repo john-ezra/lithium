@@ -49,6 +49,7 @@ use crate::setup::{Set, SetupPage};
 use crate::terminal::{BarKeys, Scroll, TerminalFocused, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
 use crate::viewer::{self, FileId, FilePane};
+use crate::visibility;
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -96,6 +97,7 @@ pub fn build(
     machines: Machines,
     kept: Drafts,
     notifications: Notifications,
+    visibility: visibility::Kept,
     mut look: Look,
     keys: Keys,
     interface: Interface,
@@ -266,6 +268,7 @@ pub fn build(
                 &clicks,
                 now.clone(),
                 clipboard.clone(),
+                visibility.chosen(),
             ))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
@@ -423,6 +426,7 @@ pub fn build(
             clicks: clicks.clone(),
             pressed: None,
             notifications,
+            visibility,
             keys,
             named: page_keys,
             send: Box::new(send),
@@ -1216,6 +1220,7 @@ struct Screen {
     clicks: Clicks,
     pressed: Option<(MouseButton, Option<Click>, (u16, u16))>,
     notifications: Notifications,
+    visibility: visibility::Kept,
     keys: Rc<RefCell<Keys>>,
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
@@ -2372,7 +2377,7 @@ impl Screen {
             }
             Some(Key::Passed) | None if key.matches("escape") => {
                 match finding {
-                    Some(finding) => finding.borrow_mut().end_find(),
+                    Some(finding) => finding.borrow_mut().end_find(app),
                     None => self.close_companion(app, Companion::Child(id)),
                 }
                 true
@@ -3916,6 +3921,7 @@ impl Screen {
             &self.clicks,
             self.now.clone(),
             self.clipboard.clone(),
+            self.visibility.chosen(),
         );
         self.show_page(app, machine, Shown::Thread(conversation));
     }
@@ -4350,6 +4356,17 @@ impl Screen {
                 self.look.choose(app, choice);
                 self.retheme(app);
             }
+            Act::Visibility(visibility) => {
+                self.visibility.choose(visibility);
+                let children = self.children_shown().map(|(_, conversation)| conversation);
+                let shown = match &self.shown {
+                    Shown::Thread(conversation) => Some(conversation),
+                    Shown::New(_) => None,
+                };
+                for conversation in shown.into_iter().chain(children) {
+                    conversation.borrow_mut().set_visibility(app, visibility);
+                }
+            }
             Act::Accounts => self.cover(app, Over::Accounts),
             Act::Writer => self.cover(app, Over::Writer),
             Act::Project(project) => self.show_defaults(app, project),
@@ -4379,6 +4396,7 @@ impl Screen {
             theme: self.look.choice(),
             themes: self.look.offered(),
             notify: self.notifications.mode(),
+            visibility: self.visibility.chosen(),
             accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
             writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
             mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
@@ -5920,6 +5938,7 @@ impl Screen {
                     &self.clicks,
                     now,
                     clipboard,
+                    self.visibility.chosen(),
                 );
                 pane.show(shown);
             }
@@ -6692,6 +6711,7 @@ impl Screen {
                     &self.clicks,
                     self.now.clone(),
                     self.clipboard.clone(),
+                    self.visibility.chosen(),
                 );
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, contexts, first_id, selection, then_new, .. }, folder) =
@@ -7924,7 +7944,7 @@ impl Screen {
         let forward = match () {
             () if key.matches("escape") => {
                 self.find.close();
-                conversation.borrow_mut().end_find();
+                conversation.borrow_mut().end_find(app);
                 self.message.focus();
                 self.refresh(app);
                 return true;
