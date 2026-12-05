@@ -548,6 +548,8 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
     interface.app.press("up");
     interface.app.press("enter");
     interface.opened("Other question", 1);
+    // What is typed for it keeps it followed once it no longer shows.
+    interface.app.type_text("Typed for later");
     interface.list(&["Shown question", "Other question"]);
     interface.app.press("down");
     interface.app.press("enter");

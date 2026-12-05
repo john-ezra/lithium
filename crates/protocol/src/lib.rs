@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 86;
+pub const PROTOCOL_VERSION: u32 = 87;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +114,13 @@ pub enum ClientMessage {
     },
     /// Answered as a start is. Refused on a connection that already follows the thread.
     Open {
+        thread: ThreadId,
+    },
+    /// The connection follows the thread no longer. No answer of its own. The thread's messages sent before the daemon
+    /// read this may still be on their way, and all of them come before the answer to anything asked after it, so a
+    /// client that opens the thread again begins from that answer. Does nothing for a thread the connection does not
+    /// follow.
+    Leave {
         thread: ThreadId,
     },
     /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end

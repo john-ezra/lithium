@@ -1,5 +1,6 @@
-//! A thread opened once stays followed, and each new connection is asked again for every thread followed. While the
-//! link to a machine is down nothing is sent to it or kept to send later: what is typed stays in the box.
+//! A thread is followed while something on screen draws from it, and each new connection is asked again for every
+//! thread followed. While the link to a machine is down nothing is sent to it or kept to send later: what is typed
+//! stays in the box.
 
 use crate::accounts::{self, Accounts};
 use crate::actions::{self, Actions};
@@ -1868,7 +1869,7 @@ impl Screen {
             message,
             DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. } | DaemonMessage::PullRequestDiff { .. }
         ) {
-            self.follow_delegated(app);
+            self.follow_shown(app);
         }
         // Settings' choices may show anything a daemon tells.
         if self.over == Some(Over::Settings) {
@@ -4005,7 +4006,7 @@ impl Screen {
         {
             self.open_beside(app, chat);
         }
-        self.follow_delegated(app);
+        self.follow_shown(app);
         self.find_waiting(app);
         let went_on = self.onward.take_if(|onward| matches!(onward, Onward::Listed(_)));
         if listed && went_on == Some(Onward::Listed(self.shown_id())) {
@@ -5305,24 +5306,61 @@ impl Screen {
         }
     }
 
-    fn follow_delegated(&mut self, app: &App) {
-        let Shown::Thread(conversation) = &self.shown else { return };
-        let conversation = conversation.clone();
+    /// The threads of the unended tasks under the thread shown, as far down as the screen has a copy of each.
+    fn delegated(&self) -> Vec<ThreadId> {
+        let Shown::Thread(conversation) = &self.shown else { return Vec::new() };
         let unended = |thread: &Thread| -> Vec<ThreadId> {
             // A child on another machine asks on that machine's page.
             let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
             thread.tasks.iter().filter(here).map(|task| task.child).collect()
         };
         let mut under: VecDeque<ThreadId> = unended(conversation.borrow().thread()).into();
-        let (mut delegated, mut unopened) = (Vec::new(), Vec::new());
+        let mut delegated = Vec::new();
         while let Some(id) = under.pop_front() {
+            if let Some(child) = self.followed.get(&At::new(self.on, id)) {
+                under.extend(unended(child));
+            }
+            delegated.push(id);
+        }
+        delegated
+    }
+
+    /// Leaves each thread nothing on screen draws from, as T3 Code ends a thread's subscription once no view of it is
+    /// mounted: neither a pane's, nor one whose requests the page shows. A thread the screen still holds something for
+    /// stays too, since only the thread's own events settle it or say that it has gone: a message or a rewind it has
+    /// yet to show it took, and what was typed for it and not sent.
+    fn leave_unshown(&mut self, delegated: &[ThreadId]) {
+        let held_for = |id: &ThreadAt| {
+            self.submitted.get(id).is_some_and(|submitted| !submitted.is_empty())
+                || self.rewinding.keys().any(|(thread, _)| thread == id)
+                || self.drafts.contains_key(id)
+        };
+        let shown = |id: &ThreadAt| {
+            self.child_panes.contains_key(id) || (id.machine == self.on && delegated.contains(&id.id)) || held_for(id)
+        };
+        let unshown: Vec<ThreadAt> = self.followed.keys().copied().filter(|id| !shown(id)).collect();
+        for id in unshown {
+            self.followed.remove(&id);
+            if self.following.remove(&id) && self.up(id.machine) {
+                (self.send)(id.machine, ClientMessage::Leave { thread: id.id });
+            }
+        }
+    }
+
+    /// Follows what the screen draws from, and nothing else.
+    fn follow_shown(&mut self, app: &App) {
+        let under = self.delegated();
+        self.leave_unshown(&under);
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let conversation = conversation.clone();
+        let (mut delegated, mut unopened) = (Vec::new(), Vec::new());
+        for id in under {
             match self.followed.get(&At::new(self.on, id)) {
                 Some(child) => {
                     if let Some(item) = conversation::asking(child) {
                         let title = child.title().into_owned();
                         delegated.push(Delegated { thread: id, title, item: item.clone() });
                     }
-                    under.extend(unended(child));
                 }
                 None if !self.following.contains(&At::new(self.on, id)) => unopened.push(id),
                 None => {}
@@ -6019,6 +6057,7 @@ impl Screen {
             }
         }
         self.reveal(app);
+        self.follow_shown(app);
     }
 
     /// As T3 Code deletes a side chat whose tab the user closes before it has run; one with words waiting, sent or typed,
@@ -6042,7 +6081,6 @@ impl Screen {
                     page.view.detach();
                 }
             }
-            // Its thread stays followed, as every thread opened does.
             Companion::Child(id) => {
                 if let Some(pane) = self.child_panes.remove(&id) {
                     pane.view.detach();
@@ -8432,16 +8470,20 @@ mod tests {
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         settled(&app);
+        // What is typed for it keeps it followed once it no longer shows.
+        app.type_text("Typed for the notes");
         app.press("alt+l");
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
+        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         app.proxy().send(dropped()).unwrap();
         settled(&app);
-        let sent_down = unnamed(&sent.borrow());
+        let sent_down = besides_leaving(&sent.borrow());
+        let before = sent.borrow().len();
         app.proxy().send(Reconnected).unwrap();
         settled(&app);
-        let sent_back = sent.borrow()[sent_down.len()..].to_vec();
+        let sent_back = sent.borrow()[before..].to_vec();
         let answered = [
             ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None },
             ThreadEvent::TurnCompleted { at: None },
@@ -8465,12 +8507,10 @@ mod tests {
         app.press("enter");
         let other = settled(&app);
 
-        // Going back to the thread shown asks the daemon only to look where its folder stands.
-        let look = ClientMessage::Look { thread: ThreadId(1) };
-        assert_eq!(sent_down, [ClientMessage::Open { thread: ThreadId(4) }, look]);
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
+        assert_eq!(sent_down, [open(4), open(1)]);
         assert_eq!(sent_back, [ClientMessage::List, open(1), open(4)]);
-        let then = besides_visits(&sent.borrow()[sent_down.len() + sent_back.len()..]);
+        let then = besides_leaving(&besides_visits(&sent.borrow()[before + sent_back.len()..]));
         assert_eq!(then, [ClientMessage::Look { thread: ThreadId(4) }], "going back to the other asked for it again");
         assert!(in_order(&shown, &["Earlier answer", "Asked meanwhile", "Answered meanwhile"]), "{shown}");
         assert_eq!(shown.matches("Earlier answer").count(), 1, "{shown}");
@@ -8666,7 +8706,7 @@ mod tests {
         let let_go = settled(&app);
         app.press("alt+r");
         app.press("enter");
-        let sent_then = unnamed(&sent.borrow());
+        let sent_then = besides_leaving(&sent.borrow());
 
         assert_eq!(rows(&let_go)[0], "new thread · project · test idle", "{let_go}");
         let gone = "what it holds as thread 1 is another conversation, in /srv/other";
@@ -8688,18 +8728,19 @@ mod tests {
         settled(&app);
         app.press("alt+l");
         app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: elsewhere() }).unwrap();
         let other = settled(&app);
         app.press("enter");
 
         assert_eq!(rows(&other)[0], "Another store's question · test idle", "{other}");
         assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
         assert!(!boxed(&other).contains("Typed for"), "what was typed for the thread let go went to another:\n{other}");
-        let (open, look) = (ClientMessage::Open { thread: THREAD }, ClientMessage::Look { thread: THREAD });
-        assert_eq!(
-            besides_visits(&sent.borrow()),
-            [ClientMessage::List, open, look],
-            "choosing the other asks only where it stands"
-        );
+        let open = ClientMessage::Open { thread: THREAD };
+        let asked: Vec<ClientMessage> = besides_leaving(&sent.borrow())
+            .into_iter()
+            .filter(|sent| !matches!(sent, ClientMessage::Seen { .. }))
+            .collect();
+        assert_eq!(asked, [ClientMessage::List, open.clone(), open], "choosing the other only opens it");
     }
 
     #[test]
@@ -8763,6 +8804,8 @@ mod tests {
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
+        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        settled(&app);
         app.type_text("Typed here");
         back(&app, threads());
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
@@ -8987,6 +9030,8 @@ mod tests {
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
+        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        settled(&app);
         app.type_text("Typed for the earlier thread");
         back(&app, Vec::new());
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
@@ -9175,7 +9220,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: notes(5) }).unwrap();
         let opened = settled(&app);
         app.press("ctrl+y");
-        let sent_at_once = sent.borrow().len();
+        let sent_at_once = besides_leaving(&sent.borrow()).len();
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
 
@@ -9185,7 +9230,7 @@ mod tests {
         assert!(opened.contains("? Write notes.txt · asking"), "{opened}");
         assert_eq!(sent_at_once, 1, "an answer key acted the moment the thread showed");
         let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
-        assert_eq!(unnamed(&sent.borrow())[1..], [allow]);
+        assert_eq!(besides_leaving(&sent.borrow())[1..], [allow]);
     }
 
     #[test]
@@ -9649,7 +9694,7 @@ mod tests {
         let after_going_back = settled(&app);
 
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
-        assert_eq!(unnamed(&sent.borrow()), [open(4), open(2), open(3)]);
+        assert_eq!(besides_leaving(&sent.borrow()), [open(4), open(2), open(3)]);
         assert!(lists(&first), "the thread chosen first showed:\n{first}");
         assert_eq!(rows(&second)[0], "Fix the flaky test · test working", "{second}");
         assert!(lists(&after_going_back), "{after_going_back}");
@@ -9682,7 +9727,7 @@ mod tests {
             boxed(&new).contains("Message the agent"),
             "the key that chose the new thread typed in its box:\n{new}"
         );
-        assert_eq!(unnamed(&sent.borrow()), [start(Some("test"), "/srv/site")]);
+        assert_eq!(besides_leaving(&sent.borrow()), [start(Some("test"), "/srv/site")]);
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
     }
 
@@ -10158,7 +10203,7 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("Fix the flaky test"), "a late answer replaced the last:\n{shown}");
-        assert_eq!(unnamed(&sent.borrow()).last(), Some(&ClientMessage::Open { thread: ThreadId(3) }));
+        assert_eq!(besides_leaving(&sent.borrow()).last(), Some(&ClientMessage::Open { thread: ThreadId(3) }));
         assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
     }
 
@@ -10862,6 +10907,27 @@ mod tests {
         assert!(!deleted, "{:?}", sent.borrow());
     }
 
+    /// A pane whose thread was left would go on showing a conversation that no longer changes.
+    #[test]
+    fn a_side_chat_is_followed_while_its_pane_shows_and_left_once_the_pane_closes() {
+        let (app, sent) = side_chat_with_a_message();
+        let left = || sent.borrow().contains(&ClientMessage::Leave { thread: ThreadId(2) });
+        let (kind, text) = (ItemKind::AssistantText, "It is main.rs.".to_owned());
+        for event in [
+            ThreadEvent::TurnStarted { message: ItemId(1), at: None },
+            ThreadEvent::ItemStarted { item: ItemId(2), kind, text, at: None },
+        ] {
+            app.proxy().send(DaemonMessage::Event { thread: ThreadId(2), event }).unwrap();
+        }
+        let beside = settled(&app);
+        let left_beside = left();
+        app.press("escape");
+        settled(&app);
+
+        assert!(beside.contains("It is main.rs.") && !left_beside, "{:?}\n{beside}", sent.borrow());
+        assert!(left(), "{:?}", sent.borrow());
+    }
+
     /// A side chat deleted is gone for good, so a key pressed as its question comes, or any but ctrl+y, deletes nothing.
     #[test]
     fn a_side_chat_is_deleted_only_once_its_question_is_answered_with_ctrl_y() {
@@ -10883,7 +10949,7 @@ mod tests {
         assert!(asked.contains("Delete this side chat?"), "{asked}");
         assert!(!unasked && kept.contains(SIDE_CHAT_PLACEHOLDER), "{:?}\n{kept}", sent.borrow());
         let delete = ClientMessage::Delete { thread: ThreadId(2), remove_worktree: false };
-        assert_eq!(sent.borrow().last(), Some(&delete));
+        assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
         assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
     }
 }

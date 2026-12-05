@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::task::{self, AbortHandle, JoinHandle, JoinSet};
 
 /// Beyond this a slow client falls behind in the thread's or the list's own feed, and is later sent a fresh snapshot or
 /// the whole list.
@@ -62,8 +62,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     // reading for it.
     let mut reading = JoinSet::new();
     let mut asked: Option<AbortHandle> = None;
-    // Each followed thread, by the sender that hands its follower a start sent again.
     let mut following = HashMap::new();
+    // The follower of a thread the client left. Holds the client's next lines, as `starting` does, until it has ended
+    // and what it had sent is written, so that none of it comes after the answer to opening the thread again.
+    let mut leaving: Option<task::Id> = None;
     // Brings back each start that went unanswered because its thread was gone.
     let (back, mut returned) = mpsc::unbounded_channel();
     let mut terminals: HashMap<(ThreadId, TerminalNumber), (Following, AbortHandle)> = HashMap::new();
@@ -99,7 +101,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                 let failed = || DaemonMessage::Refused { reason: "the daemon failed in carrying it out".to_owned() };
                 writer.send(&acted.unwrap_or_else(|_| failed())).await?;
             }
-            line = lines.next_line(), if starting.is_none() && acting.is_none() && answering.is_none() => {
+            line = lines.next_line(),
+                if starting.is_none() && acting.is_none() && answering.is_none() && leaving.is_none() =>
+            {
                 let Some(line) = line? else {
                     return Ok(());
                 };
@@ -121,6 +125,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::Open { thread: id } => {
                         daemon.open_thread(id).ok_or_else(|| no_such_thread(id))
+                    }
+                    ClientMessage::Leave { thread: id } => {
+                        if let Some(follower) = following.remove(&id) {
+                            follower.task.abort();
+                            leaving = Some(follower.task.id());
+                        }
+                        continue;
                     }
                     ClientMessage::List => {
                         if listing {
@@ -678,9 +689,19 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     answering = None;
                 }
             }
-            Some(done) = followed.join_next(), if !followed.is_empty() => {
-                if let Ok(Some(gone)) = done {
+            Some(done) = followed.join_next_with_id(), if !followed.is_empty() => {
+                let (ended, gone) = match done {
+                    Ok((ended, gone)) => (ended, gone),
+                    Err(stopped) => (stopped.id(), None),
+                };
+                if let Some(gone) = gone {
                     following.remove(&gone);
+                }
+                if leaving == Some(ended) {
+                    leaving = None;
+                    while let Ok(message) = queue.try_recv() {
+                        writer.send(&message).await?;
+                    }
                 }
             }
             Some(_) = reading.join_next(), if !reading.is_empty() => {}
@@ -782,12 +803,19 @@ impl Answer {
     }
 }
 
+/// A thread the connection follows.
+struct Follower {
+    /// Hands the follower a start sent again.
+    again: mpsc::UnboundedSender<Unanswered>,
+    task: AbortHandle,
+}
+
 /// A connection follows a thread once. A start sent again of a followed thread is answered by the thread's follower,
 /// since the client's copy then begins again.
 fn opened_answer(
     asked: Asked,
     opened: Result<Arc<Thread>, String>,
-    following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
+    following: &mut HashMap<ThreadId, Follower>,
     followed: &mut JoinSet<Option<ThreadId>>,
     outbox: &mpsc::Sender<DaemonMessage>,
 ) -> Answer {
@@ -806,8 +834,8 @@ fn opened_answer(
         },
         Asked::Start(start, back) => {
             let unanswered = Unanswered { start: Some(start), back: back.clone() };
-            if let Some(again) = following.get(&id) {
-                if again.send(unanswered).is_err() {
+            if let Some(follower) = following.get(&id) {
+                if follower.again.send(unanswered).is_err() {
                     following.remove(&id);
                 }
             } else if let Some(snapshot) = follow_thread(thread, following, followed, outbox) {
@@ -822,14 +850,15 @@ fn opened_answer(
 /// None when the thread has been deleted.
 fn follow_thread(
     thread: Arc<Thread>,
-    following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
+    following: &mut HashMap<ThreadId, Follower>,
     followed: &mut JoinSet<Option<ThreadId>>,
     outbox: &mpsc::Sender<DaemonMessage>,
 ) -> Option<lithium_protocol::Thread> {
     let (snapshot, events) = thread.subscribe()?;
     let (again, asked_again) = mpsc::unbounded_channel();
-    following.insert(thread.id(), again);
-    followed.spawn(follow(thread, events, asked_again, outbox.clone()));
+    let id = thread.id();
+    let task = followed.spawn(follow(thread, events, asked_again, outbox.clone()));
+    following.insert(id, Follower { again, task });
     Some(snapshot)
 }
 

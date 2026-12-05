@@ -1486,6 +1486,45 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
     assert_eq!([opened_first, opened_second], [first, second], "the client that switched holds them otherwise");
 }
 
+/// Anything of the following it left that came after the thread was opened again would be applied twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_left_mid_reply_and_opened_again_is_held_as_by_a_client_that_stayed() {
+    let path = SocketPath::new();
+    start_daemon(&path, relays());
+    let mut client = Client::join(&path.0).await;
+    let mut stayed = client.start("relay", &temp_folder()).await;
+    let mut other = client.start("relay", &temp_folder()).await;
+    let mut returning = Client::join(&path.0).await;
+    returning.open(stayed.id).await;
+
+    for thread in [&stayed, &other] {
+        client
+            .send(ClientMessage::Send {
+                steer: None,
+                thread: thread.id,
+                text: "Relay".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: None,
+                attachments: Vec::new(),
+            })
+            .await;
+    }
+    returning.send(ClientMessage::Leave { thread: stayed.id }).await;
+    returning.send(ClientMessage::Open { thread: stayed.id }).await;
+    let mut returned = loop {
+        match returning.message().await {
+            Some(DaemonMessage::Event { .. }) => {}
+            Some(DaemonMessage::Opened { thread }) => break thread,
+            other => panic!("expected what was left of the thread's events, then the thread, got {other:?}"),
+        }
+    };
+    let answered = |thread: &Thread| thread.items.len() == 2 && thread.running_turn.is_none();
+    follow_all_until(&mut client, &mut [&mut stayed, &mut other], answered).await;
+    follow_all_until(&mut returning, &mut [&mut returned], answered).await;
+
+    assert_eq!(returned, stayed);
+}
+
 #[test]
 fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on() {
     let path = SocketPath::new();
