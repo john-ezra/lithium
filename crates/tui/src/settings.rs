@@ -68,7 +68,7 @@ impl Section {
 
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Theme, thread notifications, and tool calls in chat",
+            Section::General => "Theme, alerts, tool calls, and project list",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -96,6 +96,9 @@ impl Section {
                 "activity",
                 "hide",
                 "zen",
+                "projects",
+                "empty",
+                "sidebar",
             ],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
@@ -141,6 +144,7 @@ pub enum Act {
     Theme(theme::Choice),
     Notify(notify::Mode),
     Visibility(Visibility),
+    EveryProject(bool),
     Accounts,
     Writer,
     Mode(RuntimeMode),
@@ -151,7 +155,7 @@ pub enum Act {
 impl Act {
     fn does(self) -> &'static str {
         match self {
-            Act::Theme(_) | Act::Notify(_) | Act::Visibility(_) | Act::Mode(_) => "choose",
+            Act::Theme(_) | Act::Notify(_) | Act::Visibility(_) | Act::EveryProject(_) | Act::Mode(_) => "choose",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) => "open",
         }
     }
@@ -173,6 +177,7 @@ pub struct Held {
     pub themes: Vec<theme::Choice>,
     pub notify: notify::Mode,
     pub visibility: Visibility,
+    pub every_project: bool,
     pub accounts: Vec<Account>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
@@ -422,6 +427,11 @@ impl Settings {
                         Visibility::Zen => "Shows only final answers",
                     };
                     choice(Act::Visibility(shown), shown.label(), said.to_owned(), held.visibility == shown)
+                }));
+                lines.push(Line::Heading("Projects in the list".to_owned()));
+                let listings = [(false, "With active threads", "The default"), (true, "Every project", "")];
+                lines.extend(listings.map(|(every, name, said)| {
+                    choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
             }
             Some(Section::Providers) => {
