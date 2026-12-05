@@ -1486,6 +1486,54 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
     assert_eq!([opened_first, opened_second], [first, second], "the client that switched holds them otherwise");
 }
 
+/// A client that reads slowly has events of the thread still to come when it leaves. Told after the thread is opened
+/// again, whose answer holds them already, each would be applied a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_left_by_a_client_behind_on_its_events_and_opened_again_is_told_nothing_twice() {
+    let path = SocketPath::new();
+    start_daemon(&path, relays());
+    let mut behind = Client::join(&path.0).await;
+    let mut followed = behind.start("relay", &temp_folder()).await;
+    let thread = followed.id;
+    let mut sender = Client::join(&path.0).await;
+    let message = |text: String| ClientMessage::Send {
+        steer: None,
+        thread,
+        text,
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments: Vec::new(),
+    };
+
+    // The relay writes its first step and then waits on another thread's, which never runs, so the turn says nothing
+    // more and every later message waits. Together they are more than a socket holds unread, so the daemon still has
+    // some to send the client that reads none of them.
+    sender.send(message("Relay".to_owned())).await;
+    let held = |thread: &Thread| thread.items.last().is_some_and(|reply| reply.text == "0 ");
+    follow_all_until(&mut behind, &mut [&mut followed], held).await;
+    for _ in 0..24 {
+        sender.send(message("x".repeat(1 << 19))).await;
+    }
+    assert_eq!(sender.open(thread).await.waiting.len(), 24);
+    behind.send(ClientMessage::Leave { thread }).await;
+    behind.send(ClientMessage::Open { thread }).await;
+    let opened_again = loop {
+        match behind.message().await {
+            Some(DaemonMessage::Event { .. } | DaemonMessage::Snapshot { .. }) => {}
+            Some(DaemonMessage::Opened { thread }) => break thread,
+            other => panic!("expected what the daemon had yet to send of the thread, then the thread, got {other:?}"),
+        }
+    };
+    sender.send(message("Last".to_owned())).await;
+    let next = behind.message().await;
+
+    assert_eq!(opened_again.waiting.len(), 24);
+    assert!(
+        matches!(&next, Some(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { text, .. }, .. }) if text == "Last"),
+        "something of the following that was left came after the thread was opened again"
+    );
+}
+
 #[test]
 fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on() {
     let path = SocketPath::new();

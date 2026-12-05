@@ -41,6 +41,10 @@ pub(crate) fn besides_visits(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Seen { .. })).collect()
 }
 
+pub(crate) fn besides_leaving(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+    unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Leave { .. })).collect()
+}
+
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
     ClientMessage::Send {
         steer: None,

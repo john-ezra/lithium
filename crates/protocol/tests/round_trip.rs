@@ -297,6 +297,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::EditWaiting { thread, item, text: text.clone() });
     round_trip(&ClientMessage::RemoveWaiting { thread, item });
     round_trip(&ClientMessage::Open { thread });
+    round_trip(&ClientMessage::Leave { thread });
     round_trip(&ClientMessage::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() });
     round_trip(&ClientMessage::SideChat { thread, send_id: SendId::new().unwrap() });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
