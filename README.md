@@ -66,7 +66,7 @@ Lithium adds the folder as a project if it is new, and shows a thread in it. Wit
 | --- | --- |
 | Enter | Send the message |
 | Shift+Enter | Start a new line |
-| Esc | Stop the agent |
+| Ctrl+Alt+X | Stop the agent |
 | Alt+L | Show your projects and their threads |
 | Alt+M | Choose the agent and its model |
 | Alt+Y | Choose what the agent may do without asking |
