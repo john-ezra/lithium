@@ -7,7 +7,7 @@ mod codex;
 pub use claude::claude;
 pub use codex::codex;
 
-use crate::accounts::Launching;
+use crate::accounts::LaunchSetup;
 use crate::agent::ListFuture;
 use crate::attachments::Attached;
 use lithium_protocol::{Options, Writer as Chosen};
@@ -21,7 +21,7 @@ use std::time::Duration;
 
 pub(crate) const WRITING_LIMIT: Duration = Duration::from_secs(180);
 
-pub struct Writing {
+pub struct WriteInput {
     pub folder: PathBuf,
     pub prompt: String,
     pub schema: Value,
@@ -38,17 +38,17 @@ pub struct Writing {
 pub type WriteFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
 /// The error is for the user, saying why nothing was written.
-pub type Write = Arc<dyn Fn(Writing) -> WriteFuture + Send + Sync>;
+pub type WriteFn = Arc<dyn Fn(WriteInput) -> WriteFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Writer {
     chosen: Chosen,
     provider: String,
-    write: Option<Write>,
+    write: Option<WriteFn>,
     models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
 
-pub(crate) struct Asked {
+pub(crate) struct WriteRequest {
     pub(crate) prompt: String,
     pub(crate) keys: &'static [(&'static str, Kind)],
     pub(crate) images: Vec<Attached>,
@@ -62,7 +62,7 @@ pub(crate) enum Kind {
     Flag,
 }
 
-impl Asked {
+impl WriteRequest {
     pub(crate) fn texts(prompt: String, keys: &'static [(&'static str, Kind)]) -> Self {
         Self { prompt, keys, images: Vec::new(), apart: false }
     }
@@ -92,7 +92,7 @@ impl Writer {
     pub(crate) fn new(
         chosen: Chosen,
         provider: String,
-        write: Option<Write>,
+        write: Option<WriteFn>,
         models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
     ) -> Self {
         Self { chosen, provider, write, models }
@@ -102,14 +102,14 @@ impl Writer {
         self.write.is_some()
     }
 
-    pub(crate) async fn write(&self, folder: &Path, asked: &Asked) -> Result<Value, String> {
+    pub(crate) async fn write(&self, folder: &Path, asked: &WriteRequest) -> Result<Value, String> {
         let Some(write) = &self.write else {
             return Err(format!(
                 "No text generation provider is available: this daemon cannot write with \"{}\".",
                 self.chosen.agent
             ));
         };
-        let writing = Writing {
+        let writing = WriteInput {
             folder: folder.to_owned(),
             prompt: asked.prompt.clone(),
             schema: asked.schema(),
@@ -128,12 +128,12 @@ impl Writer {
 }
 
 /// A provider's program writes under these, so that nothing is written under another sign-in.
-pub(crate) fn variables(launching: &Launching) -> Vec<(String, OsString)> {
+pub(crate) fn variables(launching: &LaunchSetup) -> Vec<(String, OsString)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     launching.now().variables(home.as_deref()).collect()
 }
 
-pub(crate) fn given(variables: &[(String, OsString)]) -> Vec<(&str, &OsStr)> {
+pub(crate) fn variable_pairs(variables: &[(String, OsString)]) -> Vec<(&str, &OsStr)> {
     variables.iter().map(|(name, value)| (name.as_str(), value.as_os_str())).collect()
 }
 
@@ -144,7 +144,7 @@ pub(crate) fn limited(value: &str, most: usize) -> String {
     }
 }
 
-pub(crate) fn said(stderr: &[u8], stdout: &[u8]) -> String {
+pub(crate) fn printed_text(stderr: &[u8], stdout: &[u8]) -> String {
     let said = String::from_utf8_lossy(stderr).trim().to_owned();
     if said.is_empty() { String::from_utf8_lossy(stdout).trim().to_owned() } else { said }
 }
@@ -188,7 +188,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
-    fn claude_stand_in(directory: &TestDirectory, launching: Launching) -> (Writer, PathBuf) {
+    fn claude_stand_in(directory: &TestDirectory, launching: LaunchSetup) -> (Writer, PathBuf) {
         let bin = directory.beside("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let claude = bin.join("claude");
@@ -200,7 +200,7 @@ mod tests {
         std::fs::write(&claude, script).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let git = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let git = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let chosen = Chosen { agent: "claude".to_owned(), model: None, options: Options::new() };
         let unlisted =
             Arc::new(|| -> ListFuture { Box::pin(async { ModelList::Unavailable { reason: String::new() } }) });
@@ -210,9 +210,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn claude_writes_with_no_tools_and_answers_with_its_results_object() {
         let directory = TestDirectory::new();
-        let (writer, bin) = claude_stand_in(&directory, Launching::default());
+        let (writer, bin) = claude_stand_in(&directory, LaunchSetup::default());
 
-        let asked = Asked::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
+        let asked = WriteRequest::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
         let written = writer.write(&bin, &asked).await.unwrap();
 
         assert_eq!(written, json!({ "subject": "Add the greeting", "body": "" }));
@@ -227,7 +227,7 @@ mod tests {
     async fn claude_writes_under_the_accounts_own_settings() {
         let directory = TestDirectory::new();
         let arguments = vec!["--settings".to_owned(), "account.json".to_owned()];
-        let launching = Launching::of(crate::accounts::Setup { arguments, ..Default::default() });
+        let launching = LaunchSetup::of(crate::accounts::Setup { arguments, ..Default::default() });
         let (writer, bin) = claude_stand_in(&directory, launching);
         let account = r#"{
             // The account's own endpoint.
@@ -236,7 +236,7 @@ mod tests {
         }"#;
         std::fs::write(bin.join("account.json"), account).unwrap();
 
-        let asked = Asked::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
+        let asked = WriteRequest::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
         writer.write(&bin, &asked).await.unwrap();
 
         let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();

@@ -1,8 +1,8 @@
 //! A child thread is offered neither tool: its parent owns the pull request.
 
 use super::Caller;
-use super::links::{Named, kept_not, target, target_input};
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::links::{LinkArguments, kept_not, target, target_input};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use super::pull_requests::{arguments, identity, invalid};
 use crate::pull_requests::{self as acting, NotWatched};
 use lithium_protocol::PullRequestState;
@@ -57,11 +57,11 @@ enum Until {
     Merged,
 }
 
-fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
+fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let until = arguments_given.remove("until").map(serde_json::from_value::<Until>).transpose();
         let until = until.map_err(|_| invalid("Pass until as \"checks\" or \"merged\"."))?;
-        let named: Named = arguments(arguments_given)?;
+        let named: LinkArguments = arguments(arguments_given)?;
         let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
         let until_merged = until.map(|until| matches!(until, Until::Merged));
@@ -86,9 +86,9 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
     })
 }
 
-fn unwatch(caller: Caller, arguments_given: Map<String, Value>) -> Calling {
+fn unwatch(caller: Caller, arguments_given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let named: Named = arguments(arguments_given)?;
+        let named: LinkArguments = arguments(arguments_given)?;
         let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
         let was_watching = acting::unwatch(&thread, &target).map_err(kept_not)?;
@@ -110,7 +110,7 @@ fn refused(not: NotWatched) -> Failure {
 mod tests {
     use super::*;
     use crate::Agents;
-    use crate::agent::{Agent, Given, Start, Turn, TurnFuture};
+    use crate::agent::{Agent, ItemInput, Start, Turn, TurnFuture};
     use crate::daemon::Daemon;
     use crate::git::Git;
     use crate::git::tests::git;
@@ -118,7 +118,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use crate::thread::{Sent, Thread};
+    use crate::thread::{SentMessage, Thread};
     use crate::watch;
     use lithium_protocol::{ItemKind, SendId, ThreadEvent};
     use std::ffi::OsStr;
@@ -164,7 +164,7 @@ esac
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(bin.join("pull.json"), pull("OPEN", running(), json!([]))).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
         let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
         let thread = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None).await.unwrap();
@@ -215,7 +215,7 @@ esac
             Box::pin(async move {
                 turn.handing_over()?;
                 let call = turn.start_item(ItemKind::ToolCall, "Bash");
-                turn.give_input(&call, Given::Command("gh pr merge 7 --squash".to_owned())).await;
+                turn.give_input(&call, ItemInput::Command("gh pr merge 7 --squash".to_owned())).await;
                 turn.complete(call);
                 Ok(())
             })
@@ -228,7 +228,7 @@ esac
         let agents = Agents::new().register("merging", |_, _| Box::new(Merging));
         let (daemon, thread, _, bin) = watching(&directory, agents).await;
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("Merge it.")).unwrap();
+        thread.send(SentMessage::typed("Merge it.")).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
         let mut memory = watch::Memory::default();
         watch::look(&daemon, &mut memory, watch::now()).await;

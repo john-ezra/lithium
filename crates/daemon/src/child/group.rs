@@ -28,12 +28,12 @@ const PIPE_HOLDS: usize = 1 << 20;
 /// `stdout` keeps its first bytes, past which the group is ended. `stderr` keeps its last, from the start of a line,
 /// since what a program says last is what it failed with.
 #[derive(Clone, Copy)]
-pub(crate) struct Kept {
+pub(crate) struct OutputLimits {
     pub(crate) stdout: usize,
     pub(crate) stderr: usize,
 }
 
-pub(crate) struct Written {
+pub(crate) struct CapturedOutput {
     pub(crate) status: ExitStatus,
     pub(crate) stdout: Vec<u8>,
     /// Printed more than was kept, so `stdout` is only the first of it.
@@ -134,7 +134,7 @@ impl Groups {
         thread: ThreadId,
         named: &'static str,
         command: &mut Command,
-    ) -> io::Result<Started> {
+    ) -> io::Result<RunningGroup> {
         loop {
             let left: Vec<_> = {
                 let mut state = self.lock();
@@ -158,7 +158,7 @@ impl Groups {
         }
     }
 
-    pub(crate) fn start_alone(&self, named: &'static str, command: &mut Command) -> io::Result<Started> {
+    pub(crate) fn start_alone(&self, named: &'static str, command: &mut Command) -> io::Result<RunningGroup> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -166,7 +166,7 @@ impl Groups {
         self.spawned(&mut state, command.process_group(0), None, named, Ends::Group)
     }
 
-    pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<Started> {
+    pub(crate) fn start_session(&self, named: &'static str, command: &mut Command) -> io::Result<RunningGroup> {
         self.start_session_of(None, named, command)
     }
 
@@ -176,7 +176,7 @@ impl Groups {
         thread: Option<ThreadId>,
         named: &'static str,
         command: &mut Command,
-    ) -> io::Result<Started> {
+    ) -> io::Result<RunningGroup> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -194,7 +194,7 @@ impl Groups {
         thread: ThreadId,
         named: &'static str,
         command: &mut Command,
-    ) -> io::Result<Started> {
+    ) -> io::Result<RunningGroup> {
         let mut state = self.lock();
         if state.stopping {
             return Err(io::Error::other("the daemon is stopping"));
@@ -222,11 +222,11 @@ impl Groups {
         thread: Option<ThreadId>,
         named: &'static str,
         ends: Ends,
-    ) -> io::Result<Started> {
+    ) -> io::Result<RunningGroup> {
         let child = command.kill_on_drop(true).spawn()?;
         let leader = Pid::of(&child).expect("a process just started is unreaped");
         let entry = state.insert(Group { leader, thread, named, stage: Stage::Running, ends });
-        Ok(Started { groups: self.clone(), entry, leader, child: Some(child) })
+        Ok(RunningGroup { groups: self.clone(), entry, leader, child: Some(child) })
     }
 
     /// Says whether the group was in the table. The session is scanned with the table let go, so that a slow scan holds
@@ -275,7 +275,7 @@ impl Groups {
                 Some(group) if group.stage == Stage::Running => {
                     group.stage = Stage::Ending;
                     let (leader, ends, named) = (group.leader, group.ends, group.named);
-                    Ending { groups: self.clone(), entry, leader, ends, named }
+                    GroupEndGuard { groups: self.clone(), entry, leader, ends, named }
                 }
                 _ => return,
             }
@@ -403,14 +403,14 @@ impl Groups {
 /// Owns taking its group out of the table: held to its end it is reaped as its group ends, and dropped first it has its
 /// group ended at once. A group goes into the table only as this is made, so none is ever there without something to
 /// take it out.
-pub(crate) struct Started {
+pub(crate) struct RunningGroup {
     groups: Groups,
     entry: Entry,
     leader: Pid,
     child: Option<Child>,
 }
 
-impl Started {
+impl RunningGroup {
     pub(crate) fn pid(&self) -> libc::pid_t {
         self.leader.0
     }
@@ -456,7 +456,7 @@ impl Started {
 
     /// Also ends the group once it has printed more than `kept`. Reads what the group wrote until its ending returns,
     /// never waiting for the pipes to close.
-    pub(crate) async fn output_when(mut self, asked: impl Future, kept: Kept) -> io::Result<Written> {
+    pub(crate) async fn output_when(mut self, asked: impl Future, kept: OutputLimits) -> io::Result<CapturedOutput> {
         let (_input, Some(mut stdout), Some(mut stderr)) = self.pipes() else {
             unreachable!("both were asked to be piped");
         };
@@ -467,15 +467,16 @@ impl Started {
                 () = full.notified() => {}
             }
         };
-        let (mut out, mut err) = (Stream::new(Keeping::First(kept.stdout)), Stream::new(Keeping::Last(kept.stderr)));
+        let (mut out, mut err) =
+            (Stream::new(Retention::First(kept.stdout)), Stream::new(Retention::Last(kept.stderr)));
         let ending = self.end_when(asked);
         let (status, read) = written_until(ending, (&mut stdout, &mut out), (&mut stderr, &mut err), &full).await;
         read?;
-        Ok(Written { status: status?, cut: out.cut, stdout: out.kept(), stderr: err.kept() })
+        Ok(CapturedOutput { status: status?, cut: out.cut, stdout: out.kept(), stderr: err.kept() })
     }
 }
 
-impl Drop for Started {
+impl Drop for RunningGroup {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             self.groups.end_now(self.entry);
@@ -487,7 +488,7 @@ impl Drop for Started {
 
 /// Dropped before it has ended, as when the runtime shuts down, it ends the group at once, so that no one waiting for
 /// it waits for ever.
-struct Ending {
+struct GroupEndGuard {
     groups: Groups,
     entry: Entry,
     leader: Pid,
@@ -495,7 +496,7 @@ struct Ending {
     named: &'static str,
 }
 
-impl Ending {
+impl GroupEndGuard {
     /// Stops once the group has left the table, since its leader's id may be another's from then on.
     async fn run(self) {
         let (groups, entry, leader, ends) = (&self.groups, self.entry, self.leader, self.ends);
@@ -532,14 +533,14 @@ impl Ending {
     }
 }
 
-impl Drop for Ending {
+impl Drop for GroupEndGuard {
     fn drop(&mut self) {
         self.groups.end_now(self.entry);
     }
 }
 
 #[derive(Clone, Copy)]
-enum Keeping {
+enum Retention {
     /// Past which no more is read.
     First(usize),
     /// From the start of a line; all of it is read.
@@ -547,26 +548,26 @@ enum Keeping {
 }
 
 struct Stream {
-    keeping: Keeping,
+    keeping: Retention,
     kept: Vec<u8>,
     cut: bool,
 }
 
 impl Stream {
-    fn new(keeping: Keeping) -> Self {
+    fn new(keeping: Retention) -> Self {
         Self { keeping, kept: Vec::new(), cut: false }
     }
 
     /// Says whether to read on.
     fn take(&mut self, read: &[u8]) -> bool {
         match self.keeping {
-            Keeping::First(most) => {
+            Retention::First(most) => {
                 let room = most - self.kept.len();
                 self.kept.extend_from_slice(&read[..read.len().min(room)]);
                 self.cut |= read.len() > room;
                 !self.cut
             }
-            Keeping::Last(most) => {
+            Retention::Last(most) => {
                 self.kept.extend_from_slice(read);
                 // Cut back only once it holds twice what it keeps, so that each byte is moved but once or so.
                 if self.kept.len() > most.saturating_mul(2) {
@@ -585,7 +586,7 @@ impl Stream {
     }
 
     fn kept(mut self) -> Vec<u8> {
-        if let Keeping::Last(most) = self.keeping {
+        if let Retention::Last(most) = self.keeping {
             self.keep_last(most);
         }
         self.kept
@@ -754,7 +755,7 @@ struct Member {
 }
 
 #[derive(Debug)]
-enum Seen {
+enum GroupMembership {
     In(Member),
     /// Or gone, or exited and waiting to be reaped.
     Out,
@@ -768,14 +769,14 @@ struct Scan {
     unread: bool,
 }
 
-impl FromIterator<Seen> for Scan {
-    fn from_iter<I: IntoIterator<Item = Seen>>(seen: I) -> Self {
+impl FromIterator<GroupMembership> for Scan {
+    fn from_iter<I: IntoIterator<Item = GroupMembership>>(seen: I) -> Self {
         let mut scan = Scan::default();
         for seen in seen {
             match seen {
-                Seen::In(member) => scan.found.push(member),
-                Seen::Out => {}
-                Seen::Unread => scan.unread = true,
+                GroupMembership::In(member) => scan.found.push(member),
+                GroupMembership::Out => {}
+                GroupMembership::Unread => scan.unread = true,
             }
         }
         scan
@@ -814,35 +815,35 @@ fn members(leader: Pid, ends: Ends) -> Option<Scan> {
     Some(
         listed
             .filter(|pid| *pid != Ok(leader.0))
-            .map(|pid| pid.map_or(Seen::Unread, |pid| seen(pid, leader, ends)))
+            .map(|pid| pid.map_or(GroupMembership::Unread, |pid| seen(pid, leader, ends)))
             .collect(),
     )
 }
 
 #[cfg(target_os = "linux")]
-fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> Seen {
+fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> GroupMembership {
     let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-            return Seen::Out;
+            return GroupMembership::Out;
         }
-        Err(_) => return Seen::Unread,
+        Err(_) => return GroupMembership::Unread,
     };
-    stat_seen(&stat, leader, ends).unwrap_or(Seen::Unread)
+    stat_seen(&stat, leader, ends).unwrap_or(GroupMembership::Unread)
 }
 
 /// The program's name is in parentheses it may hold itself, followed by its state, parent's id, group's id, and
 /// session's id. The name is any bytes, so the line is read as bytes.
 #[cfg(target_os = "linux")]
-fn stat_seen(stat: &[u8], leader: Pid, ends: Ends) -> Option<Seen> {
+fn stat_seen(stat: &[u8], leader: Pid, ends: Ends) -> Option<GroupMembership> {
     let after = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
     let mut fields = std::str::from_utf8(after).ok()?.split_whitespace();
     let (state, _parent, group, session) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
     let (group, session) = (group.parse::<libc::pid_t>().ok()?, session.parse::<libc::pid_t>().ok()?);
     let of = if ends == Ends::Session { session } else { group };
     Some(match Pid::read(group) {
-        Some(group) if of == leader.0 && !matches!(state, "Z" | "X") => Seen::In(Member { group }),
-        _ => Seen::Out,
+        Some(group) if of == leader.0 && !matches!(state, "Z" | "X") => GroupMembership::In(Member { group }),
+        _ => GroupMembership::Out,
     })
 }
 
@@ -882,7 +883,7 @@ fn members(leader: Pid, ends: Ends) -> Option<Scan> {
 }
 
 #[cfg(target_os = "macos")]
-fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> Seen {
+fn seen(pid: libc::pid_t, leader: Pid, ends: Ends) -> GroupMembership {
     judged(leader, ends, |question| {
         // SAFETY: getsid, getpgid, and kill take integers and touch no memory, and a signal of 0 is never sent: kill
         // only checks that the process is there to take one.
@@ -913,26 +914,30 @@ enum Question {
 /// and `getpgid` fail only for a process that has gone. `kill` with no signal fails with `EPERM` for one that changed
 /// user, as under `sudo`, which is still in.
 #[cfg(any(target_os = "macos", test))]
-fn judged(leader: Pid, ends: Ends, mut ask: impl FnMut(Question) -> Result<libc::pid_t, libc::c_int>) -> Seen {
+fn judged(
+    leader: Pid,
+    ends: Ends,
+    mut ask: impl FnMut(Question) -> Result<libc::pid_t, libc::c_int>,
+) -> GroupMembership {
     let group = match ends {
         Ends::Group => leader,
         Ends::Session => {
             let in_session = |answer: Result<libc::pid_t, libc::c_int>| answer == Ok(leader.0);
             if !in_session(ask(Question::Session)) {
-                return Seen::Out;
+                return GroupMembership::Out;
             }
-            let Some(group) = ask(Question::Group).ok().and_then(Pid::read) else { return Seen::Out };
+            let Some(group) = ask(Question::Group).ok().and_then(Pid::read) else { return GroupMembership::Out };
             if !in_session(ask(Question::Session)) {
-                return Seen::Out;
+                return GroupMembership::Out;
             }
             group
         }
     };
     // One that has exited may stay in the group until it is reaped, which is soon, its parent having gone.
     match ask(Question::Signal) {
-        Ok(_) | Err(libc::EPERM) => Seen::In(Member { group }),
-        Err(libc::ESRCH) => Seen::Out,
-        Err(_) => Seen::Unread,
+        Ok(_) | Err(libc::EPERM) => GroupMembership::In(Member { group }),
+        Err(libc::ESRCH) => GroupMembership::Out,
+        Err(_) => GroupMembership::Unread,
     }
 }
 
@@ -948,7 +953,7 @@ pub(crate) mod tests {
     use std::process::Stdio;
 
     /// Returns once the command is ready to be asked: asked before, it would end at once.
-    async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> Started {
+    async fn ending_slowly(groups: &Groups, done: &std::path::Path, stubborn: bool) -> RunningGroup {
         let ready = done.with_extension("ready");
         let trap = if stubborn { "trap '' TERM" } else { r#"trap 'sleep 1; : > "$0"; exit 0' TERM"# };
         let mut command = Command::new("sh");
@@ -1085,7 +1090,7 @@ pub(crate) mod tests {
             Err::<ExitStatus, _>(io::Error::other("it outlived being killed"))
         };
 
-        let (mut out, mut err) = (Stream::new(Keeping::First(1024)), Stream::new(Keeping::Last(1024)));
+        let (mut out, mut err) = (Stream::new(Retention::First(1024)), Stream::new(Retention::Last(1024)));
         let full = Notify::new();
         let reading = written_until(gives_up, (&mut stdout, &mut out), (&mut stderr, &mut err), &full);
         let read = tokio::time::timeout(Duration::from_secs(50), reading).await;
@@ -1097,7 +1102,7 @@ pub(crate) mod tests {
         assert_eq!((out.kept(), err.kept()), (b"out\n".to_vec(), b"err\n".to_vec()));
     }
 
-    async fn written(script: &str, kept: Kept) -> Written {
+    async fn written(script: &str, kept: OutputLimits) -> CapturedOutput {
         let groups = Groups::default();
         let mut command = Command::new("sh");
         command.arg("-c").arg(script).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1108,7 +1113,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn what_a_program_prints_is_kept_to_a_bound_and_told_whole_or_cut() {
-        let kept = Kept { stdout: 10, stderr: 1024 };
+        let kept = OutputLimits { stdout: 10, stderr: 1024 };
 
         let whole = written("printf 0123456789", kept).await;
         let more = written("printf 0123456789a", kept).await;
@@ -1122,7 +1127,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn only_the_last_lines_a_program_says_are_kept_of_however_many() {
-        let kept = Kept { stdout: 10, stderr: 64 };
+        let kept = OutputLimits { stdout: 10, stderr: 64 };
 
         let said = written("seq 1 100000 >&2; echo done", kept).await;
 
@@ -1192,7 +1197,7 @@ pub(crate) mod tests {
     const HUNG: Duration = Duration::from_secs(50);
 
     /// The output reads to its end only once neither process holds it.
-    async fn with_one_in_its_group(groups: &Groups) -> (Started, ChildStdout) {
+    async fn with_one_in_its_group(groups: &Groups) -> (RunningGroup, ChildStdout) {
         let mut command = Command::new("sh");
         command.args(["-c", "(echo ready; exec sleep 600) & wait"]).stdout(Stdio::piped());
         let mut started = groups.start(ThreadId(1), "a test's command", &mut command).await.unwrap();
@@ -1283,7 +1288,7 @@ pub(crate) mod tests {
         let mut command = Command::new("sleep");
         command.arg("60").stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = groups.start_session("a test's command", &mut command).unwrap();
-        drop(child.output_when(std::future::pending::<()>(), Kept { stdout: 1, stderr: 1 }));
+        drop(child.output_when(std::future::pending::<()>(), OutputLimits { stdout: 1, stderr: 1 }));
         let stopped_unread = tokio::time::timeout(HUNG, groups.stop()).await;
 
         for (case, left) in left {
@@ -1339,7 +1344,8 @@ pub(crate) mod tests {
         let mut child = started.child.take().unwrap();
         drop(started);
         groups.lock().groups.get_mut(&entry).unwrap().stage = Stage::Ending;
-        let ending = Ending { groups: groups.clone(), entry, leader, ends: Ends::Group, named: "a test's command" };
+        let ending =
+            GroupEndGuard { groups: groups.clone(), entry, leader, ends: Ends::Group, named: "a test's command" };
         let ending = tokio::spawn(ending.run());
         let asked = said.next_line().await.unwrap();
 
@@ -1353,7 +1359,7 @@ pub(crate) mod tests {
         assert!(stopped.is_ok(), "the ending went on after its group left the table");
     }
 
-    fn judged_from(answers: &[Result<libc::pid_t, libc::c_int>]) -> (Seen, Vec<Question>) {
+    fn judged_from(answers: &[Result<libc::pid_t, libc::c_int>]) -> (GroupMembership, Vec<Question>) {
         let mut asked = Vec::new();
         let mut answers = answers.iter().copied();
         let seen = judged(LEADER, Ends::Session, |question| {
@@ -1369,7 +1375,7 @@ pub(crate) mod tests {
     fn a_process_that_leaves_the_session_as_it_is_read_is_out() {
         let (seen, asked) = judged_from(&[Ok(4000), Ok(4100), Ok(4100), Ok(0)]);
 
-        assert!(matches!(seen, Seen::Out), "{seen:?}, having asked {asked:?}");
+        assert!(matches!(seen, GroupMembership::Out), "{seen:?}, having asked {asked:?}");
     }
 
     #[test]
@@ -1378,8 +1384,8 @@ pub(crate) mod tests {
         let (another_users, _) = judged_from(&[Ok(4000), Ok(4050), Ok(4000), Err(libc::EPERM)]);
 
         let group = Some(Pid(4050));
-        let in_group = |seen: &Seen| match seen {
-            Seen::In(member) => Some(member.group),
+        let in_group = |seen: &GroupMembership| match seen {
+            GroupMembership::In(member) => Some(member.group),
             _ => None,
         };
         assert_eq!((in_group(&mine), in_group(&another_users)), (group, group), "{mine:?}, {another_users:?}");
@@ -1396,7 +1402,7 @@ pub(crate) mod tests {
             &[Ok(4000), Ok(4050), Ok(4000), Err(libc::ESRCH)],
         ] {
             let (seen, _) = judged_from(answers);
-            assert!(matches!(seen, Seen::Out), "{answers:?} were judged {seen:?}");
+            assert!(matches!(seen, GroupMembership::Out), "{answers:?} were judged {seen:?}");
         }
     }
 
@@ -1426,15 +1432,17 @@ pub(crate) mod tests {
     #[test]
     fn what_a_scan_found_stands_whatever_it_could_not_read() {
         let (leader, job) = (Pid(100), Pid(200));
-        let member = |group| Seen::In(Member { group });
+        let member = |group| GroupMembership::In(Member { group });
 
-        let scan: Scan = [Seen::Unread, member(leader), member(job), Seen::Out, member(job)].into_iter().collect();
+        let scan: Scan = [GroupMembership::Unread, member(leader), member(job), GroupMembership::Out, member(job)]
+            .into_iter()
+            .collect();
 
         assert_eq!(scan.others(), Some(true));
         assert_eq!(scan.groups_besides(leader), [job]);
-        let unread: Scan = [Seen::Out, Seen::Unread].into_iter().collect();
+        let unread: Scan = [GroupMembership::Out, GroupMembership::Unread].into_iter().collect();
         assert_eq!(unread.others(), None);
-        let none: Scan = [Seen::Out].into_iter().collect();
+        let none: Scan = [GroupMembership::Out].into_iter().collect();
         assert_eq!(none.others(), Some(false));
     }
 
@@ -1446,11 +1454,11 @@ pub(crate) mod tests {
 
         for group in ["0", "1", "-1"] {
             let seen = stat_seen(line(group).as_bytes(), leader, Ends::Session);
-            assert!(matches!(seen, Some(Seen::Out)), "group {group} was {seen:?}");
+            assert!(matches!(seen, Some(GroupMembership::Out)), "group {group} was {seen:?}");
         }
         let seen = stat_seen(line("301").as_bytes(), leader, Ends::Session);
-        assert!(matches!(seen, Some(Seen::In(Member { group: Pid(301) }))), "{seen:?}");
-        assert!(matches!(stat_seen(b"301 (zombie) Z 300 301 300", leader, Ends::Session), Some(Seen::Out)));
+        assert!(matches!(seen, Some(GroupMembership::In(Member { group: Pid(301) }))), "{seen:?}");
+        assert!(matches!(stat_seen(b"301 (zombie) Z 300 301 300", leader, Ends::Session), Some(GroupMembership::Out)));
         assert!(stat_seen(b"301 (cut short) S 300", leader, Ends::Session).is_none());
     }
 

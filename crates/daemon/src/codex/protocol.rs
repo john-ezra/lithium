@@ -32,7 +32,7 @@ pub enum Incoming {
     },
     Request {
         id: RequestId,
-        kind: Asking,
+        kind: RequestMethod,
         message: Unread,
     },
     /// Of a kind Lithium does not answer; Codex still waits for the answer to `id`.
@@ -40,7 +40,7 @@ pub enum Incoming {
         id: RequestId,
     },
     Notification {
-        kind: Telling,
+        kind: NotificationMethod,
         message: Unread,
     },
     /// Changes nothing in the conversation.
@@ -149,11 +149,11 @@ impl Incoming {
                     outcome.map_err(|error| serde_json::from_str(error.get()).unwrap_or_else(|_| unreadable()));
                 Self::Response { id, outcome }
             }
-            Message::Request { id, method, params } => match Asking::of(&method) {
+            Message::Request { id, method, params } => match RequestMethod::of(&method) {
                 Some(kind) => Self::Request { id, kind, message: Unread::new(params, kind.place()) },
                 None => Self::Unanswered { id },
             },
-            Message::Notification { method, params } => match Telling::of(&method) {
+            Message::Notification { method, params } => match NotificationMethod::of(&method) {
                 Some(kind) => Self::Notification { kind, message: Unread::new(params, kind.place()) },
                 None => Self::Other,
             },
@@ -720,7 +720,7 @@ pub struct TurnRef {
 
 /// The kinds of definition `ServerRequest` Lithium answers, each of a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asking {
+pub enum RequestMethod {
     Command,
     FileChange,
     Permissions,
@@ -728,7 +728,7 @@ pub enum Asking {
     Questions,
 }
 
-impl Asking {
+impl RequestMethod {
     fn of(method: &str) -> Option<Self> {
         Some(match method {
             "item/commandExecution/requestApproval" => Self::Command,
@@ -1035,7 +1035,7 @@ pub enum Scope {
 
 /// The kinds of definition `ServerNotification` Lithium follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Telling {
+pub enum NotificationMethod {
     TurnStarted,
     TurnCompleted,
     ItemStarted,
@@ -1053,7 +1053,7 @@ pub enum Telling {
     PlanUpdated,
 }
 
-impl Telling {
+impl NotificationMethod {
     fn of(method: &str) -> Option<Self> {
         Some(match method {
             "turn/started" => Self::TurnStarted,
@@ -1958,7 +1958,7 @@ mod tests {
     }
 
     fn told(line: Value) -> Value {
-        let place = Telling::of(line["method"].as_str().unwrap()).unwrap().place();
+        let place = NotificationMethod::of(line["method"].as_str().unwrap()).unwrap().place();
         with_ids(line, "thread", Some("turn"), place)
     }
 

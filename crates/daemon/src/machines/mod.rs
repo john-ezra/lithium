@@ -16,13 +16,13 @@ pub(crate) use link::{Channel, NoLink, carry};
 pub(crate) use reachable::stored_reachability;
 
 use crate::tailscale;
-use exchange::{Exchanges, Grouped};
+use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
     GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode, REFUSED,
     SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
-use roster::{Naming, Roster, TAKEN};
+use roster::{MemberName, Roster, TAKEN};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -60,17 +60,17 @@ pub(crate) struct Machines {
     /// From before the tasks delegated to each are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
     /// Kept nowhere else.
-    seen: Mutex<Vec<link::Seen>>,
+    seen: Mutex<Vec<link::LinkCount>>,
     /// Told when the roster changes, a code is made, used, or revoked, or a member's first link comes to stand or its
     /// last ends.
     changed: watch::Sender<()>,
-    reachable: reachable::Setting,
+    reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
     dialed: link::Failures,
     answered: link::Failures,
 }
 
-pub(crate) enum Answered {
+pub(crate) enum MachinesReply {
     Said(MachinesAnswer),
     Linked(Channel),
 }
@@ -84,7 +84,7 @@ struct Rewritten<T> {
 
 enum Heard {
     Link(Channel, PublicKey),
-    Group(Grouped),
+    Group(GroupConnection),
     /// A pairing, which ends with its handshake, or a refused connection.
     Nothing,
 }
@@ -132,7 +132,7 @@ impl Machines {
             going_off: Mutex::default(),
             seen: Mutex::default(),
             changed: watch::channel(()).0,
-            reachable: reachable::Setting::default(),
+            reachable: reachable::ReachableSetting::default(),
             exchanges: Exchanges::default(),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
@@ -168,14 +168,17 @@ impl Machines {
         self: &Arc<Self>,
         request: MachinesRequest,
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
-    ) -> Answered {
+    ) -> MachinesReply {
         let answer = match request {
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
             MachinesRequest::List => self.list(),
             MachinesRequest::Forget { name } => self.forget(&name),
             MachinesRequest::Link { name } => {
-                return self.link(&name).await.map_or_else(|none| Answered::Said(none.for_user()), Answered::Linked);
+                return self
+                    .link(&name)
+                    .await
+                    .map_or_else(|none| MachinesReply::Said(none.for_user()), MachinesReply::Linked);
             }
             MachinesRequest::Tailnet => self.tailnet().await,
             MachinesRequest::Refresh => {
@@ -207,7 +210,7 @@ impl Machines {
             }
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
-        Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
+        MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
@@ -276,7 +279,7 @@ impl Machines {
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
         self.change(|roster| {
-            roster.join(target, Naming::Typed(name), Some(address)).map_err(|_| {
+            roster.join(target, MemberName::Typed(name), Some(address)).map_err(|_| {
                 "the other machine keeps this one, and this machine came to have another machine by that name as it \
                  paired"
                     .to_owned()
@@ -373,7 +376,7 @@ impl Machines {
     /// Every connection accepted and not yet handed on is ended before this returns.
     async fn listen(
         self: Arc<Self>,
-        place: Listen,
+        place: ListenAddress,
         first: Bound,
         serve: mpsc::UnboundedSender<DuplexStream>,
         stop: impl Future<Output = ()>,
@@ -388,7 +391,7 @@ impl Machines {
 
     async fn answer_at(
         self: &Arc<Self>,
-        place: Listen,
+        place: ListenAddress,
         first: Bound,
         serve: &mpsc::UnboundedSender<DuplexStream>,
         accepted: &mut JoinSet<()>,
@@ -493,7 +496,7 @@ impl Machines {
             return false;
         }
         // The code is used whatever comes of the change, which tells the clients so.
-        let kept = self.change(|roster| roster.join(caller, Naming::Found(name), None).map_err(str::to_owned));
+        let kept = self.change(|roster| roster.join(caller, MemberName::Found(name), None).map_err(str::to_owned));
         kept.map(|_| true).unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
             false
@@ -549,14 +552,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Listen {
+pub enum ListenAddress {
     At(SocketAddr),
     Tailscale { port: u16 },
 }
 
 pub(crate) const TAILSCALE: &str = "tailscale";
 
-impl From<SocketAddr> for Listen {
+impl From<SocketAddr> for ListenAddress {
     fn from(address: SocketAddr) -> Self {
         Self::At(address)
     }
@@ -564,7 +567,7 @@ impl From<SocketAddr> for Listen {
 
 type Bound = Result<(TcpListener, SocketAddr), String>;
 
-impl Listen {
+impl ListenAddress {
     async fn bind(self) -> Bound {
         let cannot = |why: &dyn std::fmt::Display| match self {
             Self::At(address) => {
@@ -588,21 +591,21 @@ impl Listen {
     }
 }
 
-pub fn listen_addresses() -> Result<Vec<Listen>, String> {
+pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
     listen.split([' ', ',']).filter(|place| !place.is_empty()).map(listen_place).collect()
 }
 
-fn listen_place(place: &str) -> Result<Listen, String> {
+fn listen_place(place: &str) -> Result<ListenAddress, String> {
     let port = match place.strip_prefix(TAILSCALE) {
         Some("") => Some(Ok(SHARED_PORT)),
         Some(port) => port.strip_prefix(':').map(str::parse),
         None => None,
     };
     match port {
-        Some(Ok(port)) => Ok(Listen::Tailscale { port }),
-        _ => place.parse().map(Listen::At).map_err(|_| {
+        Some(Ok(port)) => Ok(ListenAddress::Tailscale { port }),
+        _ => place.parse().map(ListenAddress::At).map_err(|_| {
             format!(
                 "LITHIUM_LISTEN holds {place:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
                  [2001:db8::7]:7300, nor {TAILSCALE} or {TAILSCALE}:<port>, for this machine's Tailscale address"

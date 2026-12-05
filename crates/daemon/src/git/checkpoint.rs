@@ -3,7 +3,7 @@
 //! Git ignores as it begins.
 
 use super::diff::Deadline;
-use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED, actions::Scratch};
+use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED, actions::Scratch};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
@@ -58,7 +58,7 @@ impl Git {
             Scratch::new().map_err(|error| format!("the daemon cannot make a folder to stage in: {error}"))?;
         let own = scratch.0.join("index");
         let given = [("GIT_INDEX_FILE", own.as_os_str())];
-        let run = async |args: Vec<&str>, context: &str| -> Result<Ran, String> {
+        let run = async |args: Vec<&str>, context: &str| -> Result<CommandOutput, String> {
             let args: Vec<&str> = INDEX_SETTINGS.into_iter().chain(args).collect();
             let written = self.output_given(folder, at(deadline), PRINTED, args, &given).await?;
             super::actions::ran(written).succeeded(context)
@@ -200,7 +200,8 @@ impl Git {
         let named = |name: &str| name == "rewinding" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()));
         for place in places {
             let listing = ["for-each-ref", "--format=%(refname)", prefix];
-            let Ok(Ran { code: Some(0), stdout, .. }) = self.run(place, purpose(), STATUS_PRINTED, listing).await
+            let Ok(CommandOutput { code: Some(0), stdout, .. }) =
+                self.run(place, purpose(), STATUS_PRINTED, listing).await
             else {
                 continue;
             };

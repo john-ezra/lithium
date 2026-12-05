@@ -1,8 +1,8 @@
-use super::threads::{Answer, Asked, Making, Start};
+use super::threads::{Answer, Start, StartKind, ThreadRequest};
 use super::{Connection, Hold};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
-use crate::thread::{ForkAt, Sent};
+use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::{ClientMessage, DaemonMessage, Retitled};
 use std::io;
 use tokio::io::AsyncWrite;
@@ -14,13 +14,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let daemon = self.daemon;
         match message {
             ClientMessage::Start { agent, folder, worktree, first, send_id } => {
-                self.start(Start { send_id, making: Making::Thread { agent, folder, worktree, first } })
+                self.start(Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } })
             }
             ClientMessage::Fork { thread, reply, send_id } => {
-                self.start(Start { send_id, making: Making::Fork { thread, at: ForkAt::Reply(reply) } })
+                self.start(Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(reply) } })
             }
             ClientMessage::SideChat { thread, send_id } => {
-                self.start(Start { send_id, making: Making::Fork { thread, at: ForkAt::SideChat } })
+                self.start(Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } })
             }
             ClientMessage::Delete { thread, remove_worktree } => {
                 let daemon = daemon.clone();
@@ -67,7 +67,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
 
             ClientMessage::Open { thread: id } => {
                 let opened = daemon.open_thread(id).ok_or_else(|| no_such_thread(id));
-                if let Answer::Now(answer) = self.opened_answer(Asked::Open, opened) {
+                if let Answer::Now(answer) = self.opened_answer(ThreadRequest::Open, opened) {
                     self.writer.send(&*answer).await?;
                 }
             }
@@ -111,7 +111,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let kept = crate::attachments::keep(daemon.store(), id, attachments).await;
                 let sent = kept.and_then(|kept| {
                     let (chosen, unattended) = (selection.clone(), false);
-                    let message = Sent { text, send_id, selection: chosen, steer, attachments: kept, unattended };
+                    let message =
+                        SentMessage { text, send_id, selection: chosen, steer, attachments: kept, unattended };
                     let sent = crate::delegation::send(daemon, &thread, message, None);
                     // A message sent again after a dropped link is answered as before and starts nothing.
                     if let Ok(Some(_)) = &sent {

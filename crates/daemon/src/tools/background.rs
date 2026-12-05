@@ -1,6 +1,6 @@
 use super::Caller;
 use super::arguments::invalid;
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use serde_json::{Map, Value, json};
 
 const MOST: usize = 20;
@@ -30,7 +30,7 @@ pub(super) const TOOL: Tool = Tool {
     call: wait,
 };
 
-fn wait(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let ids: Option<Vec<String>> = arguments.get("taskIds").and_then(Value::as_array).and_then(|ids| {
             ids.iter().map(|id| Some(id.as_str()?.trim().to_owned()).filter(|id| !id.is_empty())).collect()

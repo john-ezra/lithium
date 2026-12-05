@@ -100,28 +100,28 @@ pub(crate) fn compact() -> Command {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Compacted {
+pub(crate) enum CompactionOutcome {
     /// How many tokens the context held before and after, where the provider says.
     Done(Option<(f64, f64)>),
     Failed(Option<String>),
     Stopped,
 }
 
-impl Compacted {
+impl CompactionOutcome {
     pub(crate) fn words(&self) -> String {
         match self {
-            Compacted::Done(Some((before, after))) => {
+            CompactionOutcome::Done(Some((before, after))) => {
                 format!("Context compacted {} → {} tokens", tokens(*before), tokens(*after))
             }
-            Compacted::Done(None) => "Context compacted".to_owned(),
-            Compacted::Failed(Some(why)) => format!("Context compaction failed\n{why}"),
-            Compacted::Failed(None) => "Context compaction failed".to_owned(),
-            Compacted::Stopped => "Context compaction stopped".to_owned(),
+            CompactionOutcome::Done(None) => "Context compacted".to_owned(),
+            CompactionOutcome::Failed(Some(why)) => format!("Context compaction failed\n{why}"),
+            CompactionOutcome::Failed(None) => "Context compaction failed".to_owned(),
+            CompactionOutcome::Stopped => "Context compaction stopped".to_owned(),
         }
     }
 
     pub(crate) fn failed(&self) -> bool {
-        !matches!(self, Compacted::Done(_))
+        !matches!(self, CompactionOutcome::Done(_))
     }
 }
 
@@ -330,12 +330,12 @@ pub enum FromUser {
     Steer(ItemId),
 }
 
-pub(crate) enum Opening {
+pub(crate) enum TurnOpener {
     Message(WaitingMessage),
     Woke(String),
 }
 
-impl Opening {
+impl TurnOpener {
     pub(crate) fn start(&self) -> Start<'_> {
         match self {
             Self::Message(message) => Start::Message(&message.text),
@@ -344,14 +344,14 @@ impl Opening {
     }
 }
 
-pub(crate) enum Ending {
+pub(crate) enum TurnOutcome {
     Completed,
     Failed(TurnFailed),
     Interrupted(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Given {
+pub enum ItemInput {
     /// A command line, whole.
     Command(String),
     Edit(Vec<String>),
@@ -375,11 +375,11 @@ impl Turn {
         record: Arc<Record>,
         store: Store,
         account: Account,
-        opening: &Opening,
+        opening: &TurnOpener,
     ) -> Option<(Self, oneshot::Receiver<()>)> {
         let (chose, attached) = match opening {
-            Opening::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
-            Opening::Woke(_) => (None, Vec::new()),
+            TurnOpener::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
+            TurnOpener::Woke(_) => (None, Vec::new()),
         };
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
         let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
@@ -534,12 +534,14 @@ impl Turn {
     }
 
     /// Whole, in place of anything said of it before. If it cannot be kept, the call says why in its place.
-    pub async fn give_input(&mut self, item: &OpenItem, given: Given) {
+    pub async fn give_input(&mut self, item: &OpenItem, given: ItemInput) {
         const WHAT: &str = "the input this call was given";
         let input = match given {
-            Given::Command(command) => Input::Command { command: self.kept_or_why("text/plain", command, WHAT).await },
-            Given::Edit(paths) => Input::Edit { paths },
-            Given::Tool(input) => Input::Tool { input: self.kept_or_why("application/json", input, WHAT).await },
+            ItemInput::Command(command) => {
+                Input::Command { command: self.kept_or_why("text/plain", command, WHAT).await }
+            }
+            ItemInput::Edit(paths) => Input::Edit { paths },
+            ItemInput::Tool(input) => Input::Tool { input: self.kept_or_why("application/json", input, WHAT).await },
         };
         self.record.publish(ThreadEvent::InputGiven { item: item.0, input });
     }
@@ -605,15 +607,17 @@ impl Turn {
     }
 
     /// Items left open fail with a turn that failed or was interrupted, since they never finished.
-    pub(crate) fn finish(self, ending: Ending) {
+    pub(crate) fn finish(self, ending: TurnOutcome) {
         self.record.take_up();
         let why = match ending {
-            Ending::Completed => {
+            TurnOutcome::Completed => {
                 self.record.release_unattended();
                 None
             }
-            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, self.recorded(ItemKind::Failure, &reason))),
-            Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
+            TurnOutcome::Failed(TurnFailed(reason)) => {
+                Some((ItemKind::Failure, self.recorded(ItemKind::Failure, &reason)))
+            }
+            TurnOutcome::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {
             None if !kind.asks_the_user() => ThreadEvent::ItemCompleted { item, at: None },
@@ -636,7 +640,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::store::Origin;
     use crate::store::tests::TestDirectory;
-    use crate::thread::{Changes, Sent, Thread};
+    use crate::thread::{Changes, SentMessage, Thread};
     use lithium_protocol::SendId;
     use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
@@ -653,11 +657,11 @@ pub(crate) mod tests {
         batches: &[&[&str]],
         within: Duration,
     ) -> Option<(Vec<(ItemKind, String)>, Duration)> {
-        let Started { _directory, thread, mut events, .. } = started(agent);
+        let TestThread { _directory, thread, mut events, .. } = started(agent);
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send(Sent::typed((*message).to_owned())).unwrap();
+                thread.send(SentMessage::typed((*message).to_owned())).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;
@@ -667,21 +671,21 @@ pub(crate) mod tests {
     }
 
     /// The store lasts as long as its directory.
-    pub(crate) struct Started {
+    pub(crate) struct TestThread {
         pub(crate) _directory: TestDirectory,
         pub(crate) store: Store,
         pub(crate) thread: Thread,
         pub(crate) events: Changes,
     }
 
-    pub(crate) fn started(agent: Box<dyn Agent>) -> Started {
+    pub(crate) fn started(agent: Box<dyn Agent>) -> TestThread {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let account = Account::new(agent.hears_limits());
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), agent, broadcast::channel(1).0, account);
         let (_, events) = thread.subscribe().unwrap();
-        Started { _directory: directory, store, thread, events }
+        TestThread { _directory: directory, store, thread, events }
     }
 
     pub(crate) async fn ended(events: &mut Changes) {

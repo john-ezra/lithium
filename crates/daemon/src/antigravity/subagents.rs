@@ -2,7 +2,7 @@
 //! runs streams as calls of its parent's session. So a subagent runs until the turn that started it ends, which
 //! Antigravity holds open while its subagents work, and ends as that turn does.
 
-use crate::subagents::{Started, Subagent, Subagents};
+use crate::subagents::{NewSubagent, Subagent, Subagents};
 use lithium_protocol::TaskStatus;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -89,7 +89,7 @@ impl Natives {
     pub(super) fn start(&mut self, call: String, launch: Launch) {
         let Launch { title, prompt } = launch;
         // Antigravity names no model for them.
-        let started = Started { call: call.clone(), native: call.clone(), title, prompt, model: None, stops: None };
+        let started = NewSubagent { call: call.clone(), native: call.clone(), title, prompt, model: None, stops: None };
         let subagent = self.told.start(started);
         self.running.insert(call, subagent);
     }

@@ -1,13 +1,13 @@
 //! The user's own login is read only to leave out his own comments, and is kept nowhere.
 
 use super::pulls::{CHECK_FIELDS, Check, checks};
-use super::{Revalidated, Target, graphql, revalidate};
+use super::{Revalidation, Target, graphql, revalidate};
 use crate::git::Git;
 use lithium_protocol::{PullRequestSnapshot, PullRequestState};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) struct Read {
+pub(crate) struct PullRequestDetails {
     pub(crate) state: PullRequestState,
     pub(crate) title: String,
     pub(crate) head_branch: String,
@@ -29,7 +29,7 @@ pub(crate) struct Read {
     pub(crate) queue_removal: Option<QueueRemoval>,
 }
 
-impl Read {
+impl PullRequestDetails {
     pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
         PullRequestSnapshot {
             state: self.state,
@@ -62,7 +62,7 @@ pub(crate) struct QueueRemoval {
 
 const REMARK_FIELDS: &str = "id url body createdAt lastEditedAt isMinimized author { login }";
 
-pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Read, String> {
+pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<PullRequestDetails, String> {
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $queue: Boolean!) {{
           viewer {{ login }}
@@ -136,7 +136,7 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Re
     remarks.sort_by_key(|remark| remark.at);
     let contexts = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
     let removal = nodes(&pull["removals"]).pop();
-    Ok(Read {
+    Ok(PullRequestDetails {
         state: match pull["state"].as_str() {
             Some("MERGED") => PullRequestState::Merged,
             Some("CLOSED") => PullRequestState::Closed,
@@ -185,7 +185,7 @@ impl Validators {
         let root = format!("repos/{}/{}", target.owner, target.name);
         let pull = format!("{root}/pulls/{}", target.number);
         let mut changed = false;
-        if let Revalidated::Changed { etag, body } =
+        if let Revalidation::Changed { etag, body } =
             revalidate(git, folder, &target.host, &pull, self.pull.as_deref()).await?
         {
             let said: Value =
@@ -201,7 +201,7 @@ impl Validators {
             (format!("{root}/commits/{head}/check-runs?per_page=100"), &mut self.checks),
             (format!("{root}/commits/{head}/status?per_page=100"), &mut self.statuses),
         ] {
-            if let Revalidated::Changed { etag, .. } =
+            if let Revalidation::Changed { etag, .. } =
                 revalidate(git, folder, &target.host, &path, held.as_deref()).await?
             {
                 (*held, changed) = (etag, true);

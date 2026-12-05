@@ -1,5 +1,5 @@
-use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
-use crate::accounts::Launching;
+use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text, variable_pairs, variables};
+use crate::accounts::LaunchSetup;
 use crate::claude::launch;
 use crate::git::Git;
 use crate::git::actions::Scratch;
@@ -14,7 +14,7 @@ const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
 /// What a `claude` too old for `NO_SESSION_PERSISTENCE` prints; the run is then made again without it.
 const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-session-persistence'";
 
-pub fn claude(git: &Git, launching: Launching) -> Write {
+pub fn claude(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
         let (git, variables, setup) = (git.clone(), variables(&launching), launching.now());
@@ -25,7 +25,7 @@ pub fn claude(git: &Git, launching: Launching) -> Write {
     })
 }
 
-struct Ran {
+struct CommandOutput {
     success: bool,
     code: Option<i32>,
     stdout: String,
@@ -36,7 +36,7 @@ async fn write(
     git: &Git,
     variables: &[(String, OsString)],
     arguments: &[String],
-    writing: Writing,
+    writing: WriteInput,
 ) -> Result<Value, String> {
     // Over the account's own, which may name its endpoint or credentials, so that Claude writes as the account does.
     let mut settings = Value::Object(launch::settings(arguments, &writing.folder)?.unwrap_or_default());
@@ -58,8 +58,8 @@ async fn write(
         ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, None).await?;
     }
     if !ran.success {
-        let detail =
-            error_result(ran.stdout.trim()).unwrap_or_else(|| said(ran.stderr.as_bytes(), ran.stdout.as_bytes()));
+        let detail = error_result(ran.stdout.trim())
+            .unwrap_or_else(|| printed_text(ran.stderr.as_bytes(), ran.stdout.as_bytes()));
         return Err(match detail.is_empty() {
             true => format!("Claude CLI command failed with code {}.", ran.code.unwrap_or(-1)),
             false => format!("Claude CLI command failed: {detail}"),
@@ -83,10 +83,10 @@ async fn attempt(
     variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
-    writing: &Writing,
+    writing: &WriteInput,
     settings: &str,
     images: Option<&[Value]>,
-) -> Result<Ran, String> {
+) -> Result<CommandOutput, String> {
     let ran = run(git, variables, folder, scratch, writing, settings, images, true).await?;
     if ran.success || !ran.stderr.contains(NO_SESSION_PERSISTENCE_REJECTED) {
         return Ok(ran);
@@ -100,11 +100,11 @@ async fn run(
     variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
-    writing: &Writing,
+    writing: &WriteInput,
     settings: &str,
     images: Option<&[Value]>,
     no_session: bool,
-) -> Result<Ran, String> {
+) -> Result<CommandOutput, String> {
     let chosen = |id: &str| writing.options.get(id).map(|value| value.id.as_str());
     let mut args: Vec<String> = vec!["-p".into()];
     let input = match images {
@@ -141,7 +141,7 @@ async fn run(
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
     std::fs::write(&file, input).map_err(cannot)?;
     let input = std::fs::File::open(&file).map_err(cannot)?;
-    let ran = git.program("claude", folder, &args, Some(input), &given(variables), WRITING_LIMIT).await?;
+    let ran = git.program("claude", folder, &args, Some(input), &variable_pairs(variables), WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.
     let stdout = match images {
@@ -149,10 +149,10 @@ async fn run(
         None => stdout,
     };
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-    Ok(Ran { success: ran.status.success(), code: ran.status.code(), stdout, stderr })
+    Ok(CommandOutput { success: ran.status.success(), code: ran.status.code(), stdout, stderr })
 }
 
-async fn image_blocks(writing: &Writing) -> Option<Vec<Value>> {
+async fn image_blocks(writing: &WriteInput) -> Option<Vec<Value>> {
     let mut blocks = Vec::new();
     for image in writing.images.iter().filter(|image| image.is_image()) {
         let Ok(bytes) = image.read().await else { continue };

@@ -4,7 +4,7 @@
 use crate::daemon::Daemon;
 use crate::github::Target;
 use crate::github::pulls::{self, Rerun};
-use crate::github::watch::{Read, read};
+use crate::github::watch::{PullRequestDetails, read};
 use crate::sync;
 use crate::thread::Thread;
 use crate::watch::{self, WatchRead};
@@ -111,7 +111,7 @@ pub(crate) async fn rerun(
     pulls::rerun(git, folder, target, checks).await
 }
 
-pub(crate) struct Watched {
+pub(crate) struct WatchOutcome {
     pub(crate) was_watching: bool,
     pub(crate) watching: bool,
     /// Set when it had merged or closed already, so that no watch began.
@@ -135,7 +135,7 @@ pub(crate) async fn watch(
     thread: &Thread,
     target: &Target,
     until_merged: Option<bool>,
-) -> Result<Watched, NotWatched> {
+) -> Result<WatchOutcome, NotWatched> {
     if thread.delegated_from().is_some() {
         return Err(NotWatched::FromChild);
     }
@@ -143,7 +143,7 @@ pub(crate) async fn watch(
     let link = |thread: &Thread| thread.pull_requests().into_iter().find(|link| link.names(&host, &repository, number));
     let before = link(thread);
     let was_watching = before.as_ref().is_some_and(|link| link.watching().is_some());
-    let ended = |state| Watched { was_watching, watching: false, ended: Some(state), checks: None };
+    let ended = |state| WatchOutcome { was_watching, watching: false, ended: Some(state), checks: None };
     // Only a merged one ends here: one read closed may have been reopened.
     if before
         .as_ref()
@@ -158,7 +158,7 @@ pub(crate) async fn watch(
                 .change_watch(&host, &repository, number, |watch| watch.until_merged = until_merged)
                 .map_err(NotWatched::NotKept)?;
         }
-        return Ok(Watched { was_watching, watching: true, ended: None, checks: None });
+        return Ok(WatchOutcome { was_watching, watching: true, ended: None, checks: None });
     }
     // A failed read is left to the watch's next look.
     let folder = PathBuf::from(thread.folder());
@@ -175,7 +175,7 @@ pub(crate) async fn watch(
         until_merged.unwrap_or(false),
         read.as_ref().map(|_| checks == Some("pending")),
     );
-    let snapshot = read.as_ref().map(Read::snapshot);
+    let snapshot = read.as_ref().map(PullRequestDetails::snapshot);
     thread.begin_watch(agent_link(target), begun.clone(), snapshot).map_err(NotWatched::NotKept)?;
     // The watch's first read, so that checks finishing before the next look are news.
     if let Some(read) = &read {
@@ -191,7 +191,7 @@ pub(crate) async fn watch(
         }]);
     }
     let watching = link(thread).is_some_and(|link| link.watching().is_some());
-    Ok(Watched { was_watching, watching, ended: None, checks })
+    Ok(WatchOutcome { was_watching, watching, ended: None, checks })
 }
 
 /// Says whether the thread watched it.
@@ -248,7 +248,7 @@ pub(crate) async fn act(
         }
         PullRequestAct::Watch { watching: false } => unwatch(thread, target).map(done).map_err(str::to_owned),
         PullRequestAct::Watch { watching: true } => match watch(daemon, thread, target, None).await {
-            Ok(Watched { ended: Some(state), .. }) => {
+            Ok(WatchOutcome { ended: Some(state), .. }) => {
                 let state = if state == PullRequestState::Merged { "merged" } else { "closed" };
                 Err(format!("It has {state}, so there is nothing to watch."))
             }

@@ -55,7 +55,7 @@ pub(super) struct KeptLink {
     pub on: bool,
 }
 
-pub(super) enum Unasked {
+pub(super) enum ExchangeFailure {
     /// No address of it took the connection in time, or it answered nothing in time, or nothing that could be read.
     Unanswered,
     /// It closed the handshake, as a machine does that does not hold this one as a member, and as one of a Lithium from
@@ -166,7 +166,7 @@ impl Machines {
             }
             Err(unasked) => Err(unasked),
         };
-        if let Err(Unasked::Failed(error)) = given {
+        if let Err(ExchangeFailure::Failed(error)) = given {
             eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
         }
     }
@@ -178,7 +178,7 @@ impl Machines {
         key: &PublicKey,
         addresses: Vec<SocketAddr>,
         request: &Request,
-    ) -> Result<Answer, Unasked> {
+    ) -> Result<Answer, ExchangeFailure> {
         let mut connection = self.connect(key, addresses).await?;
         let given = match self.exchanges.has_present(key) {
             true => Ok(()),
@@ -192,21 +192,21 @@ impl Machines {
         answered
     }
 
-    async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, Unasked> {
-        let own = self.key().map_err(|error| Unasked::Failed(io::Error::other(error)))?;
+    async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
+        let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         for address in addresses {
             match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, &own, key)).await {
                 Ok(Ok((stream, transport))) => return Ok(Connection { stream, transport }),
                 // The next address is the same machine.
-                Ok(Err(Fault::NotAllowed)) => return Err(Unasked::NotTaken),
+                Ok(Err(Fault::NotAllowed)) => return Err(ExchangeFailure::NotTaken),
                 Ok(Err(_)) | Err(_) => {}
             }
         }
-        Err(Unasked::Unanswered)
+        Err(ExchangeFailure::Unanswered)
     }
 
-    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), Unasked> {
-        let roster = self.roster().map_err(|error| Unasked::Failed(io::Error::other(error)))?;
+    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), ExchangeFailure> {
+        let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         if let Answer::Roster { members } = connection.ask(&Request::Roster { members: roster.told_to(key) }).await?
             && let Err(error) = self.take(*key, members)
         {
@@ -230,19 +230,19 @@ impl Machines {
 
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
     /// member or of a machine removed.
-    pub(super) async fn grouped(&self, stream: TcpStream) -> io::Result<Option<Grouped>> {
+    pub(super) async fn grouped(&self, stream: TcpStream) -> io::Result<Option<GroupConnection>> {
         let held = |roster: &Roster, caller: &PublicKey| {
             roster.of(caller).is_some_and(|kept| kept.here.is_some() || kept.entry.removed)
         };
         let accepted = self.accept(GROUP, stream, held).await?;
-        Ok(accepted.map(|(stream, transport, caller)| Grouped { stream, transport, caller }))
+        Ok(accepted.map(|(stream, transport, caller)| GroupConnection { stream, transport, caller }))
     }
 
-    pub(super) async fn serve_group(&self, grouped: Grouped) {
-        let Grouped { mut stream, mut transport, caller } = grouped;
+    pub(super) async fn serve_group(&self, grouped: GroupConnection) {
+        let GroupConnection { mut stream, mut transport, caller } = grouped;
         loop {
             let request =
-                match tokio::time::timeout(ANSWERED_WITHIN, heard::<Request>(&mut stream, &mut transport)).await {
+                match tokio::time::timeout(ANSWERED_WITHIN, receive::<Request>(&mut stream, &mut transport)).await {
                     Ok(Ok(Some(request))) => Some(request),
                     Ok(Ok(None)) => None,
                     Ok(Err(_)) | Err(_) => return,
@@ -294,15 +294,15 @@ struct Connection {
 }
 
 impl Connection {
-    async fn ask(&mut self, request: &Request) -> Result<Answer, Unasked> {
+    async fn ask(&mut self, request: &Request) -> Result<Answer, ExchangeFailure> {
         let asked = async {
             send(&mut self.stream, &mut self.transport, request).await?;
-            heard::<Answer>(&mut self.stream, &mut self.transport).await
+            receive::<Answer>(&mut self.stream, &mut self.transport).await
         };
         match tokio::time::timeout(ANSWERED_WITHIN, asked).await {
             Ok(Ok(Some(answer))) => Ok(answer),
-            Ok(Ok(None)) | Err(_) => Err(Unasked::Unanswered),
-            Ok(Err(error)) => Err(Unasked::Failed(error)),
+            Ok(Ok(None)) | Err(_) => Err(ExchangeFailure::Unanswered),
+            Ok(Err(error)) => Err(ExchangeFailure::Failed(error)),
         }
     }
 
@@ -311,7 +311,7 @@ impl Connection {
     }
 }
 
-pub(super) struct Grouped {
+pub(super) struct GroupConnection {
     stream: TcpStream,
     transport: snow::TransportState,
     caller: PublicKey,
@@ -326,7 +326,7 @@ async fn send(
 }
 
 /// `None` where it is not a `T`, as a request of a later Lithium.
-async fn heard<T: for<'de> Deserialize<'de>>(
+async fn receive<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
     transport: &mut snow::TransportState,
 ) -> io::Result<Option<T>> {

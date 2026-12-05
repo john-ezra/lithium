@@ -3,7 +3,7 @@
 
 use crate::git::Git;
 use crate::store::{Worktree, replace};
-use crate::thread::{ListChange, Listing};
+use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -16,12 +16,12 @@ const VERSION: u32 = 1;
 
 pub(crate) struct Projects {
     path: PathBuf,
-    held: Mutex<Held>,
-    list: Listing,
+    held: Mutex<ProjectsFile>,
+    list: ListSender,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Held {
+struct ProjectsFile {
     version: u32,
     /// The id the next project takes, above every project's there has been, so that a client holding a removed one's
     /// id never acts on another by it.
@@ -33,17 +33,18 @@ struct Held {
 impl Projects {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
     /// holds.
-    pub(crate) fn open(path: PathBuf, list: Listing) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, list: ListSender) -> io::Result<Self> {
         let held = match std::fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Held { version: VERSION, next: 1, ..Held::default() }
+                ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() }
             }
             Err(error) => return Err(error),
             Ok(bytes) => {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("projects.json cannot be read: {why}"))
                 };
-                let held: Held = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+                let held: ProjectsFile =
+                    serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
                 if held.version != VERSION {
                     let why =
                         format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
@@ -198,13 +199,13 @@ impl Projects {
         Ok(())
     }
 
-    fn write(&self, held: &Held) -> io::Result<()> {
+    fn write(&self, held: &ProjectsFile) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
         bytes.push(b'\n');
         replace(&self.path, &bytes)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Held> {
+    fn lock(&self) -> MutexGuard<'_, ProjectsFile> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the projects are consistent")
     }

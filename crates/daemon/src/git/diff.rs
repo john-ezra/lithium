@@ -2,7 +2,7 @@
 //! no remote. A submodule is told only by the commit it is at, so that nothing runs in it.
 
 use super::{Git, PRINTED, Purpose, refused};
-use crate::child::group::Written;
+use crate::child::group::CapturedOutput;
 use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Lines, Since};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -65,7 +65,7 @@ impl Git {
             (since, tracked, reader.untracked().await?, deadline)
         };
         let (files, every_file) = tracked_files(&tracked.stdout, tracked.cut);
-        let Listed { top, paths, more } = listed;
+        let UntrackedPaths { top, paths, more } = listed;
         let listed = paths.len() as u64;
         let left = if tracked.cut { 0 } else { LONGEST - tracked.stdout.len() };
         let (untracked, long) = untracked_files(top, paths, left, deadline).await?;
@@ -238,7 +238,7 @@ async fn untracked_files(
     paths: Vec<Vec<u8>>,
     left: usize,
     deadline: Deadline,
-) -> Result<(Vec<Named>, bool), String> {
+) -> Result<(Vec<PathDiff>, bool), String> {
     if left == 0 {
         return Ok((each(&paths, Contents::Unread), !paths.is_empty()));
     }
@@ -256,18 +256,18 @@ async fn untracked_files(
 /// A file Git tracked at the commit and no longer does, still on the disk, Git both tells as deleted and lists as
 /// untracked. It becomes one untracked file whose change takes away what it held at the commit and adds what it holds
 /// now.
-fn one_per_path(tracked: Vec<Named>, untracked: Vec<Named>) -> Vec<FileDiff> {
+fn one_per_path(tracked: Vec<PathDiff>, untracked: Vec<PathDiff>) -> Vec<FileDiff> {
     let listed: HashSet<&[u8]> = untracked.iter().map(|named| &named.path[..]).collect();
     let mut deleted = HashMap::new();
     let mut files = Vec::new();
-    for Named { path, file } in tracked {
+    for PathDiff { path, file } in tracked {
         if file.change == Change::Deleted && listed.contains(&path[..]) {
             deleted.insert(path, file);
         } else {
             files.push(file);
         }
     }
-    for Named { path, file } in untracked {
+    for PathDiff { path, file } in untracked {
         files.push(match deleted.remove(&path) {
             Some(was) => untracked_since(was, file),
             None => file,
@@ -287,21 +287,21 @@ fn untracked_since(was: FileDiff, now: FileDiff) -> FileDiff {
 }
 
 /// `path` is Git's own bytes, which tell files apart where the lossy text of the shown path may not.
-struct Named {
+struct PathDiff {
     path: Vec<u8>,
     file: FileDiff,
 }
 
 /// A path ending in a slash is a repository within, which Git lists as a folder.
-fn each(paths: &[Vec<u8>], contents: Contents) -> Vec<Named> {
+fn each(paths: &[Vec<u8>], contents: Contents) -> Vec<PathDiff> {
     let contents = |path: &[u8]| if path.ends_with(b"/") { Contents::Repository } else { contents.clone() };
     paths.iter().map(|path| untracked_file(path, None, contents(path))).collect()
 }
 
-fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> Named {
+fn untracked_file(path: &[u8], lines: Option<Lines>, contents: Contents) -> PathDiff {
     let shown = String::from_utf8_lossy(path).into_owned();
     let file = FileDiff { path: shown, from: None, change: Change::Untracked, lines, contents };
-    Named { path: path.to_vec(), file }
+    PathDiff { path: path.to_vec(), file }
 }
 
 struct Reader<'a> {
@@ -310,7 +310,7 @@ struct Reader<'a> {
     deadline: Deadline,
 }
 
-struct Listed {
+struct UntrackedPaths {
     top: PathBuf,
     /// From the top.
     paths: Vec<Vec<u8>>,
@@ -355,7 +355,7 @@ impl<'a> Reader<'a> {
         Ok((commit, if started_at.is_some() { Since::Started(short) } else { Since::Now(short) }))
     }
 
-    async fn tracked(&self, commit: &str) -> Result<Written, String> {
+    async fn tracked(&self, commit: &str) -> Result<CapturedOutput, String> {
         let tracked = self.read(&diff_args(&[commit]), LONGEST).await?;
         if tracked.status.code() != Some(0) && !tracked.cut {
             return Err(cannot(&said(&tracked), "tell what changed"));
@@ -363,7 +363,7 @@ impl<'a> Reader<'a> {
         Ok(tracked)
     }
 
-    async fn untracked(self) -> Result<Listed, String> {
+    async fn untracked(self) -> Result<UntrackedPaths, String> {
         let listing = ["ls-files", "-z", "--others", "--exclude-standard", "--full-name"];
         let listed = self.read(&listing, UNTRACKED_LISTED).await?;
         if listed.status.code() != Some(0) && !listed.cut {
@@ -374,10 +374,10 @@ impl<'a> Reader<'a> {
         paths.pop();
         let more = listed.cut || paths.len() > MOST_UNTRACKED;
         paths.truncate(MOST_UNTRACKED);
-        Ok(Listed { top: self.top, paths, more })
+        Ok(UntrackedPaths { top: self.top, paths, more })
     }
 
-    async fn read(&self, args: &[&str], printed: usize) -> Result<Written, String> {
+    async fn read(&self, args: &[&str], printed: usize) -> Result<CapturedOutput, String> {
         self.git.output(&self.top, Purpose::Compare(self.deadline), printed, args).await
     }
 }
@@ -386,7 +386,7 @@ fn cannot(stderr: &str, doing: &str) -> String {
     refused(stderr, &format!("Git cannot {doing}"))
 }
 
-fn said(written: &Written) -> Cow<'_, str> {
+fn said(written: &CapturedOutput) -> Cow<'_, str> {
     String::from_utf8_lossy(&written.stderr)
 }
 
@@ -433,7 +433,7 @@ struct Tracked<'a> {
 
 /// Every file is listed once Git has printed the NUL that comes before the patches. If `cut`, a file is shown only if
 /// Git went on to the patch of a later one: the last whose patch it began, and each after it, are [`Contents::Unread`].
-fn tracked_files(printed: &[u8], cut: bool) -> (Vec<Named>, bool) {
+fn tracked_files(printed: &[u8], cut: bool) -> (Vec<PathDiff>, bool) {
     let mut fields = Fields { printed, at: 0 };
     let mut files: Vec<Tracked> = Vec::new();
     while printed.get(fields.at) == Some(&b':') {
@@ -501,7 +501,7 @@ fn tracked_files(printed: &[u8], cut: bool) -> (Vec<Named>, bool) {
             lines: file.lines,
             contents,
         };
-        Named { path: file.path.to_vec(), file: shown }
+        PathDiff { path: file.path.to_vec(), file: shown }
     });
     (files.collect(), every_file)
 }
@@ -580,7 +580,7 @@ fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     quoted
 }
 
-fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named>, bool) {
+fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, left: usize) -> (Vec<PathDiff>, bool) {
     let mut allowance = Allowance(left);
     let mut long = false;
     let mut files = Vec::new();
@@ -601,13 +601,13 @@ fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named>, 
             Err(error) => Err(error),
         };
         let file = match read {
-            Ok(Held::Text(text)) => {
+            Ok(UntrackedContents::Text(text)) => {
                 let (hunks, added) = added_hunks(&text);
                 untracked(Some(Lines { added, removed: 0 }), Contents::Hunks(hunks))
             }
-            Ok(Held::Binary) => untracked(None, Contents::Binary),
-            Ok(Held::TooLarge) => untracked(None, Contents::TooLarge),
-            Ok(Held::Over) => {
+            Ok(UntrackedContents::Binary) => untracked(None, Contents::Binary),
+            Ok(UntrackedContents::TooLarge) => untracked(None, Contents::TooLarge),
+            Ok(UntrackedContents::Over) => {
                 long = true;
                 untracked(None, Contents::Unread)
             }
@@ -618,7 +618,7 @@ fn read_untracked(top: &Path, paths: Vec<Vec<u8>>, left: usize) -> (Vec<Named>, 
     (files, long)
 }
 
-enum Held {
+enum UntrackedContents {
     /// A link's is where it points.
     Text(Vec<u8>),
     Binary,
@@ -641,27 +641,27 @@ impl Allowance {
     }
 }
 
-fn read_file(file: File, allowance: &mut Allowance) -> io::Result<Held> {
+fn read_file(file: File, allowance: &mut Allowance) -> io::Result<UntrackedContents> {
     let length = file.metadata()?.len();
     if length > LONGEST_FILE as u64 {
-        return Ok(Held::TooLarge);
+        return Ok(UntrackedContents::TooLarge);
     }
     let length = length as usize;
     let sniffed = length.min(SNIFFED);
     if !allowance.spend(sniffed) {
-        return Ok(Held::Over);
+        return Ok(UntrackedContents::Over);
     }
     let mut text = Vec::with_capacity(sniffed);
     (&file).take(sniffed as u64).read_to_end(&mut text)?;
     if text.contains(&0) {
-        return Ok(Held::Binary);
+        return Ok(UntrackedContents::Binary);
     }
     if !allowance.spend(length - sniffed) {
-        return Ok(Held::Over);
+        return Ok(UntrackedContents::Over);
     }
     text.reserve_exact(length - sniffed);
     (&file).take((length - sniffed) as u64).read_to_end(&mut text)?;
-    Ok(Held::Text(text))
+    Ok(UntrackedContents::Text(text))
 }
 
 /// As Git writes the hunk of a file added.
@@ -691,12 +691,12 @@ fn gone(error: &io::Error) -> bool {
 }
 
 /// A link is read as where it points, as Git shows one.
-fn read_at(top: &Path, path: &[u8], allowance: &mut Allowance) -> io::Result<Option<Held>> {
+fn read_at(top: &Path, path: &[u8], allowance: &mut Allowance) -> io::Result<Option<UntrackedContents>> {
     let at = top.join(OsStr::from_bytes(path));
     let found = std::fs::symlink_metadata(&at)?;
     if found.is_symlink() {
         let to = std::fs::read_link(&at)?.into_os_string().into_vec();
-        return Ok(Some(if allowance.spend(to.len()) { Held::Text(to) } else { Held::Over }));
+        return Ok(Some(if allowance.spend(to.len()) { UntrackedContents::Text(to) } else { UntrackedContents::Over }));
     }
     if !found.is_file() {
         return Ok(None);
@@ -710,7 +710,7 @@ fn read_at(top: &Path, path: &[u8], allowance: &mut Allowance) -> io::Result<Opt
 mod tests {
     use super::*;
 
-    fn shown((named, cut): (Vec<Named>, bool)) -> (Vec<FileDiff>, bool) {
+    fn shown((named, cut): (Vec<PathDiff>, bool)) -> (Vec<FileDiff>, bool) {
         (named.into_iter().map(|named| named.file).collect(), cut)
     }
 

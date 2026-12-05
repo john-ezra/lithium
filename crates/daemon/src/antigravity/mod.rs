@@ -10,16 +10,16 @@ mod translate;
 mod usage;
 mod write;
 
-use crate::accounts::{Launching, Setup};
+use crate::accounts::{LaunchSetup, Setup};
 use crate::agent::{
     Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed,
     TurnFuture, WakeFuture,
 };
-use crate::child::group::{Groups, Kept};
-use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
+use crate::child::group::{Groups, OutputLimits};
+use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
-use crate::tools::{Bridge, Issued, Server};
+use crate::tools::{Bridge, Server, ToolToken};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     AuthenticateRequest, CancelNotification, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
@@ -43,10 +43,10 @@ use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use translate::{Configurable, Key, Levels, Step, Translator};
-use write::Halted;
+use write::WriteFailure;
 
 /// Holds what it is handed for as long as it runs.
-type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<ToolToken>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -57,38 +57,38 @@ pub struct Antigravity {
     bridge: Option<Bridge>,
     /// With the account's setup it was started under: until a session under the setup it has now has said, the models
     /// are asked of a session opened only to ask.
-    models: Arc<Mutex<Option<Said>>>,
+    models: Arc<Mutex<Option<KnownModels>>>,
     /// Held while the models are asked, so that they are asked once at a time.
-    asking: Arc<tokio::sync::Mutex<Option<Failed>>>,
+    asking: Arc<tokio::sync::Mutex<Option<ModelsFailure>>>,
     /// As each model offered when a session ran on it.
     levels: Levels,
-    offered: Arc<Mutex<Offered>>,
-    launching: Launching,
+    offered: Arc<Mutex<CommandsByFolder>>,
+    launching: LaunchSetup,
     /// Run as `agy usage --json`; `None` where this `agy` cannot be asked.
     usage: Option<&'static str>,
 }
 
 #[derive(Clone)]
-struct Said {
+struct KnownModels {
     under: Setup,
     models: Vec<Model>,
     default: Option<String>,
 }
 
-struct Failed {
+struct ModelsFailure {
     setup: Setup,
     at: Instant,
     reason: String,
 }
 
 /// By the folder of the session's thread, and those the last to say offered, for a folder no session has said of yet.
-struct Offered {
+struct CommandsByFolder {
     by_folder: HashMap<PathBuf, Vec<lithium_protocol::Command>>,
     last: Vec<lithium_protocol::Command>,
     changed: broadcast::Sender<PathBuf>,
 }
 
-impl Default for Offered {
+impl Default for CommandsByFolder {
     fn default() -> Self {
         // Only a folder's latest change counts, so a few unread are as good as many.
         let (changed, _) = broadcast::channel(16);
@@ -158,7 +158,7 @@ async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<V
     // Asked in the background, it is never to update itself.
     command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
-    let kept = Kept { stdout: USAGE_MOST, stderr: 0 };
+    let kept = OutputLimits { stdout: USAGE_MOST, stderr: 0 };
     let written = started.output_when(tokio::time::sleep(USAGE_WITHIN), kept).await.ok()?;
     (written.status.success() && !written.cut).then(|| usage::limits(&written.stdout))?
 }
@@ -174,11 +174,11 @@ const ASK_TIMED_OUT: &str = "Antigravity model refresh timed out. Try again or c
 
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
-fn unasked(halted: Halted) -> String {
+fn unasked(halted: WriteFailure) -> String {
     match halted {
-        Halted::Unstarted(error) => format!("Antigravity would not start to say which models it offers: {error}"),
-        Halted::SignIn => NOT_SIGNED_IN.to_owned(),
-        Halted::Failed | Halted::Invalid | Halted::Asked(_) => UNSAID.to_owned(),
+        WriteFailure::Unstarted(error) => format!("Antigravity would not start to say which models it offers: {error}"),
+        WriteFailure::SignIn => NOT_SIGNED_IN.to_owned(),
+        WriteFailure::Failed | WriteFailure::Invalid | WriteFailure::Asked(_) => UNSAID.to_owned(),
     }
 }
 
@@ -207,7 +207,7 @@ impl Antigravity {
             asking: Arc::default(),
             levels: Levels::default(),
             offered: Arc::default(),
-            launching: Launching::default(),
+            launching: LaunchSetup::default(),
             usage: None,
         }
     }
@@ -238,7 +238,7 @@ impl Antigravity {
             asking: Arc::default(),
             levels,
             offered,
-            launching: Launching::default(),
+            launching: LaunchSetup::default(),
             usage: None,
         }
     }
@@ -249,7 +249,7 @@ impl Antigravity {
         Self { bridge: Some(bridge), ..self }
     }
 
-    pub fn on(&self, launching: Launching) -> Self {
+    pub fn on(&self, launching: LaunchSetup) -> Self {
         let (models, asking, levels, offered) = (Arc::default(), Arc::default(), Levels::default(), Arc::default());
         Self { launching, models, asking, levels, offered, ..self.clone() }
     }
@@ -259,7 +259,7 @@ impl Antigravity {
         Arc::new(move || {
             let antigravity = antigravity.clone();
             Box::pin(async move {
-                let Said { models, default, .. } = match antigravity.models().await {
+                let KnownModels { models, default, .. } = match antigravity.models().await {
                     Ok(said) => said,
                     Err(reason) => return ModelList::Unavailable { reason },
                 };
@@ -275,7 +275,7 @@ impl Antigravity {
 
     /// Asked once at a time, every list waiting on it answered with the one ask, and not asked again for
     /// [`ASK_AGAIN_AFTER`] once it fails. The error says, for the user, why there are none.
-    async fn models(&self) -> Result<Said, String> {
+    async fn models(&self) -> Result<KnownModels, String> {
         let known = |setup: &Setup| match &*self.models.lock().expect("the models are consistent") {
             Some(said) if said.under == *setup => Some(said.clone()),
             _ => None,
@@ -289,18 +289,19 @@ impl Antigravity {
             return Ok(said);
         }
         let recent = failed.as_ref().filter(|failed| failed.setup == setup && failed.at.elapsed() < ASK_AGAIN_AFTER);
-        if let Some(Failed { reason, .. }) = recent {
+        if let Some(ModelsFailure { reason, .. }) = recent {
             return Err(reason.clone());
         }
         let asked = tokio::time::timeout(ASK_WITHIN, self.ask_models(setup.clone())).await;
         let asked = asked.unwrap_or_else(|_| Err(ASK_TIMED_OUT.to_owned()));
-        *failed = asked.as_ref().err().map(|reason| Failed { setup, at: Instant::now(), reason: reason.clone() });
+        *failed =
+            asked.as_ref().err().map(|reason| ModelsFailure { setup, at: Instant::now(), reason: reason.clone() });
         asked
     }
 
     /// From an `agy` started only to ask, in the daemon's own folder, whose session is offered no tools and sent no
     /// prompt. The error says, for the user, why there are none.
-    async fn ask_models(&self, setup: Setup) -> Result<Said, String> {
+    async fn ask_models(&self, setup: Setup) -> Result<KnownModels, String> {
         let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
         let (_helper, opened) = write::Helper::open(self, &here, setup.clone()).await.map_err(unasked)?;
         let mut config = Configurable::observing(Arc::clone(&self.levels));
@@ -308,7 +309,7 @@ impl Antigravity {
         if config.models.is_empty() {
             return Err(UNSAID.to_owned());
         }
-        let said = Said { under: setup, models: config.models, default: config.model };
+        let said = KnownModels { under: setup, models: config.models, default: config.model };
         *self.models.lock().expect("the models are consistent") = Some(said.clone());
         Ok(said)
     }
@@ -383,7 +384,7 @@ struct Connection {
     steers: bool,
     /// Also where the commands the session offers are kept.
     folder: PathBuf,
-    offered: Arc<Mutex<Offered>>,
+    offered: Arc<Mutex<CommandsByFolder>>,
 }
 
 /// Signing in is the user's to do, in `agy` itself: Lithium starts none of its ways of signing in.
@@ -410,7 +411,7 @@ const NOT_SENT: &str = "Antigravity stopped before it was sent this message, so 
 
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
 
-enum Unanswered {
+enum CallFailure {
     Refused(Refusal),
     Stopped,
     Interrupted,
@@ -426,25 +427,25 @@ impl Connection {
         method: &'static str,
         params: impl Serialize,
         turn: &mut Turn,
-    ) -> Result<Box<RawValue>, Unanswered> {
+    ) -> Result<Box<RawValue>, CallFailure> {
         let (id, line) = self.calls.call(method, params);
         let owed = self.adapter.ask(&line);
         loop {
             let awaited = tokio::select! {
                 awaited = self.adapter.awaiting(Some(&owed)) => awaited,
                 action = turn.from_user() => match action {
-                    FromUser::Interrupt => return Err(Unanswered::Interrupted),
+                    FromUser::Interrupt => return Err(CallFailure::Interrupted),
                     FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
                 },
             };
             let line = match awaited {
-                Awaited::Line(line) => line,
-                Awaited::Ended => return Err(Unanswered::Stopped),
-                Awaited::Late => return Err(Unanswered::Late),
+                LineWait::Line(line) => line,
+                LineWait::Ended => return Err(CallFailure::Stopped),
+                LineWait::Late => return Err(CallFailure::Late),
             };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome, .. }) if answered == id => {
-                    return outcome.map_err(Unanswered::Refused);
+                    return outcome.map_err(CallFailure::Refused);
                 }
                 incoming => self.unasked(incoming),
             }
@@ -493,7 +494,7 @@ impl Connection {
     /// Each of mode, model, and thinking is set only where the session runs on something else, and thinking only if the
     /// model offers it. The thread then runs on what Antigravity last said the session runs on, which may have changed
     /// between turns.
-    async fn choose(&mut self, selection: &Selection, turn: &mut Turn) -> Result<(), Unanswered> {
+    async fn choose(&mut self, selection: &Selection, turn: &mut Turn) -> Result<(), CallFailure> {
         let mode = translate::mode_for(selection, &self.config.modes);
         let settable = self.config.mode_option.is_some() || !self.config.modes.is_empty();
         if settable && self.config.mode.as_ref() != Some(&mode) {
@@ -524,7 +525,7 @@ impl Connection {
             let set = SetSessionConfigOptionRequest::new(self.session.clone(), option, level.as_str());
             match self.call("session/set_config_option", set, turn).await {
                 Ok(answered) => self.config.hear_answer(&answered),
-                Err(Unanswered::Refused(Refusal { code: ErrorCode::InvalidParams, .. })) => {
+                Err(CallFailure::Refused(Refusal { code: ErrorCode::InvalidParams, .. })) => {
                     eprintln!("lithiumd: Antigravity refused the thinking level chosen, and runs at its own");
                 }
                 Err(unanswered) => return Err(unanswered),
@@ -594,22 +595,22 @@ fn chosen(option: Option<String>) -> RequestPermissionResponse {
     }
 }
 
-struct Open {
+struct OpenRequest {
     request: RequestId,
-    asked: Asked,
+    asked: RequestKind,
 }
 
-enum Asked {
+enum RequestKind {
     Permission { allow_once: Option<String>, allow_always: Option<String>, reject_once: Option<String> },
     Questions(form::Form),
 }
 
-impl Open {
+impl OpenRequest {
     /// As the protocol says a client answers what it was asked once the turn is cancelled.
     fn cancelled(self) -> serde_json::Value {
         match self.asked {
-            Asked::Permission { .. } => rpc::reply(self.request, cancelled()),
-            Asked::Questions(_) => rpc::reply(self.request, form::Form::cancelled()),
+            RequestKind::Permission { .. } => rpc::reply(self.request, cancelled()),
+            RequestKind::Questions(_) => rpc::reply(self.request, form::Form::cancelled()),
         }
     }
 }
@@ -630,10 +631,10 @@ impl AntigravityAgent {
                         return Ok((connection, prompt));
                     }
                 }
-                Err(Unanswered::Stopped) => {}
+                Err(CallFailure::Stopped) => {}
                 Err(unanswered) => {
                     // One that did not answer in time is let go.
-                    let late = matches!(unanswered, Unanswered::Late);
+                    let late = matches!(unanswered, CallFailure::Late);
                     let failed = Self::unanswered(&mut connection, unanswered, UNCHOSEN).await;
                     if !late {
                         self.connection = Some(connection);
@@ -738,7 +739,7 @@ impl AntigravityAgent {
                 connection.session = session;
                 Ok(connection)
             }
-            Err(Unanswered::Refused(Refusal { code: ErrorCode::ResourceNotFound, .. })) => Err(self.lost(turn)),
+            Err(CallFailure::Refused(Refusal { code: ErrorCode::ResourceNotFound, .. })) => Err(self.lost(turn)),
             Err(unanswered) => {
                 Err(Self::unanswered(&mut connection, unanswered, "could not resume this thread's session").await)
             }
@@ -756,19 +757,19 @@ impl AntigravityAgent {
             } else {
                 known.as_ref().filter(|said| said.under == *setup).and_then(|said| said.default.clone())
             };
-            *known = Some(Said { under: setup.clone(), models: connection.config.models.clone(), default });
+            *known = Some(KnownModels { under: setup.clone(), models: connection.config.models.clone(), default });
         }
     }
 
-    async fn unanswered(connection: &mut Connection, unanswered: Unanswered, failed: &str) -> TurnFailed {
+    async fn unanswered(connection: &mut Connection, unanswered: CallFailure, failed: &str) -> TurnFailed {
         TurnFailed(match unanswered {
-            Unanswered::Refused(Refusal { code: ErrorCode::AuthRequired, .. }) => SIGN_IN.to_owned(),
-            Unanswered::Refused(Refusal { message, .. }) => {
+            CallFailure::Refused(Refusal { code: ErrorCode::AuthRequired, .. }) => SIGN_IN.to_owned(),
+            CallFailure::Refused(Refusal { message, .. }) => {
                 format!("Antigravity {failed}, so this message was not sent. It said: {message}")
             }
-            Unanswered::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
-            Unanswered::Interrupted => INTERRUPTED.to_owned(),
-            Unanswered::Late => format!(
+            CallFailure::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
+            CallFailure::Interrupted => INTERRUPTED.to_owned(),
+            CallFailure::Late => format!(
                 "Antigravity did not answer for {} seconds as it started, so Lithium stopped it, and this message \
                  was not sent.",
                 ANSWER_WITHIN.as_secs()
@@ -788,7 +789,7 @@ impl AntigravityAgent {
         let mut translator = Translator::new(&connection.session);
         let mut natives = subagents::Natives::new(turn.subagents());
         let mut items = HashMap::new();
-        let mut asked: HashMap<ItemId, Open> = HashMap::new();
+        let mut asked: HashMap<ItemId, OpenRequest> = HashMap::new();
         // The prompts a message sent into the turn took the place of, whose answers end nothing.
         let mut superseded = Vec::new();
         // Whether Antigravity has begun to answer, and so has taken the message.
@@ -810,7 +811,7 @@ impl AntigravityAgent {
                         }
                         FromUser::Interrupt => {}
                         FromUser::Answer { request, answer } => {
-                            if let Some(Open { request, asked: Asked::Permission { allow_once, allow_always, reject_once } }) =
+                            if let Some(OpenRequest { request, asked: RequestKind::Permission { allow_once, allow_always, reject_once } }) =
                                 asked.remove(&request)
                             {
                                 // Allowing for the session is Antigravity's allowing always, which it keeps for the
@@ -824,7 +825,7 @@ impl AntigravityAgent {
                             }
                         }
                         FromUser::Reply { questions, replies } => {
-                            if let Some(Open { request, asked: Asked::Questions(form) }) = asked.remove(&questions) {
+                            if let Some(OpenRequest { request, asked: RequestKind::Questions(form) }) = asked.remove(&questions) {
                                 connection.adapter.send(&rpc::reply(request, form.filled(&replies)));
                             }
                         }
@@ -922,9 +923,9 @@ impl AntigravityAgent {
                     if interrupted {
                         connection.adapter.send(&rpc::reply(id, cancelled()));
                     } else {
-                        let translate::Asked { allow_once, allow_always, reject_once, .. } = request;
-                        let permission = Asked::Permission { allow_once, allow_always, reject_once };
-                        asked.insert(item.id(), Open { request: id, asked: permission });
+                        let translate::PermissionPrompt { allow_once, allow_always, reject_once, .. } = request;
+                        let permission = RequestKind::Permission { allow_once, allow_always, reject_once };
+                        asked.insert(item.id(), OpenRequest { request: id, asked: permission });
                     }
                 }
                 Ok(Incoming::Request { id, method, params }) if method == "elicitation/create" => {
@@ -943,7 +944,7 @@ impl AntigravityAgent {
                     taken = true;
                     turn.taken_up();
                     let item = turn.ask_questions(questions);
-                    let open = Open { request: id, asked: Asked::Questions(form) };
+                    let open = OpenRequest { request: id, asked: RequestKind::Questions(form) };
                     if interrupted {
                         connection.adapter.send(&open.cancelled());
                     } else {
@@ -1067,9 +1068,9 @@ impl Agent for AntigravityAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{Started, answered_within, ended, items, started};
+    use crate::agent::tests::{TestThread, answered_within, ended, items, started};
     use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
-    use crate::thread::Sent;
+    use crate::thread::SentMessage;
     use lithium_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1159,9 +1160,9 @@ mod tests {
     async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
         let let_go = Arc::default();
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
-        let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
+        let TestThread { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(Sent::typed(LONGER_THAN_THE_PIPE.to_owned())).unwrap();
+        thread.send(SentMessage::typed(LONGER_THAN_THE_PIPE.to_owned())).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(lithium_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

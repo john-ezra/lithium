@@ -402,7 +402,9 @@ async fn a_token_the_daemon_never_issued_is_refused() {
     let _claude = start_daemon(&path);
     let mut bridge = Bridged::with_token(&path, &ToolsToken::new().unwrap().to_string());
 
-    bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+    // The bridge may have ended, refused, before the line is written.
+    let _ = bridge.input.write_all(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+    let _ = bridge.input.flush().await;
 
     assert_eq!(bridge.line().await, None);
     assert_eq!(bridge.ended().await.code(), Some(1));
@@ -1176,12 +1178,12 @@ async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
 const LINEAR_KEY: &str = "lin_api_stand-in-key-7Q";
 
 /// Each request's `authorization` header and its GraphQL body.
-type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+type LinearRequests = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
-async fn linear_stand_in() -> (String, Asked) {
+async fn linear_stand_in() -> (String, LinearRequests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/graphql", listener.local_addr().unwrap());
-    let asked: Asked = Arc::default();
+    let asked: LinearRequests = Arc::default();
     let recording = asked.clone();
     tokio::spawn(async move {
         loop {

@@ -31,7 +31,7 @@ pub(super) struct Tool {
     pub input: fn() -> Value,
     pub access: Access,
     pub open_world: bool,
-    pub call: fn(Caller, Map<String, Value>) -> Calling,
+    pub call: fn(Caller, Map<String, Value>) -> CallFuture,
 }
 
 pub(super) enum Access {
@@ -40,7 +40,7 @@ pub(super) enum Access {
     ActsWhen(fn(&Map<String, Value>) -> bool),
 }
 
-pub(super) type Calling = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
+pub(super) type CallFuture = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
 
 /// Told to the program as the tool's own: a code it may act on, and words for the model.
 #[derive(Serialize)]

@@ -2,7 +2,7 @@
 //! unasked during a turn cannot. The daemon asks as each turn ends and hears the answer whenever it next reads the
 //! adapter, so that no turn waits on it.
 
-use super::translate::{self, Answered, Each, lenient};
+use super::translate::{self, CallAnswer, Each, lenient};
 use crate::account::Account;
 use lithium_protocol::{Limit, Models, Used, Window};
 use serde::Deserialize;
@@ -40,7 +40,7 @@ impl Usage {
         let (Some(account), Some(id)) = (&self.account, self.asked) else { return };
         let Some(answered) = translate::answer(line, id) else { return };
         self.asked = None;
-        if let Answered::With(answer) = answered {
+        if let CallAnswer::With(answer) = answered {
             account.hear(limits(answer));
         }
     }
@@ -85,23 +85,23 @@ struct Answer {
 #[derive(Deserialize)]
 struct RateLimits {
     #[serde(default, deserialize_with = "lenient")]
-    five_hour: Option<Said>,
+    five_hour: Option<UsageWindow>,
     #[serde(default, deserialize_with = "lenient")]
-    seven_day: Option<Said>,
+    seven_day: Option<UsageWindow>,
     #[serde(default, deserialize_with = "lenient")]
-    model_scoped: Option<Each<Scoped>>,
+    model_scoped: Option<Each<ModelWindow>>,
 }
 
 #[derive(Deserialize)]
-struct Scoped {
+struct ModelWindow {
     #[serde(default, deserialize_with = "lenient")]
     display_name: Option<String>,
     #[serde(flatten)]
-    said: Said,
+    said: UsageWindow,
 }
 
 #[derive(Deserialize)]
-struct Said {
+struct UsageWindow {
     /// In percent, unlike the fraction Claude Code says during a turn.
     #[serde(default, deserialize_with = "lenient")]
     utilization: Option<f64>,
@@ -110,7 +110,7 @@ struct Said {
     resets_at: Option<String>,
 }
 
-impl Said {
+impl UsageWindow {
     fn limit(self, window: Window) -> Option<Limit> {
         let resets = self.resets_at.and_then(|at| at.parse::<jiff::Timestamp>().ok());
         let resets = resets.and_then(|at| u64::try_from(at.as_second()).ok());

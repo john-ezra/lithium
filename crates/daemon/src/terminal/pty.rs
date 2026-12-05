@@ -74,12 +74,12 @@ fn terminal_of(master: &File) -> io::Result<OwnedFd> {
     Ok(OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(name)?.into())
 }
 
-pub(crate) struct Wake {
+pub(crate) struct WakePipe {
     reader: File,
     writer: File,
 }
 
-impl Wake {
+impl WakePipe {
     pub(crate) fn new() -> io::Result<Self> {
         let (reader, writer) = io::pipe()?;
         let (reader, writer) = (File::from(OwnedFd::from(reader)), File::from(OwnedFd::from(writer)));
@@ -113,7 +113,12 @@ pub(crate) struct Ready {
 }
 
 /// Nothing is ready once `within` has passed; without it, it waits until something is.
-pub(crate) fn wait(master: Option<&File>, writing: bool, wake: &Wake, within: Option<Duration>) -> io::Result<Ready> {
+pub(crate) fn wait(
+    master: Option<&File>,
+    writing: bool,
+    wake: &WakePipe,
+    within: Option<Duration>,
+) -> io::Result<Ready> {
     let (master, woken) = (master.map_or(-1, AsRawFd::as_raw_fd), wake.reader.as_raw_fd());
     let ready = wait_on(master, writing && master != -1, woken, within)?;
     wake.drain();
@@ -204,7 +209,7 @@ mod tests {
         let mut terminal = File::from(pty.terminal);
 
         terminal.write_all(b"hello").unwrap();
-        let wake = Wake::new().unwrap();
+        let wake = WakePipe::new().unwrap();
         assert_eq!(wait(Some(&pty.master), false, &wake, None).unwrap(), Ready { read: true, write: false });
         let mut read = [0; 16];
         let count = (&pty.master).read(&mut read).unwrap();
@@ -223,7 +228,7 @@ mod tests {
     #[test]
     fn a_wake_ends_a_wait_once() {
         let pty = open(TerminalSize { cols: 80, rows: 24 }).unwrap();
-        let wake = Wake::new().unwrap();
+        let wake = WakePipe::new().unwrap();
 
         wake.wake();
         wake.wake();
@@ -255,8 +260,8 @@ mod tests {
         };
         let pty = open(TerminalSize { cols: 80, rows: 24 }).unwrap();
         let mut terminal = File::from(pty.terminal);
-        let (master, wake) = (past(pty.master), Wake::new().unwrap());
-        let wake = Wake { reader: past(wake.reader), writer: past(wake.writer) };
+        let (master, wake) = (past(pty.master), WakePipe::new().unwrap());
+        let wake = WakePipe { reader: past(wake.reader), writer: past(wake.writer) };
 
         assert_eq!(wait(Some(&master), true, &wake, None).unwrap(), Ready { read: false, write: true });
         terminal.write_all(b"hello").unwrap();

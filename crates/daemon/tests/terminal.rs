@@ -33,7 +33,7 @@ fn folder(path: &SocketPath) -> String {
     std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
 }
 
-struct Shown {
+struct TerminalScreen {
     thread: ThreadId,
     number: TerminalNumber,
     screen: vt100::Parser,
@@ -43,7 +43,7 @@ struct Shown {
     terminal: Option<TerminalId>,
 }
 
-impl Shown {
+impl TerminalScreen {
     fn new(thread: ThreadId) -> Self {
         Self::of(thread, ONE)
     }
@@ -94,8 +94,8 @@ impl Shown {
     }
 }
 
-fn shows_line(line: &str) -> impl Fn(&Shown) -> bool {
-    move |shown: &Shown| shown.contents().lines().any(|shown| shown == line)
+fn shows_line(line: &str) -> impl Fn(&TerminalScreen) -> bool {
+    move |shown: &TerminalScreen| shown.contents().lines().any(|shown| shown == line)
 }
 
 /// A process that has exited and is yet to be reaped is still in `/proc`, as a zombie, and does not run.
@@ -139,7 +139,7 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
     let thread = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
         client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         // The shell writes on once the test says the client has left, and says when it has.
         let typed = "echo \"in $(pwd).\"; while [ ! -e go ]; do sleep 0.01; done; echo later.; : > wrote\r";
@@ -158,7 +158,7 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
         let opened = client.open(thread).await;
         assert_eq!(opened.terminals, [ONE], "a thread whose terminal runs says none does");
         client.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread);
+        let mut shown = TerminalScreen::new(thread);
         shown.until(&mut client, shows_line("later.")).await;
 
         type_in(&mut client, thread, "exit\r").await;
@@ -179,7 +179,7 @@ fn a_threads_terminals_are_shells_of_their_own_and_closing_one_leaves_the_others
         second.open(thread.id).await;
         first.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
         second.send(ClientMessage::OpenTerminal { thread: thread.id, number: TWO, size: SIZE, following: 1 }).await;
-        let (mut one, mut two) = (Shown::of(thread.id, ONE), Shown::of(thread.id, TWO));
+        let (mut one, mut two) = (TerminalScreen::of(thread.id, ONE), TerminalScreen::of(thread.id, TWO));
         one.until(&mut first, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         two.until(&mut second, |shown| shown.screens == 1 && shown.running == Some(true)).await;
 
@@ -210,7 +210,7 @@ fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_it
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", repository::text(&folder)).await;
         client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         type_in(&mut client, thread.id, "echo notes > made.txt; echo made.\r").await;
         shown.until(&mut client, shows_line("made.")).await;
@@ -240,7 +240,7 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
     let folder = folder(&path);
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
 
         let never = TerminalId(7);
         client
@@ -256,7 +256,7 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
         assert_eq!((shown.screens, shown.running), (0, None), "following started a terminal");
 
         client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 2 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         type_in(&mut client, thread.id, "exit\r").await;
         shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
@@ -271,7 +271,7 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
                 following: 3,
             })
             .await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following a terminal that ended started another");
     });
@@ -286,10 +286,10 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
     run.block_on(async {
         let (mut follower, thread) = Client::with_thread(&path.0, "test", &folder).await;
         follower.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut follower, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         type_in(&mut follower, thread.id, "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' $!\r").await;
-        let job = |shown: &Shown| {
+        let job = |shown: &TerminalScreen| {
             let contents = shown.contents();
             let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
             job.and_then(|job| job.parse::<libc::pid_t>().ok())
@@ -327,7 +327,7 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let (thread, followed) = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
         client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         (thread.id, shown.terminal.unwrap())
     });
@@ -339,7 +339,7 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
         back.open(thread).await;
         back.send(ClientMessage::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE, following: 1 })
             .await;
-        let mut again = Shown::new(thread);
+        let mut again = TerminalScreen::new(thread);
         again.until(&mut back, |shown| shown.ended || shown.screens > 0).await;
         again
     });
@@ -375,7 +375,7 @@ fn a_terminal_opened_again_after_its_daemon_restarted_shows_the_last_ones_histor
     let thread = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
         client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         type_in(&mut client, thread.id, "echo \"before $((6 * 7)).\"\r").await;
         shown.until(&mut client, shows_line("before 42.")).await;
@@ -389,7 +389,7 @@ fn a_terminal_opened_again_after_its_daemon_restarted_shows_the_last_ones_histor
         let mut back = Client::join(&path.0).await;
         back.open(thread).await;
         back.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread);
+        let mut shown = TerminalScreen::new(thread);
         shown.until(&mut back, |shown| shown.running == Some(true)).await;
         type_in(&mut back, thread, "echo \"after $((6 * 7)).\"\r").await;
         shown.until(&mut back, shows_line("after 42.")).await;
@@ -420,7 +420,7 @@ fn a_terminals_history_leaves_the_disk_as_it_is_closed_and_every_other_of_its_th
         second.open(thread.id).await;
         for (client, number) in [(&mut first, ONE), (&mut second, TWO)] {
             client.send(ClientMessage::OpenTerminal { thread: thread.id, number, size: SIZE, following: 1 }).await;
-            let mut shown = Shown::of(thread.id, number);
+            let mut shown = TerminalScreen::of(thread.id, number);
             shown.until(client, |shown| shown.screens == 1).await;
             type_into(client, thread.id, number, "echo \"kept $((6 * 7)).\"\r").await;
             shown.until(client, shows_line("kept 42.")).await;
@@ -478,7 +478,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
         client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
+        let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
 
         // Another client watches the terminal, so that this one reads nothing until all of the output has come.
@@ -488,7 +488,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
         watcher
             .send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal, size: SIZE, following: 1 })
             .await;
-        let mut watched = Shown::new(thread.id);
+        let mut watched = TerminalScreen::new(thread.id);
         watched.until(&mut watcher, |shown| shown.screens == 1).await;
 
         type_in(&mut client, thread.id, &falling_behind("echo done.")).await;
@@ -617,7 +617,7 @@ impl Connection {
         })
     }
 
-    fn until(&mut self, shown: &mut [Shown], until: impl Fn(&Shown) -> bool) {
+    fn until(&mut self, shown: &mut [TerminalScreen], until: impl Fn(&TerminalScreen) -> bool) {
         while !shown.iter().all(&until) {
             let message = self.next().expect("the daemon closed the connection");
             let thread = match &message {
@@ -641,7 +641,7 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     client.send(&ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE, following: 1 });
     let typed = Bytes::from(&b"echo \"MARKER-$((6 * 7))\"\r"[..]);
     client.send(&ClientMessage::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
-    client.until(&mut [Shown::new(thread)], shows_line("MARKER-42"));
+    client.until(&mut [TerminalScreen::new(thread)], shows_line("MARKER-42"));
     // A line of typing the daemon cannot read fails the connection, which the daemon logs.
     let broken =
         format!("{{\"type\":\"terminal_input\",\"thread\":{},\"bytes\":\"MARKER-7Q\",\"reply\":false}}\n", thread.0);
@@ -679,8 +679,8 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
     client.send(&ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE, following: 1 });
     let typed = Bytes::from(&b"sleep 600 & printf 'job %s.\\n' $!\r"[..]);
     client.send(&ClientMessage::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
-    let mut shown = [Shown::new(thread)];
-    let job = |shown: &Shown| {
+    let mut shown = [TerminalScreen::new(thread)];
+    let job = |shown: &TerminalScreen| {
         let contents = shown.contents();
         let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
         job.and_then(|job| job.parse::<libc::pid_t>().ok())

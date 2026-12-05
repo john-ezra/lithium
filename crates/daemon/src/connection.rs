@@ -7,8 +7,8 @@ mod threads;
 
 use crate::daemon::Daemon;
 use crate::delegation::remote;
-use crate::machines::{Answered, carry};
-use crate::terminal::Following;
+use crate::machines::{MachinesReply, carry};
+use crate::terminal::TerminalFollower;
 use crate::thread::Thread;
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
 use lithium_protocol::{DaemonMessage, DecodeError, Hello, TerminalNumber, ThreadId, decode, encode};
@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use threads::{Answer, Asked, Follower, Start, Starting, answers_again};
+use threads::{Answer, Follower, Start, StartTask, ThreadRequest, answers_again};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::{self, AbortHandle, JoinError, JoinHandle, JoinSet};
@@ -94,7 +94,7 @@ struct Connection<'d, W> {
     returned: mpsc::UnboundedReceiver<Start>,
     followed: JoinSet<Option<ThreadId>>,
     following: HashMap<ThreadId, Follower>,
-    terminals: HashMap<(ThreadId, TerminalNumber), (Following, AbortHandle)>,
+    terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, AbortHandle)>,
     listing: bool,
     scheduling: bool,
     /// Dropping one ends every `git` still reading for it.
@@ -105,7 +105,7 @@ struct Connection<'d, W> {
 
 enum Hold {
     /// A start or a fork.
-    Starting(Starting),
+    Starting(StartTask),
     Acting(JoinHandle<DaemonMessage>),
     /// Until the handed answer is written or its start comes back.
     Answering(ThreadId),
@@ -166,7 +166,7 @@ impl<'d, W> Connection<'d, W> {
 
     /// A start or a fork, held and answered as an action is.
     fn start(&mut self, start: Start) {
-        self.hold = Some(Hold::Starting(Starting::carried_out(self.daemon, start)));
+        self.hold = Some(Hold::Starting(StartTask::carried_out(self.daemon, start)));
     }
 
     /// Runs on its own, so that a client that leaves cuts nothing short. While it runs, the client's next lines wait,
@@ -212,10 +212,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     async fn carried_out(&mut self, carried: CarriedOut) -> io::Result<()> {
         match carried {
             CarriedOut::Started(opened) => {
-                let Some(Hold::Starting(Starting { start, .. })) = self.hold.take() else {
+                let Some(Hold::Starting(StartTask { start, .. })) = self.hold.take() else {
                     unreachable!("carried out only while a start is under way")
                 };
-                match self.opened_answer(Asked::Start(start), opened) {
+                match self.opened_answer(ThreadRequest::Start(start), opened) {
                     Answer::Now(answer) => self.writer.send(&*answer).await?,
                     Answer::Handed(thread) => self.hold = Some(Hold::Answering(thread)),
                 }
@@ -286,8 +286,8 @@ async fn machines(
         let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
         let telling = async |machine: &str| remote::tell_to_stop(daemon, machine).await;
         match daemon.machines.answer(request, telling).await {
-            Answered::Said(answer) => writer.send(&answer).await?,
-            Answered::Linked(channel) => {
+            MachinesReply::Said(answer) => writer.send(&answer).await?,
+            MachinesReply::Linked(channel) => {
                 writer.send(&MachinesAnswer::Done).await?;
                 return carry(channel, lines.reader, writer.half).await;
             }
@@ -339,9 +339,9 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::threads::{Making, Unanswered, follow};
+    use super::threads::{StartKind, UnansweredStart, follow};
     use super::*;
-    use crate::agent::tests::{Started, started};
+    use crate::agent::tests::{TestThread, started};
     use crate::daemon::Agents;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
@@ -351,7 +351,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_start_sent_again_that_the_follower_ends_without_reading_is_answered() {
-        let Started { _directory, store, thread, .. } = started(Box::new(TestAgent::default()));
+        let TestThread { _directory, store, thread, .. } = started(Box::new(TestAgent::default()));
         let thread = Arc::new(thread);
         let (_, events) = thread.subscribe().unwrap();
         thread.delete(store).await.unwrap();
@@ -364,9 +364,9 @@ mod tests {
         // The follower takes the thread's end, the one thing ready, and waits for room to hand it on.
         tokio::task::yield_now().await;
         let send_id = SendId::new().unwrap();
-        let making = Making::Thread { agent: None, folder: "/".to_owned(), worktree: None, first: None };
+        let making = StartKind::Thread { agent: None, folder: "/".to_owned(), worktree: None, first: None };
         let start = Start { send_id, making };
-        again.send(Unanswered { start: Some(start), back }).unwrap();
+        again.send(UnansweredStart { start: Some(start), back }).unwrap();
         queue.recv().await.unwrap();
         following.await.unwrap();
         let mut handed = Vec::new();

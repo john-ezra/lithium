@@ -2029,20 +2029,20 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
 }
 
 /// Kills whatever is still in the group when dropped, so that a test that fails leaves nothing behind.
-struct Started {
+struct SpawnedGroup {
     group: libc::pid_t,
     child: libc::pid_t,
 }
 
-fn started_by(launches: &Path) -> Started {
+fn started_by(launches: &Path) -> SpawnedGroup {
     let ids = std::fs::read_to_string(format!("{}.child", launches.display())).unwrap();
     let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
         panic!("not two ids: {ids:?}");
     };
-    Started { group, child }
+    SpawnedGroup { group, child }
 }
 
-impl Drop for Started {
+impl Drop for SpawnedGroup {
     fn drop(&mut self) {
         // SAFETY: getpgid and kill take integers and touch no memory.
         unsafe {

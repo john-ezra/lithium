@@ -48,9 +48,9 @@ mod viewer;
 mod watch;
 mod writer;
 
-pub use accounts::{Launching, Provided, Provider, Setup};
+pub use accounts::{LaunchSetup, Provider, ProviderParts, Setup};
 pub use agent::{
-    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, Given,
+    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, ItemInput,
     ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
     end_on_panics_outside_agents,
 };
@@ -62,14 +62,14 @@ pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
-pub use machines::{Listen, listen_addresses};
+pub use machines::{ListenAddress, listen_addresses};
 pub use service::{COMMAND as SERVICE_COMMAND, LOGIN, command as service, take_login_environment};
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
 pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
-pub use writer::{Write, WriteFuture, Writing, claude as claude_writer, codex as codex_writer};
+pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
 
 use daemon::Daemon;
 use std::convert::Infallible;
@@ -87,7 +87,7 @@ pub async fn serve(
     agents: Agents,
     git: Git,
     terminals: Terminals,
-    listen: Vec<Listen>,
+    listen: Vec<ListenAddress>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
     daemon.set_up_again();
