@@ -113,6 +113,8 @@ pub struct List {
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     grouping: Grouping,
+    /// Else a project's folder shows only while it has active threads or a new thread is being started in it.
+    every_project: bool,
     /// A thread's number from an earlier connection may name another conversation on a daemon that came back on other
     /// state, so nothing is deleted by one.
     listed: HashSet<Machine>,
@@ -610,6 +612,7 @@ impl List {
             projects: HashMap::new(),
             threads: HashMap::new(),
             grouping: Grouping::default(),
+            every_project: false,
             listed: HashSet::new(),
             cursor: None,
             archive: false,
@@ -645,6 +648,10 @@ impl List {
 
     fn margin(&self) -> u16 {
         if self.column { GUTTER } else { 1 }
+    }
+
+    pub fn list_every_project(&mut self, every: bool) {
+        self.every_project = every;
     }
 
     pub fn replace(
@@ -2487,7 +2494,7 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
             }
         }
         let drafted = group.members().iter().any(|(at, _)| Some(*at) == drafting);
-        if active.is_empty() && !drafted {
+        if active.is_empty() && !drafted && !list.every_project {
             continue;
         }
         folders.push(Row::Project(group));
