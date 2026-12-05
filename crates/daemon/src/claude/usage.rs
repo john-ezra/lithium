@@ -2,8 +2,9 @@
 //! unasked during a turn cannot. The daemon asks as each turn ends and hears the answer whenever it next reads the
 //! adapter, so that no turn waits on it.
 
-use super::translate::{self, CallAnswer, Each, lenient};
+use super::translate::{self, CallAnswer};
 use crate::account::Account;
+use crate::agent::reading::{Each, lenient};
 use lithium_protocol::{Limit, Models, UsedPercent, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};

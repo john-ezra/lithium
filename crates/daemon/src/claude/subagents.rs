@@ -2,8 +2,10 @@
 //! between turns. A subagent run again by a message names, in its own messages, the call that first started it, not the
 //! message's.
 
-use super::translate::{SUBAGENT_TOOL, Step as Translated, Translator, lenient};
-use crate::subagents::{NewSubagent, Step, StopSender, Subagent, Subagents};
+use super::translate::{SUBAGENT_TOOL, Step as Translated, Translator};
+use crate::agent::item::{self, Key};
+use crate::agent::reading::lenient;
+use crate::subagents::{NewSubagent, StopSender, Subagent, Subagents};
 use lithium_protocol::{ItemKind, TaskStatus};
 use serde::Deserialize;
 use serde_json::Value;
@@ -233,23 +235,11 @@ impl Natives {
             return;
         };
         for step in native.translator.subagent(line) {
-            let step = match step {
-                Translated::Start { key, kind, text } => {
-                    if kind == ItemKind::AssistantText {
-                        native.replied.clone_from(&text);
-                    }
-                    Step::Start { item: key.number(), kind, text }
-                }
-                Translated::Append { key, text } => Step::Append { item: key.number(), text },
-                Translated::Input { key, given } => Step::Input { item: key.number(), given },
-                Translated::Attach { key, media_type, content } => {
-                    Step::Attach { item: key.number(), media_type, content }
-                }
-                Translated::Complete { key } => Step::Complete { item: key.number() },
-                Translated::Fail { key } => Step::Fail { item: key.number() },
-                _ => continue,
-            };
-            native.told.show(step);
+            let Translated::Item(step) = step else { continue };
+            if let item::Step::Start { kind: ItemKind::AssistantText, text, .. } = &step {
+                native.replied.clone_from(text);
+            }
+            native.told.show(step.keyed(|Key(key)| key));
         }
     }
 
@@ -331,9 +321,9 @@ impl Native {
         let shown = status == TaskStatus::Completed && same_words(&self.replied, &result);
         if status != TaskStatus::Failed && !shown && !result.trim().is_empty() {
             // The translator numbers its items from 1, so no item of its has this one.
-            let item = 0;
-            self.told.show(Step::Start { item, kind: ItemKind::AssistantText, text: result.clone() });
-            self.told.show(Step::Complete { item });
+            let key = 0;
+            self.told.show(item::Step::Start { key, kind: ItemKind::AssistantText, text: result.clone() });
+            self.told.show(item::Step::Complete { key });
             self.replied.clone_from(&result);
         }
         let result = match result.trim().is_empty() {

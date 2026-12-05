@@ -1,4 +1,5 @@
 use super::protocol::ModelEntry;
+use crate::agent::effort_label;
 use lithium_protocol::{ModelOption, OptionValue};
 
 /// A selection names the options by these ids.
@@ -7,20 +8,6 @@ pub(super) const SERVICE_TIER: &str = "serviceTier";
 
 /// The tier Codex runs on unless told otherwise, which Codex's list does not name.
 const STANDARD: &str = "default";
-
-fn effort_label(effort: &str) -> &str {
-    match effort {
-        "none" => "None",
-        "minimal" => "Minimal",
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra High",
-        "max" => "Max",
-        "ultra" => "Ultra",
-        other => other,
-    }
-}
 
 pub(super) fn model_options(entry: &ModelEntry) -> Vec<ModelOption> {
     let value = |id: &str, label: &str, description: &str, default: bool| OptionValue {
