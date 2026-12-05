@@ -3,7 +3,7 @@
 //! terminal takes.
 
 use crate::click::Clicks;
-use crate::conversation::ARM_AFTER;
+use crate::confirm::Confirm;
 use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -11,7 +11,6 @@ use crate::keys_line::{self, Line, Named};
 use lithium_protocol::{
     Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
 };
-use opentui::input::KeyEventKind;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
@@ -84,9 +83,8 @@ struct Shown {
     emulator: Option<TerminalView>,
     stage: Stage,
     room: TerminalSize,
-    /// Some while the bar asks whether to close; the cell says whether the closing key acts yet, once the question has
-    /// shown for [`ARM_AFTER`].
-    closing: Option<Rc<Cell<bool>>>,
+    /// Some while the bar asks whether to close.
+    closing: Option<Confirm>,
 }
 
 impl Shown {
@@ -223,27 +221,17 @@ impl TerminalPage {
 
     pub fn ask_to_close(&mut self, app: &App) {
         let Some(shown) = self.shown.as_mut().filter(|shown| shown.may_run()) else { return };
-        let armed = Rc::new(Cell::new(false));
-        let arming = Rc::downgrade(&armed);
-        app.set_timeout(ARM_AFTER, move |_| {
-            if let Some(armed) = arming.upgrade() {
-                armed.set(true);
-            }
-        });
-        shown.closing = Some(armed);
+        shown.closing = Some(Confirm::ask(app));
     }
 
-    /// Ctrl+y does nothing until the question has shown for [`ARM_AFTER`], so one pressed for the shell as the question
-    /// came closes nothing. `None` where nothing asks, and the key is the terminal's.
+    /// `None` where nothing asks, and the key is the terminal's.
     pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
         let shown = self.shown.as_mut()?;
-        let armed = shown.closing.as_ref()?.get();
-        let closes = key.matches("ctrl+y");
-        if key.kind == KeyEventKind::Repeat || (closes && !armed) {
-            return Some(false);
+        let closes = shown.closing.as_ref()?.answer(key);
+        if closes.is_some() {
+            shown.closing = None;
         }
-        shown.closing = None;
-        Some(closes)
+        Some(closes == Some(true))
     }
 
     /// Call only once the daemon has said that `thread` is the thread it holds. Follows the terminal it named before

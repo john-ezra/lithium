@@ -12,6 +12,7 @@ mod chooser;
 mod click;
 mod comments;
 mod composer;
+mod confirm;
 mod conversation;
 mod details;
 mod dialog;

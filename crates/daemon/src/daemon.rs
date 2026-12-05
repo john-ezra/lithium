@@ -26,9 +26,9 @@ use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, Model, ModelList, NewWorktree, Organize, Project, ProjectAction, ProjectId, ProjectRepository,
-    PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalNumber,
-    TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    GitStatus, ItemId, ItemKind, Model, ModelList, NewWorktree, Organize, Project, ProjectAction, ProjectId,
+    ProjectRepository, PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId,
+    TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -389,10 +389,17 @@ fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
         }
         false
     };
+    // As T3 Code leaves out an idle side chat that ran no tool: one that only answered changed nothing in the folder.
+    let only_answered = |thread: &Thread| {
+        let ran_none = thread.read(|thread| {
+            thread.side_chat_of().is_some() && thread.items.iter().all(|item| item.kind != ItemKind::ToolCall)
+        });
+        ran_none == Some(true)
+    };
     threads.iter().filter(|(other, _)| **other != id).all(|(_, other)| {
         let theirs = PathBuf::from(other.thread.folder());
         let apart = !theirs.starts_with(&folder) && !folder.starts_with(&theirs);
-        apart || (other.thread.settled() && descends(&other.thread))
+        apart || (other.thread.settled() && (descends(&other.thread) || only_answered(&other.thread)))
     })
 }
 
