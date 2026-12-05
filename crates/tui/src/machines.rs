@@ -50,7 +50,8 @@ machine, then each code not yet used, by its number, with the time it has left, 
 and where its daemon listens. --forget removes a member from the group, for every member: each link to it ends, and
 it keeps a group of itself alone. --switch-off keeps a member, by its name, and links nothing here to it: each task
 delegated there from this machine is told to stop, and it says how many, its threads are not shown, and no agent here
-works there, until --switch-on, with nothing paired anew.
+works there, until --switch-on, with nothing paired anew. The switch is this machine's alone: the member can still link
+to this machine, until it switches this one off in turn.
 --agents shows the group's agent links, each that is on as an arrow from the machine whose agents may start work to
 the machine they may start work on: this machine's, and each other member's as that member says when its daemon is
 asked now, or why they are not known. A member that lets no machine in is not asked, and is named only where an
