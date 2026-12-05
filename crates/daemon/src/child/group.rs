@@ -849,6 +849,8 @@ fn stat_seen(stat: &[u8], leader: Pid, ends: Ends) -> Option<Seen> {
 /// `None` if the processes cannot be listed. macOS lists processes by group, or all of them, never by session.
 #[cfg(target_os = "macos")]
 fn members(leader: Pid, ends: Ends) -> Option<Scan> {
+    // SAFETY: each type is the one libproc.h declares for proc_listpids: two uint32_t, a void *, and an int, returning
+    // an int.
     unsafe extern "C" {
         // From libproc, in the system's own library.
         fn proc_listpids(kind: u32, typeinfo: u32, buffer: *mut libc::c_void, size: libc::c_int) -> libc::c_int;

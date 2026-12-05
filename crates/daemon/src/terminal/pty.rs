@@ -126,6 +126,8 @@ pub(crate) fn wait(master: Option<&File>, writing: bool, wake: &Wake, within: Op
 /// descriptor needs. A master of -1 is none.
 #[cfg(target_os = "macos")]
 fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int, within: Option<Duration>) -> io::Result<Ready> {
+    // SAFETY: each type is the one sys/select.h declares for select, an fd_set * being a pointer to the set's first
+    // word, which is how the call reads it.
     unsafe extern "C" {
         /// Each set is a run of 32-bit words, descriptor `fd` being bit `fd % 32` of word `fd / 32`, as macOS's own
         /// `FD_SET` lays out an `fd_set`.
