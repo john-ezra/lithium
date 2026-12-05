@@ -162,7 +162,7 @@ fn still_waits(daemon: &Daemon, task: &ScheduledTask) -> bool {
     else {
         return false;
     };
-    thread.subscribe().is_some_and(|(snapshot, _)| snapshot.waiting.iter().any(|waiting| waiting.send_id == Some(sent)))
+    thread.snapshot().is_some_and(|snapshot| snapshot.waiting.iter().any(|waiting| waiting.send_id == Some(sent)))
 }
 
 /// Unless the task has run or changed since.
