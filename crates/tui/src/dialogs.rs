@@ -131,7 +131,8 @@ pub trait Around {
 /// What the daemon answers in turn to what a dialog asked of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Awaited {
-    Fork,
+    /// From that thread.
+    Fork(ThreadId),
     SetDefaults,
     SetActions,
     ChangeAccount,

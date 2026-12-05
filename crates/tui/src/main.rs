@@ -56,6 +56,7 @@ mod screen;
 mod search;
 mod settings;
 mod setup;
+mod shown;
 mod steps;
 mod terminal;
 #[cfg(test)]
