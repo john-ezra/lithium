@@ -4,12 +4,14 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::window::Window;
+use lithium_client::machine::ThreadAt;
 use lithium_protocol::{Item, ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -229,14 +231,16 @@ impl Dialog for Rewind {
         (self.armed, self.showing) = (Rc::default(), None);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Rewind::key(self, app, key, back) {
             Some(RewindChoice::Rewind { thread, message, files, prompt }) => {
-                DialogOutcome::Rewind { thread, message, files, prompt }
+                around.rewind(app, ThreadAt::new(around.on(), thread), message, files, prompt);
+                around.close();
             }
-            Some(RewindChoice::Back) => DialogOutcome::Close,
-            None => DialogOutcome::Took,
+            Some(RewindChoice::Back) => around.close(),
+            None => {}
         }
+        DialogOutcome::Took
     }
 
     /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
@@ -247,6 +251,29 @@ impl Dialog for Rewind {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Rewind::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for Rewind {
+    /// Not while the thread runs, or waits to, nor a subagent's child, whose conversation is its provider's.
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        let Some(shown) = model.shown() else { return false };
+        let Some(thread) = model.thread(shown) else { return false };
+        let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
+        let own = !thread.delegated_from.as_ref().is_some_and(|from| from.native);
+        model.reachable() && idle && own && Self::has_messages(&thread) && !model.rewinding(shown)
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        cx.cover(DialogKind::Rewind);
     }
 }
 

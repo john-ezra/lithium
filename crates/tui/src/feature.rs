@@ -110,6 +110,11 @@ impl<'a> Model<'a> {
         self.daemons.thread(id)
     }
 
+    /// Whether the thread is being rewound, asked from here.
+    pub fn rewinding(&self, id: ThreadAt) -> bool {
+        self.daemons.rewinding(id)
+    }
+
     /// Whether something sent to the thread has yet to show the daemon took it.
     pub fn unsettled(&self, id: ThreadAt) -> bool {
         self.daemons.unsettled(id)

@@ -40,7 +40,6 @@ use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::projects;
 use crate::pull_request::{self, PullRequestId};
 use crate::recall::Direction;
-use crate::rewind::Rewind;
 use crate::search::{self, KeysOrigin, capitalized};
 use crate::settings::{self, Act, Section, SeparatePage};
 use crate::shown::{EndedStart, LeavePermit, Page, PageContents, PageContentsMut, PendingStart, UnstartedThread};
@@ -1945,9 +1944,7 @@ impl Screen {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
             }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
-            Command::Rewind => self.rewinds(),
             Command::SideChat => self.side_chats(),
-            Command::Agents => thread.is_some(),
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
@@ -2157,12 +2154,10 @@ impl Screen {
                     page.scroll(scroll);
                 }
             }
-            Command::Rewind => self.cover(app, DialogKind::Rewind),
             Command::SideChat => {
                 let text = self.message_box.text();
                 self.start_side_chat(app, &text);
             }
-            Command::Agents => self.cover(app, DialogKind::Agents),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.draw(app);
@@ -3655,8 +3650,6 @@ impl Screen {
                 }
             }
             DialogOutcome::List => self.show_list(app),
-            DialogOutcome::Open(thread) => self.open(app, thread),
-            DialogOutcome::OpenBeside(thread) => self.open_beside(app, thread),
             DialogOutcome::Found { thread, find } => {
                 self.find_after = find.map(|(query, item)| (thread, query, item));
                 self.open(app, thread);
@@ -3728,16 +3721,6 @@ impl Screen {
                 self.reveal(app);
             }
             DialogOutcome::Switch { branch, shown, create } => self.switch_folder(app, branch, shown, create),
-            DialogOutcome::Rewind { thread, message, files, prompt } => {
-                let id = ThreadAt::new(self.on, thread);
-                if self.reachable() && self.daemons.rewind(id, message, files, prompt) {
-                    let late = app.set_timeout(REWIND_WITHIN, move |cx| {
-                        let _ = cx.app().proxy().send(RewindLate(id, message));
-                    });
-                    self.rewinding.insert((id, message), late);
-                }
-                self.reveal(app);
-            }
             DialogOutcome::Act(act) => self.settings_act(app, act),
             DialogOutcome::Apart(apart) => self.show_apart(app, apart),
         }
@@ -4131,16 +4114,6 @@ impl Screen {
         if machine == dialogs.writer.on() && writes {
             dialogs.writer.draw(app);
         }
-    }
-
-    fn rewinds(&self) -> bool {
-        let PageContents::Thread(conversation) = &*self.shown else { return false };
-        let conversation = conversation.borrow();
-        let thread = conversation.thread();
-        let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
-        // A subagent's child is not rewound: its conversation is its provider's.
-        let own = self.subagent_parent().is_none();
-        self.reachable() && idle && own && Rewind::has_messages(&thread) && !self.rewinding_shown()
     }
 
     /// A thread shown that is neither a side chat nor a subagent's own, whose conversation is its provider's.
@@ -6467,6 +6440,15 @@ impl DialogSurroundings for Screen {
 
     fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket> {
         self.daemons.request(machine, request)
+    }
+
+    fn rewind(&mut self, app: &App, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
+        if Screen::reachable(self) && self.daemons.rewind(id, message, files, prompt) {
+            let late = app.set_timeout(REWIND_WITHIN, move |cx| {
+                let _ = cx.app().proxy().send(RewindLate(id, message));
+            });
+            self.rewinding.insert((id, message), late);
+        }
     }
 
     fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
