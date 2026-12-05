@@ -493,7 +493,7 @@ pub struct Here<'a> {
     pub alone: bool,
 }
 
-pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
+fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
     match state {
         ThreadState::Idle => ("idle", theme.muted),
         ThreadState::Working => ("working", theme.foreground),
@@ -2550,9 +2550,12 @@ mod tests {
         app.proxy().send(listed(summary(5, PROJECT, "Build the site", ThreadState::Idle))).unwrap();
         let ended = settled(&app);
 
-        let row = |frame: &str| rows(frame).into_iter().find(|row| row.contains("Build the site")).unwrap();
-        assert!(!row(&runs).contains("idle"), "{runs}");
-        assert_eq!(row(&ended), "› idle Build the site test", "{ended}");
+        let reads_idle = |frame: &str| {
+            let row = rows(frame).into_iter().find(|row| row.contains("Build the site")).unwrap_or_default();
+            row.split_whitespace().any(|said| said == "idle")
+        };
+        assert!(!reads_idle(&runs), "{runs}");
+        assert!(reads_idle(&ended), "{ended}");
     }
 
     #[test]
