@@ -7,6 +7,7 @@
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -225,14 +226,6 @@ impl MachinesPage {
         self.cursor = self.rows_in_order().into_iter().next();
         self.view.visible(true);
         self.refresh()
-    }
-
-    pub fn show(&mut self) {
-        self.view.visible(true);
-    }
-
-    pub fn hide(&mut self) {
-        self.view.visible(false);
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
@@ -476,14 +469,6 @@ impl MachinesPage {
         self.codes.iter().filter(|code| !self.lost && code.expires > self.now)
     }
 
-    pub fn paste(&mut self, text: &str) {
-        if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..))
-        {
-            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
-        }
-    }
-
     fn busy(&self) -> bool {
         self.waiting.is_some() || self.settling
     }
@@ -561,26 +546,6 @@ impl MachinesPage {
         None
     }
 
-    /// Not while the page asks for something, which enter would answer.
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        let mark = self.window.pointed(row).filter(|_| self.asking.is_none())?;
-        if let Some((from, _)) = self.linking.clone() {
-            let Mark::Box(to) = mark else { return None };
-            if !self.unlinked(&from).contains(&to) {
-                return None;
-            }
-            self.linking = Some((from, to));
-            return Some(Pointed::enter());
-        }
-        match mark {
-            Mark::Row(row) => self.cursor = Some(row),
-            Mark::Box(machine) => (self.cursor, self.at_box) = (Some(Row::Machines), machine),
-            Mark::Switch(switch) => self.opened = Some((self.opened.take()?.0, switch)),
-            Mark::Choice(by) => self.choosing = Some(by),
-        }
-        Some(Pointed::enter())
-    }
-
     fn marked(&self) -> Option<Mark> {
         match (&self.opened, self.choosing, &self.cursor) {
             (_, Some(by), _) => Some(Mark::Choice(by)),
@@ -641,7 +606,7 @@ impl MachinesPage {
     }
 
     fn turn(&mut self, switch: Switch) -> Option<Chosen> {
-        let member = self.shown()?;
+        let member = self.shown_member()?;
         let name = member.name.clone();
         let request = match switch {
             Switch::On => MachinesRequest::Switch { name, on: member.off },
@@ -837,7 +802,7 @@ impl MachinesPage {
         self.members.as_ref()?.iter().find(|member| member.name == name)
     }
 
-    fn shown(&self) -> Option<&Member> {
+    fn shown_member(&self) -> Option<&Member> {
         self.opened.as_ref().and_then(|(name, _)| self.member(name))
     }
 
@@ -911,7 +876,7 @@ impl MachinesPage {
             return keys;
         }
         if !self.busy() && self.members.is_some() {
-            match (&self.opened, self.shown()) {
+            match (&self.opened, self.shown_member()) {
                 (Some((_, switch)), Some(member)) => {
                     let does = match switch {
                         Switch::Remove => "remove",
@@ -975,7 +940,7 @@ impl MachinesPage {
                 ));
             }
             Asking::TurnOff(switch, _) => {
-                let shown = self.shown();
+                let shown = self.shown_member();
                 let name = one_line(app, shown.map_or("", |member| &member.name));
                 return Some(match switch {
                     Switch::On => format!(
@@ -1034,7 +999,7 @@ impl MachinesPage {
         };
         self.keys.set_text(named);
         let mut lines = Lines { app, theme, inside, drawn: Vec::new(), rows: Vec::new(), parts: Vec::new() };
-        match (&self.members, self.shown(), self.choosing) {
+        match (&self.members, self.shown_member(), self.choosing) {
             (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
             (Some(_), _, Some(on)) => self.choice_lines(&mut lines, on),
             (Some(_), Some(member), None) => self.view_lines(&mut lines, member, &down),
@@ -1613,6 +1578,79 @@ fn member_at(member: &Member, ip: IpAddr) -> bool {
 
 fn pad(app: &App, text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(columns(app, text))))
+}
+
+impl MachinesPage {
+    /// What the screen does once the page has asked something.
+    pub fn chose(&mut self, chosen: Option<Chosen>, around: &mut dyn Around) -> Done {
+        match chosen {
+            Some(Chosen::Back) => Done::Settings(None),
+            Some(Chosen::Ask(asks)) => {
+                for (request, asked) in asks {
+                    around.reach().ask(request, asked);
+                }
+                Done::Draw
+            }
+            None => Done::Draw,
+        }
+    }
+}
+
+impl Dialog for MachinesPage {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, among the machines", self.named.all())
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        self.view.visible(true);
+        Dialog::draw(self, app, around);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+        let chosen = MachinesPage::key(self, key);
+        self.chose(chosen, around)
+    }
+
+    /// Not while the page asks for something, which enter would answer.
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        let mark = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        if let Some((from, _)) = self.linking.clone() {
+            let Mark::Box(to) = mark else { return None };
+            if !self.unlinked(&from).contains(&to) {
+                return None;
+            }
+            self.linking = Some((from, to));
+            return Some(Pointed::enter());
+        }
+        match mark {
+            Mark::Row(row) => self.cursor = Some(row),
+            Mark::Box(machine) => (self.cursor, self.at_box) = (Some(Row::Machines), machine),
+            Mark::Switch(switch) => self.opened = Some((self.opened.take()?.0, switch)),
+            Mark::Choice(by) => self.choosing = Some(by),
+        }
+        Some(Pointed::enter())
+    }
+
+    fn paste(&mut self, _: &App, text: &str) -> Done {
+        if let Some((asking, typed)) = &mut self.asking
+            && !matches!(asking, Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..))
+        {
+            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
+        }
+        Done::Draw
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        MachinesPage::draw(self, app, around.now(), |name| around.disconnected(name));
+    }
 }
 
 #[cfg(test)]

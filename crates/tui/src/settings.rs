@@ -2,9 +2,10 @@ use crate::accounts::provider_name;
 use crate::chooser::{Drawn, draw_choices, mode_description, mode_name};
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::machine::{Machine, ProjectAt};
 use crate::models::Catalog;
@@ -210,6 +211,8 @@ pub struct Settings {
     marks: Vec<Mark>,
     window: Window<usize>,
     room: Room,
+    /// Whether the projects list had the keys as Settings opened, which it gives them back to.
+    from_list: bool,
 }
 
 impl Settings {
@@ -235,10 +238,12 @@ impl Settings {
             marks: Vec::new(),
             window,
             room: room.clone(),
+            from_list: false,
         }
     }
 
-    pub fn open(&mut self, at: Section) {
+    pub fn open(&mut self, at: Section, from_list: bool) {
+        self.from_list = from_list;
         (self.page, self.at, self.cursor) = (None, at, None);
         self.notice.visible(false);
         self.window.to_first();
@@ -258,12 +263,19 @@ impl Settings {
         self.cursor = Some(act);
     }
 
-    pub fn show(&mut self) {
-        self.view.visible(true);
+    pub fn opened_from_list(&self) -> bool {
+        self.from_list
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
+    /// What the screen does once Settings has taken a key, or been opened at a section.
+    pub fn chose(&self, chosen: Option<Chosen>) -> Done {
+        match chosen {
+            Some(Chosen::Close) if self.from_list => Done::List,
+            Some(Chosen::Close) => Done::Close,
+            Some(Chosen::Show(apart)) => Done::Apart(apart),
+            Some(Chosen::Act(act)) => Done::Act(act),
+            None => Done::Draw,
+        }
     }
 
     pub fn tell(&mut self, said: &str) {
@@ -302,12 +314,6 @@ impl Settings {
             self.put(mark);
         }
         None
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
-        self.put(mark);
-        Some(Pointed::enter())
     }
 
     fn mark(&self) -> Option<Mark> {
@@ -482,6 +488,44 @@ fn starts_on(app: &App, held: &Held, machine: Machine, defaults: &Defaults) -> S
     let model = defaults.model.as_ref().map(named);
     let said: Vec<String> = model.into_iter().chain(defaults.mode.map(|mode| mode_name(mode).to_owned())).collect();
     if said.is_empty() { "Not set".to_owned() } else { said.join(" · ") }
+}
+
+impl Dialog for Settings {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in Settings", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Settings)
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        self.view.visible(true);
+        Dialog::draw(self, app, around);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, _: &mut dyn Around) -> Done {
+        let chosen = Settings::key(self, key, back);
+        self.chose(chosen)
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
+        self.put(mark);
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        Settings::draw(self, app, &around.held(app));
+    }
 }
 
 #[cfg(test)]

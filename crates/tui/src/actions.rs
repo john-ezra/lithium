@@ -2,15 +2,17 @@
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
-use crate::fit::{columns, cut_end, cut_start, one_line, shown_reason};
+use crate::dialogs::{Around, Dialog, Done};
+use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
-use crate::keys::Hint;
 use crate::keys::key_named;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
+use crate::link::DROPPED;
 use crate::machine::ThreadAt;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
+use lithium_protocol::{ClientMessage, GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -133,30 +135,35 @@ impl Actions {
         }
     }
 
-    pub fn show(&mut self, thread: ThreadAt) -> u64 {
+    /// Of the thread shown, whose folder's status the daemon is asked for.
+    pub fn show(&mut self, thread: ThreadAt, around: &mut dyn Around) {
         if self.thread != Some(thread) {
             (self.thread, self.running, self.said, self.stage) = (Some(thread), None, None, Stage::Menu);
             self.read = Read::Reading;
             self.message.set_text("");
         }
         self.view.visible(true);
-        self.reading()
-    }
-
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-        self.message_box.visible(false);
-        self.stage = Stage::Menu;
-        if self.running.is_none() {
-            self.said = None;
+        let request = self.reading();
+        if !around.send(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
+            self.unanswered(DROPPED);
         }
     }
 
-    pub fn thread(&self) -> Option<ThreadAt> {
-        self.thread
+    /// Once the daemon has said how Git went, where it says what was done is taken, the folder is read again.
+    pub fn told(&mut self, taken: bool, around: &mut dyn Around) -> Done {
+        if taken
+            && around.reachable()
+            && let Some(thread) = self.thread
+        {
+            let request = self.reading();
+            if !around.send(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
+                self.unanswered(DROPPED);
+            }
+        }
+        Done::Draw
     }
 
-    pub fn reading(&mut self) -> u64 {
+    fn reading(&mut self) -> u64 {
         self.requests += 1;
         (self.asked, self.reading) = (self.requests, true);
         self.asked
@@ -352,14 +359,6 @@ impl Actions {
 
     fn on_files(&self) -> bool {
         !self.message.is_focused()
-    }
-
-    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        let at = self.window.pointed(row)?;
-        let Stage::Commit(form) = &mut self.stage else { return None };
-        form.cursor = at;
-        app.blur();
-        key_named("space").map(Pointed::Press)
     }
 
     pub fn draw(&mut self, app: &App, title: &str, folder: &str, down: Option<&str>, reachable: bool) {
@@ -812,6 +811,72 @@ impl Line {
             None => {}
         }
         view
+    }
+}
+
+impl Dialog for Actions {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the Git actions", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Git)
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        Dialog::draw(self, app, around);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+        self.message_box.visible(false);
+        self.stage = Stage::Menu;
+        if self.running.is_none() {
+            self.said = None;
+        }
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        let (took, asked) = Actions::key(self, app, key, around.reachable(), back);
+        match asked {
+            Some(Asked::Back) => return Done::Close,
+            Some(Asked::Act { request, act }) => {
+                if let Some(thread) = self.thread
+                    && !around.send(thread.machine, ClientMessage::GitAct { thread: thread.id, request, act })
+                {
+                    self.unanswered(DROPPED);
+                }
+            }
+            None => {}
+        }
+        if took {
+            return Done::Draw;
+        }
+        Dialog::draw(self, app, around);
+        Done::Passed
+    }
+
+    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let at = self.window.pointed(row)?;
+        let Stage::Commit(form) = &mut self.stage else { return None };
+        form.cursor = at;
+        app.blur();
+        key_named("space").map(Pointed::Press)
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        let Some(thread) = around.thread() else { return };
+        let folder = one_line(app, &folder_as_shown(&thread.folder, around.home()));
+        let (down, reachable) = (around.down(), around.reachable());
+        Actions::draw(self, app, &thread.title(), &folder, down, reachable);
     }
 }
 

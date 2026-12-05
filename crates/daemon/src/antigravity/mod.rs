@@ -911,7 +911,7 @@ impl AntigravityAgent {
                     taken = true;
                     turn.taken_up();
                     if !interrupted
-                        && translate::allowed_unasked(turn.selection().mode, request.kind.as_deref(), request.ours)
+                        && translate::allowed_unasked(turn.selection().mode, request.kind.as_deref(), request.own_read)
                     {
                         connection.adapter.send(&rpc::reply(id, chosen(request.allow_once)));
                         continue;

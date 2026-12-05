@@ -2,25 +2,24 @@
 //! thread followed. While the link to a machine is down nothing is sent to it or kept to send later: what is typed
 //! stays in the box.
 
-use crate::accounts::{self, Accounts};
-use crate::actions::{self, Actions};
-use crate::agents::{self, Agent, Agents, Lineage};
+use crate::actions::Actions;
+use crate::agents::{self, Agent, Lineage};
 use crate::attach::{self, Pasted};
-use crate::branches::{self, BranchPicker};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::child::ChildPane;
-use crate::chooser::{self, Chooser, Choosing, Chose, Part};
+use crate::chooser::{self, Choosing, Part};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::comments::{self, Context, Reference};
 use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
+use crate::dialogs::{Around, Awaited, Dialogs, Done, Kind};
 use crate::drafts::{Drafts, Written};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
-use crate::fork::{self, Fork};
+use crate::fork::Fork;
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
@@ -29,44 +28,41 @@ use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
-use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
+use crate::link::{Answered, DROPPED, Disconnected, On, Reach, Reconnected};
 use crate::links::{self, Target};
 use crate::list::{Chosen, Here, List, SPIN_EVERY, Stands, branch_shown, organizing, running_badge, standing_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
-use crate::machines_page::{self, MachinesPage};
+use crate::machines_page;
 use crate::menu::{self, Keyed, Menu};
 use crate::models::Catalog;
 use crate::notify::{Notifications, Watched};
 use crate::opener;
 use crate::page;
 use crate::panes::{Axis, Beside, Companion, Pane, Panes, Toward};
-use crate::projects::{self, ProjectPicker};
+use crate::projects;
 use crate::pull_request::{self, PullRequestId, PullRequestPane};
 use crate::recall::{self, Direction};
-use crate::rewind::{self, Rewind};
-use crate::schedules::{self, Schedules};
-use crate::search::{self, Search};
-use crate::settings::{self, Act, Apart, Section, Settings};
-use crate::setup::{Set, SetupPage};
+use crate::rewind::Rewind;
+use crate::search::{self, KeysFrom};
+use crate::settings::{self, Act, Apart, Section};
 use crate::terminal::{BarKeys, Scroll, TerminalFocused, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
 use crate::viewer::{self, FileId, FilePane};
 use crate::visibility;
 use crate::worktree::Choice;
-use crate::writer::{WriterPage, Wrote};
-use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
+use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
     ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestAct,
     PullRequestActed, PullRequestDetail, PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode,
-    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, Upload,
+    Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -205,25 +201,7 @@ pub fn build(
     let changes = Changes::new(app, &rooms.changes, named(), &clicks);
     let launcher = Launcher::new(app, &rooms.launcher, &clicks);
     let popup = Layer::new(app, &clicks, dialog::VIEW);
-    let dialog = popup.room();
-    let chooser = Chooser::new(app, dialog, named(), &clicks);
-    let branch_picker = BranchPicker::new(app, dialog, named(), &clicks);
-    let project_picker = ProjectPicker::new(app, dialog, named(), &clicks);
-    let agents = Agents::new(app, dialog, named(), &clicks);
-    let actions = Actions::new(app, dialog, named(), &clicks);
-    let accounts = Accounts::new(app, dialog, named(), &clicks, {
-        let now = now.clone();
-        Box::new(move || now())
-    });
-    let rewind = Rewind::new(app, dialog, named(), &clicks);
-    let fork = Fork::new(app, dialog, named(), &clicks);
-    let search = Search::new(app, dialog, named(), &clicks, home.clone());
-    let issues = Issues::new(app, dialog, named(), &clicks);
-    let schedules = Schedules::new(app, dialog, named(), &clicks);
-    let writer = WriterPage::new(app, dialog, named(), &clicks);
-    let setup_page = SetupPage::new(app, dialog, named(), &clicks);
-    let machines_page = MachinesPage::new(app, dialog, named(), &clicks);
-    let settings_view = Settings::new(app, dialog, named(), &clicks);
+    let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone());
     let page_keys = named();
     page_keys.clicked_in(&cue);
     let aside_keys = named();
@@ -239,29 +217,6 @@ pub fn build(
         main.add(&companion.absolute());
     }
     main.add(&refused);
-    for view in [
-        &chooser.view,
-        &branch_picker.view,
-        &project_picker.view,
-        &agents.view,
-        &actions.view,
-        &rewind.view,
-        &fork.view,
-        &search.view,
-    ] {
-        popup.add(view);
-    }
-    for view in [
-        &issues.view,
-        &accounts.view,
-        &schedules.view,
-        &writer.view,
-        &setup_page.view,
-        &machines_page.view,
-        &settings_view.view,
-    ] {
-        popup.add(view);
-    }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
     // Added last, over everything, as they ask only while it has the keyboard.
@@ -310,8 +265,7 @@ pub fn build(
             side_chat_wanted: None,
             shown,
             homing,
-            over: None,
-            under: None,
+            over: Over::default(),
             acting: false,
             followed: HashMap::new(),
             following,
@@ -327,7 +281,6 @@ pub fn build(
             kept: Vec::new(),
             offered: HashMap::new(),
             models,
-            defaults_of: None,
             list,
             panes: Panes::default(),
             laid: frame::Laid::default(),
@@ -345,32 +298,9 @@ pub fn build(
             rules,
             refused,
             refused_text,
-            chooser,
-            branch_picker,
-            project_picker,
-            agents,
-            actions,
-            rewind,
+            dialogs: Rc::new(RefCell::new(dialogs)),
             rewinding: HashMap::new(),
-            fork,
-            issues,
-            search,
-            searched_from: None,
-            keys_from: None,
             find_after: None,
-            accounts,
-            schedules,
-            schedules_on: Machine::HERE,
-            accounts_on: Machine::HERE,
-            issues_on: Machine::HERE,
-            schedules_of: HashMap::new(),
-            writer,
-            writer_on: Machine::HERE,
-            setup_page,
-            setup_of: None,
-            machines_page,
-            settings_view,
-            settings_from_list: false,
             home,
             machines,
             on,
@@ -459,7 +389,7 @@ pub fn build(
         move |cx| {
             if let Some(screen) = screen.upgrade() {
                 let mut screen = screen.borrow_mut();
-                if screen.over == Some(Over::Schedules) {
+                if screen.over.dialog == Some(Kind::Schedules) {
                     screen.draw_over(cx.app());
                 } else {
                     screen.age(cx.app());
@@ -473,9 +403,7 @@ pub fn build(
         move |cx| {
             if let Some(screen) = screen.upgrade() {
                 let mut screen = screen.borrow_mut();
-                if screen.over == Some(Over::Machines) {
-                    screen.draw_over(cx.app());
-                }
+                screen.draw_if(cx.app(), Kind::Machines);
                 screen.count_running(cx.app());
             }
         }
@@ -643,17 +571,8 @@ pub fn build(
                 }
                 _ => {}
             }
-            match screen.over {
-                Some(Over::Accounts) => screen.accounts.paste(cx.app(), text),
-                Some(Over::Machines) => {
-                    screen.machines_page.paste(text);
-                    screen.draw_over(cx.app());
-                }
-                _ => {}
-            }
-            if matches!(screen.over, Some(Over::Issues)) {
-                screen.issues.paste(text);
-                screen.draw_over(cx.app());
+            if let Some(kind) = screen.over.dialog {
+                screen.drive(cx.app(), kind, |dialogs, _| dialogs.get_mut(kind).paste(cx.app(), text));
             }
         }
     });
@@ -709,35 +628,16 @@ pub fn build(
     });
     // A change the screen makes itself, as it opens either, finds the screen borrowed and is skipped, waiting for
     // nothing.
-    screen.borrow().search.on_typed(after_pause(
+    screen.borrow().dialogs.borrow().search.on_typed(after_pause(
         &screen,
         search::PAUSE,
-        |screen| screen.search.typed(),
+        |screen| screen.dialogs.borrow_mut().search.typed(),
         Screen::search_due,
     ));
     screen.borrow().find.on_typed(after_pause(&screen, find::PAUSE, Screen::find_changed, Screen::find_due));
-    screen.borrow().branch_picker.on_typed({
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade()
-                && let Ok(mut screen) = screen.try_borrow_mut()
-            {
-                screen.branch_picker.typed();
-                screen.draw_over(cx.app());
-            }
-        }
-    });
-    screen.borrow().project_picker.on_typed({
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade()
-                && let Ok(mut screen) = screen.try_borrow_mut()
-            {
-                screen.project_picker.typed();
-                screen.draw_over(cx.app());
-            }
-        }
-    });
+    let dialogs = screen.borrow().dialogs.clone();
+    dialogs.borrow().branches.on_typed(redrawn(&screen, |dialogs| dialogs.branches.typed()));
+    dialogs.borrow().projects.on_typed(redrawn(&screen, |dialogs| dialogs.projects.typed()));
     screen.borrow().list.on_typed({
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -750,6 +650,19 @@ pub fn build(
     });
     message.on_submit(move |cx, text| screen.borrow_mut().send_typed(cx.app(), text, Sending::Steering));
     message.focus();
+}
+
+/// What is typed in a dialog's filter is taken, and what shows drawn again.
+fn redrawn(screen: &Rc<RefCell<Screen>>, typed: impl Fn(&mut Dialogs) + 'static) -> impl FnMut(&mut Cx<'_>) + 'static {
+    let screen = Rc::downgrade(screen);
+    move |cx| {
+        if let Some(screen) = screen.upgrade()
+            && let Ok(mut screen) = screen.try_borrow_mut()
+        {
+            typed(&mut screen.dialogs.borrow_mut());
+            screen.draw_over(cx.app());
+        }
+    }
 }
 
 /// `due` acts on a change only if it is the last, once typing has paused for `pause`.
@@ -788,27 +701,31 @@ enum Shown {
     New(New),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Over {
-    List,
-    /// The details column has the keys. Nothing shows over the page, and any key but its own is the page's.
-    Details,
-    Chooser,
-    Branches,
-    Projects,
-    Agents,
-    Actions,
-    Rewind,
-    Fork,
-    Issues,
-    Search,
-    Keys,
-    Accounts,
-    Schedules,
-    Writer,
-    Setup,
-    Machines,
-    Settings,
+/// What covers the page: a column with the keys, and a dialog that may show over that column or over the page.
+#[derive(Default)]
+struct Over {
+    /// The column a dialog shows over, which has the keys again once it goes.
+    beneath: Option<Column>,
+    dialog: Option<Kind>,
+    /// While the palette or the keys view shows, the dialog it went over, if it went over one, with what had the
+    /// keyboard in it, for escape to give back.
+    searched_from: Option<(Option<Kind>, Option<AnyWidget>)>,
+}
+
+impl Over {
+    fn is_none(&self) -> bool {
+        self.beneath.is_none() && self.dialog.is_none()
+    }
+
+    /// The column that has the keys, which it has while no dialog shows.
+    fn column(&self) -> Option<Column> {
+        self.beneath.filter(|_| self.dialog.is_none())
+    }
+
+    /// Whether something but the list shows over the page.
+    fn past_the_list(&self) -> bool {
+        !self.is_none() && self.column() != Some(Column::Threads)
+    }
 }
 
 /// As T3 Code's does, the page leaves a thread settled or archived while it shows, for the first open thread of `then`
@@ -820,35 +737,6 @@ enum Onward {
     Leaving { from: ThreadAt, then: Vec<ThreadAt> },
     /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
     Listed(Option<ThreadAt>),
-}
-
-impl Over {
-    fn pops_up(self) -> bool {
-        !matches!(self, Self::List | Self::Details)
-    }
-
-    fn is_about_the_thread(self) -> bool {
-        match self {
-            Self::List
-            | Self::Search
-            | Self::Keys
-            | Self::Issues
-            | Self::Accounts
-            | Self::Schedules
-            | Self::Writer
-            | Self::Setup
-            | Self::Machines
-            | Self::Settings => false,
-            Self::Details
-            | Self::Chooser
-            | Self::Branches
-            | Self::Projects
-            | Self::Agents
-            | Self::Actions
-            | Self::Rewind
-            | Self::Fork => true,
-        }
-    }
 }
 
 /// Where the keys go from what has them.
@@ -1060,7 +948,6 @@ struct SideChatStart {
 /// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
 const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
 
-const DROPPED: &str = "the link to the daemon dropped before it answered";
 const UNREACHED: &str = "the daemon could not be reached";
 
 const DELETED: &str = "this conversation was deleted";
@@ -1090,9 +977,7 @@ fn around_box(rows: u16) -> (u16, u16) {
 struct Screen {
     shown: Shown,
     homing: bool,
-    over: Option<Over>,
-    /// Only ever the list. `None` while no dialog shows, or one shows over the panes.
-    under: Option<Over>,
+    over: Over,
     /// The list has the keys only for the actions of the thread shown, and gives them back once it asks nothing more.
     acting: bool,
     followed: HashMap<ThreadAt, Thread>,
@@ -1116,7 +1001,6 @@ struct Screen {
     kept: Vec<Kept>,
     offered: HashMap<Machine, Offered>,
     models: Catalog,
-    defaults_of: Option<ProjectAt>,
     list: List,
     panes: Panes,
     laid: frame::Laid,
@@ -1140,37 +1024,12 @@ struct Screen {
     /// Why the pane that has the keys was not split, until the next key or click.
     refused: View,
     refused_text: Text,
-    chooser: Chooser,
-    branch_picker: BranchPicker,
-    project_picker: ProjectPicker,
-    agents: Agents,
-    actions: Actions,
-    rewind: Rewind,
+    /// Lent out, with the screen around them, while one of them acts.
+    dialogs: Rc<RefCell<Dialogs>>,
     /// The prompt of the message rewound to before, which goes back to the box once the thread is rewound, and the
     /// timer that gives up after [`REWIND_WITHIN`].
     rewinding: HashMap<(ThreadAt, ItemId), (String, TimerId)>,
-    fork: Fork,
-    issues: Issues,
-    issues_on: Machine,
-    search: Search,
-    /// With what had the keyboard in it, for escape to give back.
-    searched_from: Option<(Over, Option<AnyWidget>)>,
-    keys_from: Option<KeysFrom>,
     find_after: Option<(ThreadAt, String, ItemId)>,
-    accounts: Accounts,
-    accounts_on: Machine,
-    schedules: Schedules,
-    schedules_on: Machine,
-    /// Followed once the view has first shown there; `None` until its daemon has told the tasks and its time zone.
-    schedules_of: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
-    writer: WriterPage,
-    writer_on: Machine,
-    setup_page: SetupPage,
-    /// The project whose setup command shows.
-    setup_of: Option<ProjectAt>,
-    machines_page: MachinesPage,
-    settings_view: Settings,
-    settings_from_list: bool,
     home: Option<String>,
     machines: Machines,
     on: Machine,
@@ -1364,49 +1223,9 @@ enum Sending {
     ThenNew,
 }
 
-fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
-    match over {
-        Over::Chooser if chooser.shows_modes_only() => Some(Command::Mode),
-        Over::Chooser if chooser.shows_run_context() => Some(Command::Host),
-        Over::Chooser => Some(Command::Model),
-        Over::Branches => Some(Command::Branch),
-        Over::Projects => Some(Command::Project),
-        Over::Agents => Some(Command::Agents),
-        Over::Actions => Some(Command::Git),
-        Over::Rewind => Some(Command::Rewind),
-        Over::Fork => Some(Command::Fork),
-        Over::Issues => Some(Command::Issues),
-        Over::Search => Some(Command::Palette),
-        Over::Keys => Some(Command::Keys),
-        Over::Settings => Some(Command::Settings),
-        // The list's own key that gives the page back is among its commands.
-        Over::List | Over::Details | Over::Accounts | Over::Schedules | Over::Writer | Over::Setup | Over::Machines => {
-            None
-        }
-    }
-}
-
 struct Rooms {
     changes: Room,
     launcher: Room,
-}
-
-struct KeysFrom {
-    heading: &'static str,
-    /// Including those the keys line had no room for.
-    own: Vec<Hint>,
-}
-
-const PLACES: [(Place, &str); 4] = [
-    (Place::Anywhere, "Anywhere but the terminal"),
-    (Place::Page, "On a thread's page"),
-    (Place::PageOrList, "On the page and in the list"),
-    (Place::List, "In the projects list"),
-];
-
-fn capitalized(text: &str) -> String {
-    let mut letters = text.chars();
-    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
 }
 
 const MESSAGE_LINES: u16 = 8;
@@ -1584,10 +1403,8 @@ impl Screen {
                     }
                     _ => {}
                 }
-                if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event
-                    && self.over == Some(Over::Issues)
-                {
-                    self.draw_over(app);
+                if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event {
+                    self.draw_if(app, Kind::Issues);
                 }
             }
             DaemonMessage::Event { thread, event } => {
@@ -1681,10 +1498,12 @@ impl Screen {
             }
             DaemonMessage::Writer { writer, writers } => {
                 self.offered.entry(machine).or_default().writer = Some((writer.clone(), writers.clone()));
-                if machine == self.writer_on {
-                    self.writer.told(writer.clone(), writers.clone());
-                    if self.over == Some(Over::Writer) {
-                        self.writer.draw(app);
+                let shows = self.over.dialog == Some(Kind::Writer);
+                let mut dialogs = self.dialogs.borrow_mut();
+                if machine == dialogs.writer.on() {
+                    dialogs.writer.told(writer.clone(), writers.clone());
+                    if shows {
+                        dialogs.writer.draw(app);
                     }
                 }
             }
@@ -1798,12 +1617,13 @@ impl Screen {
                 self.models.listed(machine, agent.clone(), models.clone());
                 self.refresh(app);
                 self.name_models(app);
-                if machine == self.chooser_on() && self.over == Some(Over::Chooser) {
-                    self.chooser.listed(app, agent, models.clone());
+                let mut dialogs = self.dialogs.borrow_mut();
+                if machine == dialogs.chooser.on(self.on) && self.over.dialog == Some(Kind::Chooser) {
+                    dialogs.chooser.listed(app, agent, models.clone());
                 }
-                if machine == self.writer_on && self.over == Some(Over::Writer) {
-                    self.writer.listed(agent, models.clone());
-                    self.writer.draw(app);
+                if machine == dialogs.writer.on() && self.over.dialog == Some(Kind::Writer) {
+                    dialogs.writer.listed(agent, models.clone());
+                    dialogs.writer.draw(app);
                 }
             }
             DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
@@ -1831,9 +1651,7 @@ impl Screen {
                 self.branches.insert(at, listed.clone());
                 if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
                     self.refresh(app);
-                    if self.over == Some(Over::Branches) {
-                        self.draw_over(app);
-                    }
+                    self.draw_if(app, Kind::Branches);
                 }
             }
             DaemonMessage::Switched { folder, refused, .. } => {
@@ -1863,27 +1681,21 @@ impl Screen {
             }
             DaemonMessage::Linear { request, answer } => self.linear_said(app, *request, answer),
             DaemonMessage::Found { request, threads, messages } => {
-                if self.search.found(*request, threads, messages) && self.over == Some(Over::Search) {
-                    self.draw_over(app);
+                let found = self.dialogs.borrow_mut().search.found(*request, threads, messages);
+                if found {
+                    self.draw_if(app, Kind::Search);
                 }
             }
             DaemonMessage::Schedules { tasks, time_zone } => {
-                self.schedules_of.insert(machine, Some((tasks.clone(), time_zone.clone())));
-                if machine == self.schedules_on {
-                    self.schedules.listed(tasks.clone(), time_zone);
-                    if self.over == Some(Over::Schedules) {
-                        self.draw_over(app);
-                    }
-                }
+                let (tasks, zone) = (tasks.clone(), time_zone.clone());
+                self.drive(app, Kind::Schedules, |dialogs, _| dialogs.schedules.told(machine, tasks, zone));
             }
             DaemonMessage::ScheduleActed { request, refused } => {
-                self.schedules.acted(*request, refused.as_deref());
-                if self.over == Some(Over::Schedules) {
-                    self.draw_over(app);
-                }
+                self.dialogs.borrow_mut().schedules.acted(*request, refused.as_deref());
+                self.draw_if(app, Kind::Schedules);
             }
             DaemonMessage::Reachability { by, listening } if machine == Machine::HERE => {
-                self.machines_page.reached(*by, listening.clone());
+                self.dialogs.borrow_mut().machines.reached(*by, listening.clone());
                 self.redraw(app);
             }
             // Of another machine's daemon, which this one has no say in.
@@ -1905,9 +1717,7 @@ impl Screen {
             self.follow_shown(app);
         }
         // Settings' choices may show anything a daemon tells.
-        if self.over == Some(Over::Settings) {
-            self.draw_over(app);
-        }
+        self.draw_if(app, Kind::Settings);
         self.visit();
     }
 
@@ -1921,7 +1731,7 @@ impl Screen {
         if key.matches("ctrl+c") {
             self.kept_drafts.flush();
         }
-        if self.over == Some(Over::Details) {
+        if self.over.column() == Some(Column::Details) {
             if self.details_key(app, key) {
                 return true;
             }
@@ -1931,8 +1741,8 @@ impl Screen {
         {
             return true;
         }
-        if let Some(over) = self.over {
-            return self.over_key(app, over, key);
+        if !self.over.is_none() {
+            return self.over_key(app, key);
         }
         if let Some(companion) = self.keys_in() {
             return self.companion_key(app, companion, key);
@@ -2054,7 +1864,7 @@ impl Screen {
     /// text, which is the left button's to select.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         self.touch(app);
-        if self.over == Some(Over::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
+        if self.over.column() == Some(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
         let right =
@@ -2112,11 +1922,12 @@ impl Screen {
             _ => None,
         };
         // A click on what the list asks, which shows over the page, answers there.
-        if beside && self.over == Some(Over::List) && !self.list.asks_the_user() && self.works(app, Command::Threads) {
+        let listing = self.over.column() == Some(Column::Threads);
+        if beside && listing && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
         } else if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
             match listed {
-                Some(_) => self.cover(app, Over::List),
+                Some(_) => self.cover_column(app, Column::Threads),
                 None => self.show_list(app),
             }
         }
@@ -2169,7 +1980,7 @@ impl Screen {
         match press {
             details::Press::Run(command) => {
                 // The threads may have the keys, and a pane's command works only on the page.
-                if self.over.is_some() {
+                if !self.over.is_none() {
                     self.reveal(app);
                 }
                 if self.works(app, command) {
@@ -2179,8 +1990,8 @@ impl Screen {
             details::Press::PullRequest(id) => self.open_pull_request(app, id),
             details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
             details::Press::MoreAgents(group) => {
-                self.cover(app, Over::Agents);
-                self.agents.show_whole(group);
+                self.cover(app, Kind::Agents);
+                self.dialogs.borrow_mut().agents.show_whole(group);
                 self.draw_over(app);
             }
             details::Press::Parent(thread) => self.open(app, thread),
@@ -2222,7 +2033,7 @@ impl Screen {
             return;
         }
         if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
-            self.cover(app, Over::List);
+            self.cover_column(app, Column::Threads);
         }
         self.run(app, Command::ThreadActions);
     }
@@ -2230,41 +2041,29 @@ impl Screen {
     /// Every view with rows but the threads, which [`Self::mouse`] takes, has the keyboard, so the key that chooses
     /// reaches it.
     fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        match self.over {
-            None => match self.keys_in() {
-                None => self.point_page(app, row),
-                Some(Companion::Changes) => self.changes.point(row),
-                Some(Companion::Launcher) => self.launcher.point(row),
-                Some(Companion::Child(id)) => {
-                    let conversation = self.child(id)?.clone();
-                    let did = conversation.borrow_mut().point(app, row)?;
-                    self.act_on(app, id.machine, did);
-                    self.draw_companions(app);
-                    Some(Pointed::Marked)
-                }
-                Some(Companion::PullRequest(id)) => {
-                    let pointed = self.pull_request_panes.get_mut(&id)?.point(row);
-                    self.read_more_pull_request_changes(app, id);
-                    pointed
-                }
-                Some(Companion::Terminal(_) | Companion::File(_)) => None,
-            },
-            Some(Over::List | Over::Details) => None,
-            Some(Over::Chooser) => self.chooser.point(app, row),
-            Some(Over::Branches) => self.branch_picker.point(row),
-            Some(Over::Projects) => self.project_picker.point(row),
-            Some(Over::Agents) => self.agents.point(row),
-            Some(Over::Actions) => self.actions.point(app, row),
-            Some(Over::Rewind) => self.rewind.point(row),
-            Some(Over::Fork) => self.fork.point(row),
-            Some(Over::Issues) => self.issues.point(row),
-            Some(Over::Search | Over::Keys) => self.search.point(row),
-            Some(Over::Accounts) => self.accounts.point(row),
-            Some(Over::Schedules) => self.schedules.point(app, row),
-            Some(Over::Writer) => self.writer.point(row),
-            Some(Over::Setup) => self.setup_page.point(app, row),
-            Some(Over::Machines) => self.machines_page.point(row),
-            Some(Over::Settings) => self.settings_view.point(row),
+        if let Some(kind) = self.over.dialog {
+            return self.dialogs.borrow_mut().get_mut(kind).point(app, row);
+        }
+        if !self.over.is_none() {
+            return None;
+        }
+        match self.keys_in() {
+            None => self.point_page(app, row),
+            Some(Companion::Changes) => self.changes.point(row),
+            Some(Companion::Launcher) => self.launcher.point(row),
+            Some(Companion::Child(id)) => {
+                let conversation = self.child(id)?.clone();
+                let did = conversation.borrow_mut().point(app, row)?;
+                self.act_on(app, id.machine, did);
+                self.draw_companions(app);
+                Some(Pointed::Marked)
+            }
+            Some(Companion::PullRequest(id)) => {
+                let pointed = self.pull_request_panes.get_mut(&id)?.point(row);
+                self.read_more_pull_request_changes(app, id);
+                pointed
+            }
+            Some(Companion::Terminal(_) | Companion::File(_)) => None,
         }
     }
 
@@ -2278,21 +2077,22 @@ impl Screen {
         Some(Pointed::Marked)
     }
 
-    fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
-        let shown_by = shown_by(over, &self.chooser);
-        let others: &[Command] = match over {
-            Over::List => {
-                &[Command::ThreadsColumn, Command::DetailsColumn, Command::Settings, Command::Focus(Toward::Right)]
-            }
-            _ => &[],
+    fn over_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let dialog = self.over.dialog;
+        let listing = self.over.column() == Some(Column::Threads);
+        let shown_by = dialog.and_then(|kind| self.dialogs.borrow().get(kind).opened_by());
+        let others: &[Command] = match listing {
+            true => &[Command::ThreadsColumn, Command::DetailsColumn, Command::Settings, Command::Focus(Toward::Right)],
+            // The list's own key that gives the page back is among its commands.
+            false => &[],
         };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
         // A question the list asks takes every key itself.
         let asks = self.list.asks_the_user();
-        let pressed = self.pressed(key, |command| match over {
+        let pressed = self.pressed(key, |command| match listing {
             // A key bound to one of the list's own commands after these is the list's.
-            Over::List => Some(self.works(app, command) && !(asks && self.leaves_the_list(command))),
-            _ => commands.contains(&command).then_some(true),
+            true => Some(self.works(app, command) && !(asks && self.leaves_the_list(command))),
+            false => commands.contains(&command).then_some(true),
         });
         let back = matches!(pressed, Pressed::Runs(command) if Some(command) == shown_by);
         if let Pressed::Runs(command) = pressed
@@ -2302,12 +2102,16 @@ impl Screen {
             self.run(app, command);
             return true;
         }
-        match over {
-            // The app's own keys, such as ctrl+c, still reach it.
-            Over::List => {
+        // The app's own keys, such as ctrl+c, still reach it.
+        match dialog {
+            Some(kind) => {
+                let took = self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around));
+                took && !key.matches("ctrl+c")
+            }
+            None if listing => {
                 let acting = std::mem::take(&mut self.acting);
                 let took = self.list_key(app, key) && !key.matches("ctrl+c");
-                if acting && self.over == Some(Over::List) {
+                if acting && self.over.column() == Some(Column::Threads) {
                     match self.list.asks_the_user() {
                         true => self.acting = true,
                         false => self.reveal(app),
@@ -2315,22 +2119,7 @@ impl Screen {
                 }
                 took
             }
-            Over::Details => self.details_key(app, key),
-            Over::Chooser => self.chooser_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Branches => self.branches_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Projects => self.projects_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Actions => self.actions_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Rewind => self.rewind_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Fork => self.fork_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Issues => self.issues_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Search | Over::Keys => self.search_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Accounts => self.accounts_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
-            Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
-            Over::Setup => self.setup_key(app, key) && !key.matches("ctrl+c"),
-            Over::Machines => self.machines_key(app, key) && !key.matches("ctrl+c"),
-            Over::Settings => self.settings_key(app, key, back) && !key.matches("ctrl+c"),
+            None => self.details_key(app, key),
         }
     }
 
@@ -2512,7 +2301,7 @@ impl Screen {
     }
 
     fn place(&self) -> Place {
-        if self.over == Some(Over::List) { Place::List } else { Place::Page }
+        if self.over.column() == Some(Column::Threads) { Place::List } else { Place::Page }
     }
 
     fn context(&self) -> keys::Context {
@@ -2551,8 +2340,8 @@ impl Screen {
         }
         let in_terminal = matches!(self.keys_in(), Some(Companion::Terminal(_)));
         match command {
-            Command::Palette => !in_terminal && self.over != Some(Over::Search),
-            Command::Keys => !in_terminal && self.over != Some(Over::Keys),
+            Command::Palette => !in_terminal && self.over.dialog != Some(Kind::Search),
+            Command::Keys => !in_terminal && self.over.dialog != Some(Kind::Keys),
             Command::Threads | Command::AddProject | Command::Settings => !self.starting(),
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
@@ -2643,26 +2432,30 @@ impl Screen {
         let stays =
             matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings | Command::Focus(_));
         let either = keys::entry_of(command).place == Place::PageOrList;
-        self.over == Some(Over::List) && either && !self.lists(command) && !stays
+        self.over.column() == Some(Column::Threads) && either && !self.lists(command) && !stays
     }
 
     fn panes_have_the_screen(&self) -> bool {
-        matches!(self.over, None | Some(Over::List))
+        self.over.is_none() || self.over.column() == Some(Column::Threads)
     }
 
     /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
     /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
     /// something.
     fn focus_to(&self, toward: Toward) -> Option<Focus> {
-        match (self.over, toward) {
-            (Some(Over::List), Toward::Right) if !self.list.asks_the_user() => Some(Focus::Panes(Toward::Left)),
-            (Some(Over::Details), Toward::Left) => Some(Focus::Panes(Toward::Right)),
-            (None, _) => match (self.laid.beside(self.panes.keys(), toward), toward) {
-                (Some(pane), _) => Some(Focus::Pane(pane)),
-                (None, Toward::Left) if !self.starting() => Some(Focus::List),
-                (None, Toward::Right) if self.columns.details > 0 && self.details.takes_keys() => Some(Focus::Details),
+        if !self.over.is_none() {
+            return match (self.over.column(), toward) {
+                (Some(Column::Threads), Toward::Right) if !self.list.asks_the_user() => {
+                    Some(Focus::Panes(Toward::Left))
+                }
+                (Some(Column::Details), Toward::Left) => Some(Focus::Panes(Toward::Right)),
                 _ => None,
-            },
+            };
+        }
+        match (self.laid.beside(self.panes.keys(), toward), toward) {
+            (Some(pane), _) => Some(Focus::Pane(pane)),
+            (None, Toward::Left) if !self.starting() => Some(Focus::List),
+            (None, Toward::Right) if self.columns.details > 0 && self.details.takes_keys() => Some(Focus::Details),
             _ => None,
         }
     }
@@ -2702,8 +2495,8 @@ impl Screen {
             self.reveal(app);
         }
         match command {
-            Command::Palette => self.show_search(app, Over::Search),
-            Command::Keys => self.show_search(app, Over::Keys),
+            Command::Palette => self.show_search(app, Kind::Search),
+            Command::Keys => self.show_search(app, Kind::Keys),
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
@@ -2780,7 +2573,7 @@ impl Screen {
                 }
                 Some(Focus::Details) => {
                     self.details.mark();
-                    self.cover(app, Over::Details);
+                    self.cover_column(app, Column::Details);
                 }
                 None => {}
             },
@@ -2790,15 +2583,15 @@ impl Screen {
                     page.scroll(scroll);
                 }
             }
-            Command::Rewind => self.cover(app, Over::Rewind),
-            Command::Fork => self.cover(app, Over::Fork),
+            Command::Rewind => self.cover(app, Kind::Rewind),
+            Command::Fork => self.cover(app, Kind::Fork),
             Command::SideChat => {
                 let text = self.message.text();
                 self.start_side_chat(app, &text);
             }
             Command::AddToChat => self.add_to_chat(app),
             Command::DeleteSideChat => self.ask_to_delete_side_chat(app),
-            Command::Agents => self.cover(app, Over::Agents),
+            Command::Agents => self.cover(app, Kind::Agents),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.draw(app);
@@ -3280,9 +3073,9 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(app, conversation.borrow().found());
         }
-        let (hints, cue, aside) = match self.over {
-            None if self.keys_in().is_none() => (hints, cue, aside),
-            Some(Over::Details) => (details::HINTS.to_vec(), details::HINTS.to_vec(), None),
+        let (hints, cue, aside) = match self.over.column() {
+            _ if self.over.is_none() && self.keys_in().is_none() => (hints, cue, aside),
+            Some(Column::Details) => (details::HINTS.to_vec(), details::HINTS.to_vec(), None),
             _ => (Vec::new(), Vec::new(), None),
         };
         let width = usize::from(self.lane.width());
@@ -3320,7 +3113,7 @@ impl Screen {
         let side_chats = side_chats.iter().filter(|chat| asking(chat)).count();
         // Under a dialog, the key reaches no page.
         let reached = |key: Option<String>| {
-            let key = key.filter(|_| !self.over.is_some_and(Over::pops_up));
+            let key = key.filter(|_| self.over.dialog.is_none());
             key.map(|key| format!(" · {key}")).unwrap_or_default()
         };
         let (threads_key, agents_key) = (reached(threads_key), reached(agents_key));
@@ -3620,32 +3413,10 @@ impl Screen {
             (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch.clone()),
             (false, _) => None,
         };
-        self.cover(app, Over::Branches);
-        self.branch_picker.show(base, chosen);
+        self.cover(app, Kind::Branches);
+        self.dialogs.borrow_mut().branches.show(base, chosen);
         self.ask_branches();
         self.draw_over(app);
-    }
-
-    fn branches_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let folder = self.shown_folder().map(|folder| (self.on, folder));
-        let listed = folder.and_then(|folder| self.branches.get(&folder));
-        let Some(chose) = self.branch_picker.key(key, listed, back) else { return false };
-        match chose {
-            None => self.draw_over(app),
-            Some(branches::Chose::Back) => self.reveal(app),
-            Some(branches::Chose::Branch(branch)) if self.branch_picker.chooses_base() => {
-                if let Shown::New(new) = &mut self.shown {
-                    new.base = Some(branch.name);
-                }
-                self.reveal(app);
-            }
-            Some(branches::Chose::Branch(branch)) => {
-                let shown = branch.local_name().to_owned();
-                self.switch_folder(app, branch.name, shown, false);
-            }
-            Some(branches::Chose::Create(name)) => self.switch_folder(app, name.clone(), name, true),
-        }
-        true
     }
 
     /// The strip names the branch as `shown` until the daemon has answered.
@@ -3706,8 +3477,7 @@ impl Screen {
         let machines = self.run_on().into_iter().map(|(machine, _)| (machine, self.machines.name(machine).to_owned()));
         let (machines, on) = (machines.collect(), self.on);
         let worktree = self.offers_workspace().then(|| self.choice.is_on());
-        self.defaults_of = None;
-        self.cover_with_chooser(app, Choosing::RunOn { machines, on, worktree });
+        self.cover_with_chooser(app, None, Choosing::RunOn { machines, on, worktree });
     }
 
     /// The project the new thread shown is in, which is none while it has no folder.
@@ -3721,31 +3491,9 @@ impl Screen {
         if !projects::any_to_choose(&self.list.pickable(self.on, None)) {
             return self.run(app, Command::AddProject);
         }
-        self.cover(app, Over::Projects);
-        self.project_picker.show();
+        self.cover(app, Kind::Projects);
+        self.dialogs.borrow_mut().projects.show();
         self.draw_over(app);
-    }
-
-    fn projects_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let offered = self.list.pickable(self.on, self.new_project());
-        let Some(chose) = self.project_picker.key(key, &offered, back) else { return false };
-        match chose {
-            None => self.draw_over(app),
-            Some(projects::Chose::Back) => self.reveal(app),
-            Some(projects::Chose::Project(project)) => {
-                self.reveal(app);
-                if let Some(folder) =
-                    self.list.on(project.machine).project(project.id).map(|found| found.folder.clone())
-                {
-                    self.move_new(app, project.machine, folder);
-                }
-            }
-            Some(projects::Chose::Add) => {
-                self.reveal(app);
-                self.run(app, Command::AddProject);
-            }
-        }
-        true
     }
 
     /// What was typed stays in the box, as T3 Code moves a draft.
@@ -3784,7 +3532,7 @@ impl Screen {
         }
         conversation.tick(app);
         drop(conversation);
-        if self.over == Some(Over::Agents) {
+        if self.over.dialog == Some(Kind::Agents) {
             self.draw_over(app);
         } else if self.page_shows() && self.say_details(app) != self.detailed.get() {
             self.refresh(app);
@@ -4057,7 +3805,7 @@ impl Screen {
 
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) {
         self.homing = false;
-        let listed = self.over == Some(Over::List);
+        let listed = self.over.column() == Some(Column::Threads);
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
@@ -4133,7 +3881,7 @@ impl Screen {
         self.find_waiting(app);
         let went_on = self.onward.take_if(|onward| matches!(onward, Onward::Listed(_)));
         if listed && went_on == Some(Onward::Listed(self.shown_id())) {
-            self.cover(app, Over::List);
+            self.cover_column(app, Column::Threads);
         }
     }
 
@@ -4163,14 +3911,14 @@ impl Screen {
     fn show_list(&mut self, app: &App) {
         let (folder, agent, project) = self.here();
         self.list.choose(&self.list_here(&folder, agent.as_deref(), project));
-        self.cover(app, Over::List);
+        self.cover_column(app, Column::Threads);
     }
 
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
-        let listing = self.beneath() == Some(Over::List);
+        let listing = self.over.beneath == Some(Column::Threads);
         self.columns = self.share(app, self.panes.zoomed());
-        if self.over == Some(Over::Details) && self.columns.details == 0 {
+        if self.over.column() == Some(Column::Details) && self.columns.details == 0 {
             return self.reveal(app);
         }
         self.laid = frame::lay_out(&self.panes, self.columns.middle, height);
@@ -4211,7 +3959,7 @@ impl Screen {
         self.list.view.width(self.threads.width()).visible(beside || listing);
         self.main.visible(beside || !listing);
         self.popup.fit(app, width, height);
-        self.popup.view.visible(self.over.is_some_and(Over::pops_up));
+        self.popup.view.visible(self.over.dialog.is_some());
         self.list.popup.fit(app, width, height);
         // Every change to the panes is laid out here, so each is kept as it is made.
         self.keep_panes();
@@ -4224,7 +3972,7 @@ impl Screen {
         let wants = frame::Wants {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),
-            listing: self.beneath() == Some(Over::List),
+            listing: self.over.beneath == Some(Column::Threads),
             panes: together.then_some(columns),
         };
         frame::share(width, wants)
@@ -4267,13 +4015,6 @@ impl Screen {
         }
     }
 
-    fn beneath(&self) -> Option<Over> {
-        match self.over {
-            Some(over) if over.pops_up() => self.under,
-            over => over,
-        }
-    }
-
     fn toggle_column(&mut self, app: &App, column: Column) {
         let columns = |shared: Columns| match column {
             Column::Threads => shared.threads,
@@ -4283,9 +4024,9 @@ impl Screen {
         self.frame(app);
         let said = (columns(self.columns) == were).then(|| column_said(column, shows));
         self.notes.retain(|note| *note != column_said(column, !shows));
-        match (self.over, said) {
-            (Some(Over::List), Some(said)) => self.list.say(said),
-            (Some(Over::List), None) => self.list.unsay(),
+        match (self.over.column(), said) {
+            (Some(Column::Threads), Some(said)) => self.list.say(said),
+            (Some(Column::Threads), None) => self.list.unsay(),
             (_, Some(said)) => self.note(said),
             (_, None) => {}
         }
@@ -4293,16 +4034,14 @@ impl Screen {
     }
 
     fn page_shows(&self) -> bool {
-        match self.beneath() {
-            None => true,
-            Some(Over::List) => self.columns.threads > 0,
-            Some(Over::Details) => true,
-            Some(_) => false,
+        match self.over.beneath {
+            None | Some(Column::Details) => true,
+            Some(Column::Threads) => self.columns.threads > 0,
         }
     }
 
     fn threads_show(&self) -> bool {
-        self.columns.threads > 0 || self.beneath() == Some(Over::List)
+        self.columns.threads > 0 || self.over.beneath == Some(Column::Threads)
     }
 
     fn draw_threads(&mut self, app: &App) {
@@ -4328,27 +4067,45 @@ impl Screen {
         }
     }
 
-    fn cover(&mut self, app: &App, over: Over) {
-        self.acting = false;
-        let covered = self.over.replace(over);
-        self.tell_showing(app);
-        match covered {
-            Some(shown) if over.pops_up() && !shown.pops_up() => {
-                if shown == Over::List {
-                    self.list.hide();
-                }
-                self.under = Some(shown);
-            }
+    /// The dialog shows over what showed, the column with the keys staying beneath it.
+    fn cover(&mut self, app: &App, kind: Kind) {
+        match self.over.dialog.take() {
             Some(shown) => self.hide(shown),
+            None if self.over.beneath == Some(Column::Threads) => self.list.hide(),
             None => {}
         }
-        if !over.pops_up()
-            && let Some(under) = self.under.take().filter(|under| *under != over)
-        {
-            self.hide(under);
+        self.put_up(app, kind);
+    }
+
+    fn put_up(&mut self, app: &App, kind: Kind) {
+        self.acting = false;
+        self.over.dialog = Some(kind);
+        self.tell_showing(app);
+        app.blur();
+        self.ask_models();
+        self.frame(app);
+        self.draw_threads(app);
+        self.refresh(app);
+        self.draw_companions(app);
+        // Shown, and given the keyboard, once it covers the page.
+        self.lend(|dialogs, around| dialogs.get_mut(kind).shown(app, around));
+    }
+
+    /// The column has the keys, and whatever showed over the page goes.
+    fn cover_column(&mut self, app: &App, column: Column) {
+        self.acting = false;
+        let dialog = self.over.dialog.take();
+        let beneath = self.over.beneath.replace(column);
+        self.tell_showing(app);
+        if let Some(dialog) = dialog {
+            self.hide(dialog);
+        }
+        // A column a dialog showed over keeps its place as it gets the keys back.
+        if let Some(beneath) = beneath.filter(|beneath| dialog.is_none() || *beneath != column) {
+            self.hide_column(beneath);
         }
         app.blur();
-        if over == Over::List {
+        if column == Column::Threads {
             let (folder, agent, project) = self.here();
             let here = self.list_here(&folder, agent.as_deref(), project);
             self.list.show(&here);
@@ -4358,110 +4115,156 @@ impl Screen {
         self.draw_threads(app);
         self.refresh(app);
         self.draw_companions(app);
-        match over {
-            Over::List | Over::Details => {}
-            // Shown, and given the keyboard, once it covers the page.
-            Over::Chooser | Over::Branches | Over::Projects => {}
-            Over::Agents => {
-                let (title, agents) = self.agents_of().unwrap_or_default();
-                self.agents.show(app, &title, agents);
-            }
-            Over::Actions | Over::Issues => self.draw_over(app),
-            Over::Rewind => {
-                if let Shown::Thread(conversation) = &self.shown {
-                    self.rewind.show(app, conversation.borrow().thread());
+    }
+
+    /// Lends the dialogs, with the screen around them, to `lent`, which must not reach the dialogs through the screen.
+    fn lend<R>(&mut self, lent: impl FnOnce(&mut Dialogs, &mut dyn Around) -> R) -> R {
+        let dialogs = Rc::clone(&self.dialogs);
+        let mut dialogs = dialogs.borrow_mut();
+        lent(&mut dialogs, self)
+    }
+
+    /// Does what the dialog of `kind` makes of a key or an answer, and says whether the dialog took it.
+    fn drive(&mut self, app: &App, kind: Kind, made: impl FnOnce(&mut Dialogs, &mut dyn Around) -> Done) -> bool {
+        let done = self.lend(made);
+        let took = !matches!(done, Done::Passed);
+        self.done(app, kind, done);
+        took
+    }
+
+    fn done(&mut self, app: &App, kind: Kind, done: Done) {
+        match done {
+            Done::Passed | Done::Took => {}
+            Done::Draw => self.draw_if(app, kind),
+            Done::Close => self.put_away(app),
+            Done::Settings(said) => {
+                self.back_to_settings(app);
+                if let Some(said) = said {
+                    self.dialogs.borrow_mut().settings.tell(said);
                 }
             }
-            Over::Fork => {
-                if let Shown::Thread(conversation) = &self.shown {
-                    self.fork.show(app, conversation.borrow().thread());
+            Done::List => self.show_list(app),
+            Done::Open(thread) => self.open(app, thread),
+            Done::OpenBeside(thread) => self.open_beside(app, thread),
+            Done::Found { thread, find } => {
+                self.find_after = find.map(|(query, item)| (thread, query, item));
+                self.open(app, thread);
+                self.find_waiting(app);
+            }
+            Done::New { machine, folder, text } => {
+                let (_, agent, _) = self.here();
+                let new = self.new_from_here(machine, agent, folder);
+                self.show_page(app, machine, Shown::New(new));
+                if let Some(text) = text {
+                    self.message.set_text(&text);
+                    self.follow_box(app, false);
                 }
             }
-            // Shown, and given the keyboard, once they cover the page.
-            Over::Search | Over::Keys | Over::Setup => {}
-            Over::Accounts => {
-                self.accounts_on = self.on;
-                let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
-                let machine = self.machine_named(app, self.on);
-                self.accounts.show(app, accounts, machine);
+            Done::Run(command) => {
+                self.put_away(app);
+                // A command runs where the palette was opened, in the list or else on the page, but one that works
+                // anywhere runs over the view the palette covered.
+                let anywhere = keys::entry_of(command).place == Place::Anywhere;
+                if self.over.past_the_list() && !anywhere {
+                    self.reveal(app);
+                }
+                if self.works(app, command) {
+                    self.run(app, command);
+                }
             }
-            Over::Schedules => {
-                self.schedules_here();
-                self.schedules.show();
-                self.draw_over(app);
+            Done::OpenSettings(section) => {
+                self.put_away(app);
+                if self.over.past_the_list() {
+                    self.reveal(app);
+                }
+                if self.works(app, Command::Settings) {
+                    self.open_settings(app, Some(section));
+                }
             }
-            Over::Machines => {
-                self.machines_page.show();
-                self.draw_over(app);
+            Done::Take { agent, selection, part } => {
+                self.take_choice(agent, selection, part);
+                self.reveal(app);
             }
-            Over::Writer => {
-                self.writer_on = self.on;
-                let offered = self.offered(self.on);
-                let told = offered.and_then(|offered| offered.writer.clone());
-                let accounts = offered.map(|offered| offered.accounts.clone()).unwrap_or_default();
-                if let Some((writer, _)) = &told
-                    && self.up(self.on)
+            Done::Pick { agent, selection } => {
+                self.take_choice(agent, selection, Part::Model);
+                self.refresh(app);
+            }
+            Done::RunOn(machine) => {
+                self.reveal(app);
+                if let Some((machine, folder)) = self.run_on().into_iter().find(|(listed, _)| *listed == machine) {
+                    self.move_new(app, machine, folder);
+                }
+            }
+            Done::Worktree(worktree) => {
+                self.reveal(app);
+                if self.choice.is_on() != worktree && self.works(app, Command::Worktree) {
+                    self.run(app, Command::Worktree);
+                }
+            }
+            Done::MoveTo(project) => {
+                self.reveal(app);
+                if let Some(folder) =
+                    self.list.on(project.machine).project(project.id).map(|found| found.folder.clone())
                 {
-                    (self.send)(self.on, ClientMessage::Models { agent: writer.agent.clone() });
+                    self.move_new(app, project.machine, folder);
                 }
-                let machine = self.machine_named(app, self.on);
-                self.writer.show(app, told, accounts, machine);
             }
-            Over::Settings => {
-                self.settings_view.show();
-                self.draw_over(app);
+            Done::Base(branch) => {
+                if let Shown::New(new) = &mut self.shown {
+                    new.base = Some(branch);
+                }
+                self.reveal(app);
             }
+            Done::Switch { branch, shown, create } => self.switch_folder(app, branch, shown, create),
+            Done::Rewind { thread, message, files, prompt } => {
+                if self.reachable() && (self.send)(self.on, ClientMessage::Rewind { thread, message, files }) {
+                    let id = At::new(self.on, thread);
+                    let late = app.set_timeout(REWIND_WITHIN, move |cx| {
+                        let _ = cx.app().proxy().send(RewindLate(id, message));
+                    });
+                    self.rewinding.insert((id, message), (prompt, late));
+                }
+                self.reveal(app);
+            }
+            Done::Act(act) => self.settings_act(app, act),
+            Done::Apart(apart) => self.show_apart(app, apart),
         }
     }
 
     fn open_settings(&mut self, app: &App, at: Option<Section>) {
-        self.settings_from_list = self.over == Some(Over::List);
-        self.settings_view.open(at.unwrap_or(Section::General));
-        self.cover(app, Over::Settings);
+        let from_list = self.over.column() == Some(Column::Threads);
+        self.dialogs.borrow_mut().settings.open(at.unwrap_or(Section::General), from_list);
+        self.cover(app, Kind::Settings);
         if let Some(section) = at {
-            let chosen = self.settings_view.enter(section);
-            self.settings_chose(app, chosen);
+            self.drive(app, Kind::Settings, |dialogs, _| {
+                let chosen = dialogs.settings.enter(section);
+                dialogs.settings.chose(chosen)
+            });
         }
     }
 
     fn back_to_settings(&mut self, app: &App) {
-        if self.over == Some(Over::List) && !self.settings_from_list {
+        if self.over.column() == Some(Column::Threads) && !self.dialogs.borrow().settings.opened_from_list() {
             self.reveal(app);
         }
-        self.cover(app, Over::Settings);
+        self.cover(app, Kind::Settings);
     }
 
     fn project_settings(&mut self, app: &App, id: ProjectAt) {
         self.open_settings(app, Some(Section::Projects));
-        self.settings_view.choose(Act::Project(id));
+        self.dialogs.borrow_mut().settings.choose(Act::Project(id));
         self.settings_act(app, Act::Project(id));
-    }
-
-    fn settings_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let chosen = self.settings_view.key(key, back);
-        self.settings_chose(app, chosen);
-        true
-    }
-
-    fn settings_chose(&mut self, app: &App, chosen: Option<settings::Chosen>) {
-        match chosen {
-            Some(settings::Chosen::Close) if self.settings_from_list => self.show_list(app),
-            Some(settings::Chosen::Close) => self.reveal(app),
-            Some(settings::Chosen::Show(apart)) => self.show_apart(app, apart),
-            Some(settings::Chosen::Act(act)) => self.settings_act(app, act),
-            None => self.draw_over(app),
-        }
     }
 
     fn show_apart(&mut self, app: &App, apart: Apart) {
         match apart {
-            Apart::Keys => self.show_search(app, Over::Keys),
-            Apart::Schedules => self.cover(app, Over::Schedules),
+            Apart::Keys => self.show_search(app, Kind::Keys),
+            Apart::Schedules => self.cover(app, Kind::Schedules),
             Apart::Linear => self.show_issues(app, Issues::show_key),
             Apart::Machines => {
-                let asked = self.machines_page.open();
-                self.cover(app, Over::Machines);
-                self.machines_chose(app, asked);
+                let asked = self.dialogs.borrow_mut().machines.open();
+                self.cover(app, Kind::Machines);
+                self.drive(app, Kind::Machines, |dialogs, around| dialogs.machines.chose(asked, around));
             }
             Apart::Archived => {
                 self.show_list(app);
@@ -4475,7 +4278,7 @@ impl Screen {
         match act {
             Act::Notify(mode) => {
                 if let Some(refused) = self.notifications.choose(app, mode) {
-                    self.settings_view.tell(refused);
+                    self.dialogs.borrow_mut().settings.tell(refused);
                 }
             }
             Act::Mode(mode) => {
@@ -4483,7 +4286,7 @@ impl Screen {
                 if self.up(on) && (self.send)(on, ClientMessage::SetDefaultMode { mode }) {
                     self.offered.entry(on).or_default().default_mode = mode;
                 } else {
-                    self.settings_view.tell("Not changed, as the daemon could not be reached.");
+                    self.dialogs.borrow_mut().settings.tell("Not changed, as the daemon could not be reached.");
                 }
             }
             Act::Theme(choice) => {
@@ -4506,8 +4309,8 @@ impl Screen {
                 self.list.list_every_project(every);
                 self.list_changed(app);
             }
-            Act::Accounts => self.cover(app, Over::Accounts),
-            Act::Writer => self.cover(app, Over::Writer),
+            Act::Accounts => self.cover(app, Kind::Accounts),
+            Act::Writer => self.cover(app, Kind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
         }
@@ -4518,69 +4321,19 @@ impl Screen {
         self.machines.several().then(|| one_line(app, self.machines.name(machine)))
     }
 
-    fn settings_held(&self, app: &App) -> settings::Held {
-        let offered = self.offered(self.on);
-        let projects = self.machines.all().flat_map(|machine| {
-            let on = self.machine_named(app, machine).map(|name| format!(" on {name}"));
-            let projects = self.list.on(machine).projects().into_iter();
-            projects.map(move |project| {
-                let name = format!("{}{}", one_line(app, &project.title), on.as_deref().unwrap_or_default());
-                (At::new(machine, project.id), name, project)
-            })
-        });
-        settings::Held {
-            on: self.on,
-            models: self.models.clone(),
-            machine: self.machine_named(app, self.on),
-            theme: self.look.choice(),
-            themes: self.look.offered(),
-            notify: self.notifications.mode(),
-            visibility: self.visibility.chosen(),
-            every_project: self.interface.lists_every_project(),
-            accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
-            writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
-            mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
-            projects: projects.collect(),
-        }
-    }
-
     fn show_issues(&mut self, app: &App, show: fn(&mut Issues) -> issues::Asked) {
-        if std::mem::replace(&mut self.issues_on, self.on) != self.on {
-            self.issues.forget();
-        }
-        let asked = show(&mut self.issues);
-        self.cover(app, Over::Issues);
-        self.issues_asked(app, Some(asked));
-    }
-
-    fn machines_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let chosen = self.machines_page.key(key);
-        self.machines_chose(app, chosen);
-        true
-    }
-
-    fn machines_chose(&mut self, app: &App, chosen: Option<machines_page::Chosen>) {
-        match chosen {
-            Some(machines_page::Chosen::Back) => self.back_to_settings(app),
-            Some(machines_page::Chosen::Ask(asks)) => {
-                self.machines_ask(asks);
-                self.draw_over(app);
-            }
-            None => self.draw_over(app),
-        }
-    }
-
-    fn machines_ask(&mut self, asks: Vec<(u64, MachinesRequest)>) {
-        for (request, asked) in asks {
-            self.reach.ask(request, asked);
-        }
+        let asked = {
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.issues.open_on(self.on);
+            show(&mut dialogs.issues)
+        };
+        self.cover(app, Kind::Issues);
+        self.drive(app, Kind::Issues, |dialogs, around| dialogs.issues.asked(Some(asked), around));
     }
 
     fn machines_answered(&mut self, app: &App, answered: Answered) {
-        self.machines_page.answered(app, answered);
-        if self.over == Some(Over::Machines) {
-            self.draw_over(app);
-        }
+        self.dialogs.borrow_mut().machines.answered(app, answered);
+        self.draw_if(app, Kind::Machines);
     }
 
     /// A machine whose daemon refused this one's link is linked to again, as the change may be its learning that this
@@ -4606,10 +4359,11 @@ impl Screen {
         for (machine, name) in came.into_iter().chain(refused) {
             self.reach.link(machine, &name);
         }
-        if let Some(machines_page::Chosen::Ask(asks)) =
-            self.machines_page.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec())
-        {
-            self.machines_ask(asks);
+        let listed = self.dialogs.borrow_mut().machines.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
+        if let Some(machines_page::Chosen::Ask(asks)) = listed {
+            for (request, asked) in asks {
+                self.reach.ask(request, asked);
+            }
         }
         self.redraw(app);
     }
@@ -4626,24 +4380,25 @@ impl Screen {
         }
         self.list.forget(app, machine, after.clone(), self.shown_id());
         if self.on == machine {
-            let over = self.over;
+            let (listing, machines) =
+                (self.over.column() == Some(Column::Threads), self.over.dialog == Some(Kind::Machines));
             let (named, carried) = match &self.shown {
                 Shown::New(new) => (new.named.clone(), new.carried.clone()),
                 Shown::Thread(_) => (None, None),
             };
             self.show_home(app, None, named, carried);
             self.find_home(app);
-            match over {
-                Some(Over::Machines) => self.cover(app, Over::Machines),
-                Some(Over::List) => self.show_list(app),
-                _ => {}
+            if machines {
+                self.cover(app, Kind::Machines);
+            } else if listing {
+                self.show_list(app);
             }
         }
         self.disconnected.remove(&machine);
         self.offered.remove(&machine);
         self.models.forget(machine);
         self.opening.remove(&machine);
-        self.schedules_of.remove(&machine);
+        self.dialogs.borrow_mut().schedules.forget_machine(machine);
         self.wanted.take_if(|id| id.machine == machine);
         self.recalled.take_if(|(id, _)| id.machine == machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
@@ -4661,50 +4416,12 @@ impl Screen {
 
     fn show_setup(&mut self, app: &App, id: ProjectAt) {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)).cloned() else {
-            self.settings_view.tell("Not opened, as the daemon could not be reached.");
+            self.dialogs.borrow_mut().settings.tell("Not opened, as the daemon could not be reached.");
             return;
         };
         let name = self.list.project_named(app, id).map(|(title, on)| format!("{title}{on}")).unwrap_or_default();
-        self.setup_of = Some(id);
-        self.cover(app, Over::Setup);
-        self.setup_page.show(app, &project, &name);
-    }
-
-    fn setup_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        if self.setup_page.passes(key) {
-            return false;
-        }
-        match self.setup_page.key(app, key) {
-            Some(Set::Back) => self.back_to_settings(app),
-            Some(Set::Actions(actions)) => {
-                let project = self.setup_of.expect("the setup command shows only of a project");
-                if (self.send)(project.machine, ClientMessage::SetProjectActions { project: project.id, actions }) {
-                    self.opening(project.machine).push_back(Opening::SetActions);
-                    self.back_to_settings(app);
-                } else {
-                    self.back_to_settings(app);
-                    self.settings_view.tell("Not saved, as the daemon could not be reached.");
-                }
-            }
-            None => {}
-        }
-        true
-    }
-
-    fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let (agent, on) = (self.writer.agent(), self.writer_on);
-        match self.writer.key(app, key) {
-            Some(Wrote::Chose(writer)) if self.up(on) => {
-                if agent.as_ref() != Some(&writer.agent) {
-                    (self.send)(on, ClientMessage::Models { agent: writer.agent.clone() });
-                }
-                (self.send)(on, ClientMessage::SetWriter { writer });
-            }
-            Some(Wrote::Chose(_)) => {}
-            Some(Wrote::Back) => self.back_to_settings(app),
-            None => {}
-        }
-        true
+        self.cover(app, Kind::Setup);
+        self.dialogs.borrow_mut().setup.show(app, id, &project, &name);
     }
 
     fn choosing(&self) -> Option<(Selection, String)> {
@@ -4724,14 +4441,12 @@ impl Screen {
                 (offered.unwrap_or_default(), None)
             }
         };
-        self.defaults_of = None;
-        self.cover_with_chooser(app, Choosing::Model { agents, agent, selection, reported, effort });
+        self.cover_with_chooser(app, None, Choosing::Model { agents, agent, selection, reported, effort });
     }
 
     fn show_modes(&mut self, app: &App) {
         let Some((selection, agent)) = self.choosing() else { return };
-        self.defaults_of = None;
-        self.cover_with_chooser(app, Choosing::Mode { agent, selection });
+        self.cover_with_chooser(app, None, Choosing::Mode { agent, selection });
     }
 
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
@@ -4742,33 +4457,30 @@ impl Screen {
         let own = defaults.model.as_ref().map(|model| model.agent.as_str());
         let agents = offered.map(|offered| offered.offered_to_choose(own)).unwrap_or_default();
         let mode = offered.map(|offered| offered.default_mode).unwrap_or_default();
-        self.defaults_of = Some(id);
-        self.cover_with_chooser(app, Choosing::Defaults { title, agents, defaults, mode });
+        self.cover_with_chooser(app, Some(id), Choosing::Defaults { title, agents, defaults, mode });
     }
 
-    fn chooser_on(&self) -> Machine {
-        self.defaults_of.map_or(self.on, |project| project.machine)
-    }
-
-    fn cover_with_chooser(&mut self, app: &App, choosing: Choosing) {
-        let on = self.chooser_on();
-        self.cover(app, Over::Chooser);
+    /// `defaults` is the project whose defaults it chooses.
+    fn cover_with_chooser(&mut self, app: &App, defaults: Option<ProjectAt>, choosing: Choosing) {
+        let on = defaults.map_or(self.on, |project| project.machine);
+        self.cover(app, Kind::Chooser);
         let offered = self.offered(on);
         let remembered = offered.map(|offered| offered.remembered.clone()).unwrap_or_default();
         let names = offered.map(Offered::names).unwrap_or_default();
-        self.chooser.show(app, choosing, remembered, names);
-        for agent in self.chooser.agents().to_vec() {
+        let agents = {
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.chooser.show(app, defaults, choosing, remembered, names);
+            dialogs.chooser.agents().to_vec()
+        };
+        for agent in agents {
             (self.send)(on, ClientMessage::Models { agent });
         }
     }
 
     fn show_actions(&mut self, app: &App) {
         if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-            let request = self.actions.show(thread);
-            if !(self.send)(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
-                self.actions.unanswered(DROPPED);
-            }
-            self.cover(app, Over::Actions);
+            self.lend(|dialogs, around| dialogs.actions.show(thread, around));
+            self.cover(app, Kind::Actions);
         }
     }
 
@@ -4777,41 +4489,6 @@ impl Screen {
             Shown::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
             Shown::New(new) => self.new_agent(self.on, new),
         }
-    }
-
-    fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        match self.chooser.key(app, key, back) {
-            Some(Chose::Took { agent, selection, part }) => {
-                self.take_choice(agent, selection, part);
-                self.reveal(app);
-            }
-            Some(Chose::Picked { agent, selection }) => {
-                self.take_choice(agent, selection, Part::Model);
-                self.refresh(app);
-            }
-            Some(Chose::Machine(machine)) => {
-                self.reveal(app);
-                if let Some((machine, folder)) = self.run_on().into_iter().find(|(listed, _)| *listed == machine) {
-                    self.move_new(app, machine, folder);
-                }
-            }
-            Some(Chose::Worktree(worktree)) => {
-                self.reveal(app);
-                if self.choice.is_on() != worktree && self.works(app, Command::Worktree) {
-                    self.run(app, Command::Worktree);
-                }
-            }
-            Some(Chose::Back) if self.defaults_of.take().is_some() => self.back_to_settings(app),
-            Some(Chose::Back) => self.reveal(app),
-            Some(Chose::Defaults(defaults)) => {
-                let project = self.defaults_of.expect("the chooser sets defaults only of the project it shows");
-                if (self.send)(project.machine, ClientMessage::SetProjectDefaults { project: project.id, defaults }) {
-                    self.opening(project.machine).push_back(Opening::SetDefaults);
-                }
-            }
-            None => {}
-        }
-        true
     }
 
     fn take_choice(&mut self, agent: String, selection: Selection, part: Part) {
@@ -4868,7 +4545,7 @@ impl Screen {
             let tasks = conversation.thread().tasks.iter().filter(chose);
             named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
         }
-        if self.over == Some(Over::Settings) {
+        if self.over.dialog == Some(Kind::Settings) {
             let writer = self.offered(self.on).and_then(|offered| offered.writer.as_ref());
             named.extend(writer.map(|(writer, _)| (self.on, writer.agent.clone())));
             let projects = self.machines.all().flat_map(|machine| {
@@ -4937,32 +4614,17 @@ impl Screen {
 
     fn accounts_listed(&mut self, app: &App, machine: Machine, accounts: &[Account]) {
         self.offered.entry(machine).or_default().accounts = accounts.to_vec();
-        if machine == self.accounts_on {
-            self.accounts.listed(app, accounts.to_vec());
+        let writes = self.over.dialog == Some(Kind::Writer);
+        let mut dialogs = self.dialogs.borrow_mut();
+        if machine == dialogs.accounts.on() {
+            dialogs.accounts.listed(app, accounts.to_vec());
         }
-        if machine == self.writer_on {
-            self.writer.accounts(accounts.to_vec());
-            if self.over == Some(Over::Writer) {
-                self.writer.draw(app);
+        if machine == dialogs.writer.on() {
+            dialogs.writer.accounts(accounts.to_vec());
+            if writes {
+                dialogs.writer.draw(app);
             }
         }
-    }
-
-    fn accounts_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        match self.accounts.key(app, key, back) {
-            Some(accounts::Chosen::Change(change)) => {
-                let on = self.accounts_on;
-                if self.up(on) && (self.send)(on, ClientMessage::ChangeAccount { change }) {
-                    self.opening(on).push_back(Opening::ChangeAccount);
-                } else {
-                    self.accounts.tell(app, DROPPED);
-                    self.accounts.draw(app);
-                }
-            }
-            Some(accounts::Chosen::Back) => self.back_to_settings(app),
-            None => {}
-        }
-        true
     }
 
     fn rewinds(&self) -> bool {
@@ -5104,47 +4766,13 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// The fork shows once the daemon answers, as a thread started here does.
-    fn fork_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        match self.fork.key(app, key, back) {
-            Some(fork::Chosen::Fork { thread, reply }) => {
-                let send_id = SendId::new().expect("the system has randomness");
-                if self.reachable() && (self.send)(self.on, ClientMessage::Fork { thread, reply, send_id }) {
-                    self.opening(self.on).push_back(Opening::Fork);
-                }
-                self.reveal(app);
-            }
-            Some(fork::Chosen::Back) => self.reveal(app),
-            None => {}
-        }
-        true
-    }
-
     fn rewinding_shown(&self) -> bool {
         self.shown_id().is_some_and(|shown| self.rewinding.keys().any(|(thread, _)| *thread == shown))
     }
 
-    fn rewind_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        match self.rewind.key(app, key, back) {
-            Some(rewind::Chosen::Rewind { thread, message, files, prompt }) => {
-                if self.reachable() && (self.send)(self.on, ClientMessage::Rewind { thread, message, files }) {
-                    let id = At::new(self.on, thread);
-                    let late = app.set_timeout(REWIND_WITHIN, move |cx| {
-                        let _ = cx.app().proxy().send(RewindLate(id, message));
-                    });
-                    self.rewinding.insert((id, message), (prompt, late));
-                }
-                self.reveal(app);
-            }
-            Some(rewind::Chosen::Back) => self.reveal(app),
-            None => {}
-        }
-        true
-    }
-
     fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
-        if self.over == Some(Over::Agents) && self.shown_id() == Some(id) {
-            self.agents.not_stopped(task, reason);
+        if self.over.dialog == Some(Kind::Agents) && self.shown_id() == Some(id) {
+            self.dialogs.borrow_mut().agents.not_stopped(task, reason);
             self.draw_over(app);
         } else {
             self.tell(id, &agents::not_stopped(reason));
@@ -5178,91 +4806,6 @@ impl Screen {
         }
     }
 
-    fn schedules_here(&mut self) {
-        let on = self.on;
-        if !self.schedules_of.contains_key(&on) && self.reachable() && (self.send)(on, ClientMessage::Schedules) {
-            self.schedules_of.insert(on, None);
-        }
-        if self.schedules_on != on {
-            self.schedules_on = on;
-            match self.schedules_of.get(&on).cloned().flatten() {
-                Some((tasks, zone)) => self.schedules.listed(tasks, &zone),
-                None => self.schedules.forget(),
-            }
-        }
-    }
-
-    fn schedules_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        if self.schedules.passes(key) {
-            return false;
-        }
-        let on = self.schedules_on;
-        let (projects, here) = (self.list.on(on).projects(), self.here().2.map(|project| project.id));
-        let now = (self.now)().saturating_mul(1_000);
-        match self.schedules.key(app, key, &projects, here, now, self.reachable()) {
-            Some(schedules::Chosen::Back) => {
-                self.back_to_settings(app);
-                return true;
-            }
-            Some(schedules::Chosen::Act(act)) => {
-                let request = self.schedules.request(Schedules::not_done(&act));
-                let adding = matches!(act, ScheduleAct::Add { .. });
-                if !(self.send)(on, ClientMessage::Schedule { request, act }) {
-                    self.schedules.unsent(request);
-                } else if adding {
-                    self.schedules.adding_as(request);
-                }
-            }
-            None => {}
-        }
-        self.draw_over(app);
-        true
-    }
-
-    fn agents_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        match self.agents.key(key, back) {
-            Some(agents::Chosen::Open(thread)) => self.open(app, thread),
-            Some(agents::Chosen::OpenBeside(thread)) => self.open_beside(app, thread),
-            Some(agents::Chosen::Stop(thread)) if self.up(thread.machine) => {
-                (self.send)(thread.machine, ClientMessage::Stop { thread: thread.id });
-                self.draw_over(app);
-            }
-            Some(agents::Chosen::StopSubagent(task)) => {
-                let sent = self.shown_id().is_some_and(|thread| {
-                    self.up(thread.machine)
-                        && (self.send)(thread.machine, ClientMessage::StopSubagent { thread: thread.id, task })
-                });
-                if !sent {
-                    self.agents.not_stopped(task, "The daemon cannot be reached.");
-                }
-                self.draw_over(app);
-            }
-            Some(agents::Chosen::Back) => self.reveal(app),
-            _ => self.draw_over(app),
-        }
-        true
-    }
-
-    fn actions_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let (took, asked) = self.actions.key(app, key, self.reachable(), back);
-        match asked {
-            Some(actions::Asked::Back) => {
-                self.reveal(app);
-                return true;
-            }
-            Some(actions::Asked::Act { request, act }) => {
-                if let Some(thread) = self.actions.thread()
-                    && !(self.send)(thread.machine, ClientMessage::GitAct { thread: thread.id, request, act })
-                {
-                    self.actions.unanswered(DROPPED);
-                }
-            }
-            None => {}
-        }
-        self.draw_over(app);
-        took
-    }
-
     fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> New {
         let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
         let agent = agent.filter(|agent| machine == self.on || offered(agent));
@@ -5270,71 +4813,18 @@ impl Screen {
         New::carried(agent, carried, folder)
     }
 
-    fn issues_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let (thread, linked, project) = self.issues_here();
-        let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-        let asked = self.issues.key(key, &issues::Here { thread, linked: &linked, project }, self.reachable(), back);
-        self.issues_asked(app, asked);
-        true
-    }
-
-    fn issues_asked(&mut self, app: &App, asked: Option<issues::Asked>) {
-        match asked {
-            Some(issues::Asked::Back) if self.issues.shows_key() => return self.back_to_settings(app),
-            Some(issues::Asked::Back) => return self.reveal(app),
-            Some(issues::Asked::Ask { request, ask }) => {
-                if !(self.send)(self.issues_on, ClientMessage::Linear { request, ask }) {
-                    self.issues.unanswered(DROPPED);
-                }
-            }
-            Some(issues::Asked::Start { project, text }) => {
-                let on = self.issues_on;
-                if let Some(folder) = self.list.on(on).project(project).map(|project| project.folder.clone()) {
-                    let (_, agent, _) = self.here();
-                    let new = self.new_from_here(on, agent, folder);
-                    self.show_page(app, on, Shown::New(new));
-                    self.message.set_text(&text);
-                    return self.follow_box(app, false);
-                }
-            }
-            None => {}
-        }
-        if self.over == Some(Over::Issues) {
-            self.draw_over(app);
-        }
-    }
-
     fn linear_said(&mut self, app: &App, request: u64, answer: &lithium_protocol::LinearAnswer) {
-        let asked = self.issues.answered(request, answer);
-        self.issues_asked(app, asked);
-    }
-
-    fn issues_here(&self) -> (Option<ThreadId>, Vec<lithium_protocol::IssueLink>, Option<(ProjectId, String)>) {
-        let (folder, _, project) = self.here();
-        let project = project.map(|project| project.id);
-        let project = project.or_else(|| self.list.project_in(self.on, &folder).map(|project| project.id));
-        let project = project.and_then(|id| self.list.on(self.on).project(id));
-        let project = project.map(|project| (project.id, project.title.clone()));
-        let linked = match &self.shown {
-            Shown::Thread(conversation) => conversation.borrow().thread().issues.clone(),
-            Shown::New(_) => Vec::new(),
-        };
-        (self.shown_id().map(|shown| shown.id), linked, project)
+        self.drive(app, Kind::Issues, |dialogs, around| {
+            let asked = dialogs.issues.answered(request, answer);
+            dialogs.issues.asked(asked, around)
+        });
     }
 
     fn git_said(&mut self, app: &App, taking: impl FnOnce(&mut Actions) -> bool) {
-        if taking(&mut self.actions)
-            && self.reachable()
-            && let Some(thread) = self.actions.thread()
-        {
-            let request = self.actions.reading();
-            if !(self.send)(thread.machine, ClientMessage::GitStatus { thread: thread.id, request }) {
-                self.actions.unanswered(DROPPED);
-            }
-        }
-        if self.over == Some(Over::Actions) {
-            self.draw_over(app);
-        }
+        self.drive(app, Kind::Actions, |dialogs, around| {
+            let taken = taking(&mut dialogs.actions);
+            dialogs.actions.told(taken, around)
+        });
     }
 
     fn agents_of(&self) -> Option<(String, Lineage)> {
@@ -5504,9 +4994,7 @@ impl Screen {
         if conversation.borrow_mut().set_delegated(app, delegated) {
             self.refresh(app);
         }
-        if self.over == Some(Over::Agents) {
-            self.draw_over(app);
-        }
+        self.draw_if(app, Kind::Agents);
     }
 
     /// As T3 Code's drawer shows every terminal the thread has, or else starts its first.
@@ -6338,8 +5826,8 @@ impl Screen {
     }
 
     fn pane_at(&self, event: &MouseEvent) -> Option<Pane> {
-        let listed_over = self.beneath() == Some(Over::List) && self.columns.threads == 0;
-        if self.over.is_some_and(Over::pops_up) || listed_over {
+        let listed_over = self.over.beneath == Some(Column::Threads) && self.columns.threads == 0;
+        if self.over.dialog.is_some() || listed_over {
             return None;
         }
         let (x, y) = (f64::from(event.x), f64::from(event.y));
@@ -6361,18 +5849,23 @@ impl Screen {
 
     fn replace_shown(&mut self, app: &App, machine: Machine, shown: Shown) -> Shown {
         // Hidden first, so that what it tells the daemon as it goes reaches the daemon of its own thread.
-        let about = self.over.filter(|over| over.is_about_the_thread());
-        if let Some(over) = about {
-            self.over = None;
-            self.hide(over);
+        let dialog = self.over.dialog;
+        let about = match dialog {
+            Some(kind) => self.dialogs.borrow().get(kind).about_the_thread(),
+            None => self.over.beneath == Some(Column::Details),
+        };
+        if about && let Some(kind) = self.over.dialog.take() {
+            self.hide(kind);
         }
         let companions = self.panes.close_all();
         for companion in &companions {
             self.release_companion(*companion);
         }
-        if let Some(under) = self.under.filter(|under| self.over.is_none() || under.is_about_the_thread()) {
-            self.under = None;
-            self.hide(under);
+        // The details are the thread's, and the list goes with the dialog it showed under.
+        let goes = |beneath: &Column| *beneath == Column::Details || (dialog.is_some() && self.over.dialog.is_none());
+        if let Some(beneath) = self.over.beneath.filter(goes) {
+            self.over.beneath = None;
+            self.hide_column(beneath);
         }
         let was = std::mem::replace(&mut self.shown, shown);
         self.fit_lane();
@@ -6387,7 +5880,7 @@ impl Screen {
         self.moved_to_page();
         self.restore_panes(app);
         let changed = !companions.is_empty() || !self.panes.companions().is_empty();
-        if about.is_some() || (changed && self.over.is_none()) {
+        if about || (changed && self.over.is_none()) {
             self.reveal(app);
         } else {
             if changed {
@@ -6399,39 +5892,35 @@ impl Screen {
         was
     }
 
-    fn hide(&mut self, over: Over) {
-        match over {
-            Over::List => self.list.hide(),
-            Over::Details => self.details.unmark(),
-            Over::Chooser => self.chooser.hide(),
-            Over::Branches => self.branch_picker.hide(),
-            Over::Projects => self.project_picker.hide(),
-            Over::Agents => self.agents.hide(),
-            Over::Actions => self.actions.hide(),
-            Over::Rewind => self.rewind.hide(),
-            Over::Fork => self.fork.hide(),
-            Over::Issues => self.issues.hide(),
-            Over::Schedules => self.schedules.hide(),
-            Over::Search | Over::Keys => {
-                self.search.hide();
-                self.keys_from = None;
-                if let Some((from, _)) = self.searched_from.take()
-                    && Some(from) != self.under
-                {
-                    self.hide(from);
-                }
-            }
-            Over::Accounts => self.accounts.hide(),
-            Over::Writer => self.writer.hide(),
-            Over::Setup => self.setup_page.hide(),
-            Over::Machines => self.machines_page.hide(),
-            Over::Settings => self.settings_view.hide(),
+    /// The palette and the keys view hide what they went over as they go.
+    fn hide(&mut self, kind: Kind) {
+        self.dialogs.borrow_mut().get_mut(kind).hide();
+        if matches!(kind, Kind::Search | Kind::Keys)
+            && let Some((Some(from), _)) = self.over.searched_from.take()
+        {
+            self.hide(from);
+        }
+    }
+
+    fn hide_column(&mut self, column: Column) {
+        match column {
+            Column::Threads => self.list.hide(),
+            Column::Details => self.details.unmark(),
         }
     }
 
     fn draw_over(&mut self, app: &App) {
-        for view in [self.under, self.over].into_iter().flatten() {
-            self.draw_view(app, view);
+        if self.over.beneath == Some(Column::Threads) {
+            self.draw_threads(app);
+        }
+        if let Some(kind) = self.over.dialog {
+            self.lend(|dialogs, around| dialogs.get_mut(kind).draw(app, around));
+        }
+    }
+
+    fn draw_if(&mut self, app: &App, kind: Kind) {
+        if self.over.dialog == Some(kind) {
+            self.draw_over(app);
         }
     }
 
@@ -6534,68 +6023,6 @@ impl Screen {
         pane.draw(app, &named, status, self.keys_in() == Some(Companion::Child(id)), hints);
     }
 
-    fn draw_view(&mut self, app: &App, view: Over) {
-        let down = self.disconnected.get(&self.on).map(down_word);
-        match view {
-            Over::List => self.draw_threads(app),
-            Over::Details => {}
-            Over::Chooser => self.chooser.draw(app),
-            Over::Branches => {
-                let listed = self.shown_folder().and_then(|folder| self.branches.get(&(self.on, folder)));
-                self.branch_picker.draw(app, listed);
-            }
-            Over::Projects => {
-                let offered = self.list.pickable(self.on, self.new_project());
-                self.project_picker.draw(app, &offered);
-            }
-            Over::Rewind => self.rewind.draw(app),
-            Over::Fork => self.fork.draw(app),
-            Over::Accounts => self.accounts.draw(app),
-            Over::Writer => self.writer.draw(app),
-            Over::Setup => self.setup_page.draw(app),
-            Over::Machines => {
-                let (machines, disconnected) = (&self.machines, &self.disconnected);
-                let down = |name: &str| machines.named(name).and_then(|machine| disconnected.get(&machine));
-                self.machines_page.draw(app, (self.now)(), down);
-            }
-            Over::Agents => {
-                let (title, agents) = self.agents_of().unwrap_or_default();
-                self.agents.draw(app, &title, agents);
-            }
-            Over::Search => self.search.draw(app, &self.list.on(self.on), down),
-            Over::Keys => {
-                // Listed anew, so that a key the keybindings file has just rebound is named as it is bound now.
-                self.search.list_keys(self.keys_listed());
-                self.search.draw(app, &self.list.on(self.on), down);
-            }
-            Over::Actions => {
-                if let Shown::Thread(conversation) = &self.shown {
-                    let conversation = conversation.borrow();
-                    let thread = conversation.thread();
-                    let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
-                    let reachable = self.reachable();
-                    self.actions.draw(app, &thread.title(), &folder, down, reachable);
-                }
-            }
-            Over::Issues => {
-                let (thread, linked, project) = self.issues_here();
-                let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-                let (reachable, machine) = (self.reachable(), self.machine_named(app, self.issues_on));
-                let here = issues::Here { thread, linked: &linked, project };
-                self.issues.draw(app, &here, machine.as_deref(), down, reachable);
-            }
-            Over::Schedules => {
-                let projects = self.list.on(self.schedules_on).projects();
-                let machine = self.machine_named(app, self.schedules_on);
-                self.schedules.draw(app, &projects, machine.as_deref(), (self.now)().saturating_mul(1_000), down);
-            }
-            Over::Settings => {
-                let held = self.settings_held(app);
-                self.settings_view.draw(app, &held);
-            }
-        }
-    }
-
     fn draw_terminal(&self, app: &App, number: TerminalNumber) {
         if let Shown::Thread(conversation) = &self.shown
             && let Some(page) = self.terminals.get(&number)
@@ -6623,11 +6050,11 @@ impl Screen {
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
         self.acting = false;
-        if let Some(over) = self.over.take() {
-            self.hide(over);
+        if let Some(dialog) = self.over.dialog.take() {
+            self.hide(dialog);
         }
-        if let Some(under) = self.under.take() {
-            self.hide(under);
+        if let Some(column) = self.over.beneath.take() {
+            self.hide_column(column);
         }
         self.frame(app);
         self.draw_threads(app);
@@ -6668,7 +6095,7 @@ impl Screen {
     /// turn ends.
     fn visit(&mut self) {
         let Shown::Thread(conversation) = &self.shown else { return };
-        let covered = self.beneath() == Some(Over::List) && self.columns.threads == 0;
+        let covered = self.over.beneath == Some(Column::Threads) && self.columns.threads == 0;
         if !self.focused || covered || !self.reachable() {
             return;
         }
@@ -7055,18 +6482,20 @@ impl Screen {
         let drafted = matches!(self.shown, Shown::New(New { stage: Stage::Typing, .. })) && self.typed_any();
         match asked {
             // As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
-            Some(Opening::AddProject(_)) if self.over == Some(Over::List) && drafted => {
+            Some(Opening::AddProject(_)) if self.over.column() == Some(Column::Threads) && drafted => {
                 self.reveal(app);
                 self.move_new(app, machine, folder);
                 self.list.choose_project(id);
             }
-            Some(Opening::AddProject(_)) if self.over == Some(Over::List) => match self.list.newest_in(id) {
-                Some(thread) => self.open(app, thread),
-                None => {
-                    self.show_page(app, machine, Shown::New(New::carried(agent, None, folder)));
-                    self.list.choose_project(id);
+            Some(Opening::AddProject(_)) if self.over.column() == Some(Column::Threads) => {
+                match self.list.newest_in(id) {
+                    Some(thread) => self.open(app, thread),
+                    None => {
+                        self.show_page(app, machine, Shown::New(New::carried(agent, None, folder)));
+                        self.list.choose_project(id);
+                    }
                 }
-            },
+            }
             // A new thread being started holds its first message, so it keeps the page.
             Some(Opening::NoProject) if !self.starting() => {
                 let new = self.new_from_here(machine, agent, folder);
@@ -7085,7 +6514,7 @@ impl Screen {
             return;
         }
         let (named, carried) = (named.clone(), carried.clone());
-        let listed = self.over == Some(Over::List);
+        let listed = self.over.column() == Some(Column::Threads);
         self.show_home(app, Some(id), named, carried);
         if listed {
             self.show_list(app);
@@ -7107,7 +6536,7 @@ impl Screen {
 
     fn find_home(&mut self, app: &App) {
         let Shown::New(New { named, carried, folder, stage: Stage::Typing, .. }) = &self.shown else { return };
-        if !self.homing || self.over.is_some() || !self.message.text().is_empty() || self.carries() {
+        if !self.homing || !self.over.is_none() || !self.message.text().is_empty() || self.carries() {
             return;
         }
         let alone = || {
@@ -7180,7 +6609,7 @@ impl Screen {
             }
             Opening::AddProject(folder) => {
                 self.list.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
-                if self.over == Some(Over::List) {
+                if self.over.column() == Some(Column::Threads) {
                     let (here_folder, agent, project) = self.here();
                     let here = self.list_here(&here_folder, agent.as_deref(), project);
                     self.list.add_again(machine, &folder, &here);
@@ -7188,9 +6617,9 @@ impl Screen {
             }
             Opening::NoProject => {
                 let said = format!("Could not start without a project: {}", shown_reason(app, reason));
-                match self.over {
-                    Some(Over::List) => self.list.tell(said),
-                    Some(Over::Search) => self.search.tell(said),
+                match (self.over.column(), self.over.dialog) {
+                    (Some(Column::Threads), _) => self.list.tell(said),
+                    (_, Some(Kind::Search)) => self.dialogs.borrow_mut().search.tell(said),
                     _ => self.note(said),
                 }
             }
@@ -7204,7 +6633,8 @@ impl Screen {
                 self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
             }
             Opening::SetActions => {
-                self.settings_view.tell(&format!("Cannot keep its setup command: {}", shown_reason(app, reason)));
+                let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
+                self.dialogs.borrow_mut().settings.tell(&said);
                 self.draw_over(app);
             }
             Opening::RemoveProject(id) => {
@@ -7212,8 +6642,8 @@ impl Screen {
                 self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
             }
             Opening::Organize(id, change) => self.not_organized(app, At::new(machine, id), &change, reason),
-            Opening::ChangeAccount if machine == self.accounts_on => {
-                self.accounts.tell(app, reason);
+            Opening::ChangeAccount if machine == self.dialogs.borrow().accounts.on() => {
+                self.dialogs.borrow_mut().accounts.tell(app, reason);
                 self.draw_over(app);
             }
             Opening::ChangeAccount => {}
@@ -7427,7 +6857,7 @@ impl Screen {
             return;
         }
         let next = self.list.first_open(&then);
-        if self.over == Some(Over::List) {
+        if self.over.column() == Some(Column::Threads) {
             self.onward = Some(Onward::Listed(next));
         }
         match next {
@@ -7657,8 +7087,8 @@ impl Screen {
 
     /// Said where the user is, since a thread is settled from its page as well as from the list.
     fn tell_organizing(&mut self, thread: ThreadAt, said: String) {
-        match self.over {
-            Some(Over::List) => self.list.tell(said),
+        match self.over.column() {
+            Some(Column::Threads) => self.list.tell(said),
             _ => self.tell(thread, &said),
         }
     }
@@ -7775,9 +7205,11 @@ impl Screen {
             for pane in self.file_panes.values_mut() {
                 pane.unanswered(app, DROPPED);
             }
-            self.actions.unanswered(DROPPED);
-            self.issues.unanswered(DROPPED);
-            self.search.unanswered(DROPPED);
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.actions.unanswered(DROPPED);
+            dialogs.issues.unanswered(DROPPED);
+            dialogs.search.unanswered(DROPPED);
+            drop(dialogs);
             if let Shown::Thread(conversation) = &self.shown {
                 conversation.borrow_mut().set_reachable(app, false);
             }
@@ -7789,7 +7221,7 @@ impl Screen {
             conversation.borrow_mut().set_reachable(app, false);
         }
         if machine == Machine::HERE {
-            self.machines_page.daemon_lost();
+            self.dialogs.borrow_mut().machines.daemon_lost();
         }
         // A machine that is down no longer holds up `find_home`, which waits for every machine to list.
         self.find_home(app);
@@ -7807,7 +7239,7 @@ impl Screen {
             self.menu.unasked();
         }
         (self.send)(machine, ClientMessage::List);
-        if self.schedules_of.contains_key(&machine) {
+        if self.dialogs.borrow().schedules.follows(machine) {
             (self.send)(machine, ClientMessage::Schedules);
         }
         let mut others: Vec<ThreadAt> =
@@ -7837,35 +7269,35 @@ impl Screen {
     }
 
     /// The other of the palette and the keys view goes first, so that this one shows over what that one covered.
-    fn show_search(&mut self, app: &App, which: Over) {
-        if matches!(self.over, Some(Over::Search | Over::Keys)) {
-            self.leave_search(app);
+    fn show_search(&mut self, app: &App, which: Kind) {
+        if matches!(self.over.dialog, Some(Kind::Search | Kind::Keys)) {
+            self.put_away(app);
         }
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (offered, from) = match which {
-            Over::Keys => (Vec::new(), Some(self.keys_here())),
+            Kind::Keys => (Vec::new(), Some(self.keys_here())),
             _ => (self.palette_commands(app), None),
         };
         let settings = self.works(app, Command::Settings);
         let focused = app.focused();
-        if let Some(over) = self.over.take() {
-            if over.pops_up() {
-                self.view_of(over).visible(false);
-            } else {
-                self.under = Some(over);
+        if !self.over.is_none() {
+            let dialog = self.over.dialog.take();
+            match dialog {
+                Some(dialog) => {
+                    self.dialogs.borrow().get(dialog).view().visible(false);
+                }
+                None if self.over.beneath == Some(Column::Threads) => self.list.covered(),
+                None => {}
             }
-            if over == Over::List {
-                self.list.covered();
-            }
-            self.searched_from = Some((over, focused));
+            self.over.searched_from = Some((dialog, focused));
         }
-        self.cover(app, which);
-        match from {
-            Some(from) => {
-                self.keys_from = Some(from);
-                self.search.show_keys(self.keys_listed());
+        self.put_up(app, which);
+        {
+            let search = &mut self.dialogs.borrow_mut().search;
+            match from {
+                Some(from) => search.show_keys(from, &self.keys.borrow()),
+                None => search.show(self.shown_id().map(|shown| shown.id), offered, settings),
             }
-            None => self.search.show(self.shown_id().map(|shown| shown.id), offered, settings),
         }
         self.draw_over(app);
     }
@@ -7873,42 +7305,29 @@ impl Screen {
     fn keys_here(&self) -> KeysFrom {
         // While find is open its keys take the place of those that answer what the thread asks.
         let finding = self.over.is_none() && self.keys_in().is_none() && self.find.is_open();
-        let (heading, hints) = match self.over {
+        let (heading, hints) = match (self.over.dialog, self.over.beneath) {
+            (Some(kind), _) => self.dialogs.borrow().get(kind).keys(),
+            (None, Some(Column::Threads)) => ("Here, in the projects list", self.list.named.all()),
+            (None, Some(Column::Details)) => ("Here, in the details", details::HINTS.to_vec()),
             // The terminal's keys are its shell's.
-            None if matches!(self.keys_in(), Some(Companion::Terminal(_))) => ("Here", Vec::new()),
-            None if self.keys_in() == Some(Companion::Changes) => ("Here, in the changes", self.changes.named.all()),
-            None if self.keys_in() == Some(Companion::Launcher) => ("Here, in the new pane", Vec::new()),
-            None if let Some(Companion::Child(id)) = self.keys_in() => (
+            (None, None) if matches!(self.keys_in(), Some(Companion::Terminal(_))) => ("Here", Vec::new()),
+            (None, None) if self.keys_in() == Some(Companion::Changes) => {
+                ("Here, in the changes", self.changes.named.all())
+            }
+            (None, None) if self.keys_in() == Some(Companion::Launcher) => ("Here, in the new pane", Vec::new()),
+            (None, None) if let Some(Companion::Child(id)) = self.keys_in() => (
                 "Here, in the agent's pane",
                 self.child_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
-            None if let Some(Companion::PullRequest(id)) = self.keys_in() => (
+            (None, None) if let Some(Companion::PullRequest(id)) = self.keys_in() => (
                 "Here, in the pull request",
                 self.pull_request_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
-            None if let Some(Companion::File(id)) = self.keys_in() => {
+            (None, None) if let Some(Companion::File(id)) = self.keys_in() => {
                 ("Here, in the file", self.file_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default())
             }
-            None if finding => ("Here, on the page", self.named.all()),
-            None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
-            Some(Over::List) => ("Here, in the projects list", self.list.named.all()),
-            Some(Over::Details) => ("Here, in the details", details::HINTS.to_vec()),
-            Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
-            Some(Over::Branches) => ("Here, among the branches", self.branch_picker.named.all()),
-            Some(Over::Projects) => ("Here, among the projects", self.project_picker.named.all()),
-            Some(Over::Agents) => ("Here, among the agents", self.agents.named.all()),
-            Some(Over::Actions) => ("Here, in the Git actions", self.actions.named.all()),
-            Some(Over::Rewind) => ("Here, in Edit from here", self.rewind.named.all()),
-            Some(Over::Fork) => ("Here, in Fork from a reply", self.fork.named.all()),
-            Some(Over::Issues) => ("Here, in the issues", self.issues.named.all()),
-            Some(Over::Accounts) => ("Here, in the accounts", self.accounts.named.all()),
-            Some(Over::Schedules) => ("Here, in the scheduled tasks", self.schedules.named.all()),
-            Some(Over::Writer) => ("Here, in the writer", self.writer.named.all()),
-            Some(Over::Setup) => ("Here, in the setup command", self.setup_page.named.all()),
-            Some(Over::Machines) => ("Here, among the machines", self.machines_page.named.all()),
-            Some(Over::Settings) => ("Here, in Settings", self.settings_view.named.all()),
-            // `show_search` puts these away before this is asked.
-            Some(Over::Search | Over::Keys) => ("Here", Vec::new()),
+            (None, None) if finding => ("Here, on the page", self.named.all()),
+            (None, None) => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
         };
         KeysFrom { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
@@ -7917,62 +7336,6 @@ impl Screen {
         match &self.shown {
             Shown::Thread(conversation) => conversation.borrow().answer_hints().to_vec(),
             Shown::New(_) => Vec::new(),
-        }
-    }
-
-    fn keys_listed(&self) -> Vec<search::Section> {
-        let Some(from) = &self.keys_from else { return Vec::new() };
-        let bindings = self.keys.borrow();
-        let listed = |entry: &'static keys::Entry| {
-            let row = move |bound: Option<keys::Bound>| {
-                let (key, when) = bound.map(|bound| (bound.key, bound.when)).unzip();
-                search::Listed {
-                    does: entry.title.to_owned(),
-                    key,
-                    place: when.flatten().map(|when| format!("when {when}")).unwrap_or_default(),
-                    words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
-                }
-            };
-            // Every key bound to it, even one that runs something else where that works now.
-            let bounds = bindings.bounds(entry.command, |_| false);
-            match bounds.is_empty() {
-                true => vec![row(None)],
-                false => bounds.into_iter().map(|bound| row(Some(bound))).collect(),
-            }
-        };
-        let own = from.own.iter().map(|hint| search::Listed {
-            does: capitalized(hint.does),
-            key: Some(hint.key.to_string()),
-            place: String::new(),
-            words: Vec::new(),
-        });
-        let mut sections = vec![(from.heading, own.collect())];
-        for (place, heading) in PLACES {
-            let commands = keys::COMMANDS.iter().filter(|entry| entry.place == place);
-            sections.push((heading, commands.flat_map(listed).collect()));
-        }
-        sections
-    }
-
-    fn view_of(&self, over: Over) -> &View {
-        match over {
-            Over::List => &self.list.view,
-            Over::Details => &self.details.view,
-            Over::Chooser => &self.chooser.view,
-            Over::Branches => &self.branch_picker.view,
-            Over::Projects => &self.project_picker.view,
-            Over::Agents => &self.agents.view,
-            Over::Actions => &self.actions.view,
-            Over::Rewind => &self.rewind.view,
-            Over::Fork => &self.fork.view,
-            Over::Issues => &self.issues.view,
-            Over::Schedules => &self.schedules.view,
-            Over::Search | Over::Keys => &self.search.view,
-            Over::Accounts => &self.accounts.view,
-            Over::Writer => &self.writer.view,
-            Over::Setup => &self.setup_page.view,
-            Over::Machines => &self.machines_page.view,
-            Over::Settings => &self.settings_view.view,
         }
     }
 
@@ -8003,20 +7366,19 @@ impl Screen {
         }
     }
 
-    fn leave_search(&mut self, app: &App) {
-        let Some((over, focused)) = self.searched_from.take() else { return self.reveal(app) };
-        self.hide(Over::Search);
-        self.over = Some(over);
-        if !over.pops_up() {
-            self.under = None;
+    /// The palette or the keys view goes, and what it went over shows again as it was.
+    fn put_away(&mut self, app: &App) {
+        let Some((dialog, focused)) = self.over.searched_from.take() else { return self.reveal(app) };
+        self.hide(Kind::Search);
+        self.over.dialog = dialog;
+        if let Some(dialog) = dialog {
+            self.dialogs.borrow().get(dialog).view().visible(true);
         }
-        self.view_of(over).visible(true);
         self.frame(app);
-        match over {
-            Over::Rewind => self.rewind.shown_again(),
-            Over::List => self.list.shown_again(),
-            Over::Schedules => self.schedules.shown_again(app),
-            _ => {}
+        match dialog {
+            Some(dialog) => self.dialogs.borrow_mut().get_mut(dialog).shown_again(app),
+            None if self.over.beneath == Some(Column::Threads) => self.list.shown_again(),
+            None => {}
         }
         if let Some(focused) = focused {
             app.focus(&focused);
@@ -8028,82 +7390,22 @@ impl Screen {
         }
     }
 
-    fn search_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let Some(chosen) = self.search.key(key, &self.list.on(self.on), back) else { return false };
-        match chosen {
-            Some(search::Chosen::Back) => self.leave_search(app),
-            Some(search::Chosen::Run(command)) => {
-                self.leave_search(app);
-                // A command runs where the palette was opened, in the list or else on the page, but one that works
-                // anywhere runs over the view the palette covered.
-                let anywhere = keys::entry_of(command).place == Place::Anywhere;
-                if self.over.is_some_and(|over| over != Over::List) && !anywhere {
-                    self.reveal(app);
-                }
-                if self.works(app, command) {
-                    self.run(app, command);
-                }
-            }
-            Some(search::Chosen::Settings(section)) => {
-                self.leave_search(app);
-                if self.over.is_some_and(|over| over != Over::List) {
-                    self.reveal(app);
-                }
-                if self.works(app, Command::Settings) {
-                    self.open_settings(app, Some(section));
-                }
-            }
-            // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
-            Some(search::Chosen::Open(_) | search::Chosen::Find { .. } | search::Chosen::Project(_))
-                if self.starting() =>
-            {
-                self.draw_over(app)
-            }
-            Some(search::Chosen::Project(project)) => {
-                let folder = self.list.on(project.machine).project(project.id).map(|project| project.folder.clone());
-                match (self.list.newest_open_among(project), folder) {
-                    (Some(thread), _) => {
-                        self.find_after = None;
-                        self.open(app, thread);
-                    }
-                    (None, Some(folder)) => {
-                        let (_, agent, _) = self.here();
-                        let new = self.new_from_here(project.machine, agent, folder);
-                        self.show_page(app, project.machine, Shown::New(new));
-                    }
-                    (None, None) => self.draw_over(app),
-                }
-            }
-            Some(search::Chosen::Open(id)) => {
-                self.find_after = None;
-                self.open(app, At::new(self.on, id));
-            }
-            Some(search::Chosen::Find { thread, item, find }) => {
-                let thread = At::new(self.on, thread);
-                self.find_after = Some((thread, find, item));
-                self.open(app, thread);
-                self.find_waiting(app);
-            }
-            None => self.draw_over(app),
-        }
-        true
-    }
-
     fn search_due(&mut self, app: &App, typed: u64) {
-        if let Some(ask) = self.search.due(typed)
+        let ask = self.dialogs.borrow_mut().search.due(typed);
+        if let Some(ask) = ask
             && !(self.up(self.on) && (self.send)(self.on, ask))
         {
-            self.search.unanswered("the daemon cannot be reached");
+            self.dialogs.borrow_mut().search.unanswered("the daemon cannot be reached");
         }
-        if matches!(self.over, Some(Over::Search | Over::Keys)) {
+        if matches!(self.over.dialog, Some(Kind::Search | Kind::Keys)) {
             self.draw_over(app);
         }
     }
 
     fn refuse_open(&mut self, app: &App, reason: &str) {
         self.find_after = None;
-        if self.over == Some(Over::Search) {
-            self.search.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
+        if self.over.dialog == Some(Kind::Search) {
+            self.dialogs.borrow_mut().search.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
             self.draw_over(app);
         } else {
             self.list.refuse(app, reason);
@@ -8123,7 +7425,7 @@ impl Screen {
         let Some((thread, query, item)) = self.find_after.take() else { return };
         let beside = self.child(thread).filter(|_| self.is_side_chat_pane(thread)).cloned();
         match beside {
-            _ if self.over.is_some() => {}
+            _ if !self.over.is_none() => {}
             _ if self.shown_id() == Some(thread) => return self.open_find(app, Some(&query), Some(item)),
             Some(conversation) => {
                 conversation.borrow_mut().find(app, &query, Some(item));
@@ -8189,7 +7491,7 @@ impl Screen {
         });
         self.notifications.watch(app, self.focused, rows);
         self.draw_threads(app);
-        if self.over == Some(Over::Search) {
+        if self.over.dialog == Some(Kind::Search) {
             self.draw_over(app);
         }
         self.refresh(app);
@@ -8251,12 +7553,137 @@ impl Screen {
     }
 
     fn draw(&mut self, app: &App) {
-        if self.beneath() != Some(Over::List) {
+        if self.over.beneath != Some(Column::Threads) {
             self.draw_threads(app);
         }
         self.draw_companions(app);
         self.draw_over(app);
         self.refresh(app);
+    }
+}
+
+impl Around for Screen {
+    fn on(&self) -> Machine {
+        self.on
+    }
+
+    fn reachable(&self) -> bool {
+        Screen::reachable(self)
+    }
+
+    fn up(&self, machine: Machine) -> bool {
+        Screen::up(self, machine)
+    }
+
+    fn down(&self) -> Option<&'static str> {
+        self.disconnected.get(&self.on).map(down_word)
+    }
+
+    fn now(&self) -> u64 {
+        (self.now)()
+    }
+
+    fn starting(&self) -> bool {
+        Screen::starting(self)
+    }
+
+    fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
+        Screen::machine_named(self, app, machine)
+    }
+
+    fn list(&self) -> &List {
+        &self.list
+    }
+
+    fn thread(&self) -> Option<Ref<'_, Thread>> {
+        match &self.shown {
+            Shown::Thread(conversation) => Some(Ref::map(conversation.borrow(), Conversation::thread)),
+            Shown::New(_) => None,
+        }
+    }
+
+    fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
+        Screen::here(self)
+    }
+
+    fn new_project(&self) -> Option<ProjectAt> {
+        Screen::new_project(self)
+    }
+
+    fn home(&self) -> Option<&str> {
+        self.home.as_deref()
+    }
+
+    fn branches(&self) -> Option<&BranchList> {
+        self.shown_folder().and_then(|folder| self.branches.get(&(self.on, folder)))
+    }
+
+    fn agents(&self) -> Option<(String, Lineage)> {
+        self.agents_of()
+    }
+
+    fn accounts(&self, machine: Machine) -> Vec<Account> {
+        self.offered(machine).map(|offered| offered.accounts.clone()).unwrap_or_default()
+    }
+
+    fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)> {
+        self.offered(machine).and_then(|offered| offered.writer.clone())
+    }
+
+    fn held(&self, app: &App) -> settings::Held {
+        let offered = self.offered(self.on);
+        let projects = self.machines.all().flat_map(|machine| {
+            let on = Screen::machine_named(self, app, machine).map(|name| format!(" on {name}"));
+            let projects = self.list.on(machine).projects().into_iter();
+            projects.map(move |project| {
+                let name = format!("{}{}", one_line(app, &project.title), on.as_deref().unwrap_or_default());
+                (At::new(machine, project.id), name, project)
+            })
+        });
+        settings::Held {
+            on: self.on,
+            models: self.models.clone(),
+            machine: Screen::machine_named(self, app, self.on),
+            theme: self.look.choice(),
+            themes: self.look.offered(),
+            notify: self.notifications.mode(),
+            visibility: self.visibility.chosen(),
+            every_project: self.interface.lists_every_project(),
+            accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
+            writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
+            mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
+            projects: projects.collect(),
+        }
+    }
+
+    fn bindings(&self) -> Ref<'_, Keys> {
+        self.keys.borrow()
+    }
+
+    fn disconnected(&self, name: &str) -> Option<&Disconnected> {
+        self.machines.named(name).and_then(|machine| self.disconnected.get(&machine))
+    }
+
+    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
+        (self.send)(machine, message)
+    }
+
+    fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> bool {
+        let sent = (self.send)(machine, message);
+        if sent {
+            let opening = match awaited {
+                Awaited::Fork => Opening::Fork,
+                Awaited::SetDefaults => Opening::SetDefaults,
+                Awaited::SetActions => Opening::SetActions,
+                Awaited::ChangeAccount => Opening::ChangeAccount,
+            };
+            self.opening(machine).push_back(opening);
+        }
+        sent
+    }
+
+    fn reach(&mut self) -> &mut dyn Reach {
+        &mut *self.reach
     }
 }
 

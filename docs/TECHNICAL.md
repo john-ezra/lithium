@@ -281,7 +281,7 @@ Any two machines pair with a code. On one, `lithium pair --allow <name>` prints 
 
 - `--list` shows each member, where the group dials it, and whether a link stands with it now.
 - `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
-- `--switch-off <name>` keeps a member in the group but has this machine hold no link to it. Tasks delegated there from this machine are told to stop. The switch is this machine's alone.
+- `--switch-off <name>` keeps a member in the group but has this machine hold no link to it. Tasks delegated there from this machine are told to stop. The switch is this machine's alone: the member can still link to this machine, until it switches this one off in turn.
 
 ### How a machine can be reached
 

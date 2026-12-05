@@ -77,7 +77,8 @@ pub(crate) struct Asked {
     pub detail: String,
     pub call: Option<Key>,
     pub kind: Option<String>,
-    pub ours: bool,
+    /// A call of one of the daemon's own tools that only reads.
+    pub own_read: bool,
     pub allow_once: Option<String>,
     pub allow_always: Option<String>,
     pub reject_once: Option<String>,
@@ -370,8 +371,9 @@ impl Translator {
             (option("allow_once"), option("allow_always"), option("reject_once"));
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.shown);
         let naming = serde_json::from_str::<Naming>(params_text);
-        let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
-        Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, allow_always, reject_once })
+        let (call, kind) = (call.map(|call| call.key), params.tool_call.kind);
+        let own_read = naming.is_ok_and(|naming| naming.tool_call.own_read());
+        Ok(Asked { text, detail, call, kind, own_read, allow_once, allow_always, reject_once })
     }
 
     /// So that what streams next, which answers the message, comes after it.
@@ -676,15 +678,16 @@ pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
     planning.or(auto).cloned().unwrap_or_else(|| "default".to_owned())
 }
 
-/// A read is allowed unasked but in Auto, where Antigravity's own Auto has already judged what it asks. The daemon's
-/// own tools are allowed in Auto and Auto-accept edits, as the daemon checks what they may do itself.
-pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool) -> bool {
+/// A read is allowed unasked but in Auto, where Antigravity's own Auto has already judged what it asks. A read of the
+/// daemon's own tools is allowed in every mode, as the other providers allow it, and one that acts is asked about as any
+/// other.
+pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, own_read: bool) -> bool {
     let reads = matches!(kind, Some("read" | "search" | "think"));
     let edits = matches!(kind, Some("edit" | "delete" | "move"));
     match mode {
-        RuntimeMode::ApprovalRequired => reads,
-        RuntimeMode::AutoAcceptEdits => reads || edits || ours,
-        RuntimeMode::Auto => ours,
+        RuntimeMode::ApprovalRequired => reads || own_read,
+        RuntimeMode::AutoAcceptEdits => reads || edits || own_read,
+        RuntimeMode::Auto => own_read,
         RuntimeMode::FullAccess => true,
     }
 }
@@ -1044,15 +1047,15 @@ struct Named {
 }
 
 impl NamedCall {
-    /// By the server and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or else by a title of `Run
-    /// mcp_<server>_<tool>` on a call that runs no command.
-    fn ours(&self) -> bool {
+    /// Of the daemon's tools, by the server and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or
+    /// else by a title of `Run mcp_<server>_<tool>` on a call that runs no command.
+    fn own_read(&self) -> bool {
         let title = self.title.as_deref().unwrap_or("").trim();
         let tool = |prefix: &str| {
             let tool = title.strip_prefix(prefix)?;
             let tool = tool.strip_suffix('?').unwrap_or(tool);
             let named = !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            (named && crate::tools::serves(tool)).then_some(tool)
+            (named && crate::tools::reading().any(|reading| reading == tool)).then_some(tool)
         };
         let named = self.raw_input.as_ref();
         if title.starts_with("MCP Tool ") {
@@ -1426,7 +1429,7 @@ mod tests {
                 detail: "CommandLine: touch a\nWaitMsBeforeAsync: 5000".to_owned(),
                 call: Some(Key(1)),
                 kind: None,
-                ours: false,
+                own_read: false,
                 allow_once: Some("allow".to_owned()),
                 allow_always: Some("always".to_owned()),
                 reject_once: Some("deny".to_owned()),
@@ -1454,20 +1457,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_call_of_one_of_the_daemons_own_tools_is_taken_for_one() {
-        let ours = |title: &str, input: Value| {
+    fn only_a_call_of_one_of_the_daemons_own_tools_that_reads_is_taken_for_one() {
+        let own_read = |title: &str, input: Value| {
             let request = json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "title": title, "rawInput": input},
                 "options": []});
-            Translator::new("s").permission(Some(&raw(&request))).unwrap().ours
+            Translator::new("s").permission(Some(&raw(&request))).unwrap().own_read
         };
-        let through = |server: &str| json!({"ServerName": server, "ToolName": "task_status"});
+        let through = |server: &str, tool: &str| json!({"ServerName": server, "ToolName": tool});
 
-        assert!(ours("Run mcp_lithium_task_status?", json!({"task": "t"})));
-        assert!(ours("MCP Tool task_status", through("lithium")));
-        assert!(!ours("MCP Tool task_status", through("docs")));
-        assert!(!ours("Run mcp_lithium_task_status", json!({"CommandLine": "rm -rf x"})));
-        assert!(!ours("Run mcp_docs_task_status", json!({})));
-        assert!(!ours("Run mcp_lithium_rm", json!({})));
+        assert!(own_read("Run mcp_lithium_task_status?", json!({"task": "t"})));
+        assert!(own_read("MCP Tool task_status", through("lithium", "task_status")));
+        assert!(!own_read("MCP Tool task_status", through("docs", "task_status")));
+        assert!(!own_read("MCP Tool pull_request_merge", through("lithium", "pull_request_merge")));
+        assert!(!own_read("Run mcp_lithium_task_status", json!({"CommandLine": "rm -rf x"})));
+        assert!(!own_read("Run mcp_docs_task_status", json!({})));
+        assert!(!own_read("Run mcp_lithium_rm", json!({})));
     }
 
     #[test]

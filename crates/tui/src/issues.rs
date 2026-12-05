@@ -3,14 +3,18 @@
 use crate::actions::Line;
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::Hint;
 use crate::keys::key_named;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
+use crate::link::DROPPED;
+use crate::machine::Machine;
 use crate::window::Window;
 use lithium_protocol::{
-    IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
+    ClientMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
+    ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
@@ -63,6 +67,8 @@ pub struct Issues {
     waiting: bool,
     /// Until the next ask.
     failed: Option<String>,
+    /// Whose daemon holds the connection to Linear shown.
+    on: Machine,
 }
 
 impl Issues {
@@ -94,6 +100,14 @@ impl Issues {
             linking: 0,
             waiting: false,
             failed: None,
+            on: Machine::HERE,
+        }
+    }
+
+    /// Of the daemon on `on`, forgetting what another said.
+    pub fn open_on(&mut self, on: Machine) {
+        if std::mem::replace(&mut self.on, on) != on {
+            self.forget();
         }
     }
 
@@ -116,13 +130,8 @@ impl Issues {
         self.stage == Stage::Key
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-        self.typed.clear();
-    }
-
     /// Every ask yet to be answered is forgotten too, for another daemon's connection, yet to be told.
-    pub fn forget(&mut self) {
+    fn forget(&mut self) {
         (self.said, self.listed, self.cursor) = (None, None, 0);
         (self.asked, self.listing, self.linking, self.waiting) = (0, 0, 0, false);
     }
@@ -168,12 +177,6 @@ impl Issues {
     pub fn unanswered(&mut self, why: &str) {
         if std::mem::take(&mut self.waiting) {
             self.failed = Some(why.to_owned());
-        }
-    }
-
-    pub fn paste(&mut self, text: &str) {
-        if self.stage == Stage::Key {
-            self.typed.extend(text.chars().filter(|character| !character.is_control()));
         }
     }
 
@@ -301,21 +304,6 @@ impl Issues {
         let asked = self.ask(ask);
         self.linking = self.requests;
         Some(asked)
-    }
-
-    /// On an issue it puts the mark and no more, since each of the keys named does something else with it; on a team it
-    /// then does what space does there.
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        let at = self.window.pointed(row)?;
-        match self.stage {
-            Stage::Issues => self.cursor = at,
-            Stage::Teams { .. } => {
-                self.stage = Stage::Teams { cursor: at };
-                return key_named("space").map(Pointed::Press);
-            }
-            Stage::Key => return None,
-        }
-        Some(Pointed::Marked)
     }
 
     pub fn draw(&mut self, app: &App, here: &Here, machine: Option<&str>, down: Option<&str>, reachable: bool) {
@@ -530,6 +518,103 @@ pub fn badge(links: &[IssueLink]) -> String {
         [] => String::new(),
         [link] => link.display_key.clone(),
         links => format!("{} issues", links.len()),
+    }
+}
+
+impl Issues {
+    /// What the screen does once the dialog has asked something, of the user's key or the daemon's answer.
+    pub fn asked(&mut self, asked: Option<Asked>, around: &mut dyn Around) -> Done {
+        match asked {
+            Some(Asked::Back) if self.shows_key() => Done::Settings(None),
+            Some(Asked::Back) => Done::Close,
+            Some(Asked::Ask { request, ask }) => {
+                if !around.send(self.on, ClientMessage::Linear { request, ask }) {
+                    self.unanswered(DROPPED);
+                }
+                Done::Draw
+            }
+            Some(Asked::Start { project, text }) => {
+                match around.list().on(self.on).project(project).map(|project| project.folder.clone()) {
+                    Some(folder) => Done::New { machine: self.on, folder, text: Some(text) },
+                    None => Done::Draw,
+                }
+            }
+            None => Done::Draw,
+        }
+    }
+}
+
+/// The thread shown, the issues linked to it, and the project of the page.
+fn here_of(around: &dyn Around) -> (Option<ThreadId>, Vec<IssueLink>, Option<(ProjectId, String)>) {
+    let (on, list) = (around.on(), around.list());
+    let (folder, _, project) = around.here();
+    let project = project.map(|project| project.id);
+    let project = project.or_else(|| list.project_in(on, &folder).map(|project| project.id));
+    let project = project.and_then(|id| list.on(on).project(id));
+    let project = project.map(|project| (project.id, project.title.clone()));
+    let thread = around.thread();
+    let linked = thread.as_ref().map(|thread| thread.issues.clone()).unwrap_or_default();
+    (thread.map(|thread| thread.id), linked, project)
+}
+
+impl Dialog for Issues {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the issues", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Issues)
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        Dialog::draw(self, app, around);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+        self.typed.clear();
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        let (thread, linked, project) = here_of(around);
+        let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
+        let here = Here { thread, linked: &linked, project };
+        let asked = Issues::key(self, key, &here, around.reachable(), back);
+        self.asked(asked, around)
+    }
+
+    /// On an issue it puts the mark and no more, since each of the keys named does something else with it; on a team it
+    /// then does what space does there.
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        let at = self.window.pointed(row)?;
+        match self.stage {
+            Stage::Issues => self.cursor = at,
+            Stage::Teams { .. } => {
+                self.stage = Stage::Teams { cursor: at };
+                return key_named("space").map(Pointed::Press);
+            }
+            Stage::Key => return None,
+        }
+        Some(Pointed::Marked)
+    }
+
+    fn paste(&mut self, _: &App, text: &str) -> Done {
+        if self.stage == Stage::Key {
+            self.typed.extend(text.chars().filter(|character| !character.is_control()));
+        }
+        Done::Draw
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        let (thread, linked, project) = here_of(around);
+        let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
+        let here = Here { thread, linked: &linked, project };
+        let machine = around.machine_named(app, self.on);
+        Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
     }
 }
 
