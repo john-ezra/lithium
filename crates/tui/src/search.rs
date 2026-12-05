@@ -1,11 +1,12 @@
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of};
+use crate::keys::{self, Command, Hint, Keys, Place, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{OnMachine, Pickable, branch_shown};
-use crate::machine::ProjectAt;
+use crate::machine::{At, ProjectAt};
 use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
@@ -60,6 +61,58 @@ impl Listed {
 const UNASSIGNED: &str = "unassigned";
 
 pub type Section = (&'static str, Vec<Listed>);
+
+/// Where the keys view was asked for: what to call it, and the keys it had of its own, which no command names.
+pub struct KeysFrom {
+    pub heading: &'static str,
+    /// Including those the keys line had no room for.
+    pub own: Vec<Hint>,
+}
+
+const PLACES: [(Place, &str); 4] = [
+    (Place::Anywhere, "Anywhere but the terminal"),
+    (Place::Page, "On a thread's page"),
+    (Place::PageOrList, "On the page and in the list"),
+    (Place::List, "In the projects list"),
+];
+
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
+/// The keys of where the view was asked for, then every command's, by where it works.
+fn keys_listed(from: &KeysFrom, bindings: &Keys) -> Vec<Section> {
+    let listed = |entry: &'static keys::Entry| {
+        let row = move |bound: Option<keys::Bound>| {
+            let (key, when) = bound.map(|bound| (bound.key, bound.when)).unzip();
+            Listed {
+                does: entry.title.to_owned(),
+                key,
+                place: when.flatten().map(|when| format!("when {when}")).unwrap_or_default(),
+                words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
+            }
+        };
+        // Every key bound to it, even one that runs something else where that works now.
+        let bounds = bindings.bounds(entry.command, |_| false);
+        match bounds.is_empty() {
+            true => vec![row(None)],
+            false => bounds.into_iter().map(|bound| row(Some(bound))).collect(),
+        }
+    };
+    let own = from.own.iter().map(|hint| Listed {
+        does: capitalized(hint.does),
+        key: Some(hint.key.to_string()),
+        place: String::new(),
+        words: Vec::new(),
+    });
+    let mut sections = vec![(from.heading, own.collect())];
+    for (place, heading) in PLACES {
+        let commands = keys::COMMANDS.iter().filter(|entry| entry.place == place);
+        sections.push((heading, commands.flat_map(listed).collect()));
+    }
+    sections
+}
 
 pub struct Offered {
     pub command: Command,
@@ -147,6 +200,8 @@ pub struct Search {
     window: Window<ChoiceKey>,
     home: Option<String>,
     room: Room,
+    /// While the keys view shows.
+    keys_from: Option<KeysFrom>,
 }
 
 impl Search {
@@ -184,6 +239,7 @@ impl Search {
             window,
             home,
             room: room.clone(),
+            keys_from: None,
         }
     }
 
@@ -195,14 +251,11 @@ impl Search {
         self.shown_anew();
     }
 
-    pub fn show_keys(&mut self, listed: Vec<Section>) {
-        self.listed = Some(listed);
+    pub fn show_keys(&mut self, from: KeysFrom, bindings: &Keys) {
+        self.listed = Some(keys_listed(&from, bindings));
+        self.keys_from = Some(from);
         self.input.placeholder(KEYS_ASK);
         self.shown_anew();
-    }
-
-    pub fn list_keys(&mut self, listed: Vec<Section>) {
-        self.listed = Some(listed);
     }
 
     fn shown_anew(&mut self) {
@@ -214,10 +267,6 @@ impl Search {
         self.window.to_first();
         self.view.visible(true);
         self.input.focus();
-    }
-
-    pub fn hide(&mut self) {
-        self.view.visible(false);
     }
 
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
@@ -293,11 +342,6 @@ impl Search {
             () => return None,
         };
         Some(chosen)
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.chosen = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
     }
 
     fn choice_key(&self, choice: &Choice) -> ChoiceKey {
@@ -655,4 +699,63 @@ fn marked(text: &str, marks: &[Marked], theme: &Theme) -> Vec<Span<'static>> {
     }
     spans.push(Span::raw(piece(from, characters.len())).fg(theme.muted));
     spans
+}
+
+impl Dialog for Search {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// The keys view asks this of what it replaces, which is never itself or the palette.
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here", Vec::new())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(if self.listed.is_some() { Command::Keys } else { Command::Palette })
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+        self.keys_from = None;
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        let on = around.on();
+        let Some(chosen) = Search::key(self, key, &around.list().on(on), back) else { return Done::Passed };
+        match chosen {
+            Some(Chosen::Back) => Done::Close,
+            Some(Chosen::Run(command)) => Done::Run(command),
+            Some(Chosen::Settings(section)) => Done::OpenSettings(section),
+            // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
+            Some(Chosen::Open(_) | Chosen::Find { .. } | Chosen::Project(_)) if around.starting() => Done::Draw,
+            Some(Chosen::Project(project)) => {
+                let list = around.list();
+                let folder = list.on(project.machine).project(project.id).map(|project| project.folder.clone());
+                match (list.newest_open_among(project), folder) {
+                    (Some(thread), _) => Done::Found { thread, find: None },
+                    (None, Some(folder)) => Done::New { machine: project.machine, folder, text: None },
+                    (None, None) => Done::Draw,
+                }
+            }
+            Some(Chosen::Open(id)) => Done::Found { thread: At::new(on, id), find: None },
+            Some(Chosen::Find { thread, item, find }) => {
+                Done::Found { thread: At::new(on, thread), find: Some((find, item)) }
+            }
+            None => Done::Draw,
+        }
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.chosen = Some(self.window.pointed(row)?);
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        // Listed anew, so that a key the keybindings file has just rebound is named as it is bound now.
+        if let Some(from) = &self.keys_from {
+            self.listed = Some(keys_listed(from, &around.bindings()));
+        }
+        Search::draw(self, app, &around.list().on(around.on()), around.down());
+    }
 }

@@ -1,13 +1,15 @@
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Awaited, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::machine::Machine;
+use crate::machine::{Machine, ProjectAt};
 use crate::window::Window;
 use lithium_protocol::{
-    DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered, RuntimeMode, Selection,
+    ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered,
+    RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -165,6 +167,8 @@ pub struct Chooser {
     effort: bool,
     window: Window<usize>,
     room: Room,
+    /// The project whose defaults show.
+    defaults: Option<ProjectAt>,
 }
 
 impl Chooser {
@@ -194,17 +198,20 @@ impl Chooser {
             effort: false,
             window,
             room: room.clone(),
+            defaults: None,
         }
     }
 
     pub fn show(
         &mut self,
         app: &App,
+        defaults: Option<ProjectAt>,
         choosing: Choosing,
         remembered: BTreeMap<String, Remembered>,
         names: BTreeMap<String, String>,
     ) {
         (self.models, self.remembered, self.names) = (BTreeMap::new(), remembered, names);
+        self.defaults = defaults;
         self.window.to_first();
         match choosing {
             Choosing::Model { agents, agent, selection, reported, effort } => {
@@ -240,16 +247,9 @@ impl Chooser {
         self.draw(app);
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
-    pub fn shows_modes_only(&self) -> bool {
-        matches!(self.shows, Shows::Mode)
-    }
-
-    pub fn shows_run_context(&self) -> bool {
-        matches!(self.shows, Shows::RunOn { .. })
+    /// The machine whose models it lists, where the page is on `page`.
+    pub fn on(&self, page: Machine) -> Machine {
+        self.defaults.map_or(page, |project| project.machine)
     }
 
     pub fn agents(&self) -> &[String] {
@@ -290,12 +290,6 @@ impl Chooser {
             self.draw(app);
         }
         None
-    }
-
-    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        let choice = self.window.pointed(row).and_then(|at| self.choices(app).into_iter().nth(at))?;
-        (self.cursor, self.placed) = (Some(choice), true);
-        Some(Pointed::enter())
     }
 
     fn take(&mut self, choice: &Choice) -> Option<Chose> {
@@ -523,6 +517,60 @@ impl Chooser {
             .collect();
         let room = usize::from(height).saturating_sub(1 + self.named.rows());
         draw_choices(app, &self.rows, &lines, &self.window, room, inside, &theme);
+    }
+}
+
+impl Dialog for Chooser {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the chooser", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(match self.shows {
+            Shows::Mode => Command::Mode,
+            Shows::RunOn { .. } => Command::Host,
+            Shows::Model | Shows::Defaults { .. } => Command::Model,
+        })
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        match Chooser::key(self, app, key, back) {
+            Some(Chose::Took { agent, selection, part }) => Done::Take { agent, selection, part },
+            Some(Chose::Picked { agent, selection }) => Done::Pick { agent, selection },
+            Some(Chose::Machine(machine)) => Done::RunOn(machine),
+            Some(Chose::Worktree(worktree)) => Done::Worktree(worktree),
+            Some(Chose::Back) if self.defaults.take().is_some() => Done::Settings(None),
+            Some(Chose::Back) => Done::Close,
+            Some(Chose::Defaults(defaults)) => {
+                let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
+                let set = ClientMessage::SetProjectDefaults { project: project.id, defaults };
+                around.ask(project.machine, set, Awaited::SetDefaults);
+                Done::Took
+            }
+            None => Done::Took,
+        }
+    }
+
+    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let choice = self.window.pointed(row).and_then(|at| self.choices(app).into_iter().nth(at))?;
+        (self.cursor, self.placed) = (Some(choice), true);
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, _: &dyn Around) {
+        Chooser::draw(self, app);
     }
 }
 
