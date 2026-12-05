@@ -230,43 +230,43 @@ impl Dialogs {
         home: Option<String>,
     ) -> Self {
         let room = layer.room();
-        let dialogs = Self {
-            chooser: Chooser::new(app, room, named(), clicks),
-            branches: BranchPicker::new(app, room, named(), clicks),
-            projects: ProjectPicker::new(app, room, named(), clicks),
-            agents: Agents::new(app, room, named(), clicks),
-            actions: Actions::new(app, room, named(), clicks),
-            accounts: Accounts::new(app, room, named(), clicks, Box::new(move || now())),
-            rewind: Rewind::new(app, room, named(), clicks),
-            fork: Fork::new(app, room, named(), clicks),
-            search: Search::new(app, room, named(), clicks, home),
-            issues: Issues::new(app, room, named(), clicks),
-            schedules: Schedules::new(app, room, named(), clicks),
-            writer: WriterPage::new(app, room, named(), clicks),
-            setup: SetupPage::new(app, room, named(), clicks),
-            machines: MachinesPage::new(app, room, named(), clicks),
-            settings: Settings::new(app, room, named(), clicks),
-        };
-        for kind in [
-            Kind::Chooser,
-            Kind::Branches,
-            Kind::Projects,
-            Kind::Agents,
-            Kind::Actions,
-            Kind::Rewind,
-            Kind::Fork,
-            Kind::Search,
-            Kind::Issues,
-            Kind::Accounts,
-            Kind::Schedules,
-            Kind::Writer,
-            Kind::Setup,
-            Kind::Machines,
-            Kind::Settings,
-        ] {
-            layer.add(dialogs.get(kind).view());
+        fn mounted<D: Dialog>(layer: &Layer, dialog: D) -> D {
+            layer.add(dialog.view());
+            dialog
         }
-        dialogs
+        // Mounted in this order, each as it is made, so that none can be made and left out of the layer.
+        let chooser = mounted(layer, Chooser::new(app, room, named(), clicks));
+        let branches = mounted(layer, BranchPicker::new(app, room, named(), clicks));
+        let projects = mounted(layer, ProjectPicker::new(app, room, named(), clicks));
+        let agents = mounted(layer, Agents::new(app, room, named(), clicks));
+        let actions = mounted(layer, Actions::new(app, room, named(), clicks));
+        let rewind = mounted(layer, Rewind::new(app, room, named(), clicks));
+        let fork = mounted(layer, Fork::new(app, room, named(), clicks));
+        let search = mounted(layer, Search::new(app, room, named(), clicks, home));
+        let issues = mounted(layer, Issues::new(app, room, named(), clicks));
+        let accounts = mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now())));
+        let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
+        let writer = mounted(layer, WriterPage::new(app, room, named(), clicks));
+        let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
+        let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
+        let settings = mounted(layer, Settings::new(app, room, named(), clicks));
+        Self {
+            chooser,
+            branches,
+            projects,
+            agents,
+            actions,
+            accounts,
+            rewind,
+            fork,
+            search,
+            issues,
+            schedules,
+            writer,
+            setup,
+            machines,
+            settings,
+        }
     }
 
     pub fn get(&self, kind: Kind) -> &dyn Dialog {
