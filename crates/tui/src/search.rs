@@ -4,14 +4,13 @@ use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
-use crate::list::{OnMachine, branch_shown};
+use crate::list::{OnMachine, Pickable, branch_shown};
+use crate::machine::ProjectAt;
 use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-use lithium_protocol::{
-    ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, Marked, ProjectId, ThreadId,
-};
+use lithium_protocol::{ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, Marked, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -72,7 +71,7 @@ pub struct Offered {
 pub enum Chosen {
     Run(Command),
     Settings(settings::Section),
-    Project(ProjectId),
+    Project(ProjectAt),
     Open(ThreadId),
     Find { thread: ThreadId, item: ItemId, find: String },
     Back,
@@ -87,7 +86,7 @@ struct Answer {
 enum Choice {
     Command(usize),
     Section(settings::Section),
-    Project(ProjectId),
+    Project(Box<Pickable>),
     Thread(ThreadId, Option<lithium_protocol::Hint>),
     Message(FoundMessage),
     Key(usize, usize),
@@ -97,7 +96,7 @@ enum Choice {
 enum ChoiceKey {
     Command(Command),
     Section(settings::Section),
-    Project(ProjectId),
+    Project(ProjectAt),
     Thread(ThreadId),
     Message(ThreadId, ItemId),
     Key(usize, usize),
@@ -283,7 +282,7 @@ impl Search {
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
                 Some(Choice::Command(at)) => Some(Chosen::Run(self.offered[*at].command)),
                 Some(Choice::Section(section)) => Some(Chosen::Settings(*section)),
-                Some(Choice::Project(project)) => Some(Chosen::Project(*project)),
+                Some(Choice::Project(project)) => Some(Chosen::Project(project.at)),
                 Some(Choice::Thread(thread, _)) => Some(Chosen::Open(*thread)),
                 Some(Choice::Message(found)) => {
                     let find = found.find.clone();
@@ -305,7 +304,7 @@ impl Search {
         match choice {
             Choice::Command(at) => ChoiceKey::Command(self.offered[*at].command),
             Choice::Section(section) => ChoiceKey::Section(*section),
-            Choice::Project(project) => ChoiceKey::Project(*project),
+            Choice::Project(project) => ChoiceKey::Project(project.at),
             Choice::Thread(thread, _) => ChoiceKey::Thread(*thread),
             Choice::Message(found) => ChoiceKey::Message(found.thread, found.item),
             Choice::Key(section, at) => ChoiceKey::Key(*section, *at),
@@ -362,9 +361,10 @@ impl Search {
             matched.chain(sections).collect()
         };
         let projects = |typos: bool| -> Vec<(Choice, Rank)> {
-            let projects = list.projects();
-            let matched = projects.iter().filter_map(|project| {
-                terms(Choice::Project(project.id), &[project.title.as_str(), project.folder.as_str()], typos)
+            let matched = list.pickable().into_iter().filter_map(|project| {
+                let names = project.names.clone();
+                let named: Vec<&str> = names.iter().map(String::as_str).collect();
+                terms(Choice::Project(Box::new(project)), &named, typos)
             });
             matched.collect()
         };
@@ -522,9 +522,10 @@ impl Search {
                 return vec![self.named_line(app, &format!("Settings · {}", section.name()), "", chosen)];
             }
             Choice::Project(project) => {
-                let Some(project) = list.project(*project) else { return Vec::new() };
                 let folder = folder_as_shown(&project.folder, self.home.as_deref());
-                return vec![self.named_line(app, &project.title, &folder, chosen)];
+                let beside = [folder.as_str(), &project.on].into_iter().filter(|part| !part.is_empty());
+                let beside = beside.collect::<Vec<_>>().join(" · ");
+                return vec![self.named_line(app, &project.title, &beside, chosen)];
             }
             Choice::Key(section, at) => {
                 let listed = self.listed.as_ref().and_then(|listed| listed.get(*section)?.1.get(*at));
