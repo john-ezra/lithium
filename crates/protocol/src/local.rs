@@ -27,15 +27,27 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
 }
 
 /// The daemon and every local client must agree on this path and on [`LocalUser::check_peer`], which is why they live
-/// with the protocol. The `<uid>` is there because other accounts may share the temporary directory.
+/// with the protocol. The `<uid>` is there because other accounts may share the temporary directory. Where that path
+/// is too long to bind, the socket is in the home, which no other account can write to; a shorter place in a shared
+/// `/tmp` is one another account could take first.
 pub fn local_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("LITHIUM_SOCKET").filter(|path| !path.is_empty()) {
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(path) = variable("LITHIUM_SOCKET") {
         return PathBuf::from(path);
     }
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(runtime) => PathBuf::from(runtime).join("lithium").join("lithiumd.sock"),
-        None => std::env::temp_dir().join(format!("lithium-{}", LocalUser::current().0)).join("lithiumd.sock"),
+    let usual = match variable("XDG_RUNTIME_DIR") {
+        Some(runtime) => PathBuf::from(runtime).join("lithium"),
+        None => std::env::temp_dir().join(format!("lithium-{}", LocalUser::current().0)),
     }
+    .join("lithiumd.sock");
+    let in_home = || Home::of_this_user().ok().map(|home| home.path().join("lithiumd.sock"));
+    if can_be_bound(&usual) { usual } else { in_home().filter(|path| can_be_bound(path)).unwrap_or(usual) }
+}
+
+/// Unlike [`LONGEST_SOCKET_PATH`], this is the limit of the system the program runs on.
+fn can_be_bound(path: &Path) -> bool {
+    let with_zero = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    path.as_os_str().len() < with_zero
 }
 
 /// The daemon and the interface must agree on it as on the socket, which is why it lives with the protocol.
