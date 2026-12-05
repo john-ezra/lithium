@@ -1,7 +1,7 @@
 //! How much of the agent's work a conversation shows, as T3 Code's "Tool calls in chat". The choice is the interface's
 //! own, kept as one word in `tool-calls` in Lithium's state directory on the machine the interface runs on.
 
-use crate::drafts::write_whole;
+use lithium_client::files::write_whole;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "tool-calls";

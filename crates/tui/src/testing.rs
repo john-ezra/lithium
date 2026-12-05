@@ -1,11 +1,11 @@
 use crate::conversation::ARM_AFTER;
-use crate::drafts::Drafts;
 use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use crate::waker::AppWaker;
+use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
