@@ -2,12 +2,13 @@
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Awaited, Dialog, Done};
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_protocol::{ItemId, ItemKind, ItemState, Thread, ThreadId};
+use lithium_protocol::{ClientMessage, ItemId, ItemKind, ItemState, SendId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -83,10 +84,6 @@ impl Fork {
         self.draw(app);
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     /// A key held down, where the terminal says so, is pressed once.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
         let last = self.replies.len().saturating_sub(1);
@@ -106,11 +103,6 @@ impl Fork {
             self.draw(app);
         }
         None
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.cursor = self.window.pointed(row)?;
-        Some(Pointed::Marked)
     }
 
     pub fn draw(&mut self, app: &App) {
@@ -146,6 +138,58 @@ impl Fork {
 
     fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
         self.named.asked(app, &Self::keys_named(), usize::from(self.room.width()))
+    }
+}
+
+impl Dialog for Fork {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in Fork from a reply", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Fork)
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        if let Some(thread) = around.thread() {
+            self.show(app, &thread);
+        }
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    /// The fork shows once the daemon answers, as a thread started here does.
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        match Fork::key(self, app, key, back) {
+            Some(Chosen::Fork { thread, reply }) => {
+                let send_id = SendId::new().expect("the system has randomness");
+                if around.reachable() {
+                    around.ask(around.on(), ClientMessage::Fork { thread, reply, send_id }, Awaited::Fork);
+                }
+                Done::Close
+            }
+            Some(Chosen::Back) => Done::Close,
+            None => Done::Took,
+        }
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row)?;
+        Some(Pointed::Marked)
+    }
+
+    fn draw(&mut self, app: &App, _: &dyn Around) {
+        Fork::draw(self, app);
     }
 }
 
