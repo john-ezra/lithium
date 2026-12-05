@@ -30,11 +30,8 @@ impl Scratch {
     }
 
     fn terminals(&self, arguments: &[&str]) -> Terminals {
-        let home = format!("HOME={}", self.folder.display());
-        // No prompt: a shell without a line editor, as dash, which is /bin/sh on Debian, prints it after the kernel
-        // has echoed what was typed before the shell started, so what the command writes would follow it on its line.
-        let shell = ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=", "/bin/sh"];
-        Terminals::with_shell(shell.iter().chain(arguments))
+        let arguments = arguments.iter().map(|&argument| argument.to_owned());
+        Terminals::with_shell(lithium_testing::shell(&self.folder).into_iter().chain(arguments))
     }
 }
 
