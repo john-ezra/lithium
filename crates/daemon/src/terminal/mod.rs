@@ -8,9 +8,11 @@ mod kept;
 mod pty;
 mod screen;
 mod shell;
+mod threads;
 
 pub(crate) use kept::{Histories, HistoryFile};
 pub(crate) use shell::{Shell, login_shell};
+pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 
 use crate::child::group::Groups;
 use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};

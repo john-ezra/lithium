@@ -4,11 +4,11 @@
 use crate::git::Git;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
-use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId};
+use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A daemon refuses a file of another version, which it would misread.
@@ -118,61 +118,100 @@ impl Projects {
         Ok(found)
     }
 
-    pub(crate) fn rename(&self, id: ProjectId, title: &str) -> Result<Project, String> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err("a project's name cannot be empty".to_owned());
-        }
-        let mut held = self.lock();
-        let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-            return Err(no_such_project(id));
-        };
-        let was = std::mem::replace(&mut held.projects[at].title, title.to_owned());
-        if let Err(error) = self.write(&held) {
-            held.projects[at].title = was;
-            return Err(format!("the daemon cannot keep the new name: {error}"));
-        }
-        let project = held.projects[at].clone();
-        let _ = self.list.send(ListChange::Project(project.clone()));
-        Ok(project)
+    /// Made, with those above it, where it is not there. `~` names the home directory.
+    pub(crate) async fn add(self: &Arc<Self>, folder: String) -> Result<Project, String> {
+        self.off("adding the project", move |projects| {
+            let folder = made_folder(&folder)?;
+            let found = projects.of_folders([folder.as_str()]);
+            found
+                .map(|mut found| found.remove(0))
+                .map_err(|error| format!("the daemon cannot keep the project: {error}"))
+        })
+        .await
     }
 
-    pub(crate) fn set_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
-        let mut held = self.lock();
-        let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-            return Err(no_such_project(id));
-        };
-        let was = std::mem::replace(&mut held.projects[at].defaults, defaults);
-        if let Err(error) = self.write(&held) {
-            held.projects[at].defaults = was;
-            return Err(format!("the daemon cannot keep the project's defaults: {error}"));
-        }
-        let project = held.projects[at].clone();
-        let _ = self.list.send(ListChange::Project(project.clone()));
-        Ok(project)
+    pub(crate) async fn rename(self: &Arc<Self>, id: ProjectId, title: String) -> Result<Project, String> {
+        self.off("renaming the project", move |projects| {
+            let title = title.trim();
+            if title.is_empty() {
+                return Err("a project's name cannot be empty".to_owned());
+            }
+            let mut held = projects.lock();
+            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
+                return Err(no_such_project(id));
+            };
+            let was = std::mem::replace(&mut held.projects[at].title, title.to_owned());
+            if let Err(error) = projects.write(&held) {
+                held.projects[at].title = was;
+                return Err(format!("the daemon cannot keep the new name: {error}"));
+            }
+            let project = held.projects[at].clone();
+            let _ = projects.list.send(ListChange::Project(project.clone()));
+            Ok(project)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_defaults(self: &Arc<Self>, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
+        self.off("setting the project's defaults", move |projects| {
+            let mut held = projects.lock();
+            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
+                return Err(no_such_project(id));
+            };
+            let was = std::mem::replace(&mut held.projects[at].defaults, defaults);
+            if let Err(error) = projects.write(&held) {
+                held.projects[at].defaults = was;
+                return Err(format!("the daemon cannot keep the project's defaults: {error}"));
+            }
+            let project = held.projects[at].clone();
+            let _ = projects.list.send(ListChange::Project(project.clone()));
+            Ok(project)
+        })
+        .await
     }
 
     /// Two actions of one id would leave the user no way to tell the daemon which is meant.
-    pub(crate) fn set_actions(&self, id: ProjectId, actions: Vec<ProjectAction>) -> Result<Project, String> {
-        let ids: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
-        if ids.len() != actions.len() {
-            return Err("two of the project's actions have one id".to_owned());
+    pub(crate) async fn set_actions(
+        self: &Arc<Self>,
+        id: ProjectId,
+        actions: Vec<ProjectAction>,
+    ) -> Result<Project, String> {
+        self.off("setting the project's actions", move |projects| {
+            let ids: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+            if ids.len() != actions.len() {
+                return Err("two of the project's actions have one id".to_owned());
+            }
+            if actions.iter().any(|action| action.command.trim().is_empty()) {
+                return Err("an action's command cannot be empty".to_owned());
+            }
+            let mut held = projects.lock();
+            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
+                return Err(no_such_project(id));
+            };
+            let was = std::mem::replace(&mut held.projects[at].actions, actions);
+            if let Err(error) = projects.write(&held) {
+                held.projects[at].actions = was;
+                return Err(format!("the daemon cannot keep the project's actions: {error}"));
+            }
+            let project = held.projects[at].clone();
+            let _ = projects.list.send(ListChange::Project(project.clone()));
+            Ok(project)
+        })
+        .await
+    }
+
+    /// The repository on GitHub of each project's folder, where it has one.
+    pub(crate) fn repositories(&self, git: &Git) -> impl Future<Output = Vec<ProjectRepository>> + Send + 'static {
+        let (projects, ()) = self.listed(|| ());
+        let git = git.clone();
+        async move {
+            let mut repositories = Vec::with_capacity(projects.len());
+            for project in projects {
+                let repository = git.repository(Path::new(&project.folder)).await;
+                repositories.push(ProjectRepository { project: project.id, repository });
+            }
+            repositories
         }
-        if actions.iter().any(|action| action.command.trim().is_empty()) {
-            return Err("an action's command cannot be empty".to_owned());
-        }
-        let mut held = self.lock();
-        let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-            return Err(no_such_project(id));
-        };
-        let was = std::mem::replace(&mut held.projects[at].actions, actions);
-        if let Err(error) = self.write(&held) {
-            held.projects[at].actions = was;
-            return Err(format!("the daemon cannot keep the project's actions: {error}"));
-        }
-        let project = held.projects[at].clone();
-        let _ = self.list.send(ListChange::Project(project.clone()));
-        Ok(project)
     }
 
     /// A file that cannot keep it now keeps it with the next change that it can.
@@ -185,18 +224,32 @@ impl Projects {
         let _ = self.list.send(ListChange::Project(project));
     }
 
-    pub(crate) fn remove(&self, id: ProjectId) -> Result<(), String> {
-        let mut held = self.lock();
-        let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-            return Err(no_such_project(id));
-        };
-        let project = held.projects.remove(at);
-        if let Err(error) = self.write(&held) {
-            held.projects.insert(at, project);
-            return Err(format!("the daemon cannot keep the project's removal: {error}"));
-        }
-        let _ = self.list.send(ListChange::ProjectGone(id));
-        Ok(())
+    pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<(), String> {
+        self.off("removing the project", move |projects| {
+            let mut held = projects.lock();
+            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
+                return Err(no_such_project(id));
+            };
+            let project = held.projects.remove(at);
+            if let Err(error) = projects.write(&held) {
+                held.projects.insert(at, project);
+                return Err(format!("the daemon cannot keep the project's removal: {error}"));
+            }
+            let _ = projects.list.send(ListChange::ProjectGone(id));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Off the runtime's threads, since a change writes the file before it returns. `doing` names it, should it fail.
+    async fn off<T: Send + 'static>(
+        self: &Arc<Self>,
+        doing: &str,
+        change: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let projects = self.clone();
+        let done = tokio::task::spawn_blocking(move || change(&projects)).await;
+        done.unwrap_or_else(|_| Err(format!("the daemon failed in {doing}")))
     }
 
     fn write(&self, held: &ProjectsFile) -> io::Result<()> {
@@ -218,6 +271,39 @@ pub(crate) fn now() -> u64 {
 
 pub(crate) fn no_such_project(id: ProjectId) -> String {
     format!("this daemon has no project {}", id.0)
+}
+
+/// Made, with those above it, if it is not there. `~` names the home directory.
+fn made_folder(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    let home = || std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let path = match typed.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            let home = home().ok_or("the daemon does not know its home directory, which ~ names")?;
+            format!("{home}{rest}")
+        }
+        _ => typed.to_owned(),
+    };
+    if !Path::new(&path).is_absolute() {
+        return Err(format!("the folder \"{typed}\" is not an absolute path"));
+    }
+    if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        std::fs::create_dir_all(&path).map_err(|error| format!("cannot make the folder {path}: {error}"))?;
+    }
+    resolve_folder(&path)
+}
+
+/// So that a thread names its folder the same way however a client reached it.
+pub(crate) fn resolve_folder(folder: &str) -> Result<String, String> {
+    let path = Path::new(folder);
+    if !path.is_absolute() {
+        return Err(format!("the folder \"{folder}\" is not an absolute path"));
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|error| format!("cannot open the folder {folder}: {error}"))?;
+    if !resolved.is_dir() {
+        return Err(format!("{folder} is not a folder"));
+    }
+    resolved.into_os_string().into_string().map_err(|_| format!("the folder {folder} has a name that is not UTF-8"))
 }
 
 fn title_of(folder: &str) -> String {

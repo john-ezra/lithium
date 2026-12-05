@@ -310,7 +310,7 @@ mod tests {
             run_on_worktree_create: true,
             agent_waits: true,
         };
-        runtime.block_on(daemon.set_project_actions(first.project(), vec![action])).unwrap();
+        runtime.block_on(daemon.projects().set_actions(first.project(), vec![action])).unwrap();
         (daemon, folder)
     }
 

@@ -628,6 +628,19 @@ impl Store {
         self.0.content.path(attachment)
     }
 
+    /// What it keeps of `hash`, as text for the user. The error is for the user.
+    pub(crate) fn text_of(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.clone();
+        async move {
+            match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
+                Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
+                Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
+                Err(_) => Err("the daemon failed in reading it".to_owned()),
+            }
+        }
+    }
+
     /// Blocks on the disk.
     pub(crate) fn kept(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
         let _open = self.writing()?;
