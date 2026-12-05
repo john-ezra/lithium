@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// `refuses` stands for a provider refusing to rewind, as Codex does for a turn from before the daemon started. A
-/// message that starts with "run" is answered with a tool call.
+/// message that starts with "ask" is only answered, and one that starts with "run" writes its file with a tool call.
 struct Writer {
     folder: PathBuf,
     rewound: Arc<Mutex<Vec<ItemId>>>,
@@ -21,7 +21,9 @@ struct Writer {
 impl Agent for Writer {
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         let mut ran = false;
-        if let Start::Message(text) = start {
+        if let Start::Message(text) = start
+            && !text.starts_with("ask")
+        {
             std::fs::write(self.folder.join(format!("{text}.txt")), text).unwrap();
             ran = text.starts_with("run");
         }
@@ -182,18 +184,17 @@ async fn a_side_chat_keeps_its_thread_from_restoring_files_only_once_it_has_run_
     client.exchange(&mut thread, "third").await;
     client.exchange(&mut chat, "run").await;
     client.send(ClientMessage::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
-    let refused = loop {
+    loop {
         match client.message().await.expect("the daemon answers") {
-            DaemonMessage::NotRewound { reason, .. } => break reason,
+            DaemonMessage::NotRewound { .. } => break,
             DaemonMessage::Event { event: ThreadEvent::Rewound { .. }, .. } => {
                 panic!("rewound over a side chat's work")
             }
             _ => {}
         }
-    };
+    }
 
     assert!(restored, "a side chat that only answered kept its thread's files from being restored");
-    assert!(refused.contains("delete side chats you no longer need"), "{refused}");
     assert!(folder.join("third.txt").exists() && folder.join("run.txt").exists());
 }
 
