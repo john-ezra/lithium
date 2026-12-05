@@ -498,6 +498,8 @@ pub struct Pickable {
     pub folder: String,
     /// The other machines its projects are on, as T3 Code's badge says them, or empty where all are on this one.
     pub on: String,
+    /// Each of its projects' titles and folders, which the palette finds it by, as T3 Code's finds a group.
+    pub names: Vec<String>,
 }
 
 pub struct Here<'a> {
@@ -917,7 +919,8 @@ impl List {
                 () => format!("on {}", elsewhere.join(", ")),
             };
             let (title, folder) = (group.title().to_owned(), project.folder.clone());
-            Pickable { key: group.key, at, title, folder, on }
+            let names = group.members().iter().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
+            Pickable { key: group.key, at, title, folder, on, names: names.collect() }
         };
         let mut pickable: Vec<Pickable> = self.groups().into_iter().map(pick).collect();
         if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
@@ -949,29 +952,24 @@ impl List {
     }
 
     pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {
-        self.newest_where(id, |_| true)
-    }
-
-    /// T3 Code takes the latest by the user's last message; here the newer thread is taken.
-    pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
-        self.newest_where(id, |thread| thread.place.settled.is_none())
-    }
-
-    /// The newest open thread in any project of its group, as T3 Code opens a project from its palette. A thread's
-    /// number says which is newer only among its own daemon's, so between machines the one active last is taken.
-    pub fn newest_open_among(&self, id: ProjectAt) -> Option<ThreadAt> {
-        let group = self.group(self.key_of(id)?)?;
-        let newest = group.members().iter().filter_map(|(at, _)| self.newest_open_in(*at));
-        newest.max_by_key(|at| (self.threads.get(at).and_then(|thread| thread.active), at.machine == id.machine))
-    }
-
-    fn newest_where(&self, id: ProjectAt, keep: impl Fn(&ThreadSummary) -> bool) -> Option<ThreadAt> {
         let listed = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
-            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none() && keep(thread)
+            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none()
         };
         let family = self.family();
         let own = self.threads.iter().filter(|(at, _)| family.parent(**at).is_none());
         own.filter(listed).map(|(at, _)| *at).max_by_key(|at| at.id.0)
+    }
+
+    /// The open thread of its group active last, as T3 Code opens a project from its palette.
+    pub fn newest_open_among(&self, id: ProjectAt) -> Option<ThreadAt> {
+        let group = self.group(self.key_of(id)?)?;
+        let family = self.family();
+        let open = self.threads.iter().filter(|(at, thread)| {
+            let member = group.members().iter().any(|(project, _)| *project == At::new(at.machine, thread.project));
+            member && family.parent(**at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
+        });
+        let last = open.max_by_key(|(at, thread)| (thread.active, at.machine == id.machine, at.id.0));
+        last.map(|(at, _)| *at)
     }
 
     fn asks(&self, family: &Family, id: ThreadAt) -> bool {

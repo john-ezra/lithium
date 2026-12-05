@@ -362,8 +362,9 @@ impl Search {
         };
         let projects = |typos: bool| -> Vec<(Choice, Rank)> {
             let matched = list.pickable().into_iter().filter_map(|project| {
-                let named = [project.title.clone(), project.folder.clone()];
-                terms(Choice::Project(Box::new(project)), &named.each_ref().map(String::as_str), typos)
+                let names = project.names.clone();
+                let named: Vec<&str> = names.iter().map(String::as_str).collect();
+                terms(Choice::Project(Box::new(project)), &named, typos)
             });
             matched.collect()
         };
