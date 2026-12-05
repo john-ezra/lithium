@@ -14,6 +14,7 @@ mod comments;
 mod composer;
 mod confirm;
 mod conversation;
+mod daemons;
 mod details;
 mod dialog;
 mod dialogs;
