@@ -9,8 +9,7 @@ use lithium_protocol::TerminalNumber;
 use serde::{Deserialize, Serialize};
 
 /// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by
-/// what it shows.
-/// `Child` names a child's thread: where it is on screen, or, as kept, the number of its task in the thread shown.
+/// what it shows. `Child` names a thread beside the one shown: where it is on screen, or, as kept, as [`Beside`] says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Companion<Child = ThreadAt> {
@@ -18,7 +17,7 @@ pub enum Companion<Child = ThreadAt> {
     Terminal(TerminalNumber),
     /// A new pane, which offers what it can show.
     Launcher,
-    /// A thread delegated from the one shown, to read.
+    /// A thread delegated from the one shown, to read, or a side chat of its, to write to.
     Child(Child),
     /// One of the thread's pull requests.
     PullRequest(PullRequestId),
@@ -37,6 +36,15 @@ impl<Child> Companion<Child> {
             Companion::File(id) => Companion::File(id),
         })
     }
+}
+
+/// A thread beside the one shown, as its panes are kept: a child by the number of its task in that thread, and a side
+/// chat by its own number, as it is no task's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Beside {
+    Task(u32),
+    SideChat { side_chat: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

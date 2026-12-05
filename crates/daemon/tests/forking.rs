@@ -43,6 +43,9 @@ fn a_fork_carries_on_the_conversation_and_the_choice_it_was_forked_with_and_stil
     assert_eq!(said(&fork_again), carried_on, "the fork lost what it carries on from");
     assert_eq!(fork_again.forked_from, fork.forked_from);
     assert_eq!((&fork.selection, &fork_again.selection), (&supervised(), &supervised()), "the fork's choice was lost");
-    assert_eq!(fork.forked_from.as_ref().map(|from| (from.thread, from.turn)), Some((source.id, source.turns[0])));
+    assert_eq!(
+        fork.forked_from.as_ref().map(|from| (from.thread, from.turn)),
+        Some((source.id, Some(source.turns[0])))
+    );
     assert_eq!(said(&source_again), said(&source), "the thread forked from changed");
 }

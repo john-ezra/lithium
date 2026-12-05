@@ -352,10 +352,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         links.push((Machine::HERE, runtime.block_on(Link::connect(&path))?));
     }
 
-    // The terminal's colors are asked for before the interface starts, so that its first frame is drawn in them.
-    let mut options = AppOptions::default().with_title("Lithium");
-    options.palette_size = theme::COLORS;
-    let app = App::new(options)?;
+    let app = App::new(screen::app_options())?;
     let own = Own { home: std::env::var("HOME").ok(), state, interface };
     show(&app, links, machines, started_on, path, start, own);
     app.run()?;

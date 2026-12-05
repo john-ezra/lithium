@@ -8,7 +8,7 @@
 
 use crate::drafts::write_whole;
 use crate::frame::Column;
-use crate::panes::Panes;
+use crate::panes::{Beside, Panes};
 use lithium_protocol::SendId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -118,12 +118,12 @@ impl Interface {
     }
 
     /// A child's pane names the child by the number of its task.
-    pub fn panes(&self, thread: SendId) -> Option<Panes<u32>> {
+    pub fn panes(&self, thread: SendId) -> Option<Panes<Beside>> {
         serde_json::from_value(self.kept.panes.get(&thread.to_string())?.clone()).ok()
     }
 
     /// `None` keeps none for the thread.
-    pub fn keep_panes(&mut self, thread: SendId, panes: Option<&Panes<u32>>) {
+    pub fn keep_panes(&mut self, thread: SendId, panes: Option<&Panes<Beside>>) {
         let (thread, panes) = (thread.to_string(), panes.and_then(|panes| serde_json::to_value(panes).ok()));
         if self.kept.panes.get(&thread) != panes.as_ref() {
             self.kept.set_panes(&thread, panes.as_ref());

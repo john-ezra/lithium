@@ -484,8 +484,6 @@ impl PullRequestPane {
                     None => PullRequestAct::Comment { body },
                 }
             }
-            // Tab would move the keyboard to the next widget on screen, the thread's message box, while the keys stay here.
-            Asking::Write(_) if key.matches("tab") || key.matches("shift+tab") => return (true, None),
             // The rest are the box's to take, but while it posts.
             Asking::Write(_) => return (!idle && !key.matches("ctrl+c"), None),
             _ => return (!key.matches("ctrl+c"), None),

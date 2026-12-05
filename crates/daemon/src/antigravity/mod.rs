@@ -12,7 +12,7 @@ mod write;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Asker, Commander, Conversation, EndedFuture, Fork, FromUser, Lister, OpenItem, Start, Turn, TurnFailed,
+    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed,
     TurnFuture, WakeFuture,
 };
 use crate::child::group::{Groups, Kept};
@@ -356,7 +356,7 @@ impl Antigravity {
         let (session, history) = match conversation {
             Conversation::New => (None, None),
             Conversation::Kept(session) => (Some(session).filter(|session| !session.is_empty()), None),
-            Conversation::Forked(Fork { history, .. }) => (None, Some(history)),
+            Conversation::Forked(fork) => (None, fork.preface(false)),
         };
         AntigravityAgent { antigravity: self.clone(), folder: folder.to_owned(), session, history, connection: None }
     }
@@ -368,7 +368,7 @@ pub struct AntigravityAgent {
     antigravity: Antigravity,
     folder: PathBuf,
     session: Option<String>,
-    /// A fork's conversation in words, given ahead of the first message until a prompt carries it.
+    /// A fork's [`crate::agent::Fork::preface`], given ahead of the first message until a prompt carries it.
     history: Option<String>,
     /// Kept only when the last turn ended as Antigravity said it did, and read between turns until it ends.
     connection: Option<Connection>,

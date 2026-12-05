@@ -1,5 +1,7 @@
-//! A thread delegated from the one shown, beside it to read. It takes no message, so that the thread shown keeps the one
-//! message box: to write to a child, it is opened as the thread shown.
+//! A thread beside the one shown. One delegated from it is there to read, and takes no message, so that the thread shown
+//! keeps the one message box: to write to a child, it is opened as the thread shown. A side chat of the thread's has a
+//! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
+//! never the thread shown.
 
 use crate::conversation::Conversation;
 use crate::fit::{columns, cut_end};
@@ -7,6 +9,7 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::page;
+use crate::theme::{self, Themed};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::RefCell;
@@ -25,7 +28,13 @@ pub struct ChildPane {
     pub named: KeysLine,
     room: Room,
     conversation: Option<Rc<RefCell<Conversation>>>,
+    writing_box: View,
+    pub writing: Textarea,
+    side_chat: bool,
 }
+
+/// The most lines a side chat's message box grows to, as the page's does.
+const WRITING_LINES: u16 = 6;
 
 impl ChildPane {
     pub fn new(app: &App, named: KeysLine) -> Self {
@@ -37,9 +46,23 @@ impl ChildPane {
         let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
-        let view = View::new(app).column().child(&bar).child(&body).child(&keys).visible(false);
+        let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
+        let writing_box = theme::block(app).padding_y(1).child(&writing).visible(false);
+        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys).visible(false);
         let room = Room::new(0, 0);
-        Self { view, bar, title, status, body, said, keys, named, room, conversation: None }
+        let (conversation, side_chat) = (None, false);
+        Self { view, bar, title, status, body, said, keys, named, room, conversation, writing_box, writing, side_chat }
+    }
+
+    pub fn is_side_chat(&self) -> bool {
+        self.side_chat
+    }
+
+    /// From then on it shows its message box.
+    pub fn take_messages(&mut self, placeholder: &str) {
+        self.side_chat = true;
+        self.writing.placeholder(placeholder);
+        self.writing_box.visible(true);
     }
 
     pub fn room(&self) -> &Room {
@@ -79,8 +102,23 @@ impl ChildPane {
         self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
+        let rows = match self.side_chat {
+            // Shared out as the page's are, so that what the side chat asks shows with the keys that answer it.
+            true => {
+                let inside = width.saturating_sub(theme::BLOCK_SIDES);
+                let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
+                let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
+                let typed = typed.clamp(1, WRITING_LINES);
+                let wants = self.conversation.as_ref().and_then(|conversation| conversation.borrow().wants(app));
+                let wants = page::Wants { request: wants, message: typed, ..page::Wants::default() };
+                page::share(height.saturating_sub(keys), wants)
+            }
+            false => page::Rows { conversation: height.saturating_sub(1 + keys), ..page::Rows::default() },
+        };
+        self.writing.in_theme(&theme);
+        self.writing.height(rows.message);
+        self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
         if let Some(conversation) = &self.conversation {
-            let rows = page::Rows { conversation: height.saturating_sub(1 + keys), ..page::Rows::default() };
             conversation.borrow_mut().fit(app, rows);
         }
     }

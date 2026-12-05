@@ -21,6 +21,9 @@ const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 
 const MODEL: (&str, &str) = ("/model", "Switch response model for this thread");
 
+/// T3 Code's, which start a side chat beside the thread with what follows them.
+const SIDE_CHAT: [(&str, &str); 2] = [("side", "Ask a side question in a new side chat"), ("btw", "Same as /side")];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Command,
@@ -98,6 +101,8 @@ pub struct Context {
     pub chooses: bool,
     /// A conversation to compact and nothing running or asking, which `/compact` needs.
     pub compacts: bool,
+    /// A thread a side chat can be started beside, which `/side` and `/btw` need.
+    pub side_chats: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -263,6 +268,14 @@ impl Menu {
         if self.context.chooses {
             let entry = Entry { label: MODEL.0.to_owned(), description: MODEL.1.to_owned(), action: Action::Model };
             offer(order, 0, "model", entry, command_score("model", MODEL.1));
+        }
+        if open.start == 0 && self.context.side_chats {
+            for (name, description) in SIDE_CHAT {
+                order += 1;
+                let action = Action::Insert(format!("/{name} "));
+                let entry = Entry { label: format!("/{name}"), description: description.to_owned(), action };
+                offer(order, 0, name, entry, command_score(name, description));
+            }
         }
         if open.start == 0 {
             for command in commands {

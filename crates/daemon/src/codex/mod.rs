@@ -9,7 +9,7 @@ mod translate;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, Fork, FromUser, Lister, NotRewound, OpenItem,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
     RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments::{self, Attached};
@@ -255,8 +255,10 @@ impl Codex {
         let (conversation, forking, history) = match conversation {
             Conversation::New => (None, None, None),
             Conversation::Kept(conversation) => (Some(conversation), None, None),
-            Conversation::Forked(Fork { native: Some(native), .. }) => (None, Some(native), None),
-            Conversation::Forked(Fork { native: None, history }) => (None, None, Some(history)),
+            Conversation::Forked(fork) => {
+                let preface = fork.preface(fork.native.is_some());
+                (None, fork.native, preface)
+            }
         };
         CodexAgent {
             codex: self.clone(),
@@ -280,7 +282,7 @@ pub struct CodexAgent {
     /// Another thread's conversation, and the last of Codex's turns to carry on from, forked until this thread keeps a
     /// conversation of its own.
     forking: Option<(String, Option<String>)>,
-    /// A fork's conversation in words, given ahead of the first message until this thread keeps a conversation.
+    /// A fork's [`crate::agent::Fork::preface`], given ahead of the first message until this thread keeps a conversation.
     history: Option<String>,
     /// Kept only while it is known to be well.
     server: Option<Server>,
