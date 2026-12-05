@@ -534,7 +534,7 @@ fn gave_up(number: u64, url: &str) -> WatchNotice {
 }
 
 fn closing_calls(member: &ActiveWatch) -> Vec<ItemId> {
-    let commands = member.thread.commands_since(member.watch.since).into_iter();
+    let commands = member.thread.pull_requests().commands_since(member.watch.since).into_iter();
     commands.filter(|(_, call)| closes(call, member.link.number)).map(|(item, _)| item).collect()
 }
 
@@ -653,10 +653,12 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     let mut groups: Vec<(String, Target, Vec<ActiveWatch>)> = Vec::new();
     for thread in daemon.threads() {
-        for link in thread.pull_requests() {
+        for link in thread.pull_requests().links() {
             let Some(watch) = link.watching().cloned() else { continue };
             if thread.delegated_from().is_some() {
-                let _ = thread.change_watch(&link.host, &link.repository, link.number, |watch| watch.ended = true);
+                let _ = thread
+                    .pull_requests()
+                    .change_watch(&link.host, &link.repository, link.number, |watch| watch.ended = true);
                 continue;
             }
             let Some(target) = target_of(&link) else { continue };
@@ -738,7 +740,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         }
     }
     for (thread, reads) in found {
-        thread.read_watches(reads);
+        thread.pull_requests().read_watches(reads);
     }
 }
 

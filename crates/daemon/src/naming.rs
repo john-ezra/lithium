@@ -56,14 +56,14 @@ pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: S
     if !writer.can_write() {
         return;
     }
-    let Some(titling) = thread.begin_title(send_id) else { return };
+    let Some(titling) = thread.titling().begin(send_id) else { return };
     let (daemon, thread) = (Arc::clone(daemon), Arc::clone(thread));
     tokio::spawn(async move { title(&daemon, &thread, &writer, titling).await });
 }
 
 pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> Option<RetitleOutcome> {
     let writer = daemon.writer();
-    let titling = thread.begin_title_again()?;
+    let titling = thread.titling().begin_again()?;
     title(&daemon, &thread, &writer, titling).await
 }
 
@@ -75,7 +75,7 @@ async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Title
     };
     let (mut tried, mut wait) = (0, FIRST_RETRY);
     let came_to = loop {
-        if !thread.is_titling(titling.request) {
+        if !thread.titling().is_current(titling.request) {
             return None;
         }
         match attempt(daemon, thread, writer, &titling.from).await {
@@ -87,7 +87,7 @@ async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Title
             Err(error) => break RetitleOutcome::Failed { reason: failure(&error) },
         }
     };
-    thread.titled(titling.request, &came_to).then_some(came_to)
+    thread.titling().titled(titling.request, &came_to).then_some(came_to)
 }
 
 /// An error is worth trying again, and says, for the user, why the provider wrote no title.
@@ -376,7 +376,7 @@ pub(crate) struct BranchNaming {
 /// The agent is given the first message only once the renaming has ended, whether or not it took.
 pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
     let (sending, sent) = oneshot::channel();
-    thread.name_branch_from(sending);
+    thread.branch().name_from(sending);
     let thread = Arc::downgrade(thread);
     tokio::spawn(async move {
         let Ok(first) = sent.await else { return };
@@ -386,7 +386,7 @@ pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
             .err()
             .map(|error| format!("Could not rename the worktree branch, so it stays {}. {error}", naming.branch));
         if let Some(thread) = thread.upgrade() {
-            thread.release(notice);
+            thread.branch().named(notice);
         }
     });
 }

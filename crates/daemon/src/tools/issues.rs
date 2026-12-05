@@ -556,7 +556,7 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             display_key: text("identifier"),
             title: text("title"),
         };
-        let already = thread.link_issue(link).ok_or_else(link_failed)?;
+        let already = thread.issues().link(link).ok_or_else(link_failed)?;
         let mut said = target.identity();
         said["url"] = json!(url);
         said["alreadyLinked"] = json!(already);
@@ -572,7 +572,7 @@ fn unlink(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let resolved = caller.daemon.linear().run(move |linear| resolve(linear, &context, &arguments));
         let target = resolved.await.map_err(|reason| Failure { code: "internal_error", message: reason })??;
         let mut said = target.identity();
-        match thread.unlink_issue(&target.team, &target.key).ok_or_else(link_failed)? {
+        match thread.issues().unlink(&target.team, &target.key).ok_or_else(link_failed)? {
             Some(held) => {
                 said["url"] = json!(held.url);
                 said["wasLinked"] = json!(true);
@@ -587,7 +587,7 @@ fn list_thread(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let thread = thread_of(&caller, &arguments)?;
         let issues: Vec<Value> = thread
-            .issues()
+            .issues().links()
             .into_iter()
             .map(|link| {
                 json!({

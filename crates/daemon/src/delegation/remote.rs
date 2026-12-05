@@ -268,7 +268,7 @@ pub(crate) async fn delegate(
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;
 
-    let begun = parent.start_task(asked.request.as_deref(), |task, after| Task {
+    let begun = parent.tasks().start(asked.request.as_deref(), |task, after| Task {
         id: task,
         child: id,
         machine: Some(machine.clone()),
@@ -363,7 +363,7 @@ pub(crate) async fn follow(
 ) {
     let mut wait = FIRST_RETRY;
     let (machine, (status, text)) = loop {
-        let Some(held) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
+        let Some(held) = parent.tasks().get(task).filter(|task| task.ended.is_none()) else { return };
         let (Some(machine), agent) = (held.machine, held.agent) else { return };
         let requested = held.selection.and_then(|selection| selection.model);
         let following = match live.take() {
@@ -402,7 +402,7 @@ pub(crate) async fn follow(
         false => (status, text),
     };
     let result = kept(&store, parent.id(), text).await;
-    parent.end_task(task, status, result);
+    parent.tasks().end(task, status, result);
 }
 
 fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
@@ -412,7 +412,7 @@ fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
 /// Stops the thread there first if the task was cancelled here while no link carried the stop.
 async fn watch(mut far: RemoteDaemon, mut thread: Snapshot, parent: &Thread, task: u32) -> Followed {
     let Some(mut events) = parent.events() else { return Followed::EndedHere };
-    if parent.disposed(task) && far.send(&ClientMessage::Stop { thread: thread.id }).await.is_err() {
+    if parent.tasks().disposed(task) && far.send(&ClientMessage::Stop { thread: thread.id }).await.is_err() {
         return Followed::Dropped;
     }
     loop {
@@ -430,7 +430,7 @@ async fn watch(mut far: RemoteDaemon, mut thread: Snapshot, parent: &Thread, tas
             event = events.recv() => match event {
                 Ok(ThreadEvent::TaskEnded { task: ended, .. }) if ended == task => return Followed::EndedHere,
                 Ok(_) | Err(RecvError::Lagged(_)) => {
-                    if parent.task(task).is_none_or(|held| held.ended.is_some()) {
+                    if parent.tasks().get(task).is_none_or(|held| held.ended.is_some()) {
                         return Followed::EndedHere;
                     }
                 }
@@ -441,7 +441,7 @@ async fn watch(mut far: RemoteDaemon, mut thread: Snapshot, parent: &Thread, tas
 }
 
 pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, reason: Option<String>) {
-    parent.dispose(task.id);
+    parent.tasks().dispose(task.id);
     let (Some(machine), None) = (task.machine.clone(), &task.ended) else { return };
     let (id, child) = (task.id, task.child);
     tokio::spawn(async move {
@@ -450,7 +450,7 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
             Ok(()) => cancelled,
             Err(why) => format!("{cancelled} It could not be stopped on {machine} and may still run there: {why}"),
         };
-        parent.end_task(id, TaskStatus::Cancelled, inline(text));
+        parent.tasks().end(id, TaskStatus::Cancelled, inline(text));
     });
 }
 
@@ -466,13 +466,13 @@ async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Resu
 pub(crate) async fn tell_to_stop(daemon: &Daemon, machine: &str) -> (u32, u32) {
     let mut telling = JoinSet::new();
     for parent in daemon.threads() {
-        for task in parent.unended_tasks().into_iter().filter(|task| task.machine.as_deref() == Some(machine)) {
+        for task in parent.tasks().unended().into_iter().filter(|task| task.machine.as_deref() == Some(machine)) {
             let (machines, machine, parent) = (daemon.machines.clone(), machine.to_owned(), parent.clone());
             telling.spawn(async move {
                 let stopping = stop(&machines, &machine, task.child);
                 let told = tokio::time::timeout(TOLD_WITHIN, stopping).await.is_ok_and(|took| took.is_ok());
                 let (status, text) = switched_off(&machine, told);
-                parent.end_task(task.id, status, inline(text));
+                parent.tasks().end(task.id, status, inline(text));
                 told
             });
         }

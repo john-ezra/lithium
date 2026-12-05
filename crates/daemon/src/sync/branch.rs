@@ -142,7 +142,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
         }
         let found = found.and_then(|found| Some((link_of(&found, &branch.1)?, found.ended)));
         for member in &group.members {
-            member.thread.find_pull_request(kept_by(member, found.as_ref(), &branch.1));
+            member.thread.pull_requests().find(kept_by(member, found.as_ref(), &branch.1));
         }
     }
 }
