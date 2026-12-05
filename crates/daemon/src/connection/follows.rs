@@ -3,7 +3,7 @@ use crate::daemon::{Daemon, no_such_thread};
 use crate::terminal::{Feed, TerminalOpening};
 use crate::thread::ListChange;
 use lithium_protocol::machines::ReachableBy;
-use lithium_protocol::{DaemonMessage, TerminalEvent, TerminalNumber, ThreadId};
+use lithium_protocol::{DaemonMessage, Project, TerminalEvent, TerminalNumber, ThreadId, ThreadSummary};
 use std::io;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
@@ -21,18 +21,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let (threads, changes, projects) = daemon.list();
         self.follow(follow_list(daemon.clone(), changes, self.outbox.clone()));
         daemon.read_heads();
-        daemon.asking().look();
-        let list = DaemonMessage::List {
-            agents: daemon.agents(),
-            choosing: daemon.choosing(),
-            accounts: daemon.accounts(),
-            remembered: daemon.remembered(),
-            projects,
-            threads,
-        };
-        self.writer.send(&list).await?;
-        self.writer.send(&daemon.new_threads()).await?;
-        self.writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
+        daemon.accounts().asking().look();
+        self.writer.send(&whole_list(daemon, projects, threads)).await?;
+        self.writer.send(&new_threads(daemon)).await?;
+        self.writer.send(&writer(daemon, daemon.remembered().writer())).await?;
         self.writer.send(&DaemonMessage::Scratch { folder: daemon.scratch().folder(daemon.git()).await.ok() }).await?;
         self.writer.send(&DaemonMessage::NotLoaded { threads: daemon.not_loaded() }).await?;
         // Another machine's client has no say in this machine's group.
@@ -112,23 +104,21 @@ async fn follow_list(
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
             Ok(ListChange::Accounts) => DaemonMessage::Accounts {
-                agents: daemon.agents(),
-                choosing: daemon.choosing(),
-                accounts: daemon.accounts(),
+                agents: daemon.agents().names(),
+                choosing: daemon.agents().choosing(),
+                accounts: daemon.accounts().listed(daemon.agents()),
             },
             Ok(ListChange::Commands(agent, folder, commands)) => DaemonMessage::Commands { agent, folder, commands },
             Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
-            Ok(ListChange::Writer(writer)) => DaemonMessage::Writer { writer, writers: daemon.writers() },
+            Ok(ListChange::Writer(chosen)) => writer(&daemon, chosen),
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
-                let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
-                let accounts = daemon.accounts();
-                let list = DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads };
-                if outbox.send(list).await.is_err() || outbox.send(daemon.new_threads()).await.is_err() {
+                let list = whole_list(&daemon, projects, threads);
+                if outbox.send(list).await.is_err() || outbox.send(new_threads(&daemon)).await.is_err() {
                     return None;
                 }
-                DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }
+                writer(&daemon, daemon.remembered().writer())
             }
             Err(RecvError::Closed) => return None,
         };
@@ -176,4 +166,19 @@ async fn follow_schedules(daemon: Arc<Daemon>, outbox: mpsc::Sender<DaemonMessag
         }
         changed.changed().await.ok()?;
     }
+}
+
+fn whole_list(daemon: &Daemon, projects: Vec<Project>, threads: Vec<ThreadSummary>) -> DaemonMessage {
+    let (agents, choosing) = (daemon.agents().names(), daemon.agents().choosing());
+    let (accounts, remembered) = (daemon.accounts().listed(daemon.agents()), daemon.remembered().choices());
+    DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads }
+}
+
+fn new_threads(daemon: &Daemon) -> DaemonMessage {
+    let remembered = daemon.remembered();
+    DaemonMessage::NewThreads { mode: remembered.default_mode(), agent: remembered.last_agent() }
+}
+
+fn writer(daemon: &Daemon, writer: lithium_protocol::Writer) -> DaemonMessage {
+    DaemonMessage::Writer { writer, writers: daemon.agents().writers() }
 }

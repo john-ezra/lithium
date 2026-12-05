@@ -97,8 +97,8 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         };
         let (caller_agent, _) = parent.runs_on();
         let agent = text(&model, "instanceId", usize::MAX)?.unwrap_or_else(|| caller_agent.clone());
-        if !caller.daemon.agents().contains(&agent) {
-            let told = caller.daemon.told_agents(&caller_agent).join(", ");
+        if !caller.daemon.agents().names().contains(&agent) {
+            let told = caller.daemon.accounts().told_agents(caller.daemon.agents(), &caller_agent).join(", ");
             return Err(invalid(format!("Lithium has no agent named \"{agent}\"; it has {told}.")));
         }
         let mode = runtime_mode(&arguments)?.unwrap_or(held.mode);
@@ -111,12 +111,12 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             None if agent == caller_agent => (held.model, held.options),
             None => (None, Options::new()),
         };
-        let selection = caller.daemon.chooses(&agent).then_some(Selection { model, mode, plan, options });
+        let selection = caller.daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
         let unnamed = |error: std::io::Error| Failure {
             code: "internal_error",
             message: format!("Lithium could not name the launch: {error}"),
         };
-        let named = caller.daemon.tools().launch(caller.thread, key).map_err(unnamed)?;
+        let named = caller.daemon.agents().tools().launch(caller.thread, key).map_err(unnamed)?;
         let launch = Launch {
             start: named.start,
             agent: &agent,

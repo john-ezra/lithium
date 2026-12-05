@@ -5,6 +5,7 @@
 mod account;
 mod accounts;
 mod agent;
+mod agents;
 mod antigravity;
 mod attachments;
 mod browse;
@@ -54,12 +55,12 @@ pub use agent::{
     ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
     end_on_panics_outside_agents,
 };
+pub use agents::Agents;
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;
 pub use child::Adapter;
 pub use claude::{Claude, ClaudeAgent, adapter as claude_adapter, takes_up as claude_takes_up};
 pub use codex::{Codex, CodexAgent};
-pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
 pub use machines::{ListenAddress, listen_addresses};

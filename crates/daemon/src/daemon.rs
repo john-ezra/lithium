@@ -1,16 +1,16 @@
 use crate::account::Account;
-use crate::accounts::{Accounts, LaunchSetup, Provider, ProviderParts};
-use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
+use crate::accounts::Accounts;
+use crate::agent::{Agent, Constructor, Conversation, ListFuture};
+use crate::agents::Agents;
 use crate::checkpoint::Checkpoints;
 use crate::git::{CreatedWorktree, Git};
 use crate::git_actions::ActionContext;
 use crate::head::Heads;
-use crate::limits::LimitsPoller;
 use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project, resolve_folder};
-use crate::remembered::{DefaultMode, RememberedChoices, RememberedWriter};
+use crate::remembered::Remembered;
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
 use crate::setup::AskedBy;
@@ -19,218 +19,19 @@ use crate::subagents::{Natives, Relay, SubagentEvent};
 use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChange, ListSender, Remake, SentMessage, Thread};
-use crate::tools::Tools;
-use crate::writer::{WriteFn, Writer};
+use crate::writer::Writer;
 use lithium_protocol::{
-    CommandList, DaemonMessage, DelegatedFrom, ItemId, ItemKind, Model, ModelList, NewWorktree, NotLoadedReason,
-    OrganizeAction, Project, ProjectAction, ProjectId, RememberedChoice, RemovableWorktree, RuntimeMode, Selection,
-    SendId, Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary,
+    DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction, ProjectId,
+    RemovableWorktree, Selection, SendId, Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 const LIST_BACKLOG: usize = 1024;
-
-#[derive(Default)]
-pub struct Agents {
-    registry: RwLock<Registry>,
-    /// Each by the name of its first account, in the order provided.
-    providers: Vec<(String, Provider, LaunchSetup)>,
-    tools: Tools,
-    /// None means [`linear::ENDPOINT`].
-    linear: Option<String>,
-}
-
-#[derive(Default)]
-struct Registry {
-    constructors: BTreeMap<String, Constructor>,
-    /// Only the agents that take the user's choice of what they run on.
-    listers: BTreeMap<String, Lister>,
-    commanders: BTreeMap<String, Commander>,
-    /// Only the accounts whose provider can be asked outside any turn.
-    askers: BTreeMap<String, Asker>,
-    /// For each agent whose provider says when its commands change, the folders they changed in.
-    changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
-    /// Their providers learn the models they offer as they go, so their lists are not held.
-    live: BTreeSet<String>,
-    /// Only the agents that are the user's accounts.
-    launchings: BTreeMap<String, LaunchSetup>,
-    /// Each with its provider's name.
-    writers: BTreeMap<String, (String, WriteFn)>,
-    /// Starts a thread whose start names no agent.
-    first: Option<String>,
-}
-
-impl Agents {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn tools(&self) -> Tools {
-        self.tools.clone()
-    }
-
-    pub fn register(
-        mut self,
-        name: impl Into<String>,
-        constructor: impl Fn(&Path, Conversation) -> Box<dyn Agent> + Send + Sync + 'static,
-    ) -> Self {
-        let name = name.into();
-        let registry = self.registry.get_mut().expect("the agents are consistent");
-        registry.first.get_or_insert_with(|| name.clone());
-        registry.constructors.insert(name, Arc::new(constructor));
-        self
-    }
-
-    pub fn register_choosing(
-        mut self,
-        name: impl Into<String>,
-        constructor: impl Fn(&Path, Conversation) -> Box<dyn Agent> + Send + Sync + 'static,
-        lister: Lister,
-    ) -> Self {
-        let name = name.into();
-        self.registry.get_mut().expect("the agents are consistent").listers.insert(name.clone(), lister);
-        self.register(name, constructor)
-    }
-
-    pub fn listing_commands(mut self, name: impl Into<String>, commander: Commander) -> Self {
-        self.registry.get_mut().expect("the agents are consistent").commanders.insert(name.into(), commander);
-        self
-    }
-
-    /// The first account is registered now as `kind`; every other comes from the daemon's file of accounts.
-    pub fn provide(mut self, kind: impl Into<String>, provider: Provider) -> Self {
-        let (kind, launching) = (kind.into(), LaunchSetup::default());
-        self.providers.push((kind.clone(), provider, launching.clone()));
-        self.add(&kind, &kind, launching);
-        self
-    }
-
-    pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Provider, &LaunchSetup)> {
-        self.providers.iter().map(|(kind, provider, launching)| (kind.as_str(), provider, launching))
-    }
-
-    pub(crate) fn add(&self, id: &str, kind: &str, launching: LaunchSetup) {
-        let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
-            (provider.agent)(launching.clone());
-        let mut registry = self.registry.write().expect("the agents are consistent");
-        registry.launchings.insert(id.to_owned(), launching);
-        registry.first.get_or_insert_with(|| id.to_owned());
-        registry.constructors.insert(id.to_owned(), constructor);
-        registry.listers.insert(id.to_owned(), lister);
-        registry.commanders.insert(id.to_owned(), commander);
-        if let Some(asker) = asker {
-            registry.askers.insert(id.to_owned(), asker);
-        }
-        if let Some(changed) = changed {
-            registry.changing.insert(id.to_owned(), changed);
-        }
-        if live {
-            registry.live.insert(id.to_owned());
-        }
-        if let Some(writer) = writer {
-            registry.writers.insert(id.to_owned(), (provider.name.clone(), writer));
-        }
-    }
-
-    pub(crate) fn remove(&self, id: &str) {
-        let mut registry = self.registry.write().expect("the agents are consistent");
-        registry.constructors.remove(id);
-        registry.listers.remove(id);
-        registry.commanders.remove(id);
-        registry.askers.remove(id);
-        registry.changing.remove(id);
-        registry.live.remove(id);
-        registry.launchings.remove(id);
-        registry.writers.remove(id);
-    }
-
-    /// Each is returned once, and the daemon follows it from then on.
-    pub(crate) fn take_changing(&self) -> Vec<(String, Commander, broadcast::Receiver<PathBuf>)> {
-        let mut registry = self.registry.write().expect("the agents are consistent");
-        let changing = std::mem::take(&mut registry.changing);
-        let commander = |agent: &String| registry.commanders.get(agent).cloned();
-        changing.into_iter().filter_map(|(agent, changed)| Some((agent.clone(), commander(&agent)?, changed))).collect()
-    }
-
-    fn live(&self, name: &str) -> bool {
-        self.read().live.contains(name)
-    }
-
-    fn constructor(&self, name: &str) -> Option<Constructor> {
-        self.read().constructors.get(name).cloned()
-    }
-
-    fn launching(&self, name: &str) -> LaunchSetup {
-        self.read().launchings.get(name).cloned().unwrap_or_default()
-    }
-
-    fn lister(&self, name: &str) -> Option<Lister> {
-        self.read().listers.get(name).cloned()
-    }
-
-    pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
-        self.read().askers.iter().map(|(name, asker)| (name.clone(), asker.clone())).collect()
-    }
-
-    fn commander(&self, name: &str) -> Option<Commander> {
-        self.read().commanders.get(name).cloned()
-    }
-
-    fn chooses(&self, name: &str) -> bool {
-        self.read().listers.contains_key(name)
-    }
-
-    fn first(&self) -> Option<String> {
-        self.read().first.clone()
-    }
-
-    fn write(&self, name: &str) -> Option<(String, WriteFn)> {
-        self.read().writers.get(name).cloned()
-    }
-
-    fn writers(&self) -> Vec<String> {
-        self.read().writers.keys().cloned().collect()
-    }
-
-    pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
-        self.registry.get_mut().expect("the agents are consistent").changing.insert(name.into(), changed);
-        self
-    }
-
-    pub fn reaching_linear_at(mut self, endpoint: impl Into<String>) -> Self {
-        self.linear = Some(endpoint.into());
-        self
-    }
-
-    pub fn listing_live(mut self, name: impl Into<String>) -> Self {
-        self.registry.get_mut().expect("the agents are consistent").live.insert(name.into());
-        self
-    }
-
-    pub fn writing(mut self, name: impl Into<String>, write: WriteFn) -> Self {
-        let name = name.into();
-        self.registry.get_mut().expect("the agents are consistent").writers.insert(name.clone(), (name, write));
-        self
-    }
-
-    /// The first registered, then the others by name.
-    fn names(&self) -> Vec<String> {
-        let registry = self.read();
-        let others = registry.constructors.keys().filter(|name| registry.first.as_ref() != Some(*name));
-        registry.first.iter().chain(others).cloned().collect()
-    }
-
-    fn read(&self) -> RwLockReadGuard<'_, Registry> {
-        // Nothing panics while the lock is held, so it is never poisoned.
-        self.registry.read().expect("the agents are consistent")
-    }
-}
 
 pub(crate) struct Daemon {
     agents: Agents,
@@ -247,14 +48,9 @@ pub(crate) struct Daemon {
     list: ListSender,
     /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
-    limits: AccountLimits,
-    asking: LimitsPoller,
     accounts: Accounts,
-    models: Arc<Mutex<HashMap<String, ModelList>>>,
-    remembering: RememberedChoices,
-    writing: RememberedWriter,
+    remembered: Remembered,
     linear: Arc<Linear>,
-    default_mode: DefaultMode,
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
     scratch: Scratch,
@@ -279,35 +75,6 @@ pub(crate) struct Launch<'a> {
 pub(crate) enum LaunchFailure {
     Unstarted(String),
     Unkept(Arc<Thread>, String),
-}
-
-const NOT_CHOSEN: &str = "Lithium cannot change the model or the permission mode of this agent yet.";
-
-struct AccountLimits(Mutex<HashMap<String, Account>>, ListSender);
-
-impl AccountLimits {
-    fn of(&self, name: &str, agent: &dyn Agent, launching: LaunchSetup) -> Account {
-        let mut accounts = self.0.lock().expect("the accounts are consistent");
-        let made = || Account::telling(agent.hears_limits(), self.1.clone());
-        let account = accounts.entry(name.to_owned()).or_insert_with(made).clone();
-        account.launched(launching);
-        account
-    }
-
-    fn asked(&self, name: &str) -> Account {
-        let mut accounts = self.0.lock().expect("the accounts are consistent");
-        accounts.entry(name.to_owned()).or_insert_with(|| Account::telling(true, self.1.clone())).clone()
-    }
-
-    fn forget(&self, name: &str) {
-        if let Some(account) = self.0.lock().expect("the accounts are consistent").get(name) {
-            account.forget();
-        }
-    }
-
-    fn limits(&self, name: &str) -> Option<lithium_protocol::Limits> {
-        self.0.lock().expect("the accounts are consistent").get(name).map(Account::limits)
-    }
 }
 
 pub(crate) fn no_such_thread(id: ThreadId) -> String {
@@ -471,12 +238,9 @@ impl Daemon {
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
-        let limits = AccountLimits(Mutex::default(), list.clone());
         let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
-        let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents)?;
-        for (agent, commander, changed) in agents.take_changing() {
-            tokio::spawn(tell_commands(agent, commander, changed, list.downgrade()));
-        }
+        let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents, list.clone())?;
+        agents.follow_commands(&list);
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();
         let (natives, heard) = Natives::channel();
@@ -521,7 +285,7 @@ impl Daemon {
                 false => constructor(Path::new(&stored.thread.folder), conversation),
             };
             let chooses = agents.chooses(&stored.thread.agent);
-            let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
+            let account = accounts.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
             let serving =
                 ThreadServices { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
@@ -534,19 +298,16 @@ impl Daemon {
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &ServedThread| served.thread.clone()).collect();
         let machines = Arc::new(Machines::new(store.machines().to_owned()));
-        let models = Arc::default();
-        let listing = |agent: String| -> ListFuture { Box::pin(listing(&agents, &models, agent)) };
+        let listing = |agent: String| -> ListFuture { Box::pin(agents.models(agent)) };
         crate::delegation::resume(&store, &machines, &loaded, &listing);
-        let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
+        let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT).to_owned();
         let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         let terminals = ThreadTerminals::new(terminals, Histories::in_userdata(&store.home().userdata()));
         Ok(Self {
             linear,
             agents,
             machines,
-            remembering: RememberedChoices::open(store.remembered().to_owned()),
-            writing: RememberedWriter::open(store.writer().to_owned()),
-            default_mode: DefaultMode::open(store.defaults().to_owned()),
+            remembered: Remembered::open(&store, list.clone()),
             scratch: Scratch::new(store.home().clone()),
             store,
             git,
@@ -555,10 +316,7 @@ impl Daemon {
             starting: Mutex::default(),
             list,
             projects,
-            limits,
-            asking: LimitsPoller::default(),
             accounts,
-            models,
             schedules,
             syncing,
             natives,
@@ -670,11 +428,7 @@ impl Daemon {
         let Some(agent) = agent.or(default.as_deref()) else {
             return Err("this daemon has no agents".to_owned());
         };
-        let Some(constructor) = self.agents.constructor(agent) else {
-            let known: Vec<String> = self.agents.read().constructors.keys().cloned().collect();
-            let known = known.join(", ");
-            return Err(format!("this daemon has no agent named \"{agent}\"; it has {known}"));
-        };
+        let Some(constructor) = self.agents.constructor(agent) else { return Err(self.agents.none_named(agent)) };
         let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
         // The scratch folder may be gone, as after the user cleared it, and is made again.
         let scratch = self.scratch.folder(&self.git).await.ok();
@@ -716,7 +470,7 @@ impl Daemon {
         };
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
+        let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
@@ -763,7 +517,7 @@ impl Daemon {
         let id = stored.thread.id;
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
+        let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), false);
         served.thread.fork().carry_on_from(&point, remake);
         if let Some(selection) = point.selection.take() {
@@ -867,7 +621,7 @@ impl Daemon {
             }
         };
         let mut threads = self.lock();
-        let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
+        let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
@@ -993,17 +747,6 @@ impl Daemon {
         Ok(project)
     }
 
-    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
-        if self.default_mode.set(mode) {
-            // Fails only where no one follows the list.
-            let _ = self.list.send(ListChange::NewThreads(mode, self.remembering.last()));
-        }
-    }
-
-    pub(crate) fn new_threads(&self) -> DaemonMessage {
-        DaemonMessage::NewThreads { mode: self.default_mode.get(), agent: self.remembering.last() }
-    }
-
     /// Threads deleted before an error stay deleted.
     pub(crate) async fn remove_project(&self, id: ProjectId) -> Result<(), String> {
         if self.projects.get(id).is_none() {
@@ -1111,21 +854,6 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn writing(&self) -> lithium_protocol::Writer {
-        self.writing.get()
-    }
-
-    pub(crate) fn writers(&self) -> Vec<String> {
-        self.agents.writers()
-    }
-
-    pub(crate) fn set_writer(&self, writer: lithium_protocol::Writer) {
-        if self.agents.write(&writer.agent).is_some() && self.writing.set(writer.clone()) {
-            // Fails only where no one follows the list.
-            let _ = self.list.send(ListChange::Writer(writer));
-        }
-    }
-
     pub(crate) fn acting(&self, id: ThreadId) -> Option<ActionContext> {
         let threads = self.lock();
         let served = threads.get(&id)?;
@@ -1138,31 +866,7 @@ impl Daemon {
     }
 
     pub(crate) fn writer(&self) -> Writer {
-        let chosen = self.writing.get();
-        let (provider, write) = self.agents.write(&chosen.agent).unzip();
-        let (lister, models) = (self.agents.lister(&chosen.agent), Arc::clone(&self.models));
-        let (agent, live) = (chosen.agent.clone(), self.agents.live(&chosen.agent));
-        let listing = Arc::new(move || -> ListFuture {
-            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, Arc::clone(&models)))
-        });
-        Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing)
-    }
-
-    /// Those listed before are held while the daemon runs, but for an agent whose provider learns them as it goes,
-    /// which lists them anew each time.
-    pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
-        listing(&self.agents, &self.models, agent)
-    }
-
-    pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
-        let commander = self.agents.commander(agent);
-        let folder = PathBuf::from(folder);
-        async move {
-            match commander {
-                Some(commander) if folder.is_absolute() => commander(&folder).await,
-                _ => CommandList::Listed { commands: Vec::new(), skills: Vec::new() },
-            }
-        }
+        self.agents.writer(self.remembered.writer())
     }
 
     /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
@@ -1277,55 +981,8 @@ impl Daemon {
         }))
     }
 
-    pub(crate) fn agents(&self) -> Vec<String> {
-        self.agents.names()
-    }
-
-    /// `own` is included so that the built-in test agent is named only to a thread on it.
-    pub(crate) fn told_agents(&self, own: &str) -> Vec<String> {
-        let accounts: Vec<String> = self.accounts().into_iter().map(|account| account.id).collect();
-        self.agents().into_iter().filter(|agent| agent == own || accounts.contains(agent)).collect()
-    }
-
-    pub(crate) fn chooses(&self, agent: &str) -> bool {
-        self.agents.chooses(agent)
-    }
-
-    pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        match self.models.lock().expect("the models are consistent").get(agent) {
-            Some(ModelList::Listed { models, .. }) => Some(models.clone()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn remembered(&self) -> BTreeMap<String, RememberedChoice> {
-        self.remembering.all()
-    }
-
-    pub(crate) fn last_agent(&self) -> Option<String> {
-        self.remembering.last()
-    }
-
-    pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
-        if let Some(remembered) = self.remembering.take(agent, selection) {
-            // Fails only where no one follows the list.
-            let _ = self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
-        }
-    }
-
-    /// A provider may report a dated id for an alias, as Claude does for `haiku`. The model listed under the alias is
-    /// meant, but never the default, which names no model of its own.
-    pub(crate) fn reported_model(&self, agent: &str, id: String) -> String {
-        let models = self.models.lock().expect("the models are consistent");
-        models.get(agent).and_then(|listed| listed.model(&id)).map_or(id, |model| model.id.clone())
-    }
-
     pub(crate) fn store(&self) -> &Store {
         &self.store
-    }
-
-    pub(crate) fn choosing(&self) -> Vec<String> {
-        self.agents.read().listers.keys().cloned().collect()
     }
 
     /// The accounts' limits are asked for only while a client follows the list.
@@ -1333,43 +990,16 @@ impl Daemon {
         self.list.receiver_count() > 0
     }
 
-    pub(crate) fn asking(&self) -> &LimitsPoller {
-        &self.asking
+    pub(crate) fn agents(&self) -> &Agents {
+        &self.agents
     }
 
-    pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
-        self.agents.askers()
+    pub(crate) fn accounts(&self) -> &Accounts {
+        &self.accounts
     }
 
-    pub(crate) fn account_asked(&self, id: &str) -> Account {
-        self.limits.asked(id)
-    }
-
-    pub(crate) fn accounts(&self) -> Vec<lithium_protocol::Account> {
-        self.accounts.listed(&self.agents, |id| self.limits.limits(id))
-    }
-
-    pub(crate) fn change_account(&self, change: lithium_protocol::AccountChange) -> Result<String, String> {
-        // Every change but a new name starts the account's program otherwise, which may sign it in to another account
-        // of the provider's.
-        let starts_otherwise = !matches!(change, lithium_protocol::AccountChange::Rename { .. });
-        let id = self.accounts.change(&self.agents, change)?;
-        self.models.lock().expect("the models are consistent").remove(&id);
-        if starts_otherwise {
-            self.asking.afresh(&id, || self.limits.forget(&id));
-        }
-        for (agent, commander, changed) in self.agents.take_changing() {
-            tokio::spawn(tell_commands(agent, commander, changed, self.list.downgrade()));
-        }
-        // Fails only where no one follows the list. The agents that write are told again, as an account added or
-        // removed is one more or one fewer.
-        let _ = self.list.send(ListChange::Accounts);
-        let _ = self.list.send(ListChange::Writer(self.writing()));
-        Ok(id)
-    }
-
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.agents.tools
+    pub(crate) fn remembered(&self) -> &Remembered {
+        &self.remembered
     }
 
     /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as it
@@ -1418,53 +1048,6 @@ impl Daemon {
     }
 }
 
-fn listing(
-    agents: &Agents,
-    held: &Arc<Mutex<HashMap<String, ModelList>>>,
-    agent: String,
-) -> impl Future<Output = ModelList> + Send + 'static + use<> {
-    let (lister, live) = (agents.lister(&agent), agents.live(&agent));
-    held_or_listed(agent, lister, live, Arc::clone(held))
-}
-
-async fn held_or_listed(
-    agent: String,
-    lister: Option<Lister>,
-    live: bool,
-    models: Arc<Mutex<HashMap<String, ModelList>>>,
-) -> ModelList {
-    let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-    let held = models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
-    if let Some(held) = held {
-        return held;
-    }
-    let listed = lister().await;
-    if let ModelList::Listed { .. } = &listed {
-        models.lock().expect("the models are consistent").insert(agent, listed.clone());
-    }
-    listed
-}
-
-/// Ends once the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
-async fn tell_commands(
-    agent: String,
-    commander: Commander,
-    mut changed: broadcast::Receiver<PathBuf>,
-    list: broadcast::WeakSender<ListChange>,
-) {
-    loop {
-        let folder = match changed.recv().await {
-            Ok(folder) => folder,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return,
-        };
-        let Some(named) = folder.to_str().map(str::to_owned) else { continue };
-        let commands = commander(&folder).await;
-        let Some(list) = list.upgrade() else { return };
-        let _ = list.send(ListChange::Commands(agent.clone(), named, commands));
-    }
-}
-
 /// The project a thread's file records, or, for one kept before projects were, its parent's, or its folder's as
 /// [`home_of`] finds it, made if none has it.
 fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git) -> io::Result<()> {
@@ -1498,13 +1081,13 @@ async fn own_folder(scratch: String, first: &str, start: SendId) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::Setup;
-    use crate::agent::{Turn, TurnFailed, TurnFuture, TurnStart};
+    use crate::accounts::{LaunchSetup, Provider, ProviderParts, Setup};
+    use crate::agent::{Commander, Turn, TurnFailed, TurnFuture, TurnStart};
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
     use crate::thread::SentMessage;
-    use lithium_protocol::AccountChange;
+    use lithium_protocol::{AccountChange, CommandList};
     use lithium_protocol::{
         Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,
     };
@@ -1923,16 +1506,18 @@ mod tests {
         let secret = "a value no client is told";
 
         serving(&|runtime, daemon| {
+            let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change);
             let add = AccountChange::Add { provider: "claude".to_owned(), name: "Work".to_owned() };
-            let id = daemon.change_account(add).unwrap();
+            let id = change(add).unwrap();
             let (account, name, value) = (id.clone(), "ANTHROPIC_API_KEY".to_owned(), secret.to_owned());
-            daemon.change_account(AccountChange::SetVariable { account, name, value }).unwrap();
+            change(AccountChange::SetVariable { account, name, value }).unwrap();
             runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), &folder, None, None)).unwrap();
         });
         serving(&|_, daemon| {
-            let told = serde_json::to_string(&daemon.accounts()).unwrap();
+            let accounts = daemon.accounts().listed(daemon.agents());
+            let told = serde_json::to_string(&accounts).unwrap();
             let named: Vec<(String, String, Vec<String>)> =
-                daemon.accounts().into_iter().map(|account| (account.id, account.name, account.variables)).collect();
+                accounts.into_iter().map(|account| (account.id, account.name, account.variables)).collect();
             assert_eq!(
                 named,
                 [
@@ -1992,14 +1577,15 @@ mod tests {
         };
         let agents = Agents::new().provide("antigravity", provider);
         let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change);
         let add = AccountChange::Add { provider: "antigravity".to_owned(), name: "Work".to_owned() };
-        let account = daemon.change_account(add).unwrap();
+        let account = change(add).unwrap();
         for (name, value) in [("HTTPS_PROXY", "http://user:a-long-password@127.0.0.1:8"), ("SHORT", "seven77")] {
             let (account, name, value) = (account.clone(), name.to_owned(), value.to_owned());
-            daemon.change_account(AccountChange::SetVariable { account, name, value }).unwrap();
+            change(AccountChange::SetVariable { account, name, value }).unwrap();
         }
         let key = "AIza-a-key-no-one-is-told".to_owned();
-        daemon.change_account(AccountChange::SignInWithApiKey { account: account.clone(), key }).unwrap();
+        change(AccountChange::SignInWithApiKey { account: account.clone(), key }).unwrap();
         let thread =
             runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&account), &folder, None, None)).unwrap();
 

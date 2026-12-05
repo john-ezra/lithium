@@ -65,20 +65,20 @@ impl LimitsPoller {
 
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     loop {
-        let looking = daemon.asking().looking.notified();
+        let looking = daemon.accounts().asking().looking.notified();
         if !daemon.followed() {
             looking.await;
             continue;
         }
-        let asking = daemon.asking();
-        let askers: HashMap<String, _> = daemon.askers().into_iter().collect();
+        let asking = daemon.accounts().asking();
+        let askers: HashMap<String, _> = daemon.agents().askers().into_iter().collect();
         let mut asked = JoinSet::new();
         let (at, due) = asking.due(askers.keys().cloned());
         for id in due {
-            let (daemon, account, asker) = (daemon.clone(), daemon.account_asked(&id), askers[&id].clone());
+            let (daemon, account, asker) = (daemon.clone(), daemon.accounts().asked(&id), askers[&id].clone());
             asked.spawn(async move {
                 let said = asker().await;
-                daemon.asking().answered(&id, at, || match said {
+                daemon.accounts().asking().answered(&id, at, || match said {
                     Some(windows) => account.hear(windows),
                     None => account.none_said(),
                 });
