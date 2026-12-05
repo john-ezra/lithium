@@ -100,8 +100,11 @@ fn served(child: bool) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().chain(PARENTS_TOOLS.iter().filter(move |_| !child))
 }
 
-pub(crate) fn serves(name: &str) -> bool {
-    served(false).any(|tool| tool.name == name)
+/// The tools that only read, which a provider runs without asking whatever the thread's mode. Every other is put to the
+/// user as that mode puts any tool that acts: told to the program as not read-only, and left out of what it is told to
+/// allow.
+pub(crate) fn reading() -> impl Iterator<Item = &'static str> {
+    served(false).filter(|tool| matches!(tool.access, Access::Reads)).map(|tool| tool.name)
 }
 
 /// Never `null`.
