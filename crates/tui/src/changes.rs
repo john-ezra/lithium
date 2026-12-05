@@ -11,9 +11,11 @@ use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::theme::Themed;
 use lithium_client::comments::{self, Comment};
+use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, Since};
+use lithium_client::request::Request;
+use lithium_protocol::{DaemonMessage, Diff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -44,7 +46,7 @@ pub struct Changes {
     /// By the item that opened each, the oldest first.
     turns: Vec<ItemId>,
     turn: Option<ItemId>,
-    asked: u64,
+    asked: Option<Ticket>,
     room: Room,
 }
 
@@ -82,13 +84,13 @@ impl Changes {
             thread: None,
             turns: Vec::new(),
             turn: None,
-            asked: 0,
+            asked: None,
             room: room.clone(),
         }
     }
 
-    /// Returns the request's number, and the turn chosen if it is still in the thread.
-    pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> (u64, Option<ItemId>) {
+    /// Returns the turn chosen if it is still in the thread; what is asked is then [`Changes::asking`].
+    pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> Option<ItemId> {
         let same = self.thread == Some(thread);
         if !same {
             self.turn = None;
@@ -99,13 +101,17 @@ impl Changes {
         self.turn = self.turn.filter(|turn| turns.contains(turn));
         self.turns = turns;
         self.thread = Some(thread);
-        self.asked += 1;
-        (self.asked, self.turn)
+        self.turn
+    }
+
+    /// `None` for a read the daemon could not be sent.
+    pub fn asking(&mut self, ticket: Option<Ticket>) {
+        self.asked = ticket;
     }
 
     /// Returns whether it was taken: only the latest request's first answer is.
-    pub fn answered(&mut self, app: &App, request: u64, said: Result<&Diff, &str>) -> bool {
-        request == self.asked && self.diff.answered(app, said)
+    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&Diff, &str>) -> bool {
+        Some(ticket) == self.asked && self.diff.answered(app, said)
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
@@ -352,16 +358,17 @@ impl CompanionPane for Changes {
         &mut self,
         app: &App,
         _machine: Machine,
+        ticket: Ticket,
         message: &DaemonMessage,
         around: &PaneSurroundings,
     ) -> Option<PaneOutcome> {
-        let (request, said) = match message {
-            DaemonMessage::Diff { request, diff, .. } => (*request, Ok(diff)),
-            DaemonMessage::NoDiff { request, reason, .. } => (*request, Err(reason.as_str())),
+        let said = match message {
+            DaemonMessage::Diff { diff, .. } => Ok(diff),
+            DaemonMessage::NoDiff { reason, .. } => Err(reason.as_str()),
             _ => return None,
         };
         let open = around.panes.shows(Companion::Changes);
-        Some(if self.answered(app, request, said) && open { PaneOutcome::DrawAll } else { PaneOutcome::Nothing })
+        Some(if self.answered(app, ticket, said) && open { PaneOutcome::DrawAll } else { PaneOutcome::Nothing })
     }
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
@@ -388,8 +395,10 @@ impl Changes {
             Some(shown) => shown.turns.iter().copied().filter(|turn| Some(*turn) != shown.running_turn).collect(),
             None => Vec::new(),
         };
-        let (request, turn) = self.reading(thread, turns);
-        if !around.send(thread.machine, ClientMessage::Diff { thread: thread.id, request, turn }) {
+        let turn = self.reading(thread, turns);
+        let ticket = around.request(thread.machine, Request::Diff { thread: thread.id, turn });
+        self.asking(ticket);
+        if ticket.is_none() {
             self.unanswered(app, DROPPED);
         }
     }

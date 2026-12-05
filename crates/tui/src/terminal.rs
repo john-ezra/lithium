@@ -11,7 +11,9 @@ use crate::keys::{Command, Hint, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
 use crate::panes::Companion;
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::Machine;
+use lithium_client::request::Request;
 use lithium_protocol::{
     Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
 };
@@ -76,14 +78,13 @@ pub struct TerminalPage {
     room: Room,
     proxy: AppProxy,
     shown: Option<TerminalSession>,
-    /// The last following any terminal of the client was given, so that none is given one another had.
-    followed: Rc<Cell<u64>>,
 }
 
 struct TerminalSession {
     thread: ThreadId,
-    /// Every message the daemon sends of the terminal carries it, so what an earlier following sent is passed over.
-    following: u64,
+    /// Every message the daemon sends of the terminal comes under it, so what an earlier following sent is passed
+    /// over. `None` where the daemon could not be asked.
+    following: Option<Ticket>,
     terminal: Option<TerminalId>,
     emulator: Option<TerminalView>,
     stage: Stage,
@@ -134,7 +135,7 @@ impl PendingInput {
 }
 
 impl TerminalPage {
-    pub fn new(app: &App, number: TerminalNumber, followed: &Rc<Cell<u64>>, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, number: TerminalNumber, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let named = NamedKeys::new(clicks);
@@ -161,7 +162,6 @@ impl TerminalPage {
             question,
             proxy: app.proxy(),
             shown: None,
-            followed: followed.clone(),
             room: Room::new(0, 0),
         }
     }
@@ -185,25 +185,20 @@ impl TerminalPage {
         self.shown.as_ref().map(|shown| shown.thread)
     }
 
-    /// Whether what the daemon sends of `following` is this terminal's.
-    pub fn follows(&self, thread: ThreadId, following: u64) -> bool {
-        self.shown.as_ref().is_some_and(|shown| shown.thread == thread && shown.following == following)
+    /// Whether what the daemon sends under `ticket` is this terminal's.
+    pub fn follows(&self, thread: ThreadId, ticket: Ticket) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.thread == thread && shown.following == Some(ticket))
     }
 
-    /// `None` while the pane has no room, as the shell would take the size it is opened at.
-    pub fn open(&mut self, thread: ThreadId) -> Option<ClientMessage> {
-        let room = self.terminal_room()?;
-        let (stage, following) = (Stage::Opening(PendingInput::default()), self.following());
+    /// Not while the pane has no room, as the shell would take the size it is opened at.
+    pub fn open(&mut self, thread: ThreadId, request: impl FnOnce(Request) -> Option<Ticket>) {
+        let Some(room) = self.terminal_room() else { return };
+        let following = request(Request::OpenTerminal { thread, number: self.number, size: room });
+        let stage = Stage::Opening(PendingInput::default());
         self.shown =
             Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
-        Some(ClientMessage::OpenTerminal { thread, number: self.number, size: room, following })
-    }
-
-    fn following(&self) -> u64 {
-        self.followed.set(self.followed.get() + 1);
-        self.followed.get()
     }
 
     pub fn leave(&mut self) -> Option<ClientMessage> {
@@ -238,12 +233,15 @@ impl TerminalPage {
 
     /// Call only once the daemon has said that `thread` is the thread it holds. Follows the terminal it named before
     /// and no other, so it starts none.
-    pub fn follow_again(&mut self, thread: ThreadId) -> Option<ClientMessage> {
-        let (room, following, number) = (self.terminal_room(), self.following(), self.number);
-        let shown = self.shown.as_mut().filter(|shown| shown.thread == thread)?;
-        let terminal = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following))?;
-        (shown.stage, shown.following, shown.room) = (Stage::Following, following, room.unwrap_or(shown.room));
-        Some(ClientMessage::FollowTerminal { thread, number, terminal, size: shown.room, following })
+    pub fn follow_again(&mut self, thread: ThreadId, request: impl FnOnce(Request) -> Option<Ticket>) {
+        let (room, number) = (self.terminal_room(), self.number);
+        let Some(shown) = self.shown.as_mut().filter(|shown| shown.thread == thread) else { return };
+        let Some(terminal) = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following)) else {
+            return;
+        };
+        let size = room.unwrap_or(shown.room);
+        let following = request(Request::FollowTerminal { thread, number, terminal, size });
+        (shown.stage, shown.following, shown.room) = (Stage::Following, following, size);
     }
 
     pub fn disconnected(&mut self) {
@@ -573,11 +571,12 @@ impl CompanionPane for TerminalPage {
         &mut self,
         app: &App,
         machine: Machine,
+        ticket: Ticket,
         message: &DaemonMessage,
         around: &PaneSurroundings,
     ) -> Option<PaneOutcome> {
-        let DaemonMessage::Terminal { thread, following, event } = message else { return None };
-        if machine != around.on || !self.follows(*thread, *following) {
+        let DaemonMessage::Terminal { thread, event, .. } = message else { return None };
+        if machine != around.on || !self.follows(*thread, ticket) {
             return None;
         }
         self.take(app, event);
@@ -592,12 +591,13 @@ impl CompanionPane for TerminalPage {
     /// can be.
     fn placed(&mut self, around: &PaneSurroundings) {
         let Some(shown) = around.shown_id().filter(|_| around.reachable()) else { return };
-        let asked = match self.thread() == Some(shown.id) {
-            true => self.resized(),
-            false => self.open(shown.id),
-        };
-        if let Some(asked) = asked {
-            around.send(around.on, asked);
+        match self.thread() == Some(shown.id) {
+            true => {
+                if let Some(resized) = self.resized() {
+                    around.send(around.on, resized);
+                }
+            }
+            false => self.open(shown.id, |asked| around.request(around.on, asked)),
         }
     }
 
@@ -648,9 +648,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// `following` counts from 1, one for each terminal the interface asks for.
-    fn terminal(app: &TestApp, following: u64, event: TerminalEvent) {
-        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, following, event }).unwrap();
+    /// `nth` counts from 1, one for each terminal the interface asks for.
+    fn terminal(app: &TestApp, nth: usize, event: TerminalEvent) {
+        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, following: following(nth), event }).unwrap();
     }
 
     fn output(app: &TestApp, bytes: &[u8]) {
@@ -801,7 +801,11 @@ mod tests {
         assert_eq!(before, []);
         let followed = opens(&sent);
         assert!(
-            matches!(followed[..], [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: 2, .. }]),
+            matches!(
+                followed[..],
+                [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: again, .. }]
+                    if again != following(1)
+            ),
             "{followed:?}"
         );
     }
@@ -811,6 +815,7 @@ mod tests {
         let (app, sent) = opened(30);
 
         back_with(&app, DaemonMessage::Opened { thread: earlier() });
+        settled(&app);
         terminal(&app, 2, ENDED);
         let ended = settled(&app);
         app.type_text("ls");
@@ -830,9 +835,9 @@ mod tests {
             matches!(
                 asked[..],
                 [
-                    ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: 2, .. },
-                    ClientMessage::OpenTerminal { thread: THREAD, following: 3, .. },
-                ]
+                    ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: again, .. },
+                    ClientMessage::OpenTerminal { thread: THREAD, following: anew, .. },
+                ] if again != following(1) && anew != again
             ),
             "{asked:?}"
         );
@@ -858,10 +863,11 @@ mod tests {
 
     #[test]
     fn the_terminal_goes_when_its_thread_is_deleted() {
-        let gone = || DaemonMessage::Gone { thread: THREAD };
-        let ended = || DaemonMessage::Terminal { thread: THREAD, following: 1, event: ENDED };
-        for told in [[gone(), ended()], [ended(), gone()]] {
+        for gone_first in [true, false] {
             let (app, sent) = opened(30);
+            let gone = DaemonMessage::Gone { thread: THREAD };
+            let ended = DaemonMessage::Terminal { thread: THREAD, following: following(1), event: ENDED };
+            let told = if gone_first { [gone, ended] } else { [ended, gone] };
 
             for message in told {
                 app.proxy().send(message).unwrap();

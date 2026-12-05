@@ -9,9 +9,11 @@ use crate::list::{OnMachine, PickableProject, branch_shown};
 use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::{ProjectAt, ThreadAt};
+use lithium_client::request::Request;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-use lithium_protocol::{ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
+use lithium_protocol::{FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -187,8 +189,7 @@ pub struct Search {
     keys: Text,
     pub named: KeysLine,
     listed: Option<Vec<Section>>,
-    asked: Option<u64>,
-    requests: u64,
+    asked: Option<Ticket>,
     answer: Option<SearchResults>,
     /// Counts each change of what is typed, so that only the last one sends once typing pauses.
     typed: u64,
@@ -228,7 +229,6 @@ impl Search {
             named,
             listed: None,
             asked: None,
-            requests: 0,
             answer: None,
             typed: 0,
             said: None,
@@ -279,7 +279,8 @@ impl Search {
         self.typed
     }
 
-    pub fn due(&mut self, typed: u64) -> Option<ClientMessage> {
+    /// `None` where nothing is to be asked.
+    pub fn due(&mut self, typed: u64) -> Option<Request> {
         if typed != self.typed {
             return None;
         }
@@ -289,13 +290,19 @@ impl Search {
             self.answer = None;
             return None;
         }
-        self.requests += 1;
-        self.asked = Some(self.requests);
-        Some(ClientMessage::Search { query, request: self.requests })
+        Some(Request::Search { query })
     }
 
-    pub fn found(&mut self, request: u64, threads: &[FoundThread], messages: &[FoundMessage]) -> bool {
-        if self.asked != Some(request) {
+    /// `None` for a search the daemon could not be sent.
+    pub fn asking(&mut self, ticket: Option<Ticket>) {
+        self.asked = ticket;
+        if ticket.is_none() {
+            self.said = Some("Not searched, as the daemon cannot be reached.".to_owned());
+        }
+    }
+
+    pub fn found(&mut self, ticket: Ticket, threads: &[FoundThread], messages: &[FoundMessage]) -> bool {
+        if self.asked != Some(ticket) {
             return false;
         }
         self.asked = None;
