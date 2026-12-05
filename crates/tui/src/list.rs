@@ -873,6 +873,19 @@ impl List {
         self.threads.get(&id)
     }
 
+    /// Named as a page or a pane's bar names it, with the thread it is for where it is a child: of a thread on the
+    /// machine of the page shown.
+    pub fn titled(&self, on: Machine, thread: &Thread) -> String {
+        self.titled_for(on, &thread.title(), thread.delegated_from.as_ref().map(|from| from.thread))
+    }
+
+    pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
+        match parent.and_then(|parent| self.summary(At::new(on, parent))) {
+            Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
+            _ => title.to_owned(),
+        }
+    }
+
     /// The side chats beside `thread` that are not archived, newest first.
     pub fn side_chats(&self, thread: ThreadAt) -> Vec<(ThreadAt, &ThreadSummary)> {
         let beside = |(at, summary): &(&ThreadAt, &ThreadSummary)| {

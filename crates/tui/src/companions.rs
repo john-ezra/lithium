@@ -1,0 +1,513 @@
+//! The panes beside the thread's: its changes, its terminals, its children, the pull requests it links, the files it
+//! links to, and the launcher that opens any of them. Each keeps what it shows, reads what it needs of the screen and
+//! talks to the daemon through [`Around`], draws with what only the screen as a whole can say in [`Drawing`], and hands
+//! back as [`Done`] whatever it wants done to the screen. Where they are laid out is the screen's, in [`Panes`], since
+//! the thread's own pane is laid out among them.
+
+use crate::changes::Changes;
+use crate::child::ChildPane;
+use crate::click::{Clicked, Clicks, Pointed};
+use crate::comments::{Comment, Context};
+use crate::conversation::{Conversation, Key};
+use crate::daemons::Daemons;
+use crate::frame::Room;
+use crate::keys::{self, Command, Hint, Keys};
+use crate::keys_line::KeysLine;
+use crate::launcher::{Launched, Launcher, Offer};
+use crate::link::{DROPPED, down_word};
+use crate::list::List;
+use crate::machine::{At, Machine, ThreadAt};
+use crate::panes::{Companion, Panes, Toward};
+use crate::pull_request::{PullRequestId, PullRequestPane};
+use crate::shown::Shown;
+use crate::terminal::TerminalPage;
+use crate::viewer::{self, FileId, FilePane};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
+use opentui::input::KeyEvent;
+use opentui::prelude::*;
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// They work in every pane, the terminal too.
+const PANE_COMMANDS: [Command; 14] = [
+    Command::NextPane,
+    Command::PreviousPane,
+    Command::SplitRight,
+    Command::SplitDown,
+    Command::ClosePane,
+    Command::ZoomPane,
+    Command::ResizePane(Toward::Left),
+    Command::ResizePane(Toward::Right),
+    Command::ResizePane(Toward::Up),
+    Command::ResizePane(Toward::Down),
+    Command::Focus(Toward::Left),
+    Command::Focus(Toward::Right),
+    Command::Focus(Toward::Up),
+    Command::Focus(Toward::Down),
+];
+
+/// The screen's commands whose keys work in a pane: the one that opened it, which closes it, those of every pane, and
+/// its own.
+pub fn commands(opened_by: Option<Command>, others: &[Command]) -> Vec<Command> {
+    opened_by.into_iter().chain(PANE_COMMANDS).chain(others.iter().copied()).collect()
+}
+
+pub trait CompanionPane {
+    fn view(&self) -> &View;
+
+    fn room(&self) -> &Room;
+
+    /// Where the keys view says the keys are while this has them, and the pane's own.
+    fn keys(&self) -> (&'static str, Vec<Hint>);
+
+    /// The command whose key opens the pane, which closes it when pressed again.
+    fn opened_by(&self) -> Option<Command> {
+        None
+    }
+
+    /// The screen's commands whose keys work while the pane has the keys, as [`commands`] gathers them.
+    fn commands(&self) -> Vec<Command>;
+
+    /// Once it is among the panes, as it reads what it shows.
+    fn engaged(&mut self, _app: &App, _around: &Around) {}
+
+    /// Once it has the keys, the keyboard having been taken from whatever had it.
+    fn focus(&self, _app: &App) {}
+
+    /// A question the pane asks takes its keys before any command does.
+    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &Around) -> Option<Done> {
+        None
+    }
+
+    /// Whether the pane took the key, and what then. `back` is the key of [`CompanionPane::opened_by`].
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &Around) -> (bool, Done);
+
+    fn point(&mut self, _app: &App, _row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
+        (None, Done::Nothing)
+    }
+
+    fn paste(&mut self, _app: &App, _text: &str) -> Done {
+        Done::Nothing
+    }
+
+    /// What the daemon of the page says, where it is this pane's.
+    fn heard(&mut self, _app: &App, _machine: Machine, _message: &DaemonMessage, _around: &Around) -> Option<Done> {
+        None
+    }
+
+    /// What happened to the thread shown.
+    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &Around) -> Done {
+        Done::Nothing
+    }
+
+    /// Before it is drawn among the panes, which may have given it another room.
+    fn placed(&mut self, _around: &Around) {}
+
+    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing);
+
+    /// Once it is no longer among the panes.
+    fn released(&mut self, _around: &Around) -> Done {
+        Done::Nothing
+    }
+
+    /// The link to the daemon of the page has dropped, which answers nothing it was asked.
+    fn disconnected(&mut self, _app: &App, _around: &Around) {}
+
+    /// The daemon of the page can be asked again.
+    fn reconnected(&mut self, _app: &App, _around: &Around) {}
+}
+
+/// What the screen does once a pane has taken a key, a click, or something the daemon said.
+pub enum Done {
+    Nothing,
+    /// The pane is drawn again.
+    Draw,
+    /// Every pane is drawn again.
+    DrawAll,
+    /// The pane closes.
+    Close,
+    /// Every terminal's pane closes, the terminals running on.
+    HideTerminals,
+    /// The terminal's pane closes, and the keys go to the terminal beside it.
+    CloseTerminal(TerminalNumber),
+    /// The side chat is deleted, and its pane closes.
+    DeleteSideChat(ThreadAt),
+    Launch(Option<Launched>),
+    /// The file opens in the editor at the line, and its pane is drawn again.
+    Edit(PathBuf, u32),
+    /// The comment goes on the thread's next message.
+    Comment(Comment),
+    /// The comment comes off the thread's next message.
+    Uncomment(Comment),
+    /// What a conversation of a thread on that machine did, after which every pane is drawn again.
+    Act(Machine, Key),
+    /// The thread shows on the page, after which every pane is drawn again.
+    Open(ThreadAt),
+    /// What is typed in the side chat's box is sent, steering the turn running, after which every pane is drawn again.
+    Send {
+        thread: ThreadAt,
+        typed: String,
+        running: Option<ItemId>,
+    },
+    /// Kept as the side chat's draft, as its pane closes.
+    Draft(ThreadAt, String),
+}
+
+/// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
+/// other than the panes, so that a pane can be lent it while the panes are held.
+pub struct Around<'a> {
+    /// The machine of the page shown.
+    pub on: Machine,
+    pub shown: &'a Shown,
+    pub daemons: &'a Daemons,
+    pub list: &'a List,
+    /// The pane that has the keys, where nothing shows over the panes.
+    pub keys_in: Option<Companion>,
+    pub panes: &'a Panes,
+    pub now: &'a dyn Fn() -> u64,
+    pub home: Option<&'a str>,
+    /// Those on the thread's next message.
+    pub contexts: &'a [Context],
+}
+
+impl Around<'_> {
+    pub fn conversation(&self) -> Option<Ref<'_, Conversation>> {
+        match self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow()),
+            Shown::New(_) => None,
+        }
+    }
+
+    pub fn thread(&self) -> Option<Ref<'_, Thread>> {
+        self.conversation().map(|conversation| Ref::map(conversation, Conversation::thread))
+    }
+
+    pub fn shown_id(&self) -> Option<ThreadAt> {
+        self.thread().map(|thread| At::new(self.on, thread.id))
+    }
+
+    /// Whether the daemon of the page can be told of the thread shown.
+    pub fn reachable(&self) -> bool {
+        self.daemons.up(self.on) && self.shown_id().is_none_or(|id| self.daemons.follows(id))
+    }
+
+    pub fn up(&self, machine: Machine) -> bool {
+        self.daemons.up(machine)
+    }
+
+    /// What a pane says of that daemon while the link to it is down.
+    pub fn down(&self, machine: Machine) -> Option<&'static str> {
+        self.daemons.down(machine).map(down_word)
+    }
+
+    pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {
+        self.daemons.send(machine, message)
+    }
+
+    /// Seconds since the Unix epoch.
+    pub fn now(&self) -> u64 {
+        (self.now)()
+    }
+
+    pub fn has_keys(&self, companion: Companion) -> bool {
+        self.keys_in == Some(companion)
+    }
+}
+
+/// What only the screen as a whole can say, for a pane to draw: which of its commands work, for the keys a pane's bar
+/// names, and what a new pane could show.
+pub struct Drawing {
+    pub keys: Rc<RefCell<Keys>>,
+    pub works: HashSet<Command>,
+    pub offers: Vec<Offer>,
+    /// How many terminals' panes are open.
+    pub terminals: usize,
+}
+
+impl Drawing {
+    pub fn works(&self, command: Command) -> bool {
+        self.works.contains(&command)
+    }
+
+    pub fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
+        self.keys.borrow().hint(command, does, |command| self.works(command))
+    }
+
+    /// Named as the keys view names it.
+    pub fn key(&self, command: Command) -> Option<Hint> {
+        self.hint(command, keys::entry_of(command).hint)
+    }
+}
+
+pub struct Companions {
+    changes: Changes,
+    launcher: Launcher,
+    /// One for each terminal's pane open.
+    terminals: BTreeMap<TerminalNumber, TerminalPage>,
+    terminals_followed: Rc<Cell<u64>>,
+    /// One for each child's pane open.
+    children: HashMap<ThreadAt, ChildPane>,
+    /// One for each pull request's pane open.
+    pull_requests: HashMap<PullRequestId, PullRequestPane>,
+    /// Those closed, which open again as they were, so that what was being written and the answer to an act outlive
+    /// closing them, as T3 Code keeps its forms mounted.
+    pull_requests_closed: HashMap<PullRequestId, PullRequestPane>,
+    pull_requests_asked: Rc<Cell<u64>>,
+    files: HashMap<FileId, FilePane>,
+    files_asked: Rc<Cell<u64>>,
+    keys: Rc<RefCell<Keys>>,
+    clicks: Clicks,
+    /// Where each pane's view is added as it opens.
+    main: Option<View>,
+}
+
+impl Companions {
+    pub fn new(app: &App, height: u16, keys: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
+        let changes = Changes::new(app, &Room::new(0, height), KeysLine::new(keys, clicks), clicks);
+        let launcher = Launcher::new(app, &Room::new(0, height), clicks);
+        Self {
+            changes,
+            launcher,
+            terminals: BTreeMap::new(),
+            terminals_followed: Rc::default(),
+            children: HashMap::new(),
+            pull_requests: HashMap::new(),
+            pull_requests_closed: HashMap::new(),
+            pull_requests_asked: Rc::default(),
+            files: HashMap::new(),
+            files_asked: Rc::default(),
+            keys: keys.clone(),
+            clicks: clicks.clone(),
+            main: None,
+        }
+    }
+
+    /// The views that are always there go in now, and every other as it opens.
+    pub fn mount(&mut self, main: &View) {
+        for view in [&self.changes.view, &self.launcher.view] {
+            main.add(&view.absolute());
+        }
+        self.main = Some(main.clone());
+    }
+
+    pub fn get(&self, companion: Companion) -> Option<&dyn CompanionPane> {
+        match companion {
+            Companion::Changes => Some(&self.changes),
+            Companion::Launcher => Some(&self.launcher),
+            Companion::Terminal(number) => self.terminals.get(&number).map(|page| page as &dyn CompanionPane),
+            Companion::Child(id) => self.children.get(&id).map(|pane| pane as &dyn CompanionPane),
+            Companion::PullRequest(id) => self.pull_requests.get(&id).map(|pane| pane as &dyn CompanionPane),
+            Companion::File(id) => self.files.get(&id).map(|pane| pane as &dyn CompanionPane),
+        }
+    }
+
+    pub fn get_mut(&mut self, companion: Companion) -> Option<&mut dyn CompanionPane> {
+        match companion {
+            Companion::Changes => Some(&mut self.changes),
+            Companion::Launcher => Some(&mut self.launcher),
+            Companion::Terminal(number) => self.terminals.get_mut(&number).map(|page| page as &mut dyn CompanionPane),
+            Companion::Child(id) => self.children.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane),
+            Companion::PullRequest(id) => self.pull_requests.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane),
+            Companion::File(id) => self.files.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane),
+        }
+    }
+
+    /// Every pane there is, open among the panes or not: the views, then the terminals, the children, the pull
+    /// requests, and the files.
+    pub fn every(&self) -> Vec<Companion> {
+        let views = [Companion::Changes, Companion::Launcher].into_iter();
+        let terminals = self.terminals.keys().map(|number| Companion::Terminal(*number));
+        let children = self.children.keys().map(|id| Companion::Child(*id));
+        let pull_requests = self.pull_requests.keys().map(|id| Companion::PullRequest(*id));
+        let files = self.files.keys().map(|id| Companion::File(*id));
+        views.chain(terminals).chain(children).chain(pull_requests).chain(files).collect()
+    }
+
+    /// What a companion needs, once among the panes, to show what it shows; [`Companions::release`] undoes it. A
+    /// terminal opens as it is drawn with room.
+    pub fn engage(&mut self, app: &App, companion: Companion, around: &Around) {
+        let named = || KeysLine::new(&self.keys, &self.clicks);
+        let view = match companion {
+            Companion::Changes | Companion::Launcher => None,
+            Companion::Child(id) => {
+                let pane = ChildPane::new(app, id, named());
+                let view = pane.view.clone();
+                self.children.insert(id, pane);
+                Some(view)
+            }
+            Companion::PullRequest(id) => {
+                let pane = self
+                    .pull_requests_closed
+                    .remove(&id)
+                    .unwrap_or_else(|| PullRequestPane::new(app, id, named(), &self.clicks, &self.pull_requests_asked));
+                let view = pane.view.clone();
+                self.pull_requests.insert(id, pane);
+                Some(view)
+            }
+            Companion::Terminal(number) => {
+                let page = TerminalPage::new(app, number, &self.terminals_followed, &self.clicks);
+                let view = page.view.clone();
+                self.terminals.insert(number, page);
+                Some(view)
+            }
+            Companion::File(id) => {
+                let pane = FilePane::new(app, id, named(), &self.clicks, &self.files_asked);
+                let view = pane.view.clone();
+                self.files.insert(id, pane);
+                Some(view)
+            }
+        };
+        if let (Some(view), Some(main)) = (view, &self.main) {
+            main.add(&view.absolute());
+        }
+        if let Some(pane) = self.get_mut(companion) {
+            pane.engaged(app, around);
+        }
+    }
+
+    /// Once it is no longer among the panes.
+    pub fn release(&mut self, companion: Companion, around: &Around) -> Done {
+        fn closed(mut pane: impl CompanionPane, around: &Around) -> Done {
+            pane.view().detach();
+            pane.released(around)
+        }
+        match companion {
+            Companion::Changes => self.changes.released(around),
+            Companion::Launcher => self.launcher.released(around),
+            Companion::Terminal(number) => {
+                self.terminals.remove(&number).map_or(Done::Nothing, |page| closed(page, around))
+            }
+            Companion::Child(id) => self.children.remove(&id).map_or(Done::Nothing, |pane| closed(pane, around)),
+            Companion::PullRequest(id) => {
+                if let Some(pane) = self.pull_requests.remove(&id) {
+                    pane.view.detach();
+                    self.pull_requests_closed.insert(id, pane);
+                }
+                Done::Nothing
+            }
+            Companion::File(id) => self.files.remove(&id).map_or(Done::Nothing, |pane| closed(pane, around)),
+        }
+    }
+
+    /// The pane the daemon's message is for, and what then. A pull request's pane that is closed takes the answer to an
+    /// act too, and shows it when it opens again.
+    pub fn heard(
+        &mut self,
+        app: &App,
+        machine: Machine,
+        message: &DaemonMessage,
+        around: &Around,
+    ) -> Option<(Companion, Done)> {
+        let heard = self.every().into_iter().find_map(|companion| {
+            let done = self.get_mut(companion)?.heard(app, machine, message, around)?;
+            Some((companion, done))
+        });
+        if heard.is_none() {
+            for pane in self.pull_requests_closed.values_mut() {
+                if pane.heard_closed(app, message) {
+                    break;
+                }
+            }
+        }
+        heard
+    }
+
+    /// What happened to the thread shown, for each pane it concerns.
+    pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &Around) -> Vec<(Companion, Done)> {
+        let every = self.every();
+        let done = every
+            .into_iter()
+            .filter_map(|companion| Some((companion, self.get_mut(companion)?.event(app, event, around))));
+        done.collect()
+    }
+
+    /// A pull request's pane that is closed is told too, as what it asked to act on is not answered.
+    pub fn disconnected(&mut self, app: &App, around: &Around) {
+        for companion in self.every() {
+            if let Some(pane) = self.get_mut(companion) {
+                pane.disconnected(app, around);
+            }
+        }
+        for pane in self.pull_requests_closed.values_mut() {
+            pane.act_unanswered(app, DROPPED);
+        }
+    }
+
+    pub fn reconnected(&mut self, app: &App, around: &Around) {
+        for companion in self.every() {
+            if let Some(pane) = self.get_mut(companion) {
+                pane.reconnected(app, around);
+            }
+        }
+    }
+
+    pub fn terminals(&self) -> &BTreeMap<TerminalNumber, TerminalPage> {
+        &self.terminals
+    }
+
+    pub fn terminals_mut(&mut self) -> impl Iterator<Item = &mut TerminalPage> {
+        self.terminals.values_mut()
+    }
+
+    pub fn terminal_mut(&mut self, number: TerminalNumber) -> Option<&mut TerminalPage> {
+        self.terminals.get_mut(&number)
+    }
+
+    pub fn children(&self) -> &HashMap<ThreadAt, ChildPane> {
+        &self.children
+    }
+
+    pub fn child_mut(&mut self, id: ThreadAt) -> Option<&mut ChildPane> {
+        self.children.get_mut(&id)
+    }
+
+    pub fn file_mut(&mut self, id: FileId) -> Option<&mut FilePane> {
+        self.files.get_mut(&id)
+    }
+
+    /// Those whose pull request is due to be read again, as T3 Code reads by itself.
+    pub fn pull_requests_due(&self, now: u64) -> Vec<PullRequestId> {
+        self.pull_requests.iter().filter(|(_, pane)| pane.due(now)).map(|(id, _)| *id).collect()
+    }
+
+    /// Those read a while before.
+    pub fn pull_requests_stale(&self, now: u64) -> Vec<PullRequestId> {
+        self.pull_requests.iter().filter(|(_, pane)| pane.stale(now)).map(|(id, _)| *id).collect()
+    }
+
+    pub fn read_pull_request(&mut self, app: &App, id: PullRequestId, around: &Around) {
+        if let Some(pane) = self.pull_requests.get_mut(&id) {
+            pane.read(app, around);
+        }
+    }
+
+    /// Those showing the file at `path` in the thread shown's folder.
+    pub fn files_showing(&self, folder: &str, path: &Path) -> Vec<FileId> {
+        let showing = self.files.keys().filter(|id| crate::links::local(folder, &id.path()) == path);
+        showing.copied().collect()
+    }
+
+    pub fn read_file(&mut self, app: &App, id: FileId, around: &Around) {
+        if let Some(pane) = self.files.get_mut(&id) {
+            pane.read(app, around);
+        }
+    }
+
+    pub fn file_colored(&mut self, colored: &viewer::Colored) -> Option<Companion> {
+        let mut panes = self.files.iter_mut();
+        panes.find_map(|(id, pane)| pane.colored(colored).then_some(Companion::File(*id)))
+    }
+
+    /// The conversations of the children's panes that have their thread.
+    pub fn conversations(&self) -> impl Iterator<Item = (ThreadAt, &Rc<RefCell<Conversation>>)> {
+        self.children.iter().filter_map(|(id, pane)| Some((*id, pane.conversation()?)))
+    }
+
+    pub fn retheme(&self, app: &App) {
+        for page in self.terminals.values() {
+            page.retheme(app);
+        }
+    }
+}

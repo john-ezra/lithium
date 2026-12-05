@@ -5,13 +5,18 @@
 //! and keeps no list of matches.
 
 use crate::click::Clicks;
+use crate::companions::{self, Around, CompanionPane, Done, Drawing};
 use crate::find::{self, Look};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use lithium_protocol::folded;
+use crate::link::{DROPPED, UNREACHED};
+use crate::links;
+use crate::machine::Machine;
+use crate::panes::Companion;
+use lithium_protocol::{ClientMessage, DaemonMessage, folded};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -194,6 +199,9 @@ struct Finding {
 
 pub struct FilePane {
     pub view: View,
+    id: FileId,
+    /// The last request any file's pane asked, which numbers the next.
+    requests: Rc<Cell<u64>>,
     bar: View,
     title: Text,
     status: Text,
@@ -217,7 +225,7 @@ pub struct FilePane {
 }
 
 impl FilePane {
-    pub fn new(app: &App, named: KeysLine, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, id: FileId, named: KeysLine, clicks: &Clicks, requests: &Rc<Cell<u64>>) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -234,6 +242,8 @@ impl FilePane {
         });
         Self {
             view,
+            id,
+            requests: requests.clone(),
             bar,
             title,
             status,
@@ -252,10 +262,6 @@ impl FilePane {
             finding: None,
             shown: 0..0,
         }
-    }
-
-    pub fn room(&self) -> &Room {
-        &self.room
     }
 
     pub fn ask(&mut self, request: u64) {
@@ -686,6 +692,89 @@ fn within(spans: &[Span<'static>], range: Range<usize>) -> Vec<Span<'static>> {
 
 fn digits(count: usize) -> usize {
     count.max(1).to_string().len()
+}
+
+impl CompanionPane for FilePane {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn room(&self) -> &Room {
+        &self.room
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the file", self.named.all())
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal, Command::Find])
+    }
+
+    fn engaged(&mut self, app: &App, around: &Around) {
+        self.read(app, around);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &Around) -> (bool, Done) {
+        let done = match FilePane::key(self, app, key) {
+            Some(Asked::Close) => return (true, Done::Close),
+            Some(Asked::Read) => {
+                self.read(app, around);
+                Done::Draw
+            }
+            Some(Asked::Edit(line)) => {
+                let Some(thread) = around.thread() else { return (true, Done::Nothing) };
+                Done::Edit(links::local(&thread.folder, &self.id.path()), line)
+            }
+            None => Done::Draw,
+        };
+        (!key.matches("ctrl+c"), done)
+    }
+
+    fn paste(&mut self, app: &App, text: &str) -> Done {
+        FilePane::paste(self, app, text);
+        Done::Draw
+    }
+
+    fn heard(&mut self, app: &App, _machine: Machine, message: &DaemonMessage, _around: &Around) -> Option<Done> {
+        let (request, said) = match message {
+            DaemonMessage::File { request, text, .. } => (*request, Ok(text.as_str())),
+            DaemonMessage::NoFile { request, reason, .. } => (*request, Err(reason.as_str())),
+            _ => return None,
+        };
+        self.answered(app, request, said, &self.id.path()).then_some(Done::Draw)
+    }
+
+    /// Its bar names the file from the thread's folder where it is inside it.
+    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+        let lit = around.has_keys(Companion::File(self.id));
+        let others = [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
+        let path = self.id.path();
+        let folder = around.thread().map(|thread| format!("{}/", thread.folder)).unwrap_or_default();
+        let title = path.strip_prefix(&folder).unwrap_or(&path).to_owned();
+        let edits = around.on == Machine::HERE;
+        FilePane::draw(self, app, &title, around.down(around.on), lit, edits, others);
+    }
+
+    fn disconnected(&mut self, app: &App, _around: &Around) {
+        self.unanswered(app, DROPPED);
+    }
+}
+
+impl FilePane {
+    pub fn read(&mut self, app: &App, around: &Around) {
+        let Some(thread) = around.shown_id() else { return };
+        let up = around.up(thread.machine);
+        self.requests.set(self.requests.get() + 1);
+        let request = self.requests.get();
+        self.ask(request);
+        if !up {
+            self.unanswered(app, UNREACHED);
+        } else if !around.send(thread.machine, ClientMessage::File { thread: thread.id, request, path: self.id.path() })
+        {
+            self.unanswered(app, DROPPED);
+        }
+    }
 }
 
 #[cfg(test)]

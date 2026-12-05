@@ -1,8 +1,10 @@
 //! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::companions::{self, Around, CompanionPane, Done, Drawing};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
+use crate::keys::{Command, Hint};
 use crate::panes::Companion;
 use crate::window::Window;
 use opentui::input::KeyEvent;
@@ -11,6 +13,7 @@ use opentui::prelude::*;
 
 const ROW: usize = 24;
 
+#[derive(Clone)]
 pub struct Offer {
     pub companion: Companion,
     pub name: String,
@@ -112,5 +115,36 @@ impl Launcher {
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         self.mark = self.window.pointed(row)?;
         Some(Pointed::enter())
+    }
+}
+
+impl CompanionPane for Launcher {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn room(&self) -> &Room {
+        &self.room
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the new pane", Vec::new())
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal])
+    }
+
+    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &Around) -> (bool, Done) {
+        let launched = Launcher::key(self, key);
+        (!key.matches("ctrl+c"), Done::Launch(launched))
+    }
+
+    fn point(&mut self, _app: &App, row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
+        (Launcher::point(self, row), Done::Nothing)
+    }
+
+    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+        Launcher::draw(self, app, drawing.offers.clone(), around.has_keys(Companion::Launcher));
     }
 }
