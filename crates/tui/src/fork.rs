@@ -8,7 +8,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_protocol::{ClientMessage, ItemId, ItemKind, ItemState, SendId, Thread, ThreadId};
+use lithium_protocol::{Action, ClientMessage, ItemId, SendId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -62,18 +62,11 @@ impl Fork {
         }
     }
 
-    /// The agent's replies whose turns have ended, those the thread was forked with among them. None for a subagent
-    /// that ran in its provider's own conversation, which the daemon does not fork.
     pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
-        if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+        if !thread.allows(Action::Fork) {
             return Vec::new();
         }
-        let running = thread.running_turn.and_then(|turn| thread.items.iter().position(|item| item.id == turn));
-        let ended = &thread.items[..running.unwrap_or(thread.items.len())];
-        let reply = |item: &&lithium_protocol::Item| {
-            item.kind == ItemKind::AssistantText && item.state == ItemState::Complete && !item.text.trim().is_empty()
-        };
-        ended.iter().filter(reply).map(|item| (item.id, item.text.clone())).collect()
+        thread.fork_replies().map(|item| (item.id, item.text.clone())).collect()
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {
@@ -201,7 +194,7 @@ impl Dialog for Fork {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage, ForkedFrom, Item};
+    use lithium_protocol::{ClientMessage, DaemonMessage, ForkedFrom, Item, ItemKind};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();

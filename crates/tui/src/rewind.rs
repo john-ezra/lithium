@@ -10,7 +10,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::window::Window;
-use lithium_protocol::{Item, ItemId, ItemKind, Thread, ThreadId};
+use lithium_protocol::{ItemId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -81,23 +81,8 @@ impl Rewind {
     }
 
     pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
-        let rewound_to = Self::rewound_to(thread);
+        let rewound_to = thread.rewind_points();
         rewound_to.map(|item| (item.id, lithium_client::comments::typed(&item.text).to_owned())).collect()
-    }
-
-    /// Asked on every keystroke, so it stops at the first message rather than gathering them all.
-    pub fn has_messages(thread: &Thread) -> bool {
-        Self::rewound_to(thread).next().is_some()
-    }
-
-    /// Not the daemon's word of ended tasks, nor a child thread's task from its parent.
-    fn rewound_to(thread: &Thread) -> impl Iterator<Item = &Item> {
-        let task = thread.parent_task();
-        let users = move |item: &&Item| {
-            item.kind == ItemKind::UserMessage && Some(item.id) != task && thread.woken_by(item.id).next().is_none()
-        };
-        let opened = |item: &&Item| thread.turns.contains(&item.id);
-        thread.items.iter().filter(users).filter(opened)
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {
@@ -255,7 +240,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_client::link::Reconnected;
-    use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemState, ThreadEvent};
+    use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemKind, ItemState, ThreadEvent};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();
