@@ -35,7 +35,6 @@ mod launcher;
 mod limits;
 mod links;
 mod list;
-mod listener;
 mod machines;
 mod machines_page;
 mod menu;
@@ -67,13 +66,14 @@ mod todos;
 mod update;
 mod viewer;
 mod visibility;
+mod waker;
 mod window;
 mod worktree;
 mod writer;
 
 use drafts::Drafts;
 use interface::Interface;
-use listener::AppListener;
+use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
 use lithium_client::machine::{self, Machine, Machines};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
@@ -89,7 +89,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::runtime::Runtime;
 use update::Update;
+use waker::AppWaker;
 
 const SYNOPSIS: &str = "\
 usage: lithium [--on <machine>] [--agent <name>] [<folder>]
@@ -296,9 +298,8 @@ impl Request {
 }
 
 fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::Error>> {
-    // The interface owns the runtime and enters it, so the app's own tasks run on it too.
+    // Handed to the client library, whose links run on it.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-    let _entered = runtime.enter();
     // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure
     // readable in the shell.
     let path = local_socket_path();
@@ -361,7 +362,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 
     let app = App::new(screen::app_options())?;
     let own = UserPlaces { home: std::env::var("HOME").ok(), state, interface };
-    show(&app, links, machines, started_on, path, start, own);
+    show(&app, Linked { runtime, links }, machines, started_on, path, start, own);
     app.run()?;
     Ok(())
 }
@@ -389,16 +390,23 @@ struct UserPlaces {
     interface: Interface,
 }
 
+/// The links made before the app began, and the runtime they were made on, which the client library runs them on.
+struct Linked {
+    runtime: Runtime,
+    links: Vec<(Machine, Link)>,
+}
+
 fn show(
     app: &App,
-    mut made: Vec<(Machine, Link)>,
+    Linked { runtime, links: mut made }: Linked,
     machines: Machines,
     on: Machine,
     path: PathBuf,
     start: StartPage,
     UserPlaces { home, state, interface }: UserPlaces,
 ) {
-    let mut links = Links::new(path, Arc::new(AppListener(app.proxy())));
+    let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
+    let mut links = Links::new(runtime, path, Arc::new(inbox.clone()));
     for machine in machines.all() {
         match made.iter().position(|(linked, _)| *linked == machine) {
             Some(at) => links.carry(machine, made.swap_remove(at).1),
@@ -435,6 +443,7 @@ fn show(
         unix_now,
         App::copy_to_clipboard,
         Box::new(links),
+        inbox,
     );
 }
 

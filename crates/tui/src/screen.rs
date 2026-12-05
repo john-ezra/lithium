@@ -31,7 +31,6 @@ use crate::links::{self, Target};
 use crate::list::{
     List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, organizing, running_badge, standing_word,
 };
-use crate::listener::FromMachine;
 use crate::machines_page;
 use crate::menu;
 use crate::message_box::{Draft, DraftLocation, Edit, EditOutcome, KeptMessage, MessageBox, above};
@@ -50,13 +49,15 @@ use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
+use crate::waker::Wake;
 use crate::worktree::WorktreeChoice;
 use lithium_client::comments::{self, MessageContext};
 use lithium_client::daemons::{
-    DaemonOffer, Daemons, DroppedConnection, ReceiveOutcome, SubmittedMessage, ThreadCopy, Ticket,
+    DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, SubmittedMessage, ThreadCopy, Ticket,
 };
-use lithium_client::link::{DROPPED, Disconnected, MachinesReply, Reconnected, Transport, UNREACHED, down_word};
-use lithium_client::machine::{ChildLocator, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
+use lithium_client::inbox::Inbox;
+use lithium_client::link::{DROPPED, Disconnected, MachinesReply, Transport, UNREACHED, down_word};
+use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
@@ -126,6 +127,7 @@ pub fn build(
     now: impl Fn() -> u64 + 'static,
     clipboard: impl Fn(&App, &str) -> bool + 'static,
     transport: Box<dyn Transport>,
+    inbox: Inbox,
 ) {
     look.colors(app).apply(app);
     look.follow(app);
@@ -219,7 +221,9 @@ pub fn build(
     let named = || KeysLine::new(&keys, &clicks);
     let mut companions = Companions::new(app, height, &keys, &clicks);
     let popup = Layer::new(app, &clicks, dialog::VIEW);
-    let mut daemons = Daemons::new(transport, machines.clone());
+    #[cfg(test)]
+    let heard_in_tests = inbox.clone();
+    let mut daemons = Daemons::new(transport, inbox, machines.clone());
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
     let page_keys = named();
@@ -423,13 +427,12 @@ pub fn build(
 
     app.on_message({
         let screen = screen.clone();
-        move |cx, message: &DaemonMessage| screen.borrow_mut().receive(cx.app(), Machine::HERE, message)
+        move |cx, Wake: &Wake| screen.borrow_mut().hear(cx.app())
     });
-    app.on_message({
+    #[cfg(test)]
+    crate::testing::heard_through(app, &heard_in_tests, {
         let screen = screen.clone();
-        move |cx, FromMachine { machine, said }: &FromMachine<DaemonMessage>| {
-            screen.borrow_mut().receive(cx.app(), *machine, said)
-        }
+        move |app: &App| screen.borrow_mut().hear(app)
     });
     app.set_interval(PULL_REQUESTS_EVERY, {
         let screen = Rc::downgrade(&screen);
@@ -468,32 +471,10 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, disconnected: &Disconnected| {
-            screen.borrow_mut().disconnect(cx.app(), Machine::HERE, disconnected.clone())
-        }
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, FromMachine { machine, said }: &FromMachine<Disconnected>| {
-            screen.borrow_mut().disconnect(cx.app(), *machine, said.clone())
-        }
-    });
-    app.on_message({
-        let screen = screen.clone();
         move |cx, Scrolled: &Scrolled| {
             let mut screen = screen.borrow_mut();
             screen.refresh(cx.app());
             screen.draw_companions(cx.app());
-        }
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, Reconnected: &Reconnected| screen.borrow_mut().reconnect(cx.app(), Machine::HERE)
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, FromMachine { machine, .. }: &FromMachine<Reconnected>| {
-            screen.borrow_mut().reconnect(cx.app(), *machine)
         }
     });
     app.on_message({
@@ -519,10 +500,6 @@ pub fn build(
     app.on_message({
         let screen = screen.clone();
         move |cx, opener::EditorExited(path): &opener::EditorExited| screen.borrow_mut().file_edited(cx.app(), path)
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, answered: &MachinesReply| screen.borrow_mut().machines_answered(cx.app(), answered.clone())
     });
     app.on_resize({
         let screen = screen.clone();
@@ -1062,9 +1039,21 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 }
 
 impl Screen {
-    fn receive(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
-        self.apply_message(app, machine, message);
-        self.ask_models();
+    /// Everything heard that waits, each as the library applied it.
+    fn hear(&mut self, app: &App) {
+        while let Some(notice) = self.daemons.next(self.shown_id()) {
+            match notice {
+                Notice::Said { machine, message, outcome } => {
+                    self.apply_message(app, machine, &message, outcome);
+                    self.ask_models();
+                }
+                Notice::Dropped { machine, disconnected, dropped } => {
+                    self.disconnect(app, machine, &disconnected, dropped);
+                }
+                Notice::Reconnected(machine) => self.reconnect(app, machine),
+                Notice::Machines(answered) => self.machines_answered(app, answered),
+            }
+        }
     }
 
     /// Whether the daemon was asked, which then answers in turn.
@@ -1081,13 +1070,8 @@ impl Screen {
         true
     }
 
-    fn apply_message(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
-        // Sent by a link that ended when its machine was forgotten.
-        if !self.machines.has(machine) {
-            return;
-        }
-        let heard = self.daemons.receive(machine, message);
-        match heard {
+    fn apply_message(&mut self, app: &App, machine: Machine, message: &DaemonMessage, outcome: ReceiveOutcome) {
+        match outcome {
             ReceiveOutcome::Nothing => self.pass_to_views(app, machine, message),
             ReceiveOutcome::Facts => {
                 self.pass_to_views(app, machine, message);
@@ -1109,9 +1093,9 @@ impl Screen {
                 self.let_go(app, id, shown_reason(app, &reason));
                 self.list_changed(app);
             }
-            ReceiveOutcome::Paired(change) => {
+            ReceiveOutcome::Paired(gone) => {
                 if let DaemonMessage::Machines { members, dialed_at, codes } = message {
-                    self.machines_listed(app, change, members, dialed_at, codes);
+                    self.machines_listed(app, gone, members, dialed_at, codes);
                 }
             }
         }
@@ -3805,31 +3789,22 @@ impl Screen {
         self.draw_if(app, DialogKind::Machines);
     }
 
-    /// A machine whose daemon refused this one's link is linked to again, as the change may be its learning that this
-    /// one is a member.
     fn machines_listed(
         &mut self,
         app: &App,
-        MachinesChange { came, went }: MachinesChange,
+        gone: Vec<Gone>,
         members: &[Member],
         dialed_at: &[SocketAddr],
         codes: &[UnusedCode],
     ) {
-        for (machine, name) in went {
-            self.forget_machine(app, machine, &name);
+        for gone in gone {
+            self.forget_machine(app, gone);
         }
         if let PageContents::Thread(conversation) = &*self.shown {
             conversation.borrow_mut().set_children(app, self.children());
         }
         for (id, conversation) in self.children_shown() {
             conversation.borrow_mut().set_children(app, self.children_on(id.machine));
-        }
-        let refused = self.machines.all().filter(|machine| {
-            *machine != Machine::HERE && self.daemons.down(*machine).is_some_and(|down| !down.retrying)
-        });
-        let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
-        for (machine, name) in came.into_iter().chain(refused) {
-            self.daemons.link(machine, &name);
         }
         let listed = self.dialogs.borrow_mut().machines.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
         if let Some(machines_page::MachinesPageChoice::Ask(asks)) = listed {
@@ -3840,11 +3815,10 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Of a machine the group no longer has, known here by `name`.
-    fn forget_machine(&mut self, app: &App, machine: Machine, name: &str) {
-        self.daemons.unlink(machine);
-        let why = format!("this machine no longer reaches {}", one_line(app, name));
-        self.disconnect(app, machine, Disconnected { reason: why.clone(), retrying: false });
+    /// Of a machine the group no longer has.
+    fn forget_machine(&mut self, app: &App, Gone { machine, disconnected, dropped }: Gone) {
+        let why = one_line(app, &disconnected.reason);
+        self.disconnect(app, machine, &disconnected, dropped);
         let shown = self.shown_id().filter(|id| id.machine == machine);
         let others = self.daemons.held_on(machine).into_iter().map(|id| ThreadAt::new(machine, id));
         let mut held: Vec<ThreadAt> = others.filter(|id| Some(*id) != shown).collect();
@@ -5444,7 +5418,6 @@ impl Screen {
                 }
             }
         }
-        self.daemons.resend(id);
         self.redraw(app);
     }
 
@@ -6067,13 +6040,15 @@ impl Screen {
 
     /// The connection that ended answers nothing it was asked: an open waiting on it is refused, and what the daemon
     /// had yet to show it took is sent again on the next connection or, if none is to come, given back.
-    fn disconnect(&mut self, app: &App, machine: Machine, disconnected: Disconnected) {
-        if !self.machines.has(machine) {
-            return;
-        }
+    fn disconnect(
+        &mut self,
+        app: &App,
+        machine: Machine,
+        disconnected: &Disconnected,
+        DroppedConnection { unanswered, unsent }: DroppedConnection,
+    ) {
         let retrying = disconnected.retrying;
-        self.list.set_down(machine, Some(down_word(&disconnected)));
-        let DroppedConnection { unanswered, unsent } = self.daemons.disconnected(machine, disconnected);
+        self.list.set_down(machine, Some(down_word(disconnected)));
         self.list.unlist(machine);
         if !retrying {
             for (thread, submitted) in unsent {
@@ -6124,10 +6099,6 @@ impl Screen {
 
     /// The terminal shown is followed again once its thread is opened again, not here.
     fn reconnect(&mut self, app: &App, machine: Machine) {
-        if !self.machines.has(machine) {
-            return;
-        }
-        self.daemons.reconnected(machine);
         self.list.set_down(machine, None);
         if self.on == machine {
             self.message_box.menu.unasked();
@@ -6135,8 +6106,6 @@ impl Screen {
         if self.dialogs.borrow().schedules.follows(machine) {
             self.daemons.send(machine, ClientMessage::Schedules);
         }
-        let shown = self.shown_id().filter(|shown| shown.machine == machine);
-        self.daemons.follow_again(machine, shown.map(|shown| shown.id));
         let children = self.companions.children().keys();
         let unopened = children.filter(|id| id.machine == machine && self.child(**id).is_none());
         for id in unopened.copied().collect::<Vec<_>>() {

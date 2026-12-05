@@ -168,7 +168,6 @@ impl Daemon {
 
 struct Interface {
     app: TestApp,
-    _runtime: Runtime,
 }
 
 impl Interface {
@@ -193,15 +192,14 @@ impl Interface {
 
     fn showing(socket: PathBuf, start: impl FnOnce(&Runtime, &mut Link) -> StartPage) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let entered = runtime.enter();
         let mut link = runtime.block_on(Link::connect(&socket)).unwrap();
         let start = start(&runtime, &mut link);
         let app = TestApp::new(100, 60);
         // So that it reads and keeps nothing of the user's own.
         let own = crate::UserPlaces { home: None, state: None, interface: crate::Interface::kept_nowhere() };
-        crate::show(&app, vec![(Machine::HERE, link)], Machines::here_only(), Machine::HERE, socket, start, own);
-        drop(entered);
-        Self { app, _runtime: runtime }
+        let linked = crate::Linked { runtime, links: vec![(Machine::HERE, link)] };
+        crate::show(&app, linked, Machines::here_only(), Machine::HERE, socket, start, own);
+        Self { app }
     }
 
     fn once(&self, what: &str, holds: impl Fn(&str) -> bool) -> String {

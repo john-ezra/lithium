@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -83,8 +84,7 @@ pub enum Hearing {
     Ended,
 }
 
-/// Called on the links' own tasks. Hands each thing heard to the thread the app keeps its [`crate::daemons::Daemons`]
-/// on, which is given it there, in the order heard.
+/// Called on the links' own tasks, in the order heard: [`crate::inbox::Inbox`], or a test's own.
 pub trait Listener: Send + Sync {
     fn hear(&self, machine: Machine, heard: Heard) -> Hearing;
 }
@@ -96,13 +96,15 @@ pub trait Transport {
     fn link(&mut self, machine: Machine, name: &str);
     /// Nothing more is heard of it.
     fn unlink(&mut self, machine: Machine);
-    /// The app has heard that the machine's link is back, so what it sends from now goes over the new connection.
+    /// The machine's link is heard to be back, so what is sent from now goes over the new connection.
     fn reconnected(&mut self, machine: Machine);
     /// Asks on a connection of its own. The answer is heard as [`Heard::Machines`], numbered `request`.
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
 }
 
+/// Its links run on the runtime it owns, on threads of the runtime's own, which end with it.
 pub struct Links {
+    runtime: Runtime,
     path: PathBuf,
     listener: Arc<dyn Listener>,
     carried: HashMap<Machine, LinkTask>,
@@ -115,14 +117,15 @@ struct LinkTask {
 }
 
 impl Links {
-    /// Its links run on the Tokio runtime current when each is made.
-    pub fn new(path: PathBuf, listener: Arc<dyn Listener>) -> Self {
-        Self { path, listener, carried: HashMap::new() }
+    /// `runtime` is the one any link to be carried was made on.
+    pub fn new(runtime: Runtime, path: PathBuf, listener: Arc<dyn Listener>) -> Self {
+        Self { runtime, path, listener, carried: HashMap::new() }
     }
 
     /// Of a link made before the app began.
     pub fn carry(&mut self, machine: Machine, link: Link) {
         let listed = link.listed();
+        let _on = self.runtime.enter();
         let carried = link.carry(machine, self.path.clone(), self.listener.clone());
         if !listed {
             carried.outbox.send(ClientMessage::List);
@@ -137,6 +140,7 @@ impl Transport for Links {
     }
 
     fn link(&mut self, machine: Machine, name: &str) {
+        let _on = self.runtime.enter();
         let carried = Link::later(machine, name.to_owned(), self.path.clone(), self.listener.clone());
         if let Some(before) = self.carried.insert(machine, carried) {
             before.task.abort();
@@ -157,7 +161,7 @@ impl Transport for Links {
 
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
         let (path, listener) = (self.path.clone(), self.listener.clone());
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
             let answer = answering.await.map_err(|error| error.to_string());
             let told = Told { machine: Machine::HERE, listener };
