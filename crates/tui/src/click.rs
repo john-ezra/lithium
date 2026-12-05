@@ -2,6 +2,7 @@
 //! anything. An answer travels as the terminal's mouse events do, from the widget under the pointer up through what
 //! holds it, so the nearest widget that says anything answers, and no view works out where on the screen its rows are.
 
+use crate::links::Target;
 use opentui::input::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::layout::Rect;
 use opentui::prelude::*;
@@ -14,6 +15,8 @@ pub enum Click {
     Row(Clicked),
     /// Text, which the left button selects to copy, so that only the right button clicks it.
     Text(Clicked),
+    /// The address a link drawn carries, which the left button follows.
+    Link(Target),
 }
 
 /// `at` counts from the first row drawn; `among` names the window's set of rows, so a press on a row of one set and a

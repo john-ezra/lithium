@@ -2,7 +2,7 @@
 //! its code spans that read as a path. Each is found in the spans a reply's Markdown draws, through its inline hook, so
 //! what is chosen is what shows; a file becomes a link the terminal itself can follow where it is on this machine.
 
-use lithium_protocol::ItemId;
+use lithium_protocol::{ItemId, PullRequestAt};
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
 use std::cell::RefCell;
@@ -13,7 +13,9 @@ use std::rc::Weak;
 pub enum Target {
     /// As the reply names it: absolute, under `~/`, or from the thread's folder.
     File { path: String, line: Option<u32> },
-    /// `http` or `https`, the only addresses opened.
+    /// A pull request's address, which shows in its own pane.
+    PullRequest { url: String, at: PullRequestAt },
+    /// Any other `http` or `https` address, the only others opened.
     Web(String),
 }
 
@@ -120,7 +122,7 @@ pub fn linked(
                 }
             }
             piece.span.link = match target {
-                Target::Web(address) => Some(address.clone().into()),
+                Target::Web(url) | Target::PullRequest { url, .. } => Some(url.clone().into()),
                 Target::File { path, .. } => linking.here.then(|| file_url(&linking.folder, path).into()),
             };
             let place = Place { item, source: source.to_owned(), nth: links - 1 };
@@ -145,10 +147,10 @@ fn of(piece: &InlineSpan) -> Option<Target> {
 /// A Markdown link's destination, as T3 Code's `parseMarkdownFileLink` reads one.
 fn destination(link: &str) -> Option<Target> {
     let link = link.trim();
-    let lower = link.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Some(Target::Web(link.to_owned()));
+    if let Some(address) = address(link) {
+        return Some(address);
     }
+    let lower = link.to_ascii_lowercase();
     if lower.starts_with("file:") {
         return file_link(&link["file:".len()..]);
     }
@@ -160,6 +162,18 @@ fn destination(link: &str) -> Option<Target> {
     let authored = decoded(path);
     let (path, line) = position(&authored, &decoded(hash));
     (!elided(&path) && looks_like_file(&path, &authored)).then_some(Target::File { path, line })
+}
+
+/// An `http` or `https` address, which is all a click on a link drawn follows.
+pub fn address(url: &str) -> Option<Target> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    Some(match PullRequestAt::parse(url) {
+        Some(at) => Target::PullRequest { url: url.to_owned(), at },
+        None => Target::Web(url.to_owned()),
+    })
 }
 
 /// `file://localhost/path`, or with no host; one naming another host is that host's.

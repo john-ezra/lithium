@@ -43,11 +43,11 @@ pub enum Key {
     /// As the thread shown.
     Opens(ThreadAt),
     OpensBeside(ThreadAt),
-    /// A link chosen: a file to show beside the thread, or with `edit` in the user's editor, or an address to open in
-    /// the browser.
+    /// A link chosen: a file or a pull request to show beside the thread, or with `elsewhere` in the user's editor or
+    /// browser, or another address to open in the browser.
     Follows {
         target: Target,
-        edit: bool,
+        elsewhere: bool,
     },
 }
 
@@ -1873,12 +1873,13 @@ impl Conversation {
     /// `None` while not choosing.
     pub fn links_hints(&self) -> Option<Vec<Hint>> {
         let (found, at) = self.links.as_ref()?;
-        let (enter, edit) = match &found[*at].target {
+        let (enter, elsewhere) = match &found[*at].target {
             Target::File { .. } => ("show", self.linking.borrow().here().then(|| Hint::own("e", "editor"))),
+            Target::PullRequest { .. } => ("show", Some(Hint::own("b", "browser"))),
             Target::Web(_) => ("open in browser", None),
         };
         let hints =
-            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), edit, Some(Hint::own("esc", "back"))];
+            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), elsewhere, Some(Hint::own("esc", "back"))];
         Some(hints.into_iter().flatten().collect())
     }
 
@@ -1890,11 +1891,13 @@ impl Conversation {
             () if key.matches("down") => self.mark_link(app, (at + 1).min(count - 1)),
             () if key.matches("enter") => {
                 self.end_links();
-                return Some(Key::Follows { target, edit: false });
+                return Some(Key::Follows { target, elsewhere: false });
             }
-            () if key.matches("e") && matches!(target, Target::File { .. }) => {
+            () if (key.matches("e") && matches!(target, Target::File { .. }))
+                || (key.matches("b") && matches!(target, Target::PullRequest { .. })) =>
+            {
                 self.end_links();
-                return Some(Key::Follows { target, edit: true });
+                return Some(Key::Follows { target, elsewhere: true });
             }
             () if key.matches("escape") => self.end_links(),
             () => {
