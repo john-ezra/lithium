@@ -145,7 +145,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewLocal, "chat.newLocal", &["alt+n"], Place::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
-    entry(Command::Stop, "thread.stop", &["escape"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
+    entry(Command::Stop, "thread.stop", &["ctrl+alt+x"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
     entry(Command::Kept, "composer.restoreKept", &["alt+r"], Place::PageOrList, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
     unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"])),
     unlisted(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], Place::Page, "background", "Start in background", &["background", "send", "start"])),
