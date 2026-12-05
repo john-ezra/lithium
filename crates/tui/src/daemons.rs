@@ -1,15 +1,19 @@
 //! What the interface knows of each machine's daemon, and what it owes it, apart from anything that draws it: whether
-//! the link is up, what the daemon offers, the models its agents list, and the Git standing of the folders a new
-//! thread's page asks about. Everything sent to a daemon goes through here. The screen tells it what each daemon says
-//! and what the user asks for, asks it for facts, and draws what it says changed.
+//! the link is up, what the daemon offers, the models its agents list, the Git standing of the folders a new thread's
+//! page asks about, a copy of each thread followed, and what was asked and awaits its answer. Everything sent to a
+//! daemon goes through here. The screen tells it what each daemon says and what the user asks for, asks it for facts,
+//! and draws what it says changed.
 
+use crate::catch_up::same;
+use crate::comments::{self, Context};
 use crate::link::Disconnected;
-use crate::machine::Machine;
+use crate::machine::{At, Machine, ThreadAt};
 use crate::models::Catalog;
 use lithium_protocol::{
-    Account, BranchList, ClientMessage, DaemonMessage, GitStanding, Remembered, RuntimeMode, Writer,
+    Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, Organize, ProjectId, Remembered,
+    RuntimeMode, Selection, SendId, Thread, ThreadId, Upload, Writer,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub struct Daemons {
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
@@ -29,6 +33,63 @@ struct Daemon {
     branches: HashMap<String, BranchList>,
     /// On the connection that lists them; one that ends answers none of them.
     branches_asked: HashSet<String>,
+    /// A copy of each thread something on screen draws from, the page's among them. Kept while the link is down, so
+    /// that the next connection is asked for each again.
+    followed: HashMap<ThreadId, Thread>,
+    /// Those the current connection follows. Nothing about a thread is sent until its connection follows it, as a
+    /// daemon that came back on other state may have another conversation under the same number.
+    following: HashSet<ThreadId>,
+    /// A daemon answers in the order asked.
+    asked: VecDeque<Opening>,
+}
+
+/// What was asked of a daemon whose answer is the next of a few kinds of message.
+pub enum Opening {
+    Thread(ThreadId),
+    Start,
+    /// From that thread.
+    Fork(ThreadId),
+    SideChat(Box<SideChatStart>),
+    Again(ThreadId),
+    Delete(ThreadId),
+    AddProject(String),
+    NoProject,
+    RenameProject,
+    SetDefaults,
+    SetActions,
+    RemoveProject(ProjectId),
+    Organize(ThreadId, Organize),
+    ProjectFromThread(String),
+    ChangeAccount,
+}
+
+/// A side chat asked for beside `parent`, with the message it is sent first, as T3 Code sends it before showing the side
+/// chat.
+pub struct SideChatStart {
+    pub parent: ThreadId,
+    pub first: Option<Submitted>,
+}
+
+/// Sent again under the same `send_id` to each new connection until the daemon shows it took it; the daemon drops a
+/// repeat.
+pub struct Submitted {
+    pub send_id: SendId,
+    /// As typed, without its contexts.
+    pub text: String,
+    pub files: Vec<Upload>,
+    pub contexts: Vec<Context>,
+    pub selection: Option<Selection>,
+    /// Joins this turn if it still runs, and else waits for its own.
+    pub steer: Option<ItemId>,
+    pub handed: bool,
+}
+
+impl Submitted {
+    pub fn message(&self, thread: ThreadId) -> ClientMessage {
+        let (send_id, selection, steer) = (self.send_id, self.selection.clone(), self.steer);
+        let text = comments::sent(&self.text, &self.contexts);
+        ClientMessage::Send { thread, text, send_id, selection, steer, attachments: self.files.clone() }
+    }
 }
 
 #[derive(Default)]
@@ -69,7 +130,6 @@ impl Offered {
 }
 
 /// What a daemon's message changed of what is held here.
-#[derive(Debug, PartialEq, Eq)]
 pub enum Heard {
     Nothing,
     /// What the page draws from: what a machine offers, the models an agent lists, a folder's Git standing.
@@ -77,6 +137,16 @@ pub enum Heard {
     /// As [`Heard::Facts`], and the switch of a folder's branch asked from here is over. `branch` is the name it
     /// showed by meanwhile.
     Switched(String),
+    /// The message answers this, the oldest thing asked that was waiting for it, or nothing where nothing was. A
+    /// thread the message opened is followed, with its copy held.
+    Answered(Option<Opening>),
+    /// The copy held of the thread is the daemon's whole copy.
+    Replaced(ThreadAt),
+    /// A thread followed when the link dropped is followed again as the conversation it was, its copy the daemon's.
+    Reopened(ThreadAt),
+    /// What the daemon opened again under the number of a thread followed when the link dropped is another
+    /// conversation, which this is. The copy held is still the one from before.
+    Another(ThreadAt, Box<Thread>),
 }
 
 impl Daemons {
@@ -154,19 +224,150 @@ impl Daemons {
                     None => Heard::Facts,
                 }
             }
+            DaemonMessage::Event { thread, event } => {
+                if let Some(held) = self.each.get_mut(&machine).and_then(|daemon| daemon.followed.get_mut(thread)) {
+                    held.apply(event);
+                }
+                Heard::Nothing
+            }
+            DaemonMessage::Snapshot { thread } => {
+                let Some(held) = self.each.get_mut(&machine).and_then(|daemon| daemon.followed.get_mut(&thread.id))
+                else {
+                    return Heard::Nothing;
+                };
+                held.clone_from(thread);
+                Heard::Replaced(At::new(machine, thread.id))
+            }
+            DaemonMessage::Opened { thread } => {
+                let id = At::new(machine, thread.id);
+                let daemon = self.each.entry(machine).or_default();
+                daemon.following.insert(thread.id);
+                let asked = daemon.asked.pop_front();
+                if let Some(Opening::Again(_)) = asked
+                    && let Some(held) = daemon.followed.get_mut(&thread.id)
+                {
+                    if !same(held, thread) {
+                        return Heard::Another(id, Box::new(thread.clone()));
+                    }
+                    held.clone_from(thread);
+                    return Heard::Reopened(id);
+                }
+                daemon.followed.insert(thread.id, thread.clone());
+                Heard::Answered(asked)
+            }
+            DaemonMessage::Refused { .. }
+            | DaemonMessage::Project { .. }
+            | DaemonMessage::ProjectRemoved { .. }
+            | DaemonMessage::Organized { .. }
+            | DaemonMessage::Deleted { .. } => Heard::Answered(self.asked_of(machine).pop_front()),
+            DaemonMessage::AccountChanged { .. } => {
+                let asked = self.asked_of(machine);
+                Heard::Answered(asked.pop_front_if(|asked| matches!(asked, Opening::ChangeAccount)))
+            }
+            DaemonMessage::Gone { thread } => {
+                if let Some(daemon) = self.each.get_mut(&machine) {
+                    daemon.following.remove(thread);
+                }
+                Heard::Nothing
+            }
             _ => Heard::Nothing,
         }
     }
 
-    /// The connection that ended answers nothing it was asked.
-    pub fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) {
-        self.each.entry(machine).or_default().down = Some(disconnected);
+    fn asked_of(&mut self, machine: Machine) -> &mut VecDeque<Opening> {
+        &mut self.each.entry(machine).or_default().asked
     }
 
+    /// The connection that ended follows nothing, and answers nothing it was asked: what was waiting is given back.
+    pub fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> VecDeque<Opening> {
+        let daemon = self.each.entry(machine).or_default();
+        daemon.down = Some(disconnected);
+        daemon.following.clear();
+        std::mem::take(&mut daemon.asked)
+    }
+
+    /// The new connection is asked for the list.
     pub fn reconnected(&mut self, machine: Machine) {
         if let Some(daemon) = self.each.get_mut(&machine) {
             daemon.down = None;
         }
+        self.send(machine, ClientMessage::List);
+    }
+
+    /// Asks the new connection for each thread followed, `first` before the rest.
+    pub fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
+        let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
+        for id in first.into_iter().chain(others.collect::<Vec<_>>()) {
+            self.asked_of(machine).push_back(Opening::Again(id));
+            self.send(machine, ClientMessage::Open { thread: id });
+        }
+    }
+
+    /// Whether the message was handed to the link, which then awaits its answer.
+    pub fn ask(&mut self, machine: Machine, message: ClientMessage, asked: Opening) -> bool {
+        let sent = self.send(machine, message);
+        if sent {
+            self.asked_of(machine).push_back(asked);
+        }
+        sent
+    }
+
+    /// Whether the thread is being opened, asked now or before.
+    pub fn open(&mut self, id: ThreadAt) -> bool {
+        let opening = |asked: &Opening| matches!(asked, Opening::Thread(thread) if *thread == id.id);
+        if self.each.get(&id.machine).is_some_and(|daemon| daemon.asked.iter().any(opening)) {
+            return true;
+        }
+        self.up(id.machine) && self.ask(id.machine, ClientMessage::Open { thread: id.id }, Opening::Thread(id.id))
+    }
+
+    /// Of a thread the daemon opened before the interface began.
+    pub fn follow(&mut self, id: ThreadAt, thread: Thread) {
+        let daemon = self.each.entry(id.machine).or_default();
+        daemon.following.insert(id.id);
+        daemon.followed.insert(id.id, thread);
+    }
+
+    /// Whether the current connection follows the thread.
+    pub fn follows(&self, id: ThreadAt) -> bool {
+        self.each.get(&id.machine).is_some_and(|daemon| daemon.following.contains(&id.id))
+    }
+
+    pub fn thread(&self, id: ThreadAt) -> Option<&Thread> {
+        self.each.get(&id.machine)?.followed.get(&id.id)
+    }
+
+    pub fn hold(&mut self, id: ThreadAt, thread: Thread) {
+        self.each.entry(id.machine).or_default().followed.insert(id.id, thread);
+    }
+
+    /// Every thread a copy is held of.
+    pub fn followed(&self) -> Vec<ThreadAt> {
+        let held =
+            self.each.iter().flat_map(|(machine, daemon)| daemon.followed.keys().map(|id| At::new(*machine, *id)));
+        held.collect()
+    }
+
+    /// The threads of the machine a copy is held of, by number.
+    pub fn held_on(&self, machine: Machine) -> Vec<ThreadId> {
+        let mut held: Vec<ThreadId> =
+            self.each.get(&machine).map(|daemon| daemon.followed.keys().copied().collect()).unwrap_or_default();
+        held.sort_by_key(|id| id.0);
+        held
+    }
+
+    /// No longer drawn from: the daemon is told, where its connection follows it.
+    pub fn leave(&mut self, id: ThreadAt) {
+        let Some(daemon) = self.each.get_mut(&id.machine) else { return };
+        daemon.followed.remove(&id.id);
+        if daemon.following.remove(&id.id) && self.up(id.machine) {
+            self.send(id.machine, ClientMessage::Leave { thread: id.id });
+        }
+    }
+
+    /// Of a thread the daemon no longer has: the copy that was held.
+    pub fn let_go(&mut self, id: ThreadAt) -> Option<Thread> {
+        self.each.get_mut(&id.machine)?.followed.remove(&id.id)
     }
 
     /// Of a machine removed, whose number is never used again.
