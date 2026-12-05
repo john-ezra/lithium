@@ -98,6 +98,22 @@ struct Run {
     text: String,
 }
 
+/// What the file held up to a moment. Readable while the journal writes, since a line that has landed whole is never
+/// written again: the file only grows, and is cut back only to its whole lines.
+pub(crate) struct WholeLines {
+    path: PathBuf,
+    length: u64,
+}
+
+impl WholeLines {
+    /// Blocks on the disk.
+    pub(super) fn read(&self) -> io::Result<Vec<u8>> {
+        let mut lines = std::fs::read(&self.path)?;
+        lines.truncate(usize::try_from(self.length).unwrap_or(usize::MAX));
+        Ok(lines)
+    }
+}
+
 impl Journal {
     pub(super) fn new(file: ThreadFile) -> (Self, Shared) {
         let ThreadFile { path, target, length, whole } = file;
@@ -204,12 +220,10 @@ impl Journal {
         lock(&self.0).closed
     }
 
-    /// The file's whole lines. Waits for a write under way to end. Blocks on the disk.
-    pub(super) fn read(&self) -> io::Result<Vec<u8>> {
+    /// The file's whole lines as they stand, to be read without the journal or anything holding it locked.
+    pub(crate) fn whole_lines(&self) -> WholeLines {
         let open = lock(&self.0);
-        let mut lines = std::fs::read(&open.path)?;
-        lines.truncate(usize::try_from(open.whole).unwrap_or(usize::MAX));
-        Ok(lines)
+        WholeLines { path: open.path.clone(), length: open.whole }
     }
 
     /// Whether the file has every change recorded, none held back and none yet to be written.
