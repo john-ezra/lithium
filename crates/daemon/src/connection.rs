@@ -618,8 +618,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
-                    ClientMessage::PullRequestDiff { thread: id, request, host, repository, number } => {
-                        let Some(read) = daemon.pull_request_diff(id, &host, &repository, number) else {
+                    ClientMessage::PullRequestDiff { thread: id, request, host, repository, number, page } => {
+                        let Some(read) = daemon.pull_request_diff(id, &host, &repository, number, page) else {
                             let reason = no_such_thread(id);
                             writer.send(&DaemonMessage::NoPullRequestDiff { thread: id, request, reason }).await?;
                             continue;
@@ -627,7 +627,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         let outbox = outbox.clone();
                         reading.spawn(async move {
                             let answer = match read.await {
-                                Ok(diff) => DaemonMessage::PullRequestDiff { thread: id, request, diff },
+                                Ok((diff, more)) => DaemonMessage::PullRequestDiff { thread: id, request, diff, more },
                                 Err(reason) => DaemonMessage::NoPullRequestDiff { thread: id, request, reason },
                             };
                             let _ = outbox.send(answer).await;

@@ -117,6 +117,11 @@ pub(crate) fn pull_request_diff(patch: &[u8], cut: bool) -> Diff {
     Diff { since: Since::PullRequest, files: shown(files), cut }
 }
 
+/// A page of a pull request's files as GitHub lists them, which says of each what a patch leaves to be read from it.
+pub(crate) fn pull_request_files(files: Vec<FileDiff>) -> Diff {
+    Diff { since: Since::PullRequest, files: shown(files), cut: Vec::new() }
+}
+
 /// Its paths are read where Git writes them whole: the lines naming a rename or copy, then those that open the hunks,
 /// then, for a file with neither, the line that heads it, which names the file twice.
 fn patched(section: &[u8]) -> Option<FileDiff> {
