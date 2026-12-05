@@ -14,9 +14,11 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::links;
 use crate::panes::Companion;
+use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
-use lithium_protocol::{ClientMessage, DaemonMessage, folded};
+use lithium_client::request::Request;
+use lithium_protocol::{DaemonMessage, folded};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -90,7 +92,7 @@ const COLORED_MOST: usize = 4 * 1024 * 1024;
 
 /// What colors the lines of the file a read brought, found apart from the interface. Taken by the pane that asked.
 pub struct FileHighlight {
-    request: u64,
+    read: Ticket,
     lines: Cell<Vec<Vec<Capture>>>,
 }
 
@@ -200,8 +202,6 @@ struct Finding {
 pub struct FilePane {
     pub view: View,
     id: FileId,
-    /// The last request any file's pane asked, which numbers the next.
-    requests: Rc<Cell<u64>>,
     bar: View,
     title: Text,
     status: Text,
@@ -211,9 +211,9 @@ pub struct FilePane {
     pub named: KeysLine,
     room: Room,
     state: State,
-    asked: Option<u64>,
+    asked: Option<Ticket>,
     /// The request whose answer shows.
-    read: Option<u64>,
+    read: Option<Ticket>,
     /// The line the link named, from one, marked once read; brought into sight once, as it is first drawn.
     line: Option<u32>,
     reveal: bool,
@@ -225,7 +225,7 @@ pub struct FilePane {
 }
 
 impl FilePane {
-    pub fn new(app: &App, id: FileId, named: KeysLine, clicks: &Clicks, requests: &Rc<Cell<u64>>) -> Self {
+    pub fn new(app: &App, id: FileId, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -243,7 +243,6 @@ impl FilePane {
         Self {
             view,
             id,
-            requests: requests.clone(),
             bar,
             title,
             status,
@@ -264,8 +263,9 @@ impl FilePane {
         }
     }
 
-    pub fn ask(&mut self, request: u64) {
-        self.asked = Some(request);
+    /// `None` for a read the daemon could not be sent.
+    pub fn ask(&mut self, ticket: Option<Ticket>) {
+        self.asked = ticket;
     }
 
     /// As a link names one: marked, and brought into sight once the file shows.
@@ -275,16 +275,16 @@ impl FilePane {
 
     /// Only the latest request's answer is taken. One that failed leaves no earlier read in place, since the file may
     /// be gone. `named` is the file's path, which says its language.
-    pub fn answered(&mut self, app: &App, request: u64, said: Result<&str, &str>, named: &str) -> bool {
-        if self.asked != Some(request) {
+    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&str, &str>, named: &str) -> bool {
+        if self.asked != Some(ticket) {
             return false;
         }
-        (self.asked, self.read) = (None, Some(request));
+        (self.asked, self.read) = (None, Some(ticket));
         self.state = match said {
             Ok(text) => {
                 let read = LoadedFile::new(text);
                 if text.len() <= COLORED_MOST {
-                    color(app, request, Arc::clone(&read.text), named.to_owned());
+                    color(app, ticket, Arc::clone(&read.text), named.to_owned());
                 }
                 State::Read(read)
             }
@@ -297,7 +297,7 @@ impl FilePane {
     /// Only what colors the file this pane last read.
     pub fn colored(&mut self, colored: &FileHighlight) -> bool {
         let State::Read(read) = &mut self.state else { return false };
-        if self.read != Some(colored.request) {
+        if self.read != Some(colored.read) {
             return false;
         }
         read.colors = colored.lines.take();
@@ -306,8 +306,12 @@ impl FilePane {
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
         if self.asked.take().is_some() {
-            self.state = State::Refused(format!("Cannot show it: {}", shown_reason(app, why)));
+            self.not_read(app, why);
         }
+    }
+
+    fn not_read(&mut self, app: &App, why: &str) {
+        self.state = State::Refused(format!("Cannot show it: {}", shown_reason(app, why)));
     }
 
     pub fn find(&mut self, app: &App) {
@@ -664,11 +668,11 @@ impl FilePane {
 }
 
 /// Apart from the interface, since a large file takes a second to color. The colors come once found.
-fn color(app: &App, request: u64, text: Arc<str>, named: String) {
+fn color(app: &App, read: Ticket, text: Arc<str>, named: String) {
     let proxy = app.proxy();
     std::thread::spawn(move || {
         if let Some(lines) = highlight::captured_lines(&text, &named) {
-            let _ = proxy.send(FileHighlight { request, lines: Cell::new(lines) });
+            let _ = proxy.send(FileHighlight { read, lines: Cell::new(lines) });
         }
     });
 }
@@ -740,15 +744,16 @@ impl CompanionPane for FilePane {
         &mut self,
         app: &App,
         _machine: Machine,
+        ticket: Ticket,
         message: &DaemonMessage,
         _around: &PaneSurroundings,
     ) -> Option<PaneOutcome> {
-        let (request, said) = match message {
-            DaemonMessage::File { request, text, .. } => (*request, Ok(text.as_str())),
-            DaemonMessage::NoFile { request, reason, .. } => (*request, Err(reason.as_str())),
+        let said = match message {
+            DaemonMessage::File { text, .. } => Ok(text.as_str()),
+            DaemonMessage::NoFile { reason, .. } => Err(reason.as_str()),
             _ => return None,
         };
-        self.answered(app, request, said, &self.id.path()).then_some(PaneOutcome::Draw)
+        self.answered(app, ticket, said, &self.id.path()).then_some(PaneOutcome::Draw)
     }
 
     /// Its bar names the file from the thread's folder where it is inside it.
@@ -771,14 +776,11 @@ impl FilePane {
     pub fn read(&mut self, app: &App, around: &PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
-        self.requests.set(self.requests.get() + 1);
-        let request = self.requests.get();
-        self.ask(request);
-        if !up {
-            self.unanswered(app, UNREACHED);
-        } else if !around.send(thread.machine, ClientMessage::File { thread: thread.id, request, path: self.id.path() })
-        {
-            self.unanswered(app, DROPPED);
+        let asked = Request::File { thread: thread.id, path: self.id.path() };
+        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        self.ask(ticket);
+        if ticket.is_none() {
+            self.not_read(app, if up { DROPPED } else { UNREACHED });
         }
     }
 }

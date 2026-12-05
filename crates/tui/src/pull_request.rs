@@ -17,11 +17,13 @@ use crate::list::standing_word;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
+use lithium_client::request::Request;
 use lithium_protocol::{
-    CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    CheckStatus, ChecksStanding, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
+    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
     PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
@@ -31,7 +33,6 @@ use opentui::style::Span;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
 
 /// As T3 Code reads an open pull request's checks again: sooner while any runs, or before any has shown.
 const RUNNING_EVERY: u64 = 45;
@@ -128,8 +129,6 @@ impl<'de> Deserialize<'de> for PullRequestId {
 pub struct PullRequestPane {
     pub view: View,
     id: PullRequestId,
-    /// The last request any pull request's pane asked, which numbers the next.
-    requests: Rc<Cell<u64>>,
     bar: View,
     title: Text,
     status: Text,
@@ -149,7 +148,7 @@ pub struct PullRequestPane {
     read: Option<PullRequestDetail>,
     asking: Option<PullRequestPrompt>,
     /// The act sent and not yet answered.
-    acting: Option<(u64, PullRequestAct)>,
+    acting: Option<(Ticket, PullRequestAct)>,
     said: Option<ActStatus>,
     /// The review thread marked, by its id, which a reply or a resolve acts on.
     marked: Option<String>,
@@ -164,15 +163,17 @@ pub struct PullRequestPane {
     choices: Window<usize>,
     /// Why the last read gave nothing, in words for the user.
     failed: Option<String>,
-    asked: Option<u64>,
+    asked: Option<Ticket>,
     /// In seconds since the Unix epoch.
     asked_at: u64,
     /// What the body was last built from, so that it is built again only when that changes.
     built: Option<BuildInputs>,
-    /// The latest request for its changes; none until they first show.
-    changes_asked: Option<u64>,
+    /// Once its changes have first shown.
+    reads_changes: bool,
+    /// The latest request for its changes.
+    changes_asked: Option<Ticket>,
     /// The page of its files after those read, with the request for it once it is asked for; none when all are read.
-    more: Option<(u32, Option<u64>)>,
+    more: Option<(u32, Option<Ticket>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,7 +226,7 @@ struct BuildInputs {
 }
 
 impl PullRequestPane {
-    pub fn new(app: &App, id: PullRequestId, named: KeysLine, clicks: &Clicks, requests: &Rc<Cell<u64>>) -> Self {
+    pub fn new(app: &App, id: PullRequestId, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -263,7 +264,6 @@ impl PullRequestPane {
         Self {
             view,
             id,
-            requests: requests.clone(),
             bar,
             title,
             status,
@@ -293,19 +293,21 @@ impl PullRequestPane {
             asked_at: 0,
             built,
             changes_asked,
+            reads_changes: false,
             more: None,
         }
     }
 
-    pub fn ask(&mut self, request: u64, now: u64) {
-        (self.asked, self.asked_at) = (Some(request), now);
+    /// `None` for a read the daemon could not be sent.
+    pub fn ask(&mut self, ticket: Option<Ticket>, now: u64) {
+        (self.asked, self.asked_at) = (ticket, now);
     }
 
     /// Only the latest request's answer is taken, which then says whether to read the changes again: they have been
     /// read, and the pull request has changed since it was last read, as T3 Code reads its code tab again when the pull
     /// request's time of change moves. One that failed leaves an earlier read in place.
-    pub fn answered(&mut self, app: &App, request: u64, said: Result<&PullRequestDetail, &str>) -> Option<bool> {
-        if self.asked != Some(request) {
+    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&PullRequestDetail, &str>) -> Option<bool> {
+        if self.asked != Some(ticket) {
             return None;
         }
         self.asked = None;
@@ -331,12 +333,13 @@ impl PullRequestPane {
 
     /// Once its changes have first shown.
     pub fn reads_changes(&self) -> bool {
-        self.changes_asked.is_some()
+        self.reads_changes
     }
 
-    /// The file chosen stays chosen by its path if the answer still has it.
-    pub fn ask_changes(&mut self, request: u64) {
-        (self.changes_asked, self.more) = (Some(request), None);
+    /// The file chosen stays chosen by its path if the answer still has it. `None` for a read the daemon could not be
+    /// sent.
+    pub fn ask_changes(&mut self, ticket: Option<Ticket>) {
+        (self.reads_changes, self.changes_asked, self.more) = (true, ticket, None);
         self.changes.read(true);
     }
 
@@ -348,23 +351,23 @@ impl PullRequestPane {
         }
     }
 
-    pub fn ask_more(&mut self, request: u64) {
+    pub fn ask_more(&mut self, ticket: Ticket) {
         if let Some((_, asked)) = &mut self.more {
-            *asked = Some(request);
+            *asked = Some(ticket);
         }
     }
 
     /// Only the latest request's first answer is taken, and after it only the answer to the page it left to ask for.
     /// `said` holds the page after the files it gives. A page that fails is not asked for again, as T3 Code asks again
     /// only when told to.
-    pub fn changes_answered(&mut self, app: &App, request: u64, said: Result<(&Diff, Option<u32>), &str>) -> bool {
+    pub fn changes_answered(&mut self, app: &App, ticket: Ticket, said: Result<(&Diff, Option<u32>), &str>) -> bool {
         let after = said.ok().and_then(|(_, more)| more).map(|page| (page, None));
         let said = said.map(|(diff, _)| diff);
-        if self.changes_asked == Some(request) && self.changes.answered(app, said) {
+        if self.changes_asked == Some(ticket) && self.changes.answered(app, said) {
             self.more = after;
             return true;
         }
-        if !matches!(self.more, Some((_, Some(asked))) if asked == request) {
+        if !matches!(self.more, Some((_, Some(asked))) if asked == ticket) {
             return false;
         }
         self.more = after;
@@ -375,11 +378,15 @@ impl PullRequestPane {
     /// Those asked for last got no answer, whether the first of its changes or the files after those read.
     pub fn changes_unanswered(&mut self, app: &App, why: &str) {
         if matches!(self.more, Some((_, Some(_)))) {
-            self.more = None;
-            self.changes.more(app, Err(why));
+            self.more_unanswered(app, why);
         } else if self.reads_changes() {
             self.changes.unanswered(app, why);
         }
+    }
+
+    fn more_unanswered(&mut self, app: &App, why: &str) {
+        self.more = None;
+        self.changes.more(app, Err(why));
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
@@ -597,15 +604,19 @@ impl PullRequestPane {
     }
 
     /// Only this act's answer is taken; then the pull request is read again, as T3 Code reads it after an action.
-    pub fn acting(&mut self, request: u64, act: PullRequestAct) {
-        let (doing, ..) = words(&act);
-        self.said = Some(ActStatus { words: format!("{doing}…"), how: ActProgress::Running });
-        self.acting = Some((request, act));
+    /// `None` for an act the daemon could not be sent.
+    pub fn acting(&mut self, app: &App, ticket: Option<Ticket>, act: PullRequestAct) {
+        let (doing, _, not) = words(&act);
+        self.said = Some(match ticket {
+            Some(_) => ActStatus { words: format!("{doing}…"), how: ActProgress::Running },
+            None => ActStatus { words: format!("{not}: {}", shown_reason(app, UNREACHED)), how: ActProgress::Failed },
+        });
+        self.acting = ticket.map(|ticket| (ticket, act));
     }
 
     /// Whether it was this pane's act that answered.
-    pub fn acted(&mut self, app: &App, request: u64, said: Result<&PullRequestActOutcome, &str>) -> bool {
-        let Some((_, act)) = self.acting.take_if(|(acting, _)| *acting == request) else { return false };
+    pub fn acted(&mut self, app: &App, ticket: Ticket, said: Result<&PullRequestActOutcome, &str>) -> bool {
+        let Some((_, act)) = self.acting.take_if(|(acting, _)| *acting == ticket) else { return false };
         let (_, done, not) = words(&act);
         self.said = Some(match said {
             Ok(PullRequestActOutcome::Merged { state: PullRequestState::Open }) => ActStatus {
@@ -633,15 +644,6 @@ impl PullRequestPane {
         if matches!(&self.asking, Some(PullRequestPrompt::Write(writing)) if *writing == on) {
             self.asking = None;
             self.writing.set_text("");
-        }
-    }
-
-    /// The act was never sent.
-    pub fn not_acted(&mut self, app: &App, why: &str) {
-        if let Some((_, act)) = self.acting.take() {
-            let (_, _, not) = words(&act);
-            self.said =
-                Some(ActStatus { words: format!("{not}: {}", shown_reason(app, why)), how: ActProgress::Failed });
         }
     }
 
@@ -1287,26 +1289,21 @@ impl CompanionPane for PullRequestPane {
         &mut self,
         app: &App,
         _machine: Machine,
+        ticket: Ticket,
         message: &DaemonMessage,
         around: &companions::PaneSurroundings,
     ) -> Option<PaneOutcome> {
         match message {
-            DaemonMessage::PullRequest { request, pull_request, .. } => {
-                self.read_answered(app, *request, Ok(pull_request), around)
+            DaemonMessage::PullRequest { pull_request, .. } => {
+                self.read_answered(app, ticket, Ok(pull_request), around)
             }
-            DaemonMessage::NoPullRequest { request, reason, .. } => {
-                self.read_answered(app, *request, Err(reason), around)
+            DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), around),
+            DaemonMessage::PullRequestDiff { diff, more, .. } => {
+                self.changes_read(app, ticket, Ok((diff, *more)), around)
             }
-            DaemonMessage::PullRequestDiff { request, diff, more, .. } => {
-                self.changes_read(app, *request, Ok((diff, *more)), around)
-            }
-            DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
-                self.changes_read(app, *request, Err(reason), around)
-            }
-            DaemonMessage::PullRequestActed { request, acted, .. } => self.acted_open(app, *request, Ok(acted), around),
-            DaemonMessage::PullRequestNotActed { request, reason, .. } => {
-                self.acted_open(app, *request, Err(reason), around)
-            }
+            DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), around),
+            DaemonMessage::PullRequestActed { acted, .. } => self.acted_open(app, ticket, Ok(acted), around),
+            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_open(app, ticket, Err(reason), around),
             _ => None,
         }
     }
@@ -1379,18 +1376,13 @@ impl CompanionPane for PullRequestPane {
 }
 
 impl PullRequestPane {
-    fn request(&self) -> u64 {
-        self.requests.set(self.requests.get() + 1);
-        self.requests.get()
-    }
-
     pub fn read(&mut self, app: &App, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id().filter(|thread| around.up(thread.machine)) else { return };
-        let request = self.request();
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        self.ask(request, around.now());
-        let message = ClientMessage::PullRequest { thread: thread.id, request, host, repository, number };
-        if !around.send(thread.machine, message) {
+        let ticket =
+            around.request(thread.machine, Request::PullRequest { thread: thread.id, host, repository, number });
+        self.ask(ticket, around.now());
+        if ticket.is_none() {
             self.unanswered(app, DROPPED);
         }
     }
@@ -1414,28 +1406,30 @@ impl PullRequestPane {
     fn read_changes(&mut self, app: &App, page: Option<u32>, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
-        let request = self.request();
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        match page {
-            Some(_) => self.ask_more(request),
-            None => self.ask_changes(request),
-        }
-        let message = ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number, page };
-        if !up {
-            self.changes_unanswered(app, UNREACHED);
-        } else if !around.send(thread.machine, message) {
-            self.changes_unanswered(app, DROPPED);
+        let asked = Request::PullRequestDiff { thread: thread.id, host, repository, number, page };
+        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        let why = if up { DROPPED } else { UNREACHED };
+        match (page, ticket) {
+            (Some(_), Some(ticket)) => self.ask_more(ticket),
+            (Some(_), None) => self.more_unanswered(app, why),
+            (None, ticket) => {
+                self.ask_changes(ticket);
+                if ticket.is_none() {
+                    self.changes.unanswered(app, why);
+                }
+            }
         }
     }
 
     fn read_answered(
         &mut self,
         app: &App,
-        request: u64,
+        ticket: Ticket,
         said: Result<&PullRequestDetail, &String>,
         around: &companions::PaneSurroundings,
     ) -> Option<PaneOutcome> {
-        let moved = self.answered(app, request, said.map_err(String::as_str))?;
+        let moved = self.answered(app, ticket, said.map_err(String::as_str))?;
         if moved {
             self.read_changes(app, None, around);
         }
@@ -1445,11 +1439,11 @@ impl PullRequestPane {
     fn changes_read(
         &mut self,
         app: &App,
-        request: u64,
+        ticket: Ticket,
         said: Result<(&Diff, Option<u32>), &String>,
         around: &companions::PaneSurroundings,
     ) -> Option<PaneOutcome> {
-        if !self.changes_answered(app, request, said.map_err(String::as_str)) {
+        if !self.changes_answered(app, ticket, said.map_err(String::as_str)) {
             return None;
         }
         self.read_more(app, around);
@@ -1475,12 +1469,11 @@ impl PullRequestPane {
     fn act(&mut self, app: &App, act: PullRequestAct, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
-        let request = self.request();
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        self.acting(request, act.clone());
-        let message = ClientMessage::PullRequestAct { thread: thread.id, request, host, repository, number, act };
-        if !up || !around.send(thread.machine, message) {
-            self.not_acted(app, UNREACHED);
+        let asked = Request::PullRequestAct { thread: thread.id, host, repository, number, act: act.clone() };
+        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        self.acting(app, ticket, act);
+        if ticket.is_none() {
             self.refocus(app, around);
         }
     }
@@ -1488,11 +1481,11 @@ impl PullRequestPane {
     fn acted_open(
         &mut self,
         app: &App,
-        request: u64,
+        ticket: Ticket,
         said: Result<&PullRequestActOutcome, &String>,
         around: &companions::PaneSurroundings,
     ) -> Option<PaneOutcome> {
-        if !self.acted(app, request, said.map_err(String::as_str)) {
+        if !self.acted(app, ticket, said.map_err(String::as_str)) {
             return None;
         }
         self.read_again(app, around);
@@ -1501,10 +1494,10 @@ impl PullRequestPane {
     }
 
     /// Closed, it takes the answer to its act, and shows it when it opens again.
-    pub fn heard_closed(&mut self, app: &App, message: &DaemonMessage) -> bool {
+    pub fn heard_closed(&mut self, app: &App, ticket: Ticket, message: &DaemonMessage) -> bool {
         match message {
-            DaemonMessage::PullRequestActed { request, acted, .. } => self.acted(app, *request, Ok(acted)),
-            DaemonMessage::PullRequestNotActed { request, reason, .. } => self.acted(app, *request, Err(reason)),
+            DaemonMessage::PullRequestActed { acted, .. } => self.acted(app, ticket, Ok(acted)),
+            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted(app, ticket, Err(reason)),
             _ => false,
         }
     }
