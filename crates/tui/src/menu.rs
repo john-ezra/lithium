@@ -5,6 +5,8 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
+use lithium_client::request::Request;
 use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -118,9 +120,9 @@ pub enum MenuKeyOutcome {
 
 #[derive(Default)]
 struct Files {
-    asked: Option<(u64, String, String)>,
+    asked: Option<(Ticket, String, String)>,
     /// Shows until the answer to a later request comes.
-    found: Option<(u64, String, String, Vec<FileEntry>)>,
+    found: Option<(Ticket, String, String, Vec<FileEntry>)>,
 }
 
 pub struct Menu {
@@ -135,7 +137,6 @@ pub struct Menu {
     commands: HashMap<(String, String), (Instant, CommandList)>,
     asking: HashSet<(String, String)>,
     files: Files,
-    requests: u64,
     entries: Vec<Entry>,
     window: Window<usize>,
 }
@@ -154,7 +155,6 @@ impl Menu {
             commands: HashMap::new(),
             asking: HashSet::new(),
             files: Files::default(),
-            requests: 0,
             entries: Vec::new(),
         }
     }
@@ -163,8 +163,16 @@ impl Menu {
         self.open.is_some()
     }
 
-    /// `cursor` is a byte offset.
-    pub fn follow(&mut self, text: &str, cursor: usize, edited: bool, context: MenuContext) -> Vec<ClientMessage> {
+    /// `cursor` is a byte offset. What is to be sent is returned, and the files are asked for through `request`, which
+    /// answers `None` where the daemon could not be asked.
+    pub fn follow(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        edited: bool,
+        context: MenuContext,
+        request: impl FnOnce(Request) -> Option<Ticket>,
+    ) -> Vec<ClientMessage> {
         let at = Trigger::at(text, cursor);
         let dismissed =
             self.dismissed.as_ref().is_some_and(|dismissed| at.as_ref().is_some_and(|at| dismissed.same(at)));
@@ -182,7 +190,7 @@ impl Menu {
         }
         self.open = open;
         self.context = context;
-        let asks = self.asks();
+        let asks = self.asks(request);
         self.entries = self.worked_out();
         asks
     }
@@ -194,16 +202,16 @@ impl Menu {
         self.entries = self.worked_out();
     }
 
-    pub fn found(&mut self, request: u64, entries: Vec<FileEntry>) {
+    pub fn found(&mut self, ticket: Ticket, entries: Vec<FileEntry>) {
         // Only the last request's answer shows, as the answers to those before may come after it.
-        let Some((asked, folder, query)) = self.files.asked.clone().filter(|(asked, ..)| *asked == request) else {
+        let Some((asked, folder, query)) = self.files.asked.clone().filter(|(asked, ..)| *asked == ticket) else {
             return;
         };
         self.files.found = Some((asked, folder, query, entries));
         self.entries = self.worked_out();
     }
 
-    fn asks(&mut self) -> Vec<ClientMessage> {
+    fn asks(&mut self, request: impl FnOnce(Request) -> Option<Ticket>) -> Vec<ClientMessage> {
         let Some(open) = &self.open else { return Vec::new() };
         let MenuContext { agent, folder, .. } = &self.context;
         match open.kind {
@@ -221,9 +229,9 @@ impl Menu {
                 if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
                     return Vec::new();
                 }
-                self.requests += 1;
-                self.files.asked = Some((self.requests, folder.clone(), query.clone()));
-                vec![ClientMessage::Files { folder: folder.clone(), query, request: self.requests }]
+                let ticket = request(Request::Files { folder: folder.clone(), query: query.clone() });
+                self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
+                Vec::new()
             }
         }
     }
@@ -343,7 +351,7 @@ impl Menu {
         match self.open.as_ref().map(|open| open.kind) {
             Some(Kind::Command | Kind::Skill) => self.offered().is_none() && self.context.agent.is_some(),
             Some(Kind::Path) => match (&self.files.asked, &self.files.found) {
-                (Some((asked, ..)), Some((found, ..))) => found < asked,
+                (Some((asked, ..)), Some((found, ..))) => found != asked,
                 (Some(_), None) => true,
                 _ => false,
             },
