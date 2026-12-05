@@ -1,7 +1,7 @@
-use crate::chooser::{Drawn, draw_choices};
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::chooser::{ChooserLine, draw_choices};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -15,7 +15,7 @@ use opentui::prelude::*;
 use std::collections::HashMap;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Wrote {
+pub enum WriterChoice {
     Back,
     Chose(Writer),
 }
@@ -111,7 +111,7 @@ impl WriterPage {
         self.draw(app);
     }
 
-    pub fn told(&mut self, writer: Writer, writers: Vec<String>) {
+    pub fn set_writer(&mut self, writer: Writer, writers: Vec<String>) {
         (self.writer, self.writers) = (Some(writer), writers);
     }
 
@@ -131,9 +131,9 @@ impl WriterPage {
         self.models.insert(agent.to_owned(), models);
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Wrote> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<WriterChoice> {
         if key.matches("escape") {
-            return Some(Wrote::Back);
+            return Some(WriterChoice::Back);
         }
         let choices = self.choices();
         let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref()).unwrap_or(0);
@@ -144,7 +144,7 @@ impl WriterPage {
                 let taken = self.cursor.as_ref().and_then(|choice| self.taking(choice))?;
                 self.writer = Some(taken.clone());
                 self.draw(app);
-                return Some(Wrote::Chose(taken));
+                return Some(WriterChoice::Chose(taken));
             }
             () => return None,
         };
@@ -195,7 +195,7 @@ impl WriterPage {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let title = self
@@ -210,25 +210,25 @@ impl WriterPage {
             self.rows.add(&View::new(app).padding_x(1).child(&said));
             return;
         };
-        let choice = |choice: Choice, name: String, description: String, chosen: bool| Drawn::Choice {
+        let choice = |choice: Choice, name: String, description: String, chosen: bool| ChooserLine::Choice {
             on_cursor: Some(&choice) == self.cursor.as_ref(),
             name,
             description,
             chosen,
         };
-        let mut lines = vec![Drawn::Heading("Provider".to_owned())];
+        let mut lines = vec![ChooserLine::Heading("Provider".to_owned())];
         for agent in &self.writers {
             let chosen = *agent == writer.agent;
             let name = one_line(app, self.name(agent));
             lines.push(choice(Choice::Agent(agent.clone()), name, String::new(), chosen));
         }
-        lines.push(Drawn::Heading("Model".to_owned()));
+        lines.push(ChooserLine::Heading("Model".to_owned()));
         let said = match self.models.get(&writer.agent) {
             None => Some("Asking the provider which models it offers.".to_owned()),
             Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
             Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The provider lists none.".to_owned()),
         };
-        lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Drawn::Said));
+        lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(ChooserLine::Said));
         let (models, current, options) = self.listing();
         for model in models {
             let chosen = current == Some(model.id.as_str());
@@ -236,7 +236,7 @@ impl WriterPage {
             lines.push(choice(Choice::Model(model.clone()), name, description, chosen));
         }
         for option in options {
-            lines.push(Drawn::Heading(one_line(app, &option.label)));
+            lines.push(ChooserLine::Heading(one_line(app, &option.label)));
             for value in &option.values {
                 let chosen = writer.options.get(&option.id).map_or(value.default, |chosen| chosen.id == value.id);
                 let (name, description) = (one_line(app, &value.label), one_line(app, &value.description));
@@ -257,7 +257,7 @@ impl Dialog for WriterPage {
         ("Here, in the writer", self.named.all())
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = around.on();
         let (told, accounts) = (around.writer(self.on), around.accounts(self.on));
         if let Some((writer, _)) = &told
@@ -273,28 +273,28 @@ impl Dialog for WriterPage {
         self.view.visible(false);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let (agent, on) = (self.agent(), self.on);
         match WriterPage::key(self, app, key) {
-            Some(Wrote::Chose(writer)) if around.up(on) => {
+            Some(WriterChoice::Chose(writer)) if around.up(on) => {
                 if agent.as_ref() != Some(&writer.agent) {
                     around.send(on, ClientMessage::Models { agent: writer.agent.clone() });
                 }
                 around.send(on, ClientMessage::SetWriter { writer });
             }
-            Some(Wrote::Chose(_)) | None => {}
-            Some(Wrote::Back) => return Done::Settings(None),
+            Some(WriterChoice::Chose(_)) | None => {}
+            Some(WriterChoice::Back) => return DialogOutcome::Settings(None),
         }
-        Done::Took
+        DialogOutcome::Took
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         let choice = self.window.pointed(row).and_then(|at| self.choices().into_iter().nth(at))?;
         self.cursor = Some(choice);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, _: &dyn Around) {
+    fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         WriterPage::draw(self, app);
     }
 }

@@ -483,7 +483,7 @@ fn find_for(snippet: &str, query: &str, matcher: &Matcher) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_protocol::{DelegatedFrom, HintField, Item, Marked, ProjectId};
+    use lithium_protocol::{DelegatedFrom, HintField, Item, MarkedSpan, ProjectId};
 
     fn thread(id: u64, branch: Option<&str>, messages: &[(ItemKind, &str)]) -> Snapshot {
         let mut thread = Snapshot::new(ThreadId(id), "test", "/somewhere");
@@ -539,7 +539,7 @@ mod tests {
         let by_message: Vec<(u64, u64, &str)> =
             found.messages.iter().map(|found| (found.thread.0, found.item.0, found.snippet.as_str())).collect();
         assert_eq!(by_message, [(4, 2, "The sidebar wraps."), (1, 2, "The sidebar is fine.")], "{found:?}");
-        assert_eq!(found.messages[0].marks, [Marked { start: 4, end: 11 }]);
+        assert_eq!(found.messages[0].marks, [MarkedSpan { start: 4, end: 11 }]);
         assert_eq!(found.messages[0].find, "sidebar");
     }
 }

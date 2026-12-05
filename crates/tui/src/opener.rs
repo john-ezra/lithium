@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// Why an editor the user chose did not run as asked, for the screen to say.
-pub struct Failed(pub String);
+pub struct EditorFailure(pub String);
 
 /// The file an editor had, once it ends however it ends, since it may have written the file before it failed.
-pub struct Edited(pub PathBuf);
+pub struct EditorExited(pub PathBuf);
 
 /// With the desktop's own opener, `open` on macOS and `xdg-open` elsewhere, apart from the interface, which waits for
 /// nothing. Its end is collected, so that it leaves no process behind.
@@ -36,7 +36,7 @@ pub fn edit(app: &App, path: PathBuf, line: u32) {
             .arg(format!("+{line}"))
             .arg(&path)
             .status();
-        let _ = cx.app().proxy().send(Edited(path));
+        let _ = cx.app().proxy().send(EditorExited(path));
         let failed = match ran {
             Ok(status) if status.success() => return,
             Ok(status) => match status.code() {
@@ -46,6 +46,6 @@ pub fn edit(app: &App, path: PathBuf, line: u32) {
             },
             Err(error) => format!("The shell could not be started to run {editor}: {error}"),
         };
-        let _ = cx.app().proxy().send(Failed(failed));
+        let _ = cx.app().proxy().send(EditorFailure(failed));
     });
 }

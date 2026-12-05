@@ -10,7 +10,7 @@ mod translate;
 use crate::accounts::{LaunchSetup, Setup};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
-    RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -1462,10 +1462,10 @@ impl Agent for CodexAgent {
         Box::pin(async move { groups.end_all_of(thread).await })
     }
 
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             // A turn Codex starts by itself for a goal goes on as the turn before it, so the thread never hands one.
-            let Start::Message(text) = start else {
+            let TurnStart::Message(text) = start else {
                 return Ok(());
             };
             self.thread = Some(turn.thread());

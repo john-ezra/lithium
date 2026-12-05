@@ -42,12 +42,12 @@ impl Visibility {
     }
 }
 
-pub struct Kept {
+pub struct StoredVisibility {
     chosen: Visibility,
     state: Option<PathBuf>,
 }
 
-impl Kept {
+impl StoredVisibility {
     pub fn in_state(state: &Path) -> Self {
         let word = std::fs::read_to_string(state.join(FILE)).unwrap_or_default();
         let chosen = Visibility::ALL.into_iter().find(|chosen| chosen.word() == word.trim()).unwrap_or_default();

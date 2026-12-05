@@ -1,7 +1,7 @@
 use crate::account::{Account, LimitsFollower};
 use crate::agent::{
-    self, Agent, CANNOT_REWIND, Conversation, EndedFuture, Fork, FromUser, NotRewound, Start, Turn, TurnFailed,
-    TurnOpener, TurnOutcome,
+    self, Agent, CANNOT_REWIND, Conversation, EndedFuture, Fork, FromUser, NotRewound, Turn, TurnFailed, TurnOpener,
+    TurnOutcome, TurnStart,
 };
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
@@ -10,11 +10,11 @@ use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    Answer, Attachment, BackgroundCommand, CommandList, Context, DelegatedFrom, ForkedFrom, Head, Input, IssueLink,
-    Item, ItemId, ItemKind, ItemState, Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot,
-    PullRequestWatch, Question, Remembered, Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task,
-    TaskStatus, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, TurnEnd,
-    WaitingMessage, Writer,
+    AcceptedAnswers, Answer, Attachment, BackgroundCommand, CommandList, ContextUsage, DelegatedFrom, ForkedFrom, Head,
+    Input, IssueLink, Item, ItemId, ItemKind, ItemState, Limits, OrganizeAction, Project, ProjectId, PullRequestLink,
+    PullRequestSnapshot, PullRequestWatch, Question, RememberedChoice, Reply, RetitleOutcome, RuntimeMode, Selection,
+    SendId, Settings, Task, TaskStatus, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, TurnEnd, WaitingMessage, Writer,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -40,7 +40,7 @@ pub(crate) enum ListChange {
     /// Sent once each of the project's threads was deleted.
     ProjectGone(ProjectId),
     /// Keyed by the agent's name.
-    Remembered(String, Remembered),
+    Remembered(String, RememberedChoice),
     /// The agent's name and the folder.
     Commands(String, String, CommandList),
     NewThreads(RuntimeMode, Option<String>),
@@ -466,7 +466,7 @@ async fn answer(
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder is
         // there.
         let ending = match (opening.start(), record.refusal(&folder)) {
-            (Start::Message(_), Some(refused)) => refused,
+            (TurnStart::Message(_), Some(refused)) => refused,
             (start, _) => Box::pin(run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted)).await,
         };
         listening = true;
@@ -1446,7 +1446,7 @@ impl Record {
         self.peek().titling == Some(request)
     }
 
-    pub fn organize(&self, change: Organize) -> Result<(), String> {
+    pub fn organize(&self, change: OrganizeAction) -> Result<(), String> {
         Self::organize_locked(&mut self.peek(), change, crate::projects::now())
     }
 
@@ -1839,7 +1839,13 @@ impl Record {
         }
     }
 
-    pub(crate) fn ask(&self, text: String, call: Option<ItemId>, input: Option<Attachment>, takes: Takes) -> ItemId {
+    pub(crate) fn ask(
+        &self,
+        text: String,
+        call: Option<ItemId>,
+        input: Option<Attachment>,
+        takes: AcceptedAnswers,
+    ) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
         Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input, takes, at: None });
@@ -1928,7 +1934,7 @@ impl Record {
     }
 
     /// Not recorded in the thread's file: the provider says it again in the next turn.
-    pub(crate) fn show_context(&self, context: Context) {
+    pub(crate) fn show_context(&self, context: ContextUsage) {
         let mut state = self.peek();
         if state.thread.context != Some(context) {
             Self::tell_locked(&mut state, ThreadEvent::ContextChanged { context });
@@ -2132,43 +2138,43 @@ impl Record {
         Ok(())
     }
 
-    fn organize_locked(state: &mut State, change: Organize, now: u64) -> Result<(), String> {
+    fn organize_locked(state: &mut State, change: OrganizeAction, now: u64) -> Result<(), String> {
         let thread = &state.thread;
         let place = thread.place;
         // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
         let running = state.turn.is_some() || thread.running_turn.is_some();
         let event = match change {
-            Organize::Rename(title) => {
+            OrganizeAction::Rename(title) => {
                 let title = title.trim();
                 if title.is_empty() {
                     return Err("a thread's title cannot be empty".to_owned());
                 }
                 (title != thread.title()).then(|| ThreadEvent::Renamed { title: title.to_owned() })
             }
-            Organize::Archive if place.archived.is_some() => return Err("it is archived already".to_owned()),
-            Organize::Unarchive => match place.archived {
+            OrganizeAction::Archive if place.archived.is_some() => return Err("it is archived already".to_owned()),
+            OrganizeAction::Unarchive => match place.archived {
                 Some(_) => Some(ThreadEvent::Unarchived),
                 None => return Err("it is not archived".to_owned()),
             },
             _ if place.archived.is_some() => return Err("it is archived: unarchive it first".to_owned()),
-            Organize::Pin => place.pinned.is_none().then_some(ThreadEvent::Pinned { at: now }),
-            Organize::Unpin => place.pinned.is_some().then_some(ThreadEvent::Unpinned),
-            Organize::Settle if thread.state() == ThreadState::Asking => {
+            OrganizeAction::Pin => place.pinned.is_none().then_some(ThreadEvent::Pinned { at: now }),
+            OrganizeAction::Unpin => place.pinned.is_some().then_some(ThreadEvent::Unpinned),
+            OrganizeAction::Settle if thread.state() == ThreadState::Asking => {
                 return Err("it is waiting on an approval or question. Answer it before settling.".to_owned());
             }
-            Organize::Settle if running => return Err("it is still running. Stop it before settling.".to_owned()),
-            Organize::Settle if !thread.waiting.is_empty() => {
+            OrganizeAction::Settle if running => return Err("it is still running. Stop it before settling.".to_owned()),
+            OrganizeAction::Settle if !thread.waiting.is_empty() => {
                 return Err("it has a queued message. Send it or remove it from the queue before settling.".to_owned());
             }
-            Organize::Settle => place.settled.is_none().then_some(ThreadEvent::Settled { at: now }),
-            Organize::Unsettle => place.settled.is_some().then_some(ThreadEvent::Unsettled),
-            Organize::Archive if running || !thread.waiting.is_empty() => {
+            OrganizeAction::Settle => place.settled.is_none().then_some(ThreadEvent::Settled { at: now }),
+            OrganizeAction::Unsettle => place.settled.is_some().then_some(ThreadEvent::Unsettled),
+            OrganizeAction::Archive if running || !thread.waiting.is_empty() => {
                 return Err("it is still running. Stop it before archiving.".to_owned());
             }
-            Organize::Archive if thread.tasks.iter().any(|task| task.ended.is_none()) => {
+            OrganizeAction::Archive if thread.tasks.iter().any(|task| task.ended.is_none()) => {
                 return Err("it has running delegated tasks. Wait for them or cancel them before archiving.".to_owned());
             }
-            Organize::Archive => Some(ThreadEvent::Archived { at: now }),
+            OrganizeAction::Archive => Some(ThreadEvent::Archived { at: now }),
         };
         let Some(event) = event else { return Ok(()) };
         match state.journal.record_whole(&event) {
@@ -2228,12 +2234,12 @@ impl Record {
         }
     }
 
-    pub(crate) fn titled(&self, request: u64, came_to: &Retitled) -> bool {
+    pub(crate) fn titled(&self, request: u64, came_to: &RetitleOutcome) -> bool {
         let mut state = self.peek();
         if state.titling != Some(request) || state.events.is_none() {
             return false;
         }
-        if let Retitled::Renamed { title } = came_to {
+        if let RetitleOutcome::Renamed { title } = came_to {
             Self::publish_locked(&mut state, ThreadEvent::Titled { title: title.clone() });
         }
         Self::stop_titling(&mut state);
@@ -2408,7 +2414,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
-    use lithium_protocol::{Limit, Setting, ThreadState, Used, Window};
+    use lithium_protocol::{Limit, Setting, ThreadState, UsedPercent, Window};
 
     fn unlisted() -> ListSender {
         broadcast::channel(1).0
@@ -2420,7 +2426,7 @@ mod tests {
     }
 
     impl Agent for Stuck {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             self.turns += 1;
             let first = self.turns == 1;
             Box::pin(async move {
@@ -2439,7 +2445,7 @@ mod tests {
     struct Slow;
 
     impl Agent for Slow {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 if turn.from_user().await == FromUser::Interrupt {
@@ -2455,7 +2461,7 @@ mod tests {
     struct Keeps;
 
     impl Agent for Keeps {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 turn.keep("kept");
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
@@ -2624,7 +2630,7 @@ mod tests {
     }
 
     impl Agent for Gated {
-        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             let first = {
                 let mut prompts = self.prompts.lock().unwrap();
                 prompts.push(format!("{start:?}"));
@@ -2712,7 +2718,7 @@ mod tests {
     }
 
     impl Agent for Ringing {
-        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             let first = {
                 let mut opened = self.opened.lock().unwrap();
                 opened.push(format!("{start:?}"));
@@ -2880,7 +2886,7 @@ mod tests {
     }
 
     impl Agent for Panicking {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 turn.complete(reply);
@@ -2941,7 +2947,7 @@ mod tests {
     struct Flooding;
 
     impl Agent for Flooding {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 turn.complete(reply);
@@ -2986,9 +2992,9 @@ mod tests {
     }
 
     impl Agent for Steered {
-        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                if let Start::Message(text) = start {
+                if let TurnStart::Message(text) = start {
                     self.given.lock().unwrap().push(text.to_owned());
                 }
                 turn.handing_over()?;
@@ -3125,9 +3131,9 @@ mod tests {
     }
 
     impl Agent for Listening {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, None, Takes::default()).await;
+                let _request = turn.ask("Bash ls", None, None, AcceptedAnswers::default()).await;
                 loop {
                     let action = turn.from_user().await;
                     self.heard.lock().unwrap().push(action.clone());
@@ -3206,9 +3212,9 @@ mod tests {
     }
 
     impl Agent for Questioning {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, None, Takes::default()).await;
+                let _request = turn.ask("Bash ls", None, None, AcceptedAnswers::default()).await;
                 let choice =
                     |label: &str| lithium_protocol::Choice { label: label.to_owned(), description: String::new() };
                 let question = Question {
@@ -3319,7 +3325,7 @@ mod tests {
     }
 
     impl Agent for Running {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 let _call = turn.start_item(ItemKind::ToolCall, "Bash sleep 60");
                 std::future::pending().await
@@ -3458,7 +3464,7 @@ mod tests {
     }
 
     impl Agent for Overtaken {
-        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 let first = self.opened.lock().unwrap().is_empty();
                 if first {
@@ -3667,7 +3673,7 @@ mod tests {
     }
 
     impl Agent for Saying {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             let (settings, limits) = self.said.pop_front().unwrap_or_default();
             Box::pin(async move {
                 turn.settings(settings);
@@ -3705,7 +3711,7 @@ mod tests {
     }
 
     fn limit(minutes: u32, used: Option<u8>) -> Limit {
-        let used = used.map(|used| Used::try_from(used).unwrap());
+        let used = used.map(|used| UsedPercent::try_from(used).unwrap());
         Limit::new(window(minutes), used, Some(1_800_000_000)).unwrap()
     }
 
@@ -3872,8 +3878,8 @@ mod tests {
         record.wait("Fix the flaky test".to_owned(), sent, None, Vec::new(), false).unwrap();
 
         let titling = record.begin_title(sent).expect("the thread's first message was not titled");
-        record.organize(Organize::Rename("Flaky test".to_owned())).unwrap();
-        let given = record.titled(titling.request, &Retitled::Renamed { title: "Flaky Test Fix".to_owned() });
+        record.organize(OrganizeAction::Rename("Flaky test".to_owned())).unwrap();
+        let given = record.titled(titling.request, &RetitleOutcome::Renamed { title: "Flaky Test Fix".to_owned() });
 
         let thread = record.subscribe().unwrap().0;
         assert!(!given, "the title written was given");

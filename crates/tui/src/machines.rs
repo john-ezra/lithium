@@ -4,8 +4,8 @@
 use crate::fit::printable_line;
 use crate::link::Link;
 use lithium_protocol::machines::{
-    AgentLinksOf, Held, MachinesAnswer, MachinesRequest, Member, NotKnown, PairingCode, ReachableBy, TailnetDevice,
-    UnusedCode,
+    AgentLinksState, MachineAgentLinks, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy,
+    TailnetDevice, UnknownLinksReason, UnusedCode,
 };
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -115,28 +115,30 @@ pub fn can_reach(member: &Member) -> bool {
 }
 
 /// Follows "not known: ".
-pub fn not_known(why: NotKnown) -> &'static str {
+pub fn not_known(why: UnknownLinksReason) -> &'static str {
     match why {
-        NotKnown::SwitchedOff => "switched off here",
-        NotKnown::CannotBeDialed => "cannot be dialed",
-        NotKnown::NoAnswer => "did not answer",
-        NotKnown::Earlier => "runs an earlier Lithium",
+        UnknownLinksReason::SwitchedOff => "switched off here",
+        UnknownLinksReason::CannotBeDialed => "cannot be dialed",
+        UnknownLinksReason::NoAnswer => "did not answer",
+        UnknownLinksReason::Earlier => "runs an earlier Lithium",
     }
 }
 
-pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<String, String> {
+pub fn agent_link_set(row: &MachineAgentLinks, to: Option<&str>, on: bool) -> Result<String, String> {
     let from = row.machine.as_deref().map(printable_line);
     let named = to.map_or_else(|| "this machine".to_owned(), printable_line);
     let agents = from.as_ref().map_or_else(|| "Agents here".to_owned(), |from| format!("Agents on {from}"));
     let links = match &row.held {
-        Held::Known { links } => links,
-        Held::NotKnown { why } => {
+        AgentLinksState::Known { links } => links,
+        AgentLinksState::NotKnown { why } => {
             let from = from.unwrap_or_else(|| "this machine".to_owned());
             return Err(match why {
-                NotKnown::NoAnswer => {
+                UnknownLinksReason::NoAnswer => {
                     format!("{from} did not answer, so how its agent link stands is not known: ask it again")
                 }
-                NotKnown::Earlier => format!("{from} runs an earlier Lithium, whose agent links are set on it alone"),
+                UnknownLinksReason::Earlier => {
+                    format!("{from} runs an earlier Lithium, whose agent links are set on it alone")
+                }
                 why => {
                     format!("{from} was not asked, as it is {}", not_known(*why).replace(" here", " on this machine"))
                 }
@@ -155,7 +157,7 @@ pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<
 
 /// A member of `in_only` gets a line only where an arrow points at it, matching the machines page, which draws it a box
 /// only then.
-fn agent_links_listed(machines: &[AgentLinksOf], in_only: &[String]) -> String {
+fn agent_links_listed(machines: &[MachineAgentLinks], in_only: &[String]) -> String {
     let named = |machine: &Option<String>| machine.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
     let mut listed =
         "Agent links: the agents of the machine before an arrow may start work on the machine after it.".to_owned();
@@ -163,7 +165,7 @@ fn agent_links_listed(machines: &[AgentLinksOf], in_only: &[String]) -> String {
         machines.iter().map(|row| row.machine.clone()).chain(in_only.iter().cloned().map(Some)).collect();
     let mut pointed_at = Vec::new();
     for row in machines {
-        let Held::Known { links } = &row.held else { continue };
+        let AgentLinksState::Known { links } = &row.held else { continue };
         for to in &targets {
             if links.iter().any(|link| link.to == *to && link.on) {
                 listed += &format!("\n    {} → {}", named(&row.machine), named(to));
@@ -173,11 +175,11 @@ fn agent_links_listed(machines: &[AgentLinksOf], in_only: &[String]) -> String {
     }
     for row in machines {
         match &row.held {
-            Held::Known { links } if !links.iter().any(|link| link.on) => {
+            AgentLinksState::Known { links } if !links.iter().any(|link| link.on) => {
                 listed += &format!("\n    {} links to no machine.", named(&row.machine));
             }
-            Held::Known { .. } => {}
-            Held::NotKnown { why } => {
+            AgentLinksState::Known { .. } => {}
+            AgentLinksState::NotKnown { why } => {
                 listed += &format!("\n    {}'s links are not known: {}.", named(&row.machine), not_known(*why));
             }
         }
@@ -410,7 +412,7 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
 }
 
 /// Every member is asked at once, each over a connection of its own, so that one slow to answer holds up no other.
-async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<AgentLinksOf>, String> {
+async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<MachineAgentLinks>, String> {
     let mut asking = tokio::task::JoinSet::new();
     for (at, member) in members.iter().enumerate() {
         let (path, machine) = (path.to_owned(), Some(member.name.clone()));

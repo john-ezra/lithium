@@ -9,7 +9,7 @@ use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Hello, ModelList, Options, Organize, Project, ProjectId, ProjectRepository,
+    ClientMessage, DaemonMessage, Hello, ModelList, Options, OrganizeAction, Project, ProjectId, ProjectRepository,
     Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
 };
 use std::io;
@@ -238,7 +238,7 @@ pub(crate) async fn delegate(
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
     })?;
     // Named as the task is, so that the thread shows there by what it is for.
-    far.send(&ClientMessage::Organize { thread: child.id, change: Organize::Rename(title.clone()) })
+    far.send(&ClientMessage::Organize { thread: child.id, change: OrganizeAction::Rename(title.clone()) })
         .await
         .map_err(dropped)?;
     let renamed = |answer: DaemonMessage| {

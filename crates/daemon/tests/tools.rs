@@ -5,7 +5,7 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use lithium_protocol::machines::{Held, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy};
+use lithium_protocol::machines::{AgentLinksState, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project,
@@ -660,7 +660,7 @@ async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_whi
             MachinesAnswer::AgentLinks(row) => row,
             other => panic!("no agent links: {other:?}"),
         };
-        let Held::Known { links } = row.held else { panic!("not known: {row:?}") };
+        let AgentLinksState::Known { links } = row.held else { panic!("not known: {row:?}") };
         let said = |to: Option<&str>| links.iter().find(|link| link.to.as_deref() == to).map(|link| link.on);
         let kept = match Client::ask_machines(&here.0, &MachinesRequest::List).await {
             MachinesAnswer::Machines { members, .. } => members,

@@ -6,8 +6,8 @@ use super::attach::Prompts;
 use super::subagents::{self, Launch};
 use crate::agent::ItemInput;
 use lithium_protocol::{
-    Command, Context, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting, Settings,
-    Todo, TodoState,
+    Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
+    Settings, Todo, TodoState,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -48,7 +48,7 @@ pub(crate) enum Step {
     },
     /// Where it was and how it failed, never what it held.
     Skipped(String),
-    Context(Context),
+    Context(ContextUsage),
     /// In place of showing as a call.
     Launched {
         call: String,
@@ -174,7 +174,7 @@ impl Translator {
             | SessionUpdate::SessionInfoUpdate => {}
             SessionUpdate::UsageUpdate { used, size } => {
                 if let Some(used) = used {
-                    steps.push(Step::Context(Context { used, size: size.filter(|size| *size > 0) }));
+                    steps.push(Step::Context(ContextUsage { used, size: size.filter(|size| *size > 0) }));
                 }
             }
         }
@@ -1403,7 +1403,7 @@ mod tests {
             media_type: "text/plain".to_owned(),
             content: b"kept".to_vec()
         }));
-        let context = Step::Context(Context { used: 1, size: Some(2) });
+        let context = Step::Context(ContextUsage { used: 1, size: Some(2) });
         assert!(steps.ends_with(&[Step::Complete { key: Key(1) }, context]), "{steps:?}");
     }
 

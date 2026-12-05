@@ -42,7 +42,7 @@ pub const BAR: u16 = 1;
 pub const BLOCK_SIDES: u16 = LEFT + RIGHT + LEFT - BAR - 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Choice {
+pub enum ThemeChoice {
     /// Omarchy sets these too, but its terminals never say their colors changed, so this choice does not follow its
     /// switches.
     #[default]
@@ -50,31 +50,31 @@ pub enum Choice {
     Omarchy,
 }
 
-impl Choice {
-    pub const ALL: [Choice; 2] = [Choice::Terminal, Choice::Omarchy];
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 2] = [ThemeChoice::Terminal, ThemeChoice::Omarchy];
 
     /// Stored in the state directory's `theme` file.
     fn word(self) -> &'static str {
         match self {
-            Choice::Terminal => "terminal",
-            Choice::Omarchy => "omarchy",
+            ThemeChoice::Terminal => "terminal",
+            ThemeChoice::Omarchy => "omarchy",
         }
     }
 
     fn from_word(word: &str) -> Self {
-        Choice::ALL.into_iter().find(|choice| choice.word() == word).unwrap_or_default()
+        ThemeChoice::ALL.into_iter().find(|choice| choice.word() == word).unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Choice::Terminal => "Terminal",
-            Choice::Omarchy => "Omarchy",
+            ThemeChoice::Terminal => "Terminal",
+            ThemeChoice::Omarchy => "Omarchy",
         }
     }
 }
 
 pub struct Look {
-    choice: Choice,
+    choice: ThemeChoice,
     kept: Option<PathBuf>,
     /// `~/.local/state/omarchy/current`, where Omarchy keeps the theme in force as `theme`, which a switch replaces
     /// whole.
@@ -116,28 +116,28 @@ pub fn syntax() -> Arc<SyntaxTheme> {
 impl Look {
     pub fn in_state(state: &Path, home: Option<&Path>) -> Self {
         let kept = state.join("theme");
-        let choice = fs::read_to_string(&kept).map(|word| Choice::from_word(word.trim())).unwrap_or_default();
+        let choice = fs::read_to_string(&kept).map(|word| ThemeChoice::from_word(word.trim())).unwrap_or_default();
         let omarchy = home.map(|home| home.join(".local/state/omarchy/current"));
         Self { choice, kept: Some(kept), omarchy, watching: false }
     }
 
     pub fn kept_nowhere() -> Self {
-        Self { choice: Choice::Terminal, kept: None, omarchy: None, watching: false }
+        Self { choice: ThemeChoice::Terminal, kept: None, omarchy: None, watching: false }
     }
 
-    pub fn choice(&self) -> Choice {
+    pub fn choice(&self) -> ThemeChoice {
         self.choice
     }
 
-    pub fn offered(&self) -> Vec<Choice> {
+    pub fn offered(&self) -> Vec<ThemeChoice> {
         let found = self.colors_file().is_some_and(|colors| colors.is_file());
-        Choice::ALL
+        ThemeChoice::ALL
             .into_iter()
-            .filter(|choice| *choice == Choice::Terminal || found || self.choice == *choice)
+            .filter(|choice| *choice == ThemeChoice::Terminal || found || self.choice == *choice)
             .collect()
     }
 
-    pub fn choose(&mut self, app: &App, choice: Choice) {
+    pub fn choose(&mut self, app: &App, choice: ThemeChoice) {
         self.choice = choice;
         if let Some(kept) = &self.kept {
             // A choice that fails to be written is still in force until the interface ends.
@@ -147,7 +147,7 @@ impl Look {
     }
 
     pub fn follow(&mut self, app: &App) {
-        if self.choice != Choice::Omarchy || self.watching {
+        if self.choice != ThemeChoice::Omarchy || self.watching {
             return;
         }
         let Some(folder) = &self.omarchy else { return };
@@ -157,8 +157,8 @@ impl Look {
 
     pub fn colors(&self, app: &App) -> Colors {
         let omarchy = match self.choice {
-            Choice::Omarchy => self.colors_file().and_then(|colors| omarchy(&colors)),
-            Choice::Terminal => None,
+            ThemeChoice::Omarchy => self.colors_file().and_then(|colors| omarchy(&colors)),
+            ThemeChoice::Terminal => None,
         };
         omarchy.unwrap_or_else(|| on(&app.palette().unwrap_or_default(), None, None))
     }

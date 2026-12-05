@@ -5,8 +5,8 @@
 //! and keeps no list of matches.
 
 use crate::click::Clicks;
-use crate::companions::{self, Around, CompanionPane, Done, Drawing};
-use crate::find::{self, Look};
+use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
@@ -68,7 +68,7 @@ impl<'de> Deserialize<'de> for FileId {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Asked {
+pub enum ViewerRequest {
     Close,
     Read,
     /// In the user's editor, at this line, counted from one.
@@ -77,7 +77,7 @@ pub enum Asked {
 
 enum State {
     Reading,
-    Read(Read),
+    Read(LoadedFile),
     Refused(String),
 }
 
@@ -89,12 +89,12 @@ const SEARCHED_MOST: usize = 64 * 1024 * 1024;
 const COLORED_MOST: usize = 4 * 1024 * 1024;
 
 /// What colors the lines of the file a read brought, found apart from the interface. Taken by the pane that asked.
-pub struct Colored {
+pub struct FileHighlight {
     request: u64,
     lines: Cell<Vec<Vec<Capture>>>,
 }
 
-struct Read {
+struct LoadedFile {
     text: Arc<str>,
     /// Where each line starts in `text`.
     starts: Vec<usize>,
@@ -105,7 +105,7 @@ struct Read {
     colors: Vec<Vec<Capture>>,
 }
 
-impl Read {
+impl LoadedFile {
     fn new(text: &str) -> Self {
         let breaks = text.match_indices('\n').map(|(at, _)| at + 1).filter(|at| *at < text.len());
         let starts = std::iter::once(0).chain(breaks).collect();
@@ -190,7 +190,7 @@ struct Top {
 /// Matches never overlap, each found after the one before it ends, as find finds them in a conversation.
 struct Finding {
     query: String,
-    /// `query` folded, as it is sought in [`Read::folded`].
+    /// `query` folded, as it is sought in [`LoadedFile::folded`].
     sought: String,
     total: usize,
     /// The match stepped to: the byte it starts at in the file, and how many come before it.
@@ -282,7 +282,7 @@ impl FilePane {
         (self.asked, self.read) = (None, Some(request));
         self.state = match said {
             Ok(text) => {
-                let read = Read::new(text);
+                let read = LoadedFile::new(text);
                 if text.len() <= COLORED_MOST {
                     color(app, request, Arc::clone(&read.text), named.to_owned());
                 }
@@ -295,7 +295,7 @@ impl FilePane {
     }
 
     /// Only what colors the file this pane last read.
-    pub fn colored(&mut self, colored: &Colored) -> bool {
+    pub fn colored(&mut self, colored: &FileHighlight) -> bool {
         let State::Read(read) = &mut self.state else { return false };
         if self.read != Some(colored.request) {
             return false;
@@ -330,7 +330,7 @@ impl FilePane {
     }
 
     /// Its own keys: the rest, the screen's.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<ViewerRequest> {
         if self.finding.is_some() {
             let typed = match key.code {
                 KeyCode::Char(character)
@@ -360,10 +360,10 @@ impl FilePane {
             return None;
         }
         match () {
-            () if key.matches("escape") => Some(Asked::Close),
-            () if key.matches("r") => Some(Asked::Read),
+            () if key.matches("escape") => Some(ViewerRequest::Close),
+            () if key.matches("r") => Some(ViewerRequest::Read),
             // As T3 Code opens any file in the editor, those its viewer will not show included.
-            () if key.matches("e") => Some(Asked::Edit(self.line_in_sight())),
+            () if key.matches("e") => Some(ViewerRequest::Edit(self.line_in_sight())),
             () => {
                 self.scroll_key(app, key);
                 None
@@ -404,7 +404,7 @@ impl FilePane {
         usize::from(self.room.height()).saturating_sub(1 + self.named.rows().max(1) + finding)
     }
 
-    fn rows_of(&self, app: &App, read: &Read, number: usize) -> usize {
+    fn rows_of(&self, app: &App, read: &LoadedFile, number: usize) -> usize {
         broken(app, &read.line(number), self.width()).len().max(1)
     }
 
@@ -617,7 +617,7 @@ impl FilePane {
         let State::Read(read) = &self.state else { return };
         let (width, digits) = (self.width(), digits(read.count()));
         let marked = self.line.map(|line| (line as usize).saturating_sub(1));
-        let look = Look::new(theme);
+        let look = FindStyles::new(theme);
         let (mut number, mut skip, mut left) = (self.top.line, self.top.row, rows);
         while left > 0 && number < read.count() {
             let line = read.line(number);
@@ -646,7 +646,7 @@ impl FilePane {
         self.shown = self.top.line..number;
     }
 
-    fn marked_spans(&self, look: &Look, read: &Read, number: usize) -> Vec<Span<'static>> {
+    fn marked_spans(&self, look: &FindStyles, read: &LoadedFile, number: usize) -> Vec<Span<'static>> {
         let spans = read.colored(number);
         let Some(finding) = self.finding.as_ref().filter(|finding| finding.total > 0) else { return spans };
         let bytes = read.bytes(number);
@@ -668,7 +668,7 @@ fn color(app: &App, request: u64, text: Arc<str>, named: String) {
     let proxy = app.proxy();
     std::thread::spawn(move || {
         if let Some(lines) = highlight::captured_lines(&text, &named) {
-            let _ = proxy.send(Colored { request, lines: Cell::new(lines) });
+            let _ = proxy.send(FileHighlight { request, lines: Cell::new(lines) });
         }
     });
 }
@@ -711,42 +711,48 @@ impl CompanionPane for FilePane {
         companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal, Command::Find])
     }
 
-    fn engaged(&mut self, app: &App, around: &Around) {
+    fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &Around) -> (bool, Done) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
         let done = match FilePane::key(self, app, key) {
-            Some(Asked::Close) => return (true, Done::Close),
-            Some(Asked::Read) => {
+            Some(ViewerRequest::Close) => return (true, PaneOutcome::Close),
+            Some(ViewerRequest::Read) => {
                 self.read(app, around);
-                Done::Draw
+                PaneOutcome::Draw
             }
-            Some(Asked::Edit(line)) => {
-                let Some(thread) = around.thread() else { return (true, Done::Nothing) };
-                Done::Edit(links::local(&thread.folder, &self.id.path()), line)
+            Some(ViewerRequest::Edit(line)) => {
+                let Some(thread) = around.thread() else { return (true, PaneOutcome::Nothing) };
+                PaneOutcome::Edit(links::local(&thread.folder, &self.id.path()), line)
             }
-            None => Done::Draw,
+            None => PaneOutcome::Draw,
         };
         (!key.matches("ctrl+c"), done)
     }
 
-    fn paste(&mut self, app: &App, text: &str) -> Done {
+    fn paste(&mut self, app: &App, text: &str) -> PaneOutcome {
         FilePane::paste(self, app, text);
-        Done::Draw
+        PaneOutcome::Draw
     }
 
-    fn heard(&mut self, app: &App, _machine: Machine, message: &DaemonMessage, _around: &Around) -> Option<Done> {
+    fn receive(
+        &mut self,
+        app: &App,
+        _machine: Machine,
+        message: &DaemonMessage,
+        _around: &PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         let (request, said) = match message {
             DaemonMessage::File { request, text, .. } => (*request, Ok(text.as_str())),
             DaemonMessage::NoFile { request, reason, .. } => (*request, Err(reason.as_str())),
             _ => return None,
         };
-        self.answered(app, request, said, &self.id.path()).then_some(Done::Draw)
+        self.answered(app, request, said, &self.id.path()).then_some(PaneOutcome::Draw)
     }
 
     /// Its bar names the file from the thread's folder where it is inside it.
-    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         let lit = around.has_keys(Companion::File(self.id));
         let others = [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
         let path = self.id.path();
@@ -756,13 +762,13 @@ impl CompanionPane for FilePane {
         FilePane::draw(self, app, &title, around.down(around.on), lit, edits, others);
     }
 
-    fn disconnected(&mut self, app: &App, _around: &Around) {
+    fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
         self.unanswered(app, DROPPED);
     }
 }
 
 impl FilePane {
-    pub fn read(&mut self, app: &App, around: &Around) {
+    pub fn read(&mut self, app: &App, around: &PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         self.requests.set(self.requests.get() + 1);
@@ -779,7 +785,7 @@ impl FilePane {
 
 #[cfg(test)]
 mod tests {
-    use crate::screen::Start;
+    use crate::screen::StartPage;
     use crate::testing::*;
     use lithium_protocol::{ClientMessage, DaemonMessage};
 
@@ -788,7 +794,7 @@ mod tests {
     fn a_file_is_read_on_the_machine_of_the_thread_that_names_it() {
         let mut thread = earlier();
         thread.items[1].text = "Changed `src/main.rs:3`.".to_owned();
-        let start = Start::Thread(Box::new(thread));
+        let start = StartPage::Thread(Box::new(thread));
         let (app, machines, sent) = among(160, 24, start, &["mini"], |machines| machines.named("mini").unwrap());
         app.press("alt+u");
         app.press("enter");

@@ -30,14 +30,14 @@ pub struct OptionValue {
 /// each model. The permission mode is not remembered: a new thread runs in
 /// [`RuntimeMode::FullAccess`](crate::RuntimeMode::FullAccess).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Remembered {
+pub struct RememberedChoice {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "model_id::optional")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, Options>,
 }
 
-impl Remembered {
+impl RememberedChoice {
     pub fn selection(&self) -> Selection {
         let options = self.model.as_ref().map(|model| self.options_of(model)).unwrap_or_default();
         Selection { model: self.model.clone(), options, ..Selection::default() }

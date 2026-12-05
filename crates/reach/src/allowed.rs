@@ -3,7 +3,7 @@
 //! outside the home directory may be opened; inside it, where other tools keep theirs, only Lithium's places. Lithium
 //! puts no fence around Git, so what the `git` the daemon runs opens is not judged.
 
-use crate::reach::{Address, Reach, Reached};
+use crate::reach::{Address, ProgramReach, Reach};
 use lithium_protocol::Home;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ pub struct Places {
     pub git: Vec<PathBuf>,
 }
 
-pub struct Allowed {
+pub struct ReachPolicy {
     places: Places,
 }
 
@@ -44,7 +44,7 @@ impl fmt::Display for Breach {
     }
 }
 
-impl Allowed {
+impl ReachPolicy {
     pub fn new(places: Places) -> Self {
         Self { places }
     }
@@ -80,9 +80,9 @@ impl Allowed {
         }
     }
 
-    pub fn breaches(&self, reaches: &[Reached]) -> Vec<Breach> {
+    pub fn breaches(&self, reaches: &[ProgramReach]) -> Vec<Breach> {
         let mut breaches: Vec<Breach> = Vec::new();
-        for Reached { by, reach } in reaches {
+        for ProgramReach { by, reach } in reaches {
             if !breaches.iter().any(|breach| breach.by == *by && breach.reach == *reach)
                 && let Some(why) = self.judge(by.as_deref(), reach)
             {
@@ -109,10 +109,10 @@ fn under_any<'a>(path: &Path, places: impl IntoIterator<Item = &'a PathBuf>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reach::Named;
+    use crate::reach::NamedPath;
 
-    fn allowed() -> Allowed {
-        Allowed::new(Places {
+    fn allowed() -> ReachPolicy {
+        ReachPolicy::new(Places {
             home: "/home/user".into(),
             lithium: Home::at("/home/user/.lithium"),
             socket: "/run/user/1000/lithium/lithiumd.sock".into(),
@@ -123,8 +123,8 @@ mod tests {
         })
     }
 
-    fn named(written: &str, leads_to: &str) -> Named {
-        Named { written: written.into(), leads_to: leads_to.into() }
+    fn named(written: &str, leads_to: &str) -> NamedPath {
+        NamedPath { written: written.into(), leads_to: leads_to.into() }
     }
 
     #[test]

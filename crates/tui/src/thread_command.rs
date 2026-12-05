@@ -23,7 +23,7 @@ machine this one pairs with, reached through this machine's daemon.";
 type Daemon<'a> = (&'a Path, Option<&'a str>);
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Command {
+pub enum ThreadCommand {
     /// A `message` of `-` means what stdin holds.
     Send {
         thread: ThreadId,
@@ -53,7 +53,7 @@ impl Outcome {
     }
 }
 
-pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<String>, Command), String> {
+pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<String>, ThreadCommand), String> {
     let args = args
         .into_iter()
         .map(|arg| arg.into_string().map_err(|_| "an argument is not UTF-8".to_owned()))
@@ -76,8 +76,10 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<Strin
     }
     let thread = |id: &str| id.trim().parse().map(ThreadId).map_err(|_| format!("'{id}' is not a thread id."));
     let command = match (action.as_deref(), &given[..]) {
-        (Some("send"), [id, message]) => Command::Send { thread: thread(id)?, message: message.clone(), wait, json },
-        (Some("show"), [id]) => Command::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json },
+        (Some("send"), [id, message]) => {
+            ThreadCommand::Send { thread: thread(id)?, message: message.clone(), wait, json }
+        }
+        (Some("show"), [id]) => ThreadCommand::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json },
         _ => {
             return Err(
                 "lithium thread takes send with a thread's id and a message, or show with a thread's id".to_owned()
@@ -87,16 +89,16 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<Strin
     Ok((on, command))
 }
 
-pub async fn run(command: Command, path: &Path, on: Option<&str>) -> Outcome {
+pub async fn run(command: ThreadCommand, path: &Path, on: Option<&str>) -> Outcome {
     match command {
-        Command::Send { thread, message, wait, json } => {
+        ThreadCommand::Send { thread, message, wait, json } => {
             let message = match read_message(message) {
                 Ok(message) => message,
                 Err(why) => return Outcome::failed(why),
             };
             send((path, on), thread, message, wait, json).await.unwrap_or_else(Outcome::failed)
         }
-        Command::Show { thread, messages, json } => {
+        ThreadCommand::Show { thread, messages, json } => {
             show((path, on), thread, messages, json).await.unwrap_or_else(Outcome::failed)
         }
     }
@@ -181,7 +183,7 @@ fn run_named(thread: &Thread, id: ItemId) -> Option<Run> {
     thread.runs().into_iter().find(|run| run.id == id)
 }
 
-enum Waited {
+enum WaitOutcome {
     Ended(ItemId, &'static str),
     NeedsInput,
 }
@@ -201,8 +203,8 @@ async fn finish(
     };
     let id = thread.id;
     let (ended, status) = match waited {
-        Waited::Ended(ended, status) => (ended, status),
-        Waited::NeedsInput => (run, "waiting"),
+        WaitOutcome::Ended(ended, status) => (ended, status),
+        WaitOutcome::NeedsInput => (run, "waiting"),
     };
     let reply = (status == "completed").then(|| last_of(thread, ended, ItemKind::AssistantText)).flatten();
     let error = match status {
@@ -216,31 +218,31 @@ async fn finish(
         false => reply.clone(),
     };
     let failed = match waited {
-        Waited::NeedsInput => {
+        WaitOutcome::NeedsInput => {
             Some((2, format!("Thread {} is waiting for an answer. Open it in Lithium to respond.", id.0)))
         }
-        Waited::Ended(..) if status != "completed" => {
+        WaitOutcome::Ended(..) if status != "completed" => {
             let reason = error.map_or(".".to_owned(), |error| format!(": {error}"));
             Some((1, format!("Thread {} stopped with status {status}{reason}", id.0)))
         }
-        Waited::Ended(..) => None,
+        WaitOutcome::Ended(..) => None,
     };
     Ok(Outcome { printed, failed })
 }
 
-fn waited(thread: &Thread, run: ItemId, follows_wakes: bool) -> Option<Waited> {
+fn waited(thread: &Thread, run: ItemId, follows_wakes: bool) -> Option<WaitOutcome> {
     let runs = thread.runs();
     let Some(at) = runs.iter().position(|found| found.id == run) else {
         // A message taken out of the queue leaves no trace, so its run was cancelled.
-        return Some(Waited::Ended(run, "cancelled"));
+        return Some(WaitOutcome::Ended(run, "cancelled"));
     };
     let own = &runs[at];
     let pending = thread.pending_requests() > 0;
     if !own.status.ended() {
-        return pending.then_some(Waited::NeedsInput);
+        return pending.then_some(WaitOutcome::NeedsInput);
     }
     if !follows_wakes || own.status != RunStatus::Completed {
-        return Some(Waited::Ended(run, own.status.name()));
+        return Some(WaitOutcome::Ended(run, own.status.name()));
     }
     // A run the daemon's wake opens is what the delegated work came to; one anyone else sent is another request.
     let woken = |later: &&Run| match later.status {
@@ -251,9 +253,9 @@ fn waited(thread: &Thread, run: ItemId, follows_wakes: bool) -> Option<Waited> {
     let woke: Vec<&Run> = later.iter().take_while(woken).collect();
     let last = woke.iter().rev().find(|run| run.status.ended()).copied().unwrap_or(own);
     if woke.len() < later.len() || thread.settled() {
-        return Some(Waited::Ended(last.id, last.status.name()));
+        return Some(WaitOutcome::Ended(last.id, last.status.name()));
     }
-    pending.then_some(Waited::NeedsInput)
+    pending.then_some(WaitOutcome::NeedsInput)
 }
 
 fn last_of(thread: &Thread, run: ItemId, kind: ItemKind) -> Option<String> {
@@ -313,14 +315,14 @@ mod tests {
     use super::*;
     use crate::testing::TestDirectory;
     use lithium_protocol::{Choice, Question};
-    use lithiumd::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Start, Store, Terminals, TestAgent, Turn};
+    use lithiumd::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Store, Terminals, TestAgent, Turn, TurnStart};
     use lithiumd::{TurnFuture, serve};
 
     struct Asks(TestAgent);
 
     impl Agent for Asks {
-        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-            if start != Start::Message("Ask.") {
+        fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            if start != TurnStart::Message("Ask.") {
                 return self.0.run_turn(start, turn);
             }
             Box::pin(async move {
@@ -366,7 +368,7 @@ mod tests {
                 }
             }
         });
-        let send = |message: &str| Command::Send { thread, message: message.to_owned(), wait: true, json: false };
+        let send = |message: &str| ThreadCommand::Send { thread, message: message.to_owned(), wait: true, json: false };
 
         let replied = runtime.block_on(run(send("Say hello."), &socket, None));
         let asked = runtime.block_on(run(send("Ask."), &socket, None));

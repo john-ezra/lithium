@@ -1,6 +1,6 @@
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Awaited, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -8,7 +8,7 @@ use crate::keys_line::KeysLine;
 use crate::machine::{Machine, ProjectAt};
 use crate::window::Window;
 use lithium_protocol::{
-    ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered,
+    ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
     RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
@@ -17,7 +17,7 @@ use opentui::prelude::*;
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chose {
+pub enum ChooserChoice {
     Back,
     /// From the thread's next message, on the agent of this name; `part` is the part chosen.
     Took {
@@ -25,7 +25,7 @@ pub enum Chose {
         selection: Selection,
         part: Part,
     },
-    /// As [`Chose::Took`], but the chooser stays shown, on how hard the model picked reasons.
+    /// As [`ChooserChoice::Took`], but the chooser stays shown, on how hard the model picked reasons.
     Picked {
         agent: String,
         selection: Selection,
@@ -43,7 +43,7 @@ pub enum Part {
     Plan,
 }
 
-pub enum Choosing {
+pub enum ChooserSubject {
     /// On one agent, or, for a thread that has not started, on any of `agents`.
     Model {
         agents: Vec<String>,
@@ -97,7 +97,7 @@ const UNSET: &str = "Not set";
 pub const CURRENT_CHECKOUT: &str = "Current checkout";
 pub const NEW_WORKTREE: &str = "New worktree";
 
-enum Shows {
+enum ChooserList {
     Model,
     Mode,
     /// `own` is the project's mode, if it names one; `all` is the mode for every project, which they start in where it
@@ -154,10 +154,10 @@ pub struct Chooser {
     selection: Selection,
     /// By id, as the thread's program reports it.
     reported: Option<String>,
-    shows: Shows,
+    shows: ChooserList,
     models: BTreeMap<String, ModelList>,
     /// For the options last chosen with each model.
-    remembered: BTreeMap<String, Remembered>,
+    remembered: BTreeMap<String, RememberedChoice>,
     /// By the agent's name.
     names: BTreeMap<String, String>,
     cursor: Option<Choice>,
@@ -189,7 +189,7 @@ impl Chooser {
             agent: None,
             selection: Selection::default(),
             reported: None,
-            shows: Shows::Model,
+            shows: ChooserList::Model,
             models: BTreeMap::new(),
             remembered: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -206,26 +206,26 @@ impl Chooser {
         &mut self,
         app: &App,
         defaults: Option<ProjectAt>,
-        choosing: Choosing,
-        remembered: BTreeMap<String, Remembered>,
+        choosing: ChooserSubject,
+        remembered: BTreeMap<String, RememberedChoice>,
         names: BTreeMap<String, String>,
     ) {
         (self.models, self.remembered, self.names) = (BTreeMap::new(), remembered, names);
         self.defaults = defaults;
         self.window.to_first();
         match choosing {
-            Choosing::Model { agents, agent, selection, reported, effort } => {
+            ChooserSubject::Model { agents, agent, selection, reported, effort } => {
                 // No cursor until the model in use is listed.
                 (self.cursor, self.placed, self.effort) = (None, false, effort);
                 (self.agents, self.agent, self.selection, self.reported) = (agents, Some(agent), selection, reported);
-                self.shows = Shows::Model;
+                self.shows = ChooserList::Model;
             }
-            Choosing::Mode { agent, selection } => {
+            ChooserSubject::Mode { agent, selection } => {
                 (self.cursor, self.placed, self.effort) = (Some(Choice::Mode(selection.mode)), true, false);
                 (self.agents, self.agent, self.selection, self.reported) = (Vec::new(), Some(agent), selection, None);
-                self.shows = Shows::Mode;
+                self.shows = ChooserList::Mode;
             }
-            Choosing::Defaults { title, agents, defaults, mode } => {
+            ChooserSubject::Defaults { title, agents, defaults, mode } => {
                 (self.cursor, self.placed, self.effort) = (Some(Choice::NoModel), true, false);
                 let (agent, selection) = match defaults.model {
                     Some(DefaultModel { agent, model, options }) => {
@@ -234,13 +234,13 @@ impl Chooser {
                     None => (None, Selection::default()),
                 };
                 (self.agents, self.agent, self.selection, self.reported) = (agents, agent, selection, None);
-                self.shows = Shows::Defaults { title, own: defaults.mode, all: mode };
+                self.shows = ChooserList::Defaults { title, own: defaults.mode, all: mode };
             }
-            Choosing::RunOn { machines, on, worktree } => {
+            ChooserSubject::RunOn { machines, on, worktree } => {
                 (self.cursor, self.placed, self.effort) = (Some(Choice::Machine(on)), true, false);
                 (self.agents, self.agent, self.selection, self.reported) =
                     (Vec::new(), None, Selection::default(), None);
-                self.shows = Shows::RunOn { machines, on, worktree };
+                self.shows = ChooserList::RunOn { machines, on, worktree };
             }
         }
         self.view.visible(true);
@@ -270,11 +270,11 @@ impl Chooser {
         }
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chose> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<ChooserChoice> {
         let choices = self.choices(app);
         let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref());
         let by: isize = match () {
-            () if key.matches("escape") || back => return Some(Chose::Back),
+            () if key.matches("escape") || back => return Some(ChooserChoice::Back),
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
             () if key.matches("enter") => {
@@ -292,7 +292,7 @@ impl Chooser {
         None
     }
 
-    fn take(&mut self, choice: &Choice) -> Option<Chose> {
+    fn take(&mut self, choice: &Choice) -> Option<ChooserChoice> {
         let current = self.current();
         match choice {
             // The same model keeps its own options; another brings those last chosen with it.
@@ -310,34 +310,34 @@ impl Chooser {
                 self.selection.options.insert(option.clone(), value.clone());
             }
             Choice::Mode(mode) => match &mut self.shows {
-                Shows::Defaults { own, .. } => *own = Some(*mode),
+                ChooserList::Defaults { own, .. } => *own = Some(*mode),
                 _ => self.selection.mode = *mode,
             },
             Choice::Plan => self.selection.plan = !self.selection.plan,
             Choice::NoModel => (self.agent, self.selection) = (None, Selection::default()),
             Choice::NoMode => {
-                let Shows::Defaults { own, .. } = &mut self.shows else { return None };
+                let ChooserList::Defaults { own, .. } = &mut self.shows else { return None };
                 *own = None;
             }
-            Choice::Machine(machine) => return Some(Chose::Machine(*machine)),
-            Choice::Worktree(worktree) => return Some(Chose::Worktree(*worktree)),
+            Choice::Machine(machine) => return Some(ChooserChoice::Machine(*machine)),
+            Choice::Worktree(worktree) => return Some(ChooserChoice::Worktree(*worktree)),
         }
-        let Shows::Defaults { own, .. } = &self.shows else {
+        let ChooserList::Defaults { own, .. } = &self.shows else {
             let (agent, selection) = (self.agent.clone()?, self.selection.clone());
             if let (Choice::Model(..), Some(level)) = (choice, self.reasoning()) {
                 self.cursor = Some(level);
-                return Some(Chose::Picked { agent, selection });
+                return Some(ChooserChoice::Picked { agent, selection });
             }
             let part = match choice {
                 Choice::Mode(_) => Part::Mode,
                 Choice::Plan => Part::Plan,
                 _ => Part::Model,
             };
-            return Some(Chose::Took { agent, selection, part });
+            return Some(ChooserChoice::Took { agent, selection, part });
         };
         let model = self.agent.clone().zip(self.selection.model.clone());
         let model = model.map(|(agent, model)| DefaultModel { agent, model, options: self.selection.options.clone() });
-        Some(Chose::Defaults(Defaults { model, mode: *own }))
+        Some(ChooserChoice::Defaults(Defaults { model, mode: *own }))
     }
 
     fn current(&self) -> Option<(String, String)> {
@@ -352,7 +352,7 @@ impl Chooser {
     }
 
     fn defaults(&self) -> bool {
-        matches!(self.shows, Shows::Defaults { .. })
+        matches!(self.shows, ChooserList::Defaults { .. })
     }
 
     fn listed_models(&self, agent: &str) -> &[Model] {
@@ -383,18 +383,18 @@ impl Chooser {
         let modes = |choice: fn(RuntimeMode) -> Choice| RuntimeMode::ALL.map(move |mode| Line::Choice(choice(mode)));
         let heading = || Line::Heading("Permission mode".to_owned());
         match &self.shows {
-            Shows::Model => self.model_lines(app, inside, &mut lines),
-            Shows::Mode => {
+            ChooserList::Model => self.model_lines(app, inside, &mut lines),
+            ChooserList::Mode => {
                 lines.push(heading());
                 lines.extend(modes(Choice::Mode));
                 lines.extend([Line::Heading(PLAN.to_owned()), Line::Choice(Choice::Plan)]);
             }
-            Shows::Defaults { .. } => {
+            ChooserList::Defaults { .. } => {
                 self.model_lines(app, inside, &mut lines);
                 lines.extend([heading(), Line::Choice(Choice::NoMode)]);
                 lines.extend(modes(Choice::Mode));
             }
-            Shows::RunOn { machines, worktree, .. } => {
+            ChooserList::RunOn { machines, worktree, .. } => {
                 lines.push(Line::Heading("Run on".to_owned()));
                 lines.extend(machines.iter().map(|(machine, _)| Line::Choice(Choice::Machine(*machine))));
                 if worktree.is_some() {
@@ -450,15 +450,15 @@ impl Chooser {
                 None => value.default,
             },
             Choice::Mode(mode) => match &self.shows {
-                Shows::Defaults { own, .. } => *own == Some(*mode),
+                ChooserList::Defaults { own, .. } => *own == Some(*mode),
                 _ => self.selection.mode == *mode,
             },
             Choice::Plan => self.selection.plan,
             Choice::NoModel => self.agent.is_none(),
-            Choice::NoMode => matches!(self.shows, Shows::Defaults { own: None, .. }),
-            Choice::Machine(machine) => matches!(self.shows, Shows::RunOn { on, .. } if on == *machine),
+            Choice::NoMode => matches!(self.shows, ChooserList::Defaults { own: None, .. }),
+            Choice::Machine(machine) => matches!(self.shows, ChooserList::RunOn { on, .. } if on == *machine),
             Choice::Worktree(chosen) => {
-                matches!(self.shows, Shows::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
+                matches!(self.shows, ChooserList::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
             }
         }
     }
@@ -472,13 +472,13 @@ impl Chooser {
             Choice::NoModel => (UNSET.to_owned(), "Start on the agent and model last used.".to_owned()),
             Choice::NoMode => {
                 let all = match self.shows {
-                    Shows::Defaults { all, .. } => all,
+                    ChooserList::Defaults { all, .. } => all,
                     _ => RuntimeMode::default(),
                 };
                 (UNSET.to_owned(), format!("Start in {}, as every project does.", mode_name(all)))
             }
             Choice::Machine(machine) => {
-                let Shows::RunOn { machines, .. } = &self.shows else { return Default::default() };
+                let ChooserList::RunOn { machines, .. } = &self.shows else { return Default::default() };
                 let name = machines.iter().find(|(listed, _)| listed == machine).map(|(_, name)| name.as_str());
                 (one_line(app, name.unwrap_or_default()), String::new())
             }
@@ -491,27 +491,27 @@ impl Chooser {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let title = match &self.shows {
-            Shows::Model => "Model".to_owned(),
-            Shows::Mode => "Permissions".to_owned(),
-            Shows::Defaults { title, .. } => format!("New threads in {}", one_line(app, title)),
-            Shows::RunOn { .. } => "Run context".to_owned(),
+            ChooserList::Model => "Model".to_owned(),
+            ChooserList::Mode => "Permissions".to_owned(),
+            ChooserList::Defaults { title, .. } => format!("New threads in {}", one_line(app, title)),
+            ChooserList::RunOn { .. } => "Run context".to_owned(),
         };
         self.title.set_text(cut_end(app, &title, inside));
         self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
-        let lines: Vec<Drawn> = self
+        let lines: Vec<ChooserLine> = self
             .lines(app, inside)
             .into_iter()
             .map(|line| match line {
-                Line::Heading(heading) => Drawn::Heading(heading),
-                Line::Said(said) => Drawn::Said(said),
+                Line::Heading(heading) => ChooserLine::Heading(heading),
+                Line::Said(said) => ChooserLine::Said(said),
                 Line::Choice(choice) => {
                     let (name, description) = self.named(app, &choice);
                     let on_cursor = Some(&choice) == self.cursor.as_ref();
-                    Drawn::Choice { name, description, chosen: self.chosen(&choice), on_cursor }
+                    ChooserLine::Choice { name, description, chosen: self.chosen(&choice), on_cursor }
                 }
             })
             .collect();
@@ -531,9 +531,9 @@ impl Dialog for Chooser {
 
     fn opened_by(&self) -> Option<Command> {
         Some(match self.shows {
-            Shows::Mode => Command::Mode,
-            Shows::RunOn { .. } => Command::Host,
-            Shows::Model | Shows::Defaults { .. } => Command::Model,
+            ChooserList::Mode => Command::Mode,
+            ChooserList::RunOn { .. } => Command::Host,
+            ChooserList::Model | ChooserList::Defaults { .. } => Command::Model,
         })
     }
 
@@ -545,37 +545,37 @@ impl Dialog for Chooser {
         self.view.visible(false);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Chooser::key(self, app, key, back) {
-            Some(Chose::Took { agent, selection, part }) => Done::Take { agent, selection, part },
-            Some(Chose::Picked { agent, selection }) => Done::Pick { agent, selection },
-            Some(Chose::Machine(machine)) => Done::RunOn(machine),
-            Some(Chose::Worktree(worktree)) => Done::Worktree(worktree),
-            Some(Chose::Back) if self.defaults.take().is_some() => Done::Settings(None),
-            Some(Chose::Back) => Done::Close,
-            Some(Chose::Defaults(defaults)) => {
+            Some(ChooserChoice::Took { agent, selection, part }) => DialogOutcome::Take { agent, selection, part },
+            Some(ChooserChoice::Picked { agent, selection }) => DialogOutcome::Pick { agent, selection },
+            Some(ChooserChoice::Machine(machine)) => DialogOutcome::RunOn(machine),
+            Some(ChooserChoice::Worktree(worktree)) => DialogOutcome::Worktree(worktree),
+            Some(ChooserChoice::Back) if self.defaults.take().is_some() => DialogOutcome::Settings(None),
+            Some(ChooserChoice::Back) => DialogOutcome::Close,
+            Some(ChooserChoice::Defaults(defaults)) => {
                 let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
                 let set = ClientMessage::SetProjectDefaults { project: project.id, defaults };
-                around.ask(project.machine, set, Awaited::SetDefaults);
-                Done::Took
+                around.ask(project.machine, set, DialogRequest::SetDefaults);
+                DialogOutcome::Took
             }
-            None => Done::Took,
+            None => DialogOutcome::Took,
         }
     }
 
-    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
         let choice = self.window.pointed(row).and_then(|at| self.choices(app).into_iter().nth(at))?;
         (self.cursor, self.placed) = (Some(choice), true);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, _: &dyn Around) {
+    fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Chooser::draw(self, app);
     }
 }
 
 #[derive(Clone)]
-pub(crate) enum Drawn {
+pub(crate) enum ChooserLine {
     Heading(String),
     Said(String),
     Choice { name: String, description: String, chosen: bool, on_cursor: bool },
@@ -585,26 +585,26 @@ pub(crate) enum Drawn {
 pub(crate) fn draw_choices(
     app: &App,
     rows: &View,
-    lines: &[Drawn],
+    lines: &[ChooserLine],
     window: &Window<usize>,
     room: usize,
     inside: usize,
     theme: &Theme,
 ) {
-    let apart = |(at, line): (usize, &Drawn)| {
-        let heading = at > 0 && matches!(line, Drawn::Heading(_));
-        heading.then(|| Drawn::Said(String::new())).into_iter().chain([line.clone()])
+    let apart = |(at, line): (usize, &ChooserLine)| {
+        let heading = at > 0 && matches!(line, ChooserLine::Heading(_));
+        heading.then(|| ChooserLine::Said(String::new())).into_iter().chain([line.clone()])
     };
-    let lines: Vec<Drawn> = lines.iter().enumerate().flat_map(apart).collect();
-    let choice = |line: &Drawn| matches!(line, Drawn::Choice { .. });
-    let mark = lines.iter().position(|line| matches!(line, Drawn::Choice { on_cursor: true, .. })).map(|at| {
+    let lines: Vec<ChooserLine> = lines.iter().enumerate().flat_map(apart).collect();
+    let choice = |line: &ChooserLine| matches!(line, ChooserLine::Choice { .. });
+    let mark = lines.iter().position(|line| matches!(line, ChooserLine::Choice { on_cursor: true, .. })).map(|at| {
         // What is said directly above the choice, its section's headings among it, comes into view with it.
         let said = lines[..at].iter().rev().take_while(|line| !choice(line)).count();
         (lines[..at].iter().filter(|line| choice(line)).count(), at - said..at + 1)
     });
     let shown = window.show(lines.len(), room, mark);
     let widest = lines.iter().filter_map(|line| match line {
-        Drawn::Choice { name, .. } => Some(columns(app, name)),
+        ChooserLine::Choice { name, .. } => Some(columns(app, name)),
         _ => None,
     });
     let widest = widest.max().unwrap_or(0).min(inside.saturating_sub(MARKS));
@@ -613,13 +613,13 @@ pub(crate) fn draw_choices(
     for line in &lines[shown] {
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         match line {
-            Drawn::Heading(heading) => {
+            ChooserLine::Heading(heading) => {
                 view.add(&Text::new(app, heading.as_str()).bold().wrap(WrapMode::None));
             }
-            Drawn::Said(said) => {
+            ChooserLine::Said(said) => {
                 view.add(&Text::new(app, said.as_str()).fg(theme.muted).wrap(WrapMode::None));
             }
-            Drawn::Choice { name, description, chosen, on_cursor } => {
+            ChooserLine::Choice { name, description, chosen, on_cursor } => {
                 if *on_cursor {
                     view.bg(theme.highlight_bg);
                 }
@@ -642,7 +642,7 @@ pub(crate) fn draw_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::Start;
+    use crate::screen::StartPage;
     use crate::testing::*;
     use lithium_protocol::{
         Account, ClientMessage, DaemonMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
@@ -787,7 +787,7 @@ mod tests {
 
     #[test]
     fn a_choice_made_before_a_new_threads_first_message_shows_in_the_row_and_goes_with_it() {
-        let (app, sent) = starting(80, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
+        let (app, sent) = starting(80, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
         let agents = vec!["test".to_owned()];
         app.proxy()
             .send(DaemonMessage::List {
@@ -816,9 +816,9 @@ mod tests {
 
     #[test]
     fn a_new_thread_starts_on_what_is_remembered_and_its_first_message_carries_the_options_chosen() {
-        let (app, sent) = starting(100, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
+        let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
         let (agents, threads) = (vec!["test".to_owned()], Vec::new());
-        let remembered = Remembered { model: Some("first".to_owned()), options: BTreeMap::new() };
+        let remembered = RememberedChoice { model: Some("first".to_owned()), options: BTreeMap::new() };
         let remembered = BTreeMap::from([("test".to_owned(), remembered)]);
         app.proxy()
             .send(DaemonMessage::List {
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn a_new_thread_starts_on_its_projects_own_default_model_and_mode() {
-        let (app, sent) = starting(100, 20, Start::New { agent: None, folder: PROJECT.to_owned() });
+        let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: PROJECT.to_owned() });
         let own = DefaultModel { agent: "other".to_owned(), model: "third".to_owned(), options: Options::new() };
         let defaults = Defaults { model: Some(own), mode: Some(RuntimeMode::ApprovalRequired) };
         app.proxy().send(list(&["test", "other"], PROJECT, defaults)).unwrap();
@@ -886,7 +886,7 @@ mod tests {
     fn a_new_thread_offers_every_agent_and_starts_on_the_one_chosen_or_else_the_one_last_used() {
         let mut runs = Vec::new();
         for chooses in [false, true] {
-            let (app, sent) = starting(100, 30, Start::New { agent: None, folder: PROJECT.to_owned() });
+            let (app, sent) = starting(100, 30, StartPage::New { agent: None, folder: PROJECT.to_owned() });
             app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
             let last = Some("other".to_owned());
             app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();

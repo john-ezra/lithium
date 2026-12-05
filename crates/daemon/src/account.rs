@@ -3,7 +3,7 @@
 
 use crate::accounts::LaunchSetup;
 use crate::thread::{ListChange, ListSender, Record};
-use lithium_protocol::{Heard, Limit, Limits};
+use lithium_protocol::{Limit, LimitReading, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,8 +101,8 @@ impl Account {
         };
         for limit in report {
             match known.iter_mut().find(|known| known.limit.window() == limit.window()) {
-                Some(known) => *known = Heard { limit, heard },
-                None => known.push(Heard { limit, heard }),
+                Some(known) => *known = LimitReading { limit, heard },
+                None => known.push(LimitReading { limit, heard }),
             }
         }
         held.limits = Limits::Heard { windows: known };

@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 pub struct Terminal {
     keyboard: File,
     program_side: Option<OwnedFd>,
-    screen: Arc<(Mutex<Drawn>, Condvar)>,
+    screen: Arc<(Mutex<ScreenState>, Condvar)>,
 }
 
-struct Drawn {
+struct ScreenState {
     /// Without the escape sequences that placed and styled it. A program that draws only what changed leaves a cell as
     /// it was between the words it draws, so this tells one drawing from the next but cannot say what is shown.
     text: Vec<u8>,
@@ -22,7 +22,7 @@ struct Drawn {
     screen: vt100::Parser,
 }
 
-impl Drawn {
+impl ScreenState {
     fn take(&mut self, text: &str) -> bool {
         let unseen = &self.text[self.seen..];
         match unseen.windows(text.len()).position(|window| window == text.as_bytes()) {
@@ -56,7 +56,7 @@ impl Terminal {
             columns.try_into().map_err(io::Error::other)?,
             0,
         );
-        let drawn = Drawn { text: Vec::new(), seen: 0, escape: Escape::default(), screen: shown };
+        let drawn = ScreenState { text: Vec::new(), seen: 0, escape: Escape::default(), screen: shown };
         let screen = Arc::new((Mutex::new(drawn), Condvar::new()));
         let drawing = Arc::clone(&screen);
         std::thread::spawn(move || read_screen(File::from(ours), &drawing));
@@ -106,7 +106,7 @@ impl Terminal {
     }
 }
 
-fn read_screen(mut output: File, screen: &(Mutex<Drawn>, Condvar)) {
+fn read_screen(mut output: File, screen: &(Mutex<ScreenState>, Condvar)) {
     let mut buffer = [0; 4096];
     // The read fails once the program's side is closed everywhere.
     while let Ok(read @ 1..) = output.read(&mut buffer) {

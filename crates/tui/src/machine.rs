@@ -17,28 +17,28 @@ impl Machine {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct At<Id> {
+pub struct MachineScoped<Id> {
     pub machine: Machine,
     pub id: Id,
 }
 
-impl<Id> At<Id> {
+impl<Id> MachineScoped<Id> {
     pub fn new(machine: Machine, id: Id) -> Self {
         Self { machine, id }
     }
 }
 
-pub type ThreadAt = At<ThreadId>;
-pub type ProjectAt = At<ProjectId>;
+pub type ThreadAt = MachineScoped<ThreadId>;
+pub type ProjectAt = MachineScoped<ProjectId>;
 
 #[derive(Clone, Debug)]
-pub struct Children {
+pub struct ChildLocator {
     on: Machine,
     machines: Machines,
     models: Catalog,
 }
 
-impl Children {
+impl ChildLocator {
     pub fn new(on: Machine, machines: Machines, models: Catalog) -> Self {
         Self { on, machines, models }
     }
@@ -49,7 +49,7 @@ impl Children {
     }
 
     pub fn of(&self, task: &Task) -> Option<ThreadAt> {
-        Some(At::new(self.machine_of(task)?, task.child))
+        Some(MachineScoped::new(self.machine_of(task)?, task.child))
     }
 
     /// A daemon's name for a member it learned of through the group is the group's name, so the name is this machine's
@@ -84,7 +84,7 @@ pub struct Machines {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Changed {
+pub struct MachinesChange {
     pub came: Vec<(Machine, String)>,
     pub went: Vec<(Machine, String)>,
 }
@@ -101,7 +101,7 @@ impl Machines {
         Self::new([])
     }
 
-    pub fn pair_with(&mut self, linked: impl IntoIterator<Item = String>) -> Changed {
+    pub fn pair_with(&mut self, linked: impl IntoIterator<Item = String>) -> MachinesChange {
         let mut linked: Vec<String> = linked.into_iter().collect();
         let (mut named, mut came, mut went) = (Vec::new(), Vec::new(), Vec::new());
         for (machine, held) in self.named.iter().cloned() {
@@ -118,7 +118,7 @@ impl Machines {
             named.push((machine, name));
         }
         self.named = named.into();
-        Changed { came, went }
+        MachinesChange { came, went }
     }
 
     pub fn all(&self) -> impl Iterator<Item = Machine> + use<> {

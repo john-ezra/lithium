@@ -110,7 +110,7 @@ fn refused(not: NotWatched) -> Failure {
 mod tests {
     use super::*;
     use crate::Agents;
-    use crate::agent::{Agent, ItemInput, Start, Turn, TurnFuture};
+    use crate::agent::{Agent, ItemInput, Turn, TurnFuture, TurnStart};
     use crate::daemon::Daemon;
     use crate::git::Git;
     use crate::git::tests::git;
@@ -211,7 +211,7 @@ esac
     struct Merging;
 
     impl Agent for Merging {
-        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
                 turn.handing_over()?;
                 let call = turn.start_item(ItemKind::ToolCall, "Bash");

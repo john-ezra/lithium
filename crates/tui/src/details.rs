@@ -7,23 +7,23 @@
 //! does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
-use crate::click::{Click, Clicked, Clicks};
+use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
-use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
-use crate::list::{Stands, standing_word};
+use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
+use crate::list::{ThreadStanding, standing_word};
 use crate::machine::ThreadAt;
 use crate::pull_request::PullRequestId;
 use crate::todos;
-use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, ThreadState, Todo};
+use lithium_protocol::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-pub struct Said<'a> {
+pub struct DetailsContent<'a> {
     /// None for a thread yet to start.
     pub thread: Option<&'a Thread>,
     /// Each in the message box's words.
@@ -33,15 +33,15 @@ pub struct Said<'a> {
     pub accounts: Vec<&'a Account>,
     /// Seconds since the Unix epoch.
     pub now: u64,
-    /// As [`Stands::mark`] takes it.
+    /// As [`ThreadStanding::mark`] takes it.
     pub turn: usize,
     /// Whether the ended agents list under their row.
     pub previous_open: bool,
     /// What a command opens beside the thread, in the order shown.
-    pub panes: Vec<Opens>,
+    pub panes: Vec<PaneEntry>,
 }
 
-pub struct Opens {
+pub struct PaneEntry {
     pub name: &'static str,
     pub command: Command,
     /// `None` where no key is bound to it.
@@ -51,12 +51,12 @@ pub struct Opens {
 
 /// What a click on a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Press {
+pub enum DetailsAction {
     Run(Command),
     PullRequest(PullRequestId),
     PreviousAgents,
     /// The agents' view, with every agent of the group the column left some out of.
-    MoreAgents(agents::Group),
+    MoreAgents(agents::AgentGroup),
     /// The thread delegated or forked from, which shows in the thread's place.
     Parent(ThreadAt),
     /// A thread delegated to, which opens beside.
@@ -69,9 +69,9 @@ pub struct Details {
     room: Room,
     among: u64,
     /// What a click on each row drawn does.
-    presses: Rc<RefCell<Vec<Option<Press>>>>,
+    presses: Rc<RefCell<Vec<Option<DetailsAction>>>>,
     /// What the row the mark is on does. `None` unless the column has the keys.
-    marked: Cell<Option<Press>>,
+    marked: Cell<Option<DetailsAction>>,
     spins: Cell<bool>,
 }
 
@@ -99,15 +99,15 @@ struct Section {
     /// Shown whole, or not at all.
     head: Vec<Line>,
     /// What a click on the head does. A head that does something stays where all its entries give way.
-    head_press: Option<Press>,
+    head_press: Option<DetailsAction>,
     /// As many show as fit, at most `most`, and a last row `indent` columns in counts the rest.
     entries: Vec<Vec<Line>>,
     most: usize,
     indent: usize,
     /// What a click on each entry does; empty where the entries do nothing.
-    presses: Vec<Option<Press>>,
+    presses: Vec<Option<DetailsAction>>,
     /// What a click on the row that counts the rest does.
-    more_press: Option<Press>,
+    more_press: Option<DetailsAction>,
     /// Whether the session row says it too.
     in_session: bool,
     /// Drawn straight under the section before it, without the empty row between.
@@ -123,14 +123,14 @@ impl Details {
         let drawn = presses.clone();
         clicks.within(&text, move |rect, _, y| {
             let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
-            drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(Clicked { among, at }))
+            drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(RowClick { among, at }))
         });
         Self { view, text, room: room.clone(), among, presses, marked: Cell::new(None), spins: Cell::new(false) }
     }
 
     /// What each row drawn does, once for the rows that do the same, in the order drawn.
-    fn pressable(&self) -> Vec<Press> {
-        let mut pressable: Vec<Press> = self.presses.borrow().iter().flatten().copied().collect();
+    fn pressable(&self) -> Vec<DetailsAction> {
+        let mut pressable: Vec<DetailsAction> = self.presses.borrow().iter().flatten().copied().collect();
         pressable.dedup();
         pressable
     }
@@ -150,7 +150,7 @@ impl Details {
     }
 
     /// What Enter does. `None` once no row drawn does anything.
-    pub fn marked(&self) -> Option<Press> {
+    pub fn marked(&self) -> Option<DetailsAction> {
         self.marked.get()
     }
 
@@ -163,7 +163,7 @@ impl Details {
     }
 
     /// What a click on the row does.
-    pub fn pointed(&self, row: Clicked) -> Option<Press> {
+    pub fn pointed(&self, row: RowClick) -> Option<DetailsAction> {
         (row.among == self.among).then(|| self.presses.borrow().get(row.at).copied().flatten()).flatten()
     }
 
@@ -174,7 +174,7 @@ impl Details {
 
     /// Returns whether what the session row would say is in it. Where the rows run out the last sections give way, and
     /// where that would leave out any of what the session row says, all of that is left to the row.
-    pub fn draw(&self, app: &App, said: &Said) -> bool {
+    pub fn draw(&self, app: &App, said: &DetailsContent) -> bool {
         let theme = app.theme();
         self.view.bg(theme.surface);
         self.text.fg(theme.foreground);
@@ -182,7 +182,7 @@ impl Details {
         let pen = Pen { app, theme: &theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
         let rows = usize::from(height.saturating_sub(2));
         let agents = said.agents.related.iter().chain(&said.agents.active);
-        self.spins.set(agents.map(stands).any(Stands::turns));
+        self.spins.set(agents.map(stands).any(ThreadStanding::turns));
         let mut sections = pen.sections(said);
         let (mut lines, drawn) = pen.fitted(&sections, rows);
         let in_session = sections[drawn..].iter().all(|section| !section.in_session);
@@ -190,7 +190,7 @@ impl Details {
             sections.retain(|section| !section.in_session);
             lines = pen.fitted(&sections, rows).0;
         }
-        let (lines, presses): (Vec<Line>, Vec<Option<Press>>) = lines.into_iter().unzip();
+        let (lines, presses): (Vec<Line>, Vec<Option<DetailsAction>>) = lines.into_iter().unzip();
         *self.presses.borrow_mut() = presses;
         // A mark whose row is gone goes on the first row that does something.
         let pressable = self.pressable();
@@ -198,7 +198,7 @@ impl Details {
         let marked = self.marked.get().and_then(kept);
         self.marked.set(marked);
         let presses = self.presses.borrow();
-        let on = |press: &Option<Press>| marked.is_some() && *press == marked;
+        let on = |press: &Option<DetailsAction>| marked.is_some() && *press == marked;
         let first = presses.iter().position(on);
         let rows = lines.into_iter().zip(presses.iter()).enumerate();
         let lines: Vec<Line> =
@@ -209,13 +209,13 @@ impl Details {
     }
 }
 
-fn stands(agent: &Agent) -> Stands {
+fn stands(agent: &Agent) -> ThreadStanding {
     match agent.state {
-        "asking" => Stands::In(ThreadState::Asking),
-        "running" | "starting" => Stands::In(ThreadState::Working),
-        "failed" => Stands::In(ThreadState::Failed),
-        "finished" => Stands::Done,
-        _ => Stands::In(ThreadState::Idle),
+        "asking" => ThreadStanding::In(ThreadState::Asking),
+        "running" | "starting" => ThreadStanding::In(ThreadState::Working),
+        "failed" => ThreadStanding::In(ThreadState::Failed),
+        "finished" => ThreadStanding::Done,
+        _ => ThreadStanding::In(ThreadState::Idle),
     }
 }
 
@@ -239,7 +239,7 @@ impl Section {
     }
 
     /// None if it cannot show in `room` rows. Each row comes with what a click on it does.
-    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<Press>)>> {
+    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<DetailsAction>)>> {
         let room = room.checked_sub(self.head.len())?;
         let mut lines: Vec<_> = self.head.iter().cloned().map(|line| (line, self.head_press)).collect();
         if self.entries.is_empty() {
@@ -270,8 +270,8 @@ struct Pen<'a> {
 
 impl Pen<'_> {
     /// Returns the rows, and how many sections they hold.
-    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<Press>)>, usize) {
-        let (mut lines, mut drawn): (Vec<(Line, Option<Press>)>, usize) = (Vec::new(), 0);
+    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<DetailsAction>)>, usize) {
+        let (mut lines, mut drawn): (Vec<(Line, Option<DetailsAction>)>, usize) = (Vec::new(), 0);
         for (at, section) in sections.iter().enumerate() {
             let gap = usize::from(!lines.is_empty() && !section.joined);
             // The sections drawn straight under it give way only with it.
@@ -285,7 +285,7 @@ impl Pen<'_> {
         (lines, drawn)
     }
 
-    fn sections(&self, said: &Said) -> Vec<Section> {
+    fn sections(&self, said: &DetailsContent) -> Vec<Section> {
         let thread = said.thread;
         let before = [
             Some(self.title(thread)),
@@ -310,14 +310,14 @@ impl Pen<'_> {
     }
 
     /// One that is open is told by its color, and each names the key that does what a click on it does.
-    fn panes(&self, panes: &[Opens]) -> Option<Section> {
+    fn panes(&self, panes: &[PaneEntry]) -> Option<Section> {
         let theme = self.theme;
-        let entry = |pane: &Opens| {
+        let entry = |pane: &PaneEntry| {
             let name = pane.name.fg(if pane.open { theme.accent } else { theme.foreground });
             vec![self.spread(name, pane.key.clone().map(|key| key.fg(theme.muted)))]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();
-        let presses = panes.iter().map(|pane| Some(Press::Run(pane.command))).collect();
+        let presses = panes.iter().map(|pane| Some(DetailsAction::Run(pane.command))).collect();
         let head = vec![self.heading("Panes", None)];
         (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, usize::MAX) })
     }
@@ -330,7 +330,7 @@ impl Pen<'_> {
         (rows.len() > 0).then(|| Section::whole([self.heading("Model", None)].into_iter().chain(rows).collect(), false))
     }
 
-    fn context(&self, context: Option<Context>) -> Section {
+    fn context(&self, context: Option<ContextUsage>) -> Section {
         let head = match context.map(|context| limits::fill(context, self.theme)) {
             Some(Fill { used, of: Some((size, full, color)) }) => vec![
                 self.heading("Context", Some(format!("{full}%").fg(color))),
@@ -347,10 +347,10 @@ impl Pen<'_> {
 
     fn limits(&self, limits: &Limits, now: u64) -> Option<Section> {
         let muted = self.theme.muted;
-        let head = match limits::gauged(limits, now, self.theme) {
-            Gauged::Unknown(why) => vec![self.heading("Limits", None), self.muted(why)],
-            Gauged::Heard { windows, .. } if windows.is_empty() => return None,
-            Gauged::Heard { windows, age } => {
+        let head = match limits::gauges(limits, now, self.theme) {
+            LimitGauges::Unknown(why) => vec![self.heading("Limits", None), self.muted(why)],
+            LimitGauges::Heard { windows, .. } if windows.is_empty() => return None,
+            LimitGauges::Heard { windows, age } => {
                 let mut head = vec![self.heading("Limits", age.map(|age| age.fg(muted)))];
                 head.extend(self.gauges(windows));
                 head
@@ -363,9 +363,11 @@ impl Pen<'_> {
         let theme = self.theme;
         let entry = |account: &&Account| {
             let name = one_line(self.app, &account.name).fg(theme.foreground);
-            match (&account.limits, limits::gauged(&account.limits, now, theme)) {
-                (Limits::NotYetKnown, Gauged::Unknown(why)) => Some(vec![self.spread(name, Some(why.fg(theme.muted)))]),
-                (_, Gauged::Heard { windows, age }) if !windows.is_empty() => {
+            match (&account.limits, limits::gauges(&account.limits, now, theme)) {
+                (Limits::NotYetKnown, LimitGauges::Unknown(why)) => {
+                    Some(vec![self.spread(name, Some(why.fg(theme.muted)))])
+                }
+                (_, LimitGauges::Heard { windows, age }) if !windows.is_empty() => {
                     let mut rows = vec![self.spread(name, age.map(|age| age.fg(theme.muted)))];
                     rows.extend(self.gauges(windows));
                     Some(rows)
@@ -401,7 +403,7 @@ impl Pen<'_> {
         };
         let shown = thread.shown_pull_requests();
         let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
-        let presses = shown.iter().map(|link| Some(Press::PullRequest(PullRequestId::of(link)))).collect();
+        let presses = shown.iter().map(|link| Some(DetailsAction::PullRequest(PullRequestId::of(link)))).collect();
         let head = vec![self.heading("Pull requests", None)];
         (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, PULL_REQUESTS_MOST) })
     }
@@ -431,7 +433,7 @@ impl Pen<'_> {
         };
         // An agent on a machine this interface does not reach opens nothing.
         let press = |(agent, related): (&Agent, bool)| {
-            let press = if related { Press::Parent } else { Press::Child };
+            let press = if related { DetailsAction::Parent } else { DetailsAction::Child };
             agent.thread.map(press)
         };
         let mut sections = Vec::new();
@@ -442,7 +444,7 @@ impl Pen<'_> {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
             let most = lineage.related.len() + agents::FIRST_SHOWN;
             let presses = shown().map(press).collect();
-            let more_press = Some(Press::MoreAgents(agents::Group::Active));
+            let more_press = Some(DetailsAction::MoreAgents(agents::AgentGroup::Active));
             let listed = Section::listed(head, entries, most);
             sections.push(Section { indent: MARK_COLUMNS, presses, more_press, ..listed });
         }
@@ -459,9 +461,9 @@ impl Pen<'_> {
             let head = vec![[name.fg(theme.muted), " ".repeat(gap).into()].into_iter().chain(right).collect()];
             let previous = || lineage.previous.iter().map(|agent| (agent, false));
             let entries = if previous_open { previous().map(entry).collect() } else { Vec::new() };
-            let (head_press, joined) = (Some(Press::PreviousAgents), !sections.is_empty());
+            let (head_press, joined) = (Some(DetailsAction::PreviousAgents), !sections.is_empty());
             let presses = previous().map(press).collect();
-            let more_press = Some(Press::MoreAgents(agents::Group::Previous));
+            let more_press = Some(DetailsAction::MoreAgents(agents::AgentGroup::Previous));
             let listed = Section::listed(head, entries, agents::FIRST_SHOWN);
             sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined, ..listed });
         }

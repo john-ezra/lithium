@@ -2,7 +2,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, ModelList, OptionValue, Options, Remembered, RuntimeMode, Selection, SendId,
+    ClientMessage, DaemonMessage, ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId,
     ThreadEvent,
 };
 use lithiumd::{Agents, TestAgent};
@@ -118,7 +118,7 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
         let mut client = Client::join(&path.0).await;
         client.send(ClientMessage::List).await;
         match client.message().await {
-            Some(DaemonMessage::List { remembered, .. }) => remembered.get("test").map(Remembered::selection),
+            Some(DaemonMessage::List { remembered, .. }) => remembered.get("test").map(RememberedChoice::selection),
             other => panic!("the daemon did not list its threads: {other:?}"),
         }
     });

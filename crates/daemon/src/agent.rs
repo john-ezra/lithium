@@ -4,8 +4,8 @@ use crate::store::Store;
 use crate::subagents::Subagents;
 use crate::thread::Record;
 use lithium_protocol::{
-    Answer, Attachment, BackgroundCommand, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList,
-    Question, Reply, Selection, Settings, Takes, ThreadEvent, ThreadId, Todo, WaitingMessage,
+    AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Input, ItemId,
+    ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
 };
 use std::any::Any;
 use std::cell::Cell;
@@ -26,11 +26,11 @@ pub trait Agent: Send + 'static {
     /// user, or ending the turn also takes the message up. After an interrupt, which [`Turn::from_user`] reports, the
     /// turn ends as interrupted however the future ends, and a future not ended a few seconds later is dropped; the
     /// agent must take the next turn as usual after that too.
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a>;
 
     /// Dropped whenever a message is to be answered first, so dropping it must lose nothing. The reason returned, in
-    /// words for the user, opens the turn, which [`Self::run_turn`] gets as [`Start::Woke`]. An agent that panics here
-    /// is not asked again until it has taken a turn.
+    /// words for the user, opens the turn, which [`Self::run_turn`] gets as [`TurnStart::Woke`]. An agent that panics
+    /// here is not asked again until it has taken a turn.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(std::future::pending())
     }
@@ -152,7 +152,7 @@ fn tokens(count: f64) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Start<'a> {
+pub enum TurnStart<'a> {
     /// Exactly as typed.
     Message(&'a str),
     Woke,
@@ -213,7 +213,7 @@ pub(crate) fn unsaved(reason: &str) -> TurnFailed {
     ))
 }
 
-pub(crate) async fn run_turn(agent: &mut dyn Agent, start: Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+pub(crate) async fn run_turn(agent: &mut dyn Agent, start: TurnStart<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
     let starting = move || {
         // Moved in, so that the future may borrow them for as long as they were lent.
         let (agent, turn) = (agent, turn);
@@ -336,10 +336,10 @@ pub(crate) enum TurnOpener {
 }
 
 impl TurnOpener {
-    pub(crate) fn start(&self) -> Start<'_> {
+    pub(crate) fn start(&self) -> TurnStart<'_> {
         match self {
-            Self::Message(message) => Start::Message(&message.text),
-            Self::Woke(_) => Start::Woke,
+            Self::Message(message) => TurnStart::Message(&message.text),
+            Self::Woke(_) => TurnStart::Woke,
         }
     }
 }
@@ -429,7 +429,13 @@ impl Turn {
     /// `text` is one line. The request stays open until the answer comes from [`Self::from_user`]; an agent that no
     /// longer needs the answer fails it, and one still open when the turn ends fails with it. A request asked after an
     /// interrupt ends at once, unanswered.
-    pub async fn ask(&mut self, text: &str, call: Option<&OpenItem>, input: Option<&str>, takes: Takes) -> OpenItem {
+    pub async fn ask(
+        &mut self,
+        text: &str,
+        call: Option<&OpenItem>,
+        input: Option<&str>,
+        takes: AcceptedAnswers,
+    ) -> OpenItem {
         let input = match input {
             Some(input) => {
                 Some(self.kept_or_why("text/plain", input.to_owned(), "the input this would run with").await)
@@ -588,7 +594,7 @@ impl Turn {
     }
 
     /// Kept only while the daemon runs.
-    pub fn context(&mut self, context: Context) {
+    pub fn context(&mut self, context: ContextUsage) {
         self.record.show_context(context);
     }
 

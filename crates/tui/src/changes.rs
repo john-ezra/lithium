@@ -1,10 +1,10 @@
 //! A thread's changes since it started, or a turn's, beside it, and the comments the user writes on their lines for the
 //! thread's next message.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::comments::{self, Comment};
-use crate::companions::{self, Around, CompanionPane, Done, Drawing};
-use crate::diff_view::{DiffView, Marked};
+use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::diff_view::{DiffView, MarkRequest};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -22,7 +22,7 @@ use opentui::prelude::*;
 const WRITING_ROWS: u16 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Asked {
+pub enum ChangesRequest {
     Back,
     Read,
     Comment(Comment),
@@ -125,10 +125,10 @@ impl Changes {
     }
 
     /// Says whether it took the key: one it does not, while a comment is written, is the comment's to type.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> (bool, Option<Asked>) {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> (bool, Option<ChangesRequest>) {
         if back {
             self.stop_writing();
-            return (true, Some(Asked::Back));
+            return (true, Some(ChangesRequest::Back));
         }
         if self.writes() {
             return self.write_key(key);
@@ -138,23 +138,23 @@ impl Changes {
             return (true, None);
         }
         if key.matches("escape") {
-            return (true, Some(Asked::Back));
+            return (true, Some(ChangesRequest::Back));
         }
         match self.diff.mark_key(app, key) {
-            Some(Some(Marked::Write)) => {
+            Some(Some(MarkRequest::Write)) => {
                 self.writing.visible(true);
                 self.diff.leave_below(usize::from(WRITING_ROWS));
                 self.comment.focus();
                 return (true, None);
             }
-            Some(Some(Marked::Remove(comment))) => return (true, Some(Asked::Uncomment(comment))),
+            Some(Some(MarkRequest::Remove(comment))) => return (true, Some(ChangesRequest::Uncomment(comment))),
             Some(None) => return (true, None),
             None => {}
         }
         (true, self.move_key(app, key))
     }
 
-    fn write_key(&mut self, key: &KeyEvent) -> (bool, Option<Asked>) {
+    fn write_key(&mut self, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
         if key.matches("escape") {
             self.stop_writing();
             return (true, None);
@@ -170,12 +170,12 @@ impl Changes {
         };
         self.stop_writing();
         self.diff.stop_marking();
-        (true, Some(Asked::Comment(comment)))
+        (true, Some(ChangesRequest::Comment(comment)))
     }
 
-    fn move_key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
+    fn move_key(&mut self, app: &App, key: &KeyEvent) -> Option<ChangesRequest> {
         if key.matches("r") {
-            return Some(Asked::Read);
+            return Some(ChangesRequest::Read);
         }
         if key.matches("left") || key.matches("right") {
             let at = self.turn.and_then(|turn| self.turns.iter().position(|opened| *opened == turn));
@@ -190,14 +190,14 @@ impl Changes {
             }
             self.turn = chosen;
             self.diff.forget();
-            return Some(Asked::Read);
+            return Some(ChangesRequest::Read);
         }
         self.diff.key(app, key);
         None
     }
 
     /// While a comment is written the change holds still, so that the comment stays on the lines it is written on.
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
         if self.writes() {
             return None;
         }
@@ -320,45 +320,51 @@ impl CompanionPane for Changes {
         companions::commands(self.opened_by(), &[Command::Threads, Command::Terminal])
     }
 
-    fn engaged(&mut self, app: &App, around: &Around) {
+    fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
         if let Some(thread) = around.shown_id() {
             self.read(app, thread, around);
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &Around) -> (bool, Done) {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
         let (took, asked) = Changes::key(self, app, key, back);
         let done = match asked {
-            Some(Asked::Back) => Done::Close,
-            Some(Asked::Read) => {
+            Some(ChangesRequest::Back) => PaneOutcome::Close,
+            Some(ChangesRequest::Read) => {
                 if let Some(thread) = around.shown_id().filter(|_| around.reachable()) {
                     self.read(app, thread, around);
                 }
-                Done::DrawAll
+                PaneOutcome::DrawAll
             }
             // The thread shown is the one whose changes show.
-            Some(Asked::Comment(comment)) => Done::Comment(comment),
-            Some(Asked::Uncomment(comment)) => Done::Uncomment(comment),
-            None => Done::DrawAll,
+            Some(ChangesRequest::Comment(comment)) => PaneOutcome::Comment(comment),
+            Some(ChangesRequest::Uncomment(comment)) => PaneOutcome::Uncomment(comment),
+            None => PaneOutcome::DrawAll,
         };
         (took && !key.matches("ctrl+c"), done)
     }
 
-    fn point(&mut self, _app: &App, row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
-        (Changes::point(self, row), Done::Nothing)
+    fn point(&mut self, _app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+        (Changes::point(self, row), PaneOutcome::Nothing)
     }
 
-    fn heard(&mut self, app: &App, _machine: Machine, message: &DaemonMessage, around: &Around) -> Option<Done> {
+    fn receive(
+        &mut self,
+        app: &App,
+        _machine: Machine,
+        message: &DaemonMessage,
+        around: &PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         let (request, said) = match message {
             DaemonMessage::Diff { request, diff, .. } => (*request, Ok(diff)),
             DaemonMessage::NoDiff { request, reason, .. } => (*request, Err(reason.as_str())),
             _ => return None,
         };
         let open = around.panes.shows(Companion::Changes);
-        Some(if self.answered(app, request, said) && open { Done::DrawAll } else { Done::Nothing })
+        Some(if self.answered(app, request, said) && open { PaneOutcome::DrawAll } else { PaneOutcome::Nothing })
     }
 
-    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         let down = around.down(around.on);
         let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
         let lit = around.has_keys(Companion::Changes);
@@ -366,18 +372,18 @@ impl CompanionPane for Changes {
     }
 
     /// As closing it with its own key does.
-    fn released(&mut self, _around: &Around) -> Done {
+    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
         self.stop_writing();
-        Done::Nothing
+        PaneOutcome::Nothing
     }
 
-    fn disconnected(&mut self, app: &App, _around: &Around) {
+    fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
         self.unanswered(app, DROPPED);
     }
 }
 
 impl Changes {
-    fn read(&mut self, app: &App, thread: ThreadAt, around: &Around) {
+    fn read(&mut self, app: &App, thread: ThreadAt, around: &PaneSurroundings) {
         let turns = match around.thread() {
             Some(shown) => shown.turns.iter().copied().filter(|turn| Some(*turn) != shown.running_turn).collect(),
             None => Vec::new(),

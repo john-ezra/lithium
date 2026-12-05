@@ -14,7 +14,7 @@ use crate::account::Account;
 use crate::accounts::LaunchSetup;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
-    RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -24,7 +24,8 @@ use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{Bridge, Server, ToolToken};
 use lithium_protocol::{
-    Answer, CommandList, Context, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection, Takes, ThreadId,
+    AcceptedAnswers, Answer, CommandList, ContextUsage, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection,
+    ThreadId,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1228,7 +1229,7 @@ impl ClaudeAgent {
                 }
                 Step::Ask { key, request, text, detail, input, call, for_session, .. } => {
                     let call = call.and_then(|call| items.get(&call));
-                    let takes = Takes { session: for_session.is_some(), words: true };
+                    let takes = AcceptedAnswers { session: for_session.is_some(), words: true };
                     let item = turn.ask(&text, call, detail.as_deref(), takes).await;
                     asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
@@ -1278,19 +1279,19 @@ impl ClaudeAgent {
                 }
                 Step::Limits(limits) => turn.limits(limits),
                 Step::Used { model, used } => {
-                    turn.context(Context { used, size: self.windows.get(&model).copied() });
+                    turn.context(ContextUsage { used, size: self.windows.get(&model).copied() });
                     self.used = Some((model, used));
                 }
                 Step::UsedAfterCompaction(used) => {
                     let model = self.used.take().map(|(model, _)| model);
                     let size = model.as_ref().and_then(|model| self.windows.get(model).copied());
-                    turn.context(Context { used, size });
+                    turn.context(ContextUsage { used, size });
                     self.used = model.map(|model| (model, used));
                 }
                 Step::Windows(windows) => {
                     self.windows.extend(windows);
                     if let Some((model, used)) = &self.used {
-                        turn.context(Context { used: *used, size: self.windows.get(model).copied() });
+                        turn.context(ContextUsage { used: *used, size: self.windows.get(model).copied() });
                     }
                 }
                 Step::Background(background) => kept.backgrounded(background),
@@ -1387,10 +1388,10 @@ impl Agent for ClaudeAgent {
         Box::pin(async move { groups.end_all_of(thread).await })
     }
 
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns.push((turn.opening(), None));
-            let Start::Message(prompt) = start else {
+            let TurnStart::Message(prompt) = start else {
                 // A turn Claude started by itself is read from the adapter that started it, which is kept.
                 let Some(kept) = self.kept.take() else {
                     return Ok(());

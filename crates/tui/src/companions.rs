@@ -1,25 +1,25 @@
 //! The panes beside the thread's: its changes, its terminals, its children, the pull requests it links, the files it
 //! links to, and the launcher that opens any of them. Each keeps what it shows, reads what it needs of the screen and
-//! talks to the daemon through [`Around`], draws with what only the screen as a whole can say in [`Drawing`], and hands
-//! back as [`Done`] whatever it wants done to the screen. Where they are laid out is the screen's, in [`Panes`], since
-//! the thread's own pane is laid out among them.
+//! talks to the daemon through [`PaneSurroundings`], draws with what only the screen as a whole can say in
+//! [`PaneDrawFacts`], and hands back as [`PaneOutcome`] whatever it wants done to the screen. Where they are laid out
+//! is the screen's, in [`Panes`], since the thread's own pane is laid out among them.
 
 use crate::changes::Changes;
 use crate::child::ChildPane;
-use crate::click::{Clicked, Clicks, Pointed};
-use crate::comments::{Comment, Context};
-use crate::conversation::{Conversation, Key};
+use crate::click::{Clicks, PointerAction, RowClick};
+use crate::comments::{Comment, MessageContext};
+use crate::conversation::{Conversation, ConversationKeyOutcome};
 use crate::daemons::Daemons;
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
-use crate::launcher::{Launched, Launcher, Offer};
+use crate::launcher::{Launcher, LauncherChoice, Offer};
 use crate::link::{DROPPED, down_word};
 use crate::list::List;
-use crate::machine::{At, Machine, ThreadAt};
-use crate::panes::{Companion, Panes, Toward};
+use crate::machine::{Machine, MachineScoped, ThreadAt};
+use crate::panes::{Companion, PaneDirection, Panes};
 use crate::pull_request::{PullRequestId, PullRequestPane};
-use crate::shown::Shown;
+use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
@@ -38,14 +38,14 @@ const PANE_COMMANDS: [Command; 14] = [
     Command::SplitDown,
     Command::ClosePane,
     Command::ZoomPane,
-    Command::ResizePane(Toward::Left),
-    Command::ResizePane(Toward::Right),
-    Command::ResizePane(Toward::Up),
-    Command::ResizePane(Toward::Down),
-    Command::Focus(Toward::Left),
-    Command::Focus(Toward::Right),
-    Command::Focus(Toward::Up),
-    Command::Focus(Toward::Down),
+    Command::ResizePane(PaneDirection::Left),
+    Command::ResizePane(PaneDirection::Right),
+    Command::ResizePane(PaneDirection::Up),
+    Command::ResizePane(PaneDirection::Down),
+    Command::Focus(PaneDirection::Left),
+    Command::Focus(PaneDirection::Right),
+    Command::Focus(PaneDirection::Up),
+    Command::Focus(PaneDirection::Down),
 ];
 
 /// The screen's commands whose keys work in a pane: the one that opened it, which closes it, those of every pane, and
@@ -71,56 +71,67 @@ pub trait CompanionPane {
     fn commands(&self) -> Vec<Command>;
 
     /// Once it is among the panes, as it reads what it shows.
-    fn engaged(&mut self, _app: &App, _around: &Around) {}
+    fn engaged(&mut self, _app: &App, _around: &PaneSurroundings) {}
 
     /// Once it has the keys, the keyboard having been taken from whatever had it.
     fn focus(&self, _app: &App) {}
 
     /// A question the pane asks takes its keys before any command does.
-    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &Around) -> Option<Done> {
+    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &PaneSurroundings) -> Option<PaneOutcome> {
         None
     }
 
     /// Whether the pane took the key, and what then. `back` is the key of [`CompanionPane::opened_by`].
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &Around) -> (bool, Done);
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome);
 
-    fn point(&mut self, _app: &App, _row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
-        (None, Done::Nothing)
+    fn point(
+        &mut self,
+        _app: &App,
+        _row: RowClick,
+        _around: &PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
+        (None, PaneOutcome::Nothing)
     }
 
-    fn paste(&mut self, _app: &App, _text: &str) -> Done {
-        Done::Nothing
+    fn paste(&mut self, _app: &App, _text: &str) -> PaneOutcome {
+        PaneOutcome::Nothing
     }
 
     /// What the daemon of the page says, where it is this pane's.
-    fn heard(&mut self, _app: &App, _machine: Machine, _message: &DaemonMessage, _around: &Around) -> Option<Done> {
+    fn receive(
+        &mut self,
+        _app: &App,
+        _machine: Machine,
+        _message: &DaemonMessage,
+        _around: &PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         None
     }
 
     /// What happened to the thread shown.
-    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &Around) -> Done {
-        Done::Nothing
+    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &PaneSurroundings) -> PaneOutcome {
+        PaneOutcome::Nothing
     }
 
     /// Before it is drawn among the panes, which may have given it another room.
-    fn placed(&mut self, _around: &Around) {}
+    fn placed(&mut self, _around: &PaneSurroundings) {}
 
-    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing);
+    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts);
 
     /// Once it is no longer among the panes.
-    fn released(&mut self, _around: &Around) -> Done {
-        Done::Nothing
+    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
+        PaneOutcome::Nothing
     }
 
     /// The link to the daemon of the page has dropped, which answers nothing it was asked.
-    fn disconnected(&mut self, _app: &App, _around: &Around) {}
+    fn disconnected(&mut self, _app: &App, _around: &PaneSurroundings) {}
 
     /// The daemon of the page can be asked again.
-    fn reconnected(&mut self, _app: &App, _around: &Around) {}
+    fn reconnected(&mut self, _app: &App, _around: &PaneSurroundings) {}
 }
 
 /// What the screen does once a pane has taken a key, a click, or something the daemon said.
-pub enum Done {
+pub enum PaneOutcome {
     Nothing,
     /// The pane is drawn again.
     Draw,
@@ -134,7 +145,7 @@ pub enum Done {
     CloseTerminal(TerminalNumber),
     /// The side chat is deleted, and its pane closes.
     DeleteSideChat(ThreadAt),
-    Launch(Option<Launched>),
+    Launch(Option<LauncherChoice>),
     /// The file opens in the editor at the line, and its pane is drawn again.
     Edit(PathBuf, u32),
     /// The comment goes on the thread's next message.
@@ -142,7 +153,7 @@ pub enum Done {
     /// The comment comes off the thread's next message.
     Uncomment(Comment),
     /// What a conversation of a thread on that machine did, after which every pane is drawn again.
-    Act(Machine, Key),
+    Act(Machine, ConversationKeyOutcome),
     /// The thread shows on the page, after which every pane is drawn again.
     Open(ThreadAt),
     /// What is typed in the side chat's box is sent, steering the turn running, after which every pane is drawn again.
@@ -157,10 +168,10 @@ pub enum Done {
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
 /// other than the panes, so that a pane can be lent it while the panes are held.
-pub struct Around<'a> {
+pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
     pub on: Machine,
-    pub shown: &'a Shown,
+    pub shown: &'a PageContents,
     pub daemons: &'a Daemons,
     pub list: &'a List,
     /// The pane that has the keys, where nothing shows over the panes.
@@ -169,14 +180,14 @@ pub struct Around<'a> {
     pub now: &'a dyn Fn() -> u64,
     pub home: Option<&'a str>,
     /// Those on the thread's next message.
-    pub contexts: &'a [Context],
+    pub contexts: &'a [MessageContext],
 }
 
-impl Around<'_> {
+impl PaneSurroundings<'_> {
     pub fn conversation(&self) -> Option<Ref<'_, Conversation>> {
         match self.shown {
-            Shown::Thread(conversation) => Some(conversation.borrow()),
-            Shown::New(_) => None,
+            PageContents::Thread(conversation) => Some(conversation.borrow()),
+            PageContents::New(_) => None,
         }
     }
 
@@ -185,7 +196,7 @@ impl Around<'_> {
     }
 
     pub fn shown_id(&self) -> Option<ThreadAt> {
-        self.thread().map(|thread| At::new(self.on, thread.id))
+        self.thread().map(|thread| MachineScoped::new(self.on, thread.id))
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -218,7 +229,7 @@ impl Around<'_> {
 
 /// What only the screen as a whole can say, for a pane to draw: which of its commands work, for the keys a pane's bar
 /// names, and what a new pane could show.
-pub struct Drawing {
+pub struct PaneDrawFacts {
     pub keys: Rc<RefCell<Keys>>,
     pub works: HashSet<Command>,
     pub offers: Vec<Offer>,
@@ -226,7 +237,7 @@ pub struct Drawing {
     pub terminals: usize,
 }
 
-impl Drawing {
+impl PaneDrawFacts {
     pub fn works(&self, command: Command) -> bool {
         self.works.contains(&command)
     }
@@ -327,7 +338,7 @@ impl Companions {
 
     /// What a companion needs, once among the panes, to show what it shows; [`Companions::release`] undoes it. A
     /// terminal opens as it is drawn with room.
-    pub fn engage(&mut self, app: &App, companion: Companion, around: &Around) {
+    pub fn engage(&mut self, app: &App, companion: Companion, around: &PaneSurroundings) {
         let named = || KeysLine::new(&self.keys, &self.clicks);
         let view = match companion {
             Companion::Changes | Companion::Launcher => None,
@@ -368,8 +379,8 @@ impl Companions {
     }
 
     /// Once it is no longer among the panes.
-    pub fn release(&mut self, companion: Companion, around: &Around) -> Done {
-        fn closed(mut pane: impl CompanionPane, around: &Around) -> Done {
+    pub fn release(&mut self, companion: Companion, around: &PaneSurroundings) -> PaneOutcome {
+        fn closed(mut pane: impl CompanionPane, around: &PaneSurroundings) -> PaneOutcome {
             pane.view().detach();
             pane.released(around)
         }
@@ -377,31 +388,31 @@ impl Companions {
             Companion::Changes => self.changes.released(around),
             Companion::Launcher => self.launcher.released(around),
             Companion::Terminal(number) => {
-                self.terminals.remove(&number).map_or(Done::Nothing, |page| closed(page, around))
+                self.terminals.remove(&number).map_or(PaneOutcome::Nothing, |page| closed(page, around))
             }
-            Companion::Child(id) => self.children.remove(&id).map_or(Done::Nothing, |pane| closed(pane, around)),
+            Companion::Child(id) => self.children.remove(&id).map_or(PaneOutcome::Nothing, |pane| closed(pane, around)),
             Companion::PullRequest(id) => {
                 if let Some(pane) = self.pull_requests.remove(&id) {
                     pane.view.detach();
                     self.pull_requests_closed.insert(id, pane);
                 }
-                Done::Nothing
+                PaneOutcome::Nothing
             }
-            Companion::File(id) => self.files.remove(&id).map_or(Done::Nothing, |pane| closed(pane, around)),
+            Companion::File(id) => self.files.remove(&id).map_or(PaneOutcome::Nothing, |pane| closed(pane, around)),
         }
     }
 
     /// The pane the daemon's message is for, and what then. A pull request's pane that is closed takes the answer to an
     /// act too, and shows it when it opens again.
-    pub fn heard(
+    pub fn receive(
         &mut self,
         app: &App,
         machine: Machine,
         message: &DaemonMessage,
-        around: &Around,
-    ) -> Option<(Companion, Done)> {
+        around: &PaneSurroundings,
+    ) -> Option<(Companion, PaneOutcome)> {
         let heard = self.every().into_iter().find_map(|companion| {
-            let done = self.get_mut(companion)?.heard(app, machine, message, around)?;
+            let done = self.get_mut(companion)?.receive(app, machine, message, around)?;
             Some((companion, done))
         });
         if heard.is_none() {
@@ -415,7 +426,12 @@ impl Companions {
     }
 
     /// What happened to the thread shown, for each pane it concerns.
-    pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &Around) -> Vec<(Companion, Done)> {
+    pub fn event(
+        &mut self,
+        app: &App,
+        event: &ThreadEvent,
+        around: &PaneSurroundings,
+    ) -> Vec<(Companion, PaneOutcome)> {
         let every = self.every();
         let done = every
             .into_iter()
@@ -424,7 +440,7 @@ impl Companions {
     }
 
     /// A pull request's pane that is closed is told too, as what it asked to act on is not answered.
-    pub fn disconnected(&mut self, app: &App, around: &Around) {
+    pub fn disconnected(&mut self, app: &App, around: &PaneSurroundings) {
         for companion in self.every() {
             if let Some(pane) = self.get_mut(companion) {
                 pane.disconnected(app, around);
@@ -435,7 +451,7 @@ impl Companions {
         }
     }
 
-    pub fn reconnected(&mut self, app: &App, around: &Around) {
+    pub fn reconnected(&mut self, app: &App, around: &PaneSurroundings) {
         for companion in self.every() {
             if let Some(pane) = self.get_mut(companion) {
                 pane.reconnected(app, around);
@@ -477,7 +493,7 @@ impl Companions {
         self.pull_requests.iter().filter(|(_, pane)| pane.stale(now)).map(|(id, _)| *id).collect()
     }
 
-    pub fn read_pull_request(&mut self, app: &App, id: PullRequestId, around: &Around) {
+    pub fn read_pull_request(&mut self, app: &App, id: PullRequestId, around: &PaneSurroundings) {
         if let Some(pane) = self.pull_requests.get_mut(&id) {
             pane.read(app, around);
         }
@@ -489,13 +505,13 @@ impl Companions {
         showing.copied().collect()
     }
 
-    pub fn read_file(&mut self, app: &App, id: FileId, around: &Around) {
+    pub fn read_file(&mut self, app: &App, id: FileId, around: &PaneSurroundings) {
         if let Some(pane) = self.files.get_mut(&id) {
             pane.read(app, around);
         }
     }
 
-    pub fn file_colored(&mut self, colored: &viewer::Colored) -> Option<Companion> {
+    pub fn file_colored(&mut self, colored: &viewer::FileHighlight) -> Option<Companion> {
         let mut panes = self.files.iter_mut();
         panes.find_map(|(id, pane)| pane.colored(colored).then_some(Companion::File(*id)))
     }

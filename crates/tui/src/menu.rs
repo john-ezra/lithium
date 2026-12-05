@@ -1,4 +1,4 @@
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
@@ -94,7 +94,7 @@ struct Entry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Context {
+pub struct MenuContext {
     pub agent: Option<String>,
     pub folder: String,
     /// Whether the agent takes the user's choice of model, which `/model` needs.
@@ -106,7 +106,7 @@ pub struct Context {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Keyed {
+pub enum MenuKeyOutcome {
     Taken,
     /// `cursor` is a byte offset.
     Chose {
@@ -131,7 +131,7 @@ pub struct Menu {
     dismissed: Option<Trigger>,
     /// `None` until the user moves the mark.
     marked: Option<usize>,
-    context: Context,
+    context: MenuContext,
     commands: HashMap<(String, String), (Instant, CommandList)>,
     asking: HashSet<(String, String)>,
     files: Files,
@@ -150,7 +150,7 @@ impl Menu {
             open: None,
             dismissed: None,
             marked: None,
-            context: Context::default(),
+            context: MenuContext::default(),
             commands: HashMap::new(),
             asking: HashSet::new(),
             files: Files::default(),
@@ -164,7 +164,7 @@ impl Menu {
     }
 
     /// `cursor` is a byte offset.
-    pub fn follow(&mut self, text: &str, cursor: usize, edited: bool, context: Context) -> Vec<ClientMessage> {
+    pub fn follow(&mut self, text: &str, cursor: usize, edited: bool, context: MenuContext) -> Vec<ClientMessage> {
         let at = Trigger::at(text, cursor);
         let dismissed =
             self.dismissed.as_ref().is_some_and(|dismissed| at.as_ref().is_some_and(|at| dismissed.same(at)));
@@ -205,7 +205,7 @@ impl Menu {
 
     fn asks(&mut self) -> Vec<ClientMessage> {
         let Some(open) = &self.open else { return Vec::new() };
-        let Context { agent, folder, .. } = &self.context;
+        let MenuContext { agent, folder, .. } = &self.context;
         match open.kind {
             Kind::Command | Kind::Skill => {
                 let Some(agent) = agent else { return Vec::new() };
@@ -384,13 +384,13 @@ impl Menu {
 
     /// Returns `None` for a key left to the box: every key while the menu has no rows, and enter and tab while it has
     /// no entries.
-    pub fn key(&mut self, key: &KeyEvent, text: &str, shown: bool) -> Option<Keyed> {
+    pub fn key(&mut self, key: &KeyEvent, text: &str, shown: bool) -> Option<MenuKeyOutcome> {
         let open = self.open.clone().filter(|_| shown)?;
         if key.matches("escape") {
             self.dismissed = Some(open);
             self.open = None;
             self.entries.clear();
-            return Some(Keyed::Taken);
+            return Some(MenuKeyOutcome::Taken);
         }
         let count = self.entries.len();
         if count == 0 {
@@ -400,7 +400,7 @@ impl Menu {
             // With none marked yet, down marks the first and up the last.
             let at = self.marked.map_or(if key.matches("down") { count - 1 } else { 0 }, |at| at.min(count - 1));
             self.marked = Some(if key.matches("down") { (at + 1) % count } else { (at + count - 1) % count });
-            return Some(Keyed::Taken);
+            return Some(MenuKeyOutcome::Taken);
         }
         if !(key.matches("enter") || key.matches("tab")) {
             return None;
@@ -415,7 +415,7 @@ impl Menu {
                         *folder == self.context.folder && *query == open.query.trim()
                     });
                 if !current {
-                    return Some(Keyed::Taken);
+                    return Some(MenuKeyOutcome::Taken);
                 }
                 (format!("{} ", link(&path)), false)
             }
@@ -425,12 +425,12 @@ impl Menu {
         let text = format!("{}{replacement}{}", &text[..open.start], &text[end..]);
         self.open = None;
         self.entries.clear();
-        Some(Keyed::Chose { text, cursor: open.start + replacement.len(), chooser })
+        Some(MenuKeyOutcome::Chose { text, cursor: open.start + replacement.len(), chooser })
     }
 
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
         self.marked = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
     pub fn lay_out(&self, app: &App, rows: u16, above: u16) {

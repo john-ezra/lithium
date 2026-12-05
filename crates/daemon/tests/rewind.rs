@@ -5,7 +5,7 @@ use client::{Client, SocketPath, start_daemon};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Diff, ItemId, ItemKind, NewWorktree, SendId, Thread, ThreadEvent,
 };
-use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Start, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Turn, TurnFuture, TurnStart};
 use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,9 +19,9 @@ struct Writer {
 }
 
 impl Agent for Writer {
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         let mut ran = false;
-        if let Start::Message(text) = start
+        if let TurnStart::Message(text) = start
             && !text.starts_with("ask")
         {
             std::fs::write(self.folder.join(format!("{text}.txt")), text).unwrap();

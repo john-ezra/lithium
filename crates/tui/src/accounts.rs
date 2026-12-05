@@ -1,8 +1,8 @@
 //! A variable's value and an API key are typed as dots and never drawn: the view says only that one is set.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Awaited, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -18,7 +18,7 @@ use opentui::prelude::*;
 use opentui::style::Span;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum AccountsChoice {
     Change(AccountChange),
     Back,
 }
@@ -43,7 +43,7 @@ impl Row {
 
 /// Each holds the account's id.
 #[derive(Clone, Debug)]
-enum Asking {
+enum AccountPrompt {
     /// The id of the provider's first account.
     NewName(String),
     Rename(String),
@@ -56,7 +56,7 @@ enum Asking {
     Remove(String, String),
 }
 
-impl Asking {
+impl AccountPrompt {
     fn secret(&self) -> bool {
         matches!(self, Self::VariableValue(..) | Self::Key(_))
     }
@@ -105,7 +105,7 @@ pub struct Accounts {
     cursor: Row,
     window: Window<Row>,
     /// What is asked, and what has been typed.
-    asking: Option<(Asking, String)>,
+    asking: Option<(AccountPrompt, String)>,
     /// Seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     room: Room,
@@ -178,7 +178,7 @@ impl Accounts {
         self.notice.set_text(format!("Cannot change it: {}", shown_reason(app, reason))).visible(true);
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<AccountsChoice> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -191,34 +191,34 @@ impl Accounts {
         let rows = self.cursor_rows();
         let at = rows.iter().position(|row| *row == self.cursor).unwrap_or(0);
         let Some(account) = self.accounts.get(self.cursor.account()).cloned() else {
-            return (key.matches("escape") || back).then_some(Chosen::Back);
+            return (key.matches("escape") || back).then_some(AccountsChoice::Back);
         };
         let id = account.id.clone();
         match self.cursor {
-            _ if key.matches("escape") || back => return Some(Chosen::Back),
+            _ if key.matches("escape") || back => return Some(AccountsChoice::Back),
             _ if key.matches("up") => self.cursor = rows[at.saturating_sub(1)],
             _ if key.matches("down") => self.cursor = rows[(at + 1).min(rows.len() - 1)],
-            Row::Account(_) if key.matches("a") => self.ask(Asking::NewName(account.provider.clone()), ""),
-            Row::Account(_) if key.matches("r") => self.ask(Asking::Rename(id), &account.name),
+            Row::Account(_) if key.matches("a") => self.ask(AccountPrompt::NewName(account.provider.clone()), ""),
+            Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
             Row::Account(_) if key.matches("d") && !account.is_first() => {
                 let provider = provider_name(&account.provider).to_owned();
-                self.ask(Asking::Remove(account.name.clone(), provider), "");
+                self.ask(AccountPrompt::Remove(account.name.clone(), provider), "");
             }
-            Row::Account(_) if key.matches("v") => self.ask(Asking::VariableName(id), ""),
+            Row::Account(_) if key.matches("v") => self.ask(AccountPrompt::VariableName(id), ""),
             Row::Variable(_, variable) if key.matches("enter") => {
-                self.ask(Asking::VariableValue(id, account.variables[variable].clone()), "");
+                self.ask(AccountPrompt::VariableValue(id, account.variables[variable].clone()), "");
             }
             Row::Variable(_, variable) if key.matches("d") => {
                 let name = account.variables[variable].clone();
-                return Some(Chosen::Change(AccountChange::UnsetVariable { account: id, name }));
+                return Some(AccountsChoice::Change(AccountChange::UnsetVariable { account: id, name }));
             }
             Row::Arguments(_) if key.matches("enter") => {
-                self.ask(Asking::Arguments(id), account.arguments.as_deref().unwrap_or_default());
+                self.ask(AccountPrompt::Arguments(id), account.arguments.as_deref().unwrap_or_default());
             }
             Row::SignIn(_) if key.matches("enter") && account.sign_in == Some(SignIn::ApiKey) => {
-                return Some(Chosen::Change(AccountChange::SignInWithLogin { account: id }));
+                return Some(AccountsChoice::Change(AccountChange::SignInWithLogin { account: id }));
             }
-            Row::SignIn(_) if key.matches("enter") || key.matches("k") => self.ask(Asking::Key(id), ""),
+            Row::SignIn(_) if key.matches("enter") || key.matches("k") => self.ask(AccountPrompt::Key(id), ""),
             _ => {}
         }
         self.draw(app);
@@ -226,12 +226,12 @@ impl Accounts {
     }
 
     /// A removal is confirmed by ctrl+y alone, which is never text.
-    fn typed(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    fn typed(&mut self, key: &KeyEvent) -> Option<AccountsChoice> {
         let (asking, typed) = self.asking.as_mut()?;
-        if let Asking::Remove(..) = asking {
+        if let AccountPrompt::Remove(..) = asking {
             let account = self.accounts.get(self.cursor.account())?.id.clone();
             self.asking = None;
-            return key.matches("ctrl+y").then_some(Chosen::Change(AccountChange::Remove { account }));
+            return key.matches("ctrl+y").then_some(AccountsChoice::Change(AccountChange::Remove { account }));
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
@@ -241,25 +241,28 @@ impl Accounts {
             KeyCode::Enter => {
                 let (asking, typed) = self.asking.take()?;
                 let change = match asking {
-                    Asking::NewName(provider) => AccountChange::Add { provider, name: typed },
-                    Asking::Rename(account) => AccountChange::Rename { account, name: typed },
-                    Asking::VariableName(account) => {
-                        self.asking = Some((Asking::VariableValue(account, typed.trim().to_owned()), String::new()));
+                    AccountPrompt::NewName(provider) => AccountChange::Add { provider, name: typed },
+                    AccountPrompt::Rename(account) => AccountChange::Rename { account, name: typed },
+                    AccountPrompt::VariableName(account) => {
+                        self.asking =
+                            Some((AccountPrompt::VariableValue(account, typed.trim().to_owned()), String::new()));
                         return None;
                     }
-                    Asking::VariableValue(account, name) => AccountChange::SetVariable { account, name, value: typed },
-                    Asking::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
-                    Asking::Key(account) => AccountChange::SignInWithApiKey { account, key: typed },
-                    Asking::Remove(..) => unreachable!("a removal is confirmed before"),
+                    AccountPrompt::VariableValue(account, name) => {
+                        AccountChange::SetVariable { account, name, value: typed }
+                    }
+                    AccountPrompt::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
+                    AccountPrompt::Key(account) => AccountChange::SignInWithApiKey { account, key: typed },
+                    AccountPrompt::Remove(..) => unreachable!("a removal is confirmed before"),
                 };
-                return Some(Chosen::Change(change));
+                return Some(AccountsChoice::Change(change));
             }
             _ => {}
         }
         None
     }
 
-    fn ask(&mut self, asking: Asking, value: &str) {
+    fn ask(&mut self, asking: AccountPrompt, value: &str) {
         self.asking = Some((asking, value.to_owned()));
     }
 
@@ -279,7 +282,7 @@ impl Accounts {
 
     fn keys_now(&self) -> Vec<Hint> {
         let mut keys = match &self.asking {
-            Some((Asking::Remove(..), _)) => {
+            Some((AccountPrompt::Remove(..), _)) => {
                 return vec![Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
             }
             Some(_) => {
@@ -316,13 +319,13 @@ impl Accounts {
         let (asking, typed) = self.asking.as_ref()?;
         let name = |id: &str| self.accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
-            Asking::NewName(provider) => format!("Name of the new {} account: ", provider_name(provider)),
-            Asking::Rename(id) => format!("New name for {}: ", name(id)),
-            Asking::VariableName(id) => format!("Environment variable for {}: ", name(id)),
-            Asking::VariableValue(_, variable) => format!("Value of {variable}: "),
-            Asking::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
-            Asking::Key(id) => format!("Gemini API key for {}: ", name(id)),
-            Asking::Remove(account, provider) => {
+            AccountPrompt::NewName(provider) => format!("Name of the new {} account: ", provider_name(provider)),
+            AccountPrompt::Rename(id) => format!("New name for {}: ", name(id)),
+            AccountPrompt::VariableName(id) => format!("Environment variable for {}: ", name(id)),
+            AccountPrompt::VariableValue(_, variable) => format!("Value of {variable}: "),
+            AccountPrompt::Arguments(id) => format!("Launch arguments for {}: ", name(id)),
+            AccountPrompt::Key(id) => format!("Gemini API key for {}: ", name(id)),
+            AccountPrompt::Remove(account, provider) => {
                 return Some(format!("Remove the {provider} account {account}? Its saved settings will be removed."));
             }
         };
@@ -332,7 +335,7 @@ impl Accounts {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.notice.fg(theme.error);
         self.prompt.fg(theme.foreground);
         let (width, height) = self.room.size();
@@ -342,7 +345,7 @@ impl Accounts {
         let asked = self.asked(app);
         self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
         let named = match self.asking {
-            Some((Asking::Remove(..), _)) => self.named.asked(app, &self.keys_now(), usize::from(width)),
+            Some((AccountPrompt::Remove(..), _)) => self.named.asked(app, &self.keys_now(), usize::from(width)),
             _ => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
@@ -393,7 +396,7 @@ impl Accounts {
     fn account_line(&self, app: &App, account: &Account, row: Row, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
-        let said = limits::said(&account.limits, (self.now)(), &theme);
+        let said = limits::text(&account.limits, (self.now)(), &theme);
         let name = one_line(app, &account.name);
         let room = inside.saturating_sub(4);
         let fits =
@@ -436,7 +439,7 @@ impl Dialog for Accounts {
         ("Here, in the accounts", self.named.all())
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = around.on();
         let machine = around.machine_named(app, self.on);
         self.show(app, around.accounts(self.on), machine);
@@ -446,45 +449,47 @@ impl Dialog for Accounts {
         self.view.visible(false);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Accounts::key(self, app, key, back) {
-            Some(Chosen::Change(change)) => {
+            Some(AccountsChoice::Change(change)) => {
                 let on = self.on;
-                if !(around.up(on) && around.ask(on, ClientMessage::ChangeAccount { change }, Awaited::ChangeAccount)) {
+                if !(around.up(on)
+                    && around.ask(on, ClientMessage::ChangeAccount { change }, DialogRequest::ChangeAccount))
+                {
                     self.tell(app, DROPPED);
                     Accounts::draw(self, app);
                 }
-                Done::Took
+                DialogOutcome::Took
             }
-            Some(Chosen::Back) => Done::Settings(None),
-            None => Done::Took,
+            Some(AccountsChoice::Back) => DialogOutcome::Settings(None),
+            None => DialogOutcome::Took,
         }
     }
 
     /// Does nothing while the view asks for something, which enter would answer.
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn paste(&mut self, app: &App, text: &str) -> Done {
+    fn paste(&mut self, app: &App, text: &str) -> DialogOutcome {
         if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, Asking::Remove(..))
+            && !matches!(asking, AccountPrompt::Remove(..))
         {
             typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
             Accounts::draw(self, app);
         }
-        Done::Took
+        DialogOutcome::Took
     }
 
-    fn draw(&mut self, app: &App, _: &dyn Around) {
+    fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Accounts::draw(self, app);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::screen::Start;
+    use crate::screen::StartPage;
     use crate::testing::{in_settings, settled, starting};
     use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
 
@@ -502,7 +507,7 @@ mod tests {
 
     #[test]
     fn a_variables_value_is_typed_as_dots_and_sent_as_typed() {
-        let (app, sent) = starting(100, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });
+        let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
         let accounts = vec![account("claude", "claude", "Claude")];
         let agents = vec!["claude".to_owned()];
         app.proxy().send(DaemonMessage::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();

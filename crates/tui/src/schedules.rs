@@ -1,7 +1,7 @@
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-pub enum Chosen {
+pub enum SchedulesChoice {
     Act(ScheduleAct),
     Back,
 }
@@ -237,13 +237,13 @@ impl Schedules {
     }
 
     /// Of the daemon on `machine`, which the view follows once it has shown there.
-    pub fn told(&mut self, machine: Machine, tasks: Vec<ScheduledTask>, zone: String) -> Done {
+    pub fn receive_tasks(&mut self, machine: Machine, tasks: Vec<ScheduledTask>, zone: String) -> DialogOutcome {
         self.machines.insert(machine, Some((tasks.clone(), zone.clone())));
         if machine != self.on {
-            return Done::Took;
+            return DialogOutcome::Took;
         }
         self.listed(tasks, &zone);
-        Done::Draw
+        DialogOutcome::Draw
     }
 
     /// Whether its daemon is asked for the tasks, as the view has shown there.
@@ -315,7 +315,7 @@ impl Schedules {
         here: Option<ProjectId>,
         now: u64,
         reachable: bool,
-    ) -> Option<Chosen> {
+    ) -> Option<SchedulesChoice> {
         if self.adding.is_some() {
             return self.form_key(app, key, projects, now, reachable);
         }
@@ -335,7 +335,7 @@ impl Schedules {
         match () {
             () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
-            () if key.matches("escape") => return Some(Chosen::Back),
+            () if key.matches("escape") => return Some(SchedulesChoice::Back),
             () if key.matches("n") => {
                 if projects.is_empty() {
                     self.said = Some("A task runs in a project: add one in the list first.".to_owned());
@@ -361,12 +361,12 @@ impl Schedules {
         None
     }
 
-    fn act(&mut self, act: ScheduleAct, what: &'static str, reachable: bool) -> Option<Chosen> {
+    fn act(&mut self, act: ScheduleAct, what: &'static str, reachable: bool) -> Option<SchedulesChoice> {
         if !reachable {
             self.said = Some(format!("{what}, as the daemon could not be reached."));
             return None;
         }
-        Some(Chosen::Act(act))
+        Some(SchedulesChoice::Act(act))
     }
 
     pub fn request(&mut self, what: &'static str) -> u64 {
@@ -424,7 +424,7 @@ impl Schedules {
         projects: &[Project],
         now: u64,
         reachable: bool,
-    ) -> Option<Chosen> {
+    ) -> Option<SchedulesChoice> {
         let form = self.adding.as_mut()?;
         if form.sent.is_some() {
             return None;
@@ -535,7 +535,7 @@ impl Schedules {
     /// `now` is milliseconds since the Unix epoch.
     pub fn draw(&mut self, app: &App, projects: &[Project], machine: Option<&str>, now: u64, down: Option<&str>) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, Some(&self.zone_text), &self.keys);
+        dialog::apply_theme(app, &self.title, Some(&self.zone_text), &self.keys);
         self.notice.fg(theme.error);
         for quiet in [&self.minutes, &self.hint] {
             quiet.fg(theme.muted);
@@ -798,7 +798,7 @@ impl Dialog for Schedules {
     }
 
     /// The tasks are asked for the first time the view shows on a machine, and followed from then on.
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         let on = around.on();
         if !self.machines.contains_key(&on) && around.reachable() && around.send(on, ClientMessage::Schedules) {
             self.machines.insert(on, None);
@@ -828,16 +828,16 @@ impl Dialog for Schedules {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if self.passes(key) {
-            return Done::Passed;
+            return DialogOutcome::Passed;
         }
         let on = self.on;
         let (projects, here) = (around.list().on(on).projects(), around.here().2.map(|project| project.id));
         let now = around.now().saturating_mul(1_000);
         match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
-            Some(Chosen::Back) => return Done::Settings(None),
-            Some(Chosen::Act(act)) => {
+            Some(SchedulesChoice::Back) => return DialogOutcome::Settings(None),
+            Some(SchedulesChoice::Act(act)) => {
                 let request = self.request(Schedules::not_done(&act));
                 let adding = matches!(act, ScheduleAct::Add { .. });
                 if !around.send(on, ClientMessage::Schedule { request, act }) {
@@ -848,15 +848,15 @@ impl Dialog for Schedules {
             }
             None => {}
         }
-        Done::Draw
+        DialogOutcome::Draw
     }
 
     /// A task takes the mark and no more, since each of the keys named does something else with it.
-    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
         let Some(pointed) = self.form_rows.pointed(row) else {
             let idle = self.adding.is_none() && self.confirming.is_none();
             self.cursor = self.window.pointed(row).filter(|_| idle)?;
-            return Some(Pointed::Marked);
+            return Some(PointerAction::Marked);
         };
         let form = self.adding.as_mut().filter(|form| form.sent.is_none())?;
         let press = match pointed {
@@ -870,10 +870,10 @@ impl Dialog for Schedules {
             }
         };
         self.focus(app);
-        Some(press.and_then(key_named).map_or(Pointed::Marked, Pointed::Press))
+        Some(press.and_then(key_named).map_or(PointerAction::Marked, PointerAction::Press))
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let projects = around.list().on(self.on).projects();
         let machine = around.machine_named(app, self.on);
         let now = around.now().saturating_mul(1_000);

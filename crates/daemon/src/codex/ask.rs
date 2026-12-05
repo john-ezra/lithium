@@ -5,7 +5,7 @@ use super::protocol::{
     SpecialPath,
 };
 use super::translate::{Translator, first_line};
-use lithium_protocol::{Answer, Reply, RuntimeMode, Takes};
+use lithium_protocol::{AcceptedAnswers, Answer, Reply, RuntimeMode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -34,13 +34,13 @@ pub enum RequestKind {
 impl RequestKind {
     /// Codex offers allowing for the session for every request but a tool server's, and a tool server only where it
     /// says so.
-    pub fn takes(&self) -> Takes {
+    pub fn takes(&self) -> AcceptedAnswers {
         let session = match self {
             Self::Decision(_) | Self::Permissions(_) => true,
             Self::Elicitation { session, .. } => session.is_some(),
             Self::Questions(_) => false,
         };
-        Takes { session, words: false }
+        AcceptedAnswers { session, words: false }
     }
 
     pub fn result(&self, answer: &Answer) -> Value {

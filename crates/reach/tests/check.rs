@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use lithium_protocol::Home;
-use lithium_reach::{Address, Allowed, Breach, Observed, Places, Reach};
+use lithium_reach::{Address, Breach, ObservedProcess, Places, Reach, ReachPolicy};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -40,9 +40,9 @@ impl Probed {
     fn breaches(&self, act: &[&str]) -> Vec<Breach> {
         let mut probe = Command::new(PROBE);
         probe.args(act).env_clear().stdin(std::process::Stdio::null());
-        let observation = Observed::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
+        let observation = ObservedProcess::start(probe).unwrap().finish(Duration::from_secs(10)).unwrap();
         assert!(observation.status.success(), "the probe failed doing {act:?}");
-        Allowed::new(self.places.clone()).breaches(&observation.reaches)
+        ReachPolicy::new(self.places.clone()).breaches(&observation.reaches)
     }
 }
 

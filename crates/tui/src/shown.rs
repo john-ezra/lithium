@@ -1,7 +1,7 @@
 //! What the page shows, and the one way it is replaced. A new thread whose start the daemon has been sent holds its
 //! first message, so it keeps the page until that start is over: answered, refused, or given up.
 
-use crate::comments::{self, Context};
+use crate::comments::{self, MessageContext};
 use crate::conversation::Conversation;
 use lithium_protocol::{ClientMessage, NewWorktree, RuntimeMode, Selection, SendId, Upload};
 use std::cell::RefCell;
@@ -9,76 +9,76 @@ use std::io;
 use std::ops::Deref;
 use std::rc::Rc;
 
-pub enum Shown {
+pub enum PageContents {
     Thread(Rc<RefCell<Conversation>>),
-    New(New),
+    New(UnstartedThread),
 }
 
-impl Shown {
-    pub fn starting(&self) -> Option<&Starting> {
+impl PageContents {
+    pub fn starting(&self) -> Option<&PendingStart> {
         match self {
-            Shown::New(new) => new.starting(),
-            Shown::Thread(_) => None,
+            PageContents::New(new) => new.starting(),
+            PageContents::Thread(_) => None,
         }
     }
 }
 
 /// Read through [`Deref`]; changed only as its methods allow.
-pub struct Page(Shown);
+pub struct Page(PageContents);
 
 /// Given only while the page may be replaced, by [`Page::leave`] and [`Page::end_start`].
-pub struct Leave(());
+pub struct LeavePermit(());
 
 impl Page {
-    pub fn new(shown: Shown) -> Self {
+    pub fn new(shown: PageContents) -> Self {
         Self(shown)
     }
 
     /// `None` while a new thread on the page is starting.
-    pub fn leave(&self) -> Option<Leave> {
-        self.0.starting().is_none().then_some(Leave(()))
+    pub fn leave(&self) -> Option<LeavePermit> {
+        self.0.starting().is_none().then_some(LeavePermit(()))
     }
 
-    pub fn replace(&mut self, _: Leave, shown: Shown) -> Shown {
+    pub fn replace(&mut self, _: LeavePermit, shown: PageContents) -> PageContents {
         std::mem::replace(&mut self.0, shown)
     }
 
-    pub fn parts(&mut self) -> Parts<'_> {
+    pub fn parts(&mut self) -> PageContentsMut<'_> {
         match &mut self.0 {
-            Shown::Thread(conversation) => Parts::Thread(conversation),
-            Shown::New(new) => Parts::New(new),
+            PageContents::Thread(conversation) => PageContentsMut::Thread(conversation),
+            PageContents::New(new) => PageContentsMut::New(new),
         }
     }
 
     /// The page goes back to its box, and may be left. `None` where no new thread on it is starting.
-    pub fn end_start(&mut self) -> Option<Ended> {
-        let Shown::New(new) = &mut self.0 else { return None };
+    pub fn end_start(&mut self) -> Option<EndedStart> {
+        let PageContents::New(new) = &mut self.0 else { return None };
         let Stage::Starting(starting) = std::mem::replace(&mut new.stage, Stage::Typing) else { return None };
-        Some(Ended { starting: *starting, folder: new.folder.clone(), leave: Leave(()) })
+        Some(EndedStart { starting: *starting, folder: new.folder.clone(), leave: LeavePermit(()) })
     }
 }
 
 impl Deref for Page {
-    type Target = Shown;
+    type Target = PageContents;
 
-    fn deref(&self) -> &Shown {
+    fn deref(&self) -> &PageContents {
         &self.0
     }
 }
 
 /// What the page shows, open to change, though neither replaced nor its start ended but by [`Page`].
-pub enum Parts<'a> {
+pub enum PageContentsMut<'a> {
     Thread(&'a Rc<RefCell<Conversation>>),
-    New(&'a mut New),
+    New(&'a mut UnstartedThread),
 }
 
-pub struct Ended {
-    pub starting: Starting,
+pub struct EndedStart {
+    pub starting: PendingStart,
     pub folder: String,
-    pub leave: Leave,
+    pub leave: LeavePermit,
 }
 
-pub struct New {
+pub struct UnstartedThread {
     pub folder: String,
     /// Outranks every default.
     pub named: Option<String>,
@@ -92,7 +92,7 @@ pub struct New {
     pub base: Option<String>,
 }
 
-impl New {
+impl UnstartedThread {
     pub fn with(named: Option<String>, carried: Option<Box<(String, Option<Selection>)>>, folder: String) -> Self {
         let stage = Stage::Typing;
         Self { folder, named, carried, stage, choice: None, mode: None, plan: None, base: None }
@@ -106,14 +106,14 @@ impl New {
         Self::with(None, agent.map(|agent| Box::new((agent, selection))), folder)
     }
 
-    pub fn starting(&self) -> Option<&Starting> {
+    pub fn starting(&self) -> Option<&PendingStart> {
         match &self.stage {
             Stage::Starting(starting) => Some(starting),
             Stage::Typing => None,
         }
     }
 
-    pub fn start(&mut self, starting: Starting) {
+    pub fn start(&mut self, starting: PendingStart) {
         if let Stage::Typing = self.stage {
             self.stage = Stage::Starting(Box::new(starting));
         }
@@ -122,10 +122,10 @@ impl New {
 
 enum Stage {
     Typing,
-    Starting(Box<Starting>),
+    Starting(Box<PendingStart>),
 }
 
-pub struct Starting {
+pub struct PendingStart {
     start: SendId,
     /// `None` where the daemon has yet to list its agents, which then starts it on its first.
     pub agent: Option<String>,
@@ -135,18 +135,18 @@ pub struct Starting {
     /// As typed, without its contexts.
     pub first: String,
     pub files: Vec<Upload>,
-    pub contexts: Vec<Context>,
+    pub contexts: Vec<MessageContext>,
     pub first_id: SendId,
     pub then_new: bool,
     pub alone: bool,
 }
 
-impl Starting {
+impl PendingStart {
     pub fn new(
         (agent, selection): (Option<String>, Option<Selection>),
         worktree: Option<NewWorktree>,
         first: &str,
-        (files, contexts): (Vec<Upload>, Vec<Context>),
+        (files, contexts): (Vec<Upload>, Vec<MessageContext>),
     ) -> io::Result<Self> {
         let (start, first_id) = (SendId::new()?, SendId::new()?);
         let selection = selection.map(Box::new);

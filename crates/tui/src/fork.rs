@@ -1,8 +1,8 @@
 //! Where T3 Code offers "Fork from this response" on each reply, the keyboard chooses the reply here.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Awaited, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -19,7 +19,7 @@ const SAID: &str = "Start a new thread that carries on the conversation through 
                     as it is.";
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum ForkChoice {
     Fork { thread: ThreadId, reply: ItemId },
     Back,
 }
@@ -85,16 +85,16 @@ impl Fork {
     }
 
     /// A key held down, where the terminal says so, is pressed once.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<ForkChoice> {
         let last = self.replies.len().saturating_sub(1);
         let moved = match () {
-            () if key.matches("escape") || back => return Some(Chosen::Back),
+            () if key.matches("escape") || back => return Some(ForkChoice::Back),
             () if key.matches("up") => self.cursor.saturating_sub(1),
             () if key.matches("down") => (self.cursor + 1).min(last),
             () if key.kind == KeyEventKind::Repeat => return None,
             () if key.matches("enter") => {
                 let (thread, (reply, _)) = (self.thread?, self.replies.get(self.cursor)?);
-                return Some(Chosen::Fork { thread, reply: *reply });
+                return Some(ForkChoice::Fork { thread, reply: *reply });
             }
             () => return None,
         };
@@ -107,7 +107,7 @@ impl Fork {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.said.fg(theme.muted);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -158,7 +158,7 @@ impl Dialog for Fork {
         true
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         if let Some(thread) = around.thread() {
             self.show(app, &thread);
         }
@@ -169,26 +169,30 @@ impl Dialog for Fork {
     }
 
     /// The fork shows once the daemon answers, if the thread it was forked from still shows.
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Fork::key(self, app, key, back) {
-            Some(Chosen::Fork { thread, reply }) => {
+            Some(ForkChoice::Fork { thread, reply }) => {
                 let send_id = SendId::new().expect("the system has randomness");
                 if around.reachable() {
-                    around.ask(around.on(), ClientMessage::Fork { thread, reply, send_id }, Awaited::Fork(thread));
+                    around.ask(
+                        around.on(),
+                        ClientMessage::Fork { thread, reply, send_id },
+                        DialogRequest::Fork(thread),
+                    );
                 }
-                Done::Close
+                DialogOutcome::Close
             }
-            Some(Chosen::Back) => Done::Close,
-            None => Done::Took,
+            Some(ForkChoice::Back) => DialogOutcome::Close,
+            None => DialogOutcome::Took,
         }
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = self.window.pointed(row)?;
-        Some(Pointed::Marked)
+        Some(PointerAction::Marked)
     }
 
-    fn draw(&mut self, app: &App, _: &dyn Around) {
+    fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Fork::draw(self, app);
     }
 }

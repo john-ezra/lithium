@@ -14,10 +14,10 @@ pub fn register() {
     REGISTERED.call_once(register_all);
 }
 
-type Made = fn() -> Grammar;
+type GrammarFn = fn() -> Grammar;
 
 fn register_all() {
-    let grammars: [(&str, Made); 14] = [
+    let grammars: [(&str, GrammarFn); 14] = [
         ("bash", || Grammar::new(tree_sitter_bash::LANGUAGE, tree_sitter_bash::HIGHLIGHT_QUERY)),
         ("c", || Grammar::new(tree_sitter_c::LANGUAGE, tree_sitter_c::HIGHLIGHT_QUERY)),
         // C++'s query adds to C's, and the later of two patterns wins.

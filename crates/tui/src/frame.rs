@@ -1,7 +1,7 @@
 //! A view draws in the [`Room`] it is given and never by the terminal's size, so it need not know what shows beside it.
 
 use crate::page;
-use crate::panes::{Axis, Node, Pane, Panes, Toward};
+use crate::panes::{Axis, Node, Pane, PaneDirection, Panes};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -32,7 +32,7 @@ pub enum Column {
 
 /// A column the user has hidden is `false`, as if there were nothing to show in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Wants {
+pub struct WantedColumns {
     pub threads: bool,
     pub details: bool,
     /// Without a column of their own, the threads having the keyboard makes them the view over the page.
@@ -50,7 +50,7 @@ pub struct Columns {
     pub details: u16,
 }
 
-pub fn share(width: u16, wants: Wants) -> Columns {
+pub fn share(width: u16, wants: WantedColumns) -> Columns {
     let mut middle = width;
     let threads = take(&mut middle, wants.threads, THREADS, PAGE_LEAST);
     let covered = wants.listing && threads == 0;
@@ -113,31 +113,33 @@ fn other(axis: Axis) -> Axis {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Laid {
+pub struct PaneLayout {
     pub panes: Vec<(Pane, Area)>,
     /// The pane that has the keys shows alone, the others hidden.
     pub alone: bool,
 }
 
-impl Laid {
+impl PaneLayout {
     pub fn area(&self, pane: Pane) -> Option<Area> {
         self.panes.iter().find(|(shown, _)| *shown == pane).map(|(_, area)| *area)
     }
 
     /// The pane across that edge of `pane` that shares the most of the edge, and the first of those that share as much.
     /// `None` at the panes' own edge, which a pane that shows alone has on every side.
-    pub fn beside(&self, pane: Pane, toward: Toward) -> Option<Pane> {
+    pub fn beside(&self, pane: Pane, toward: PaneDirection) -> Option<Pane> {
         let from = self.area(pane).filter(|_| !self.alone)?;
         let across = |area: &Area| match toward {
-            Toward::Left => area.x + area.width + RULE == from.x,
-            Toward::Right => from.x + from.width + RULE == area.x,
-            Toward::Up => area.y + area.height + RULE == from.y,
-            Toward::Down => from.y + from.height + RULE == area.y,
+            PaneDirection::Left => area.x + area.width + RULE == from.x,
+            PaneDirection::Right => from.x + from.width + RULE == area.x,
+            PaneDirection::Up => area.y + area.height + RULE == from.y,
+            PaneDirection::Down => from.y + from.height + RULE == area.y,
         };
         let shared = |area: &Area| {
             let (start, end, other_start, other_end) = match toward {
-                Toward::Left | Toward::Right => (from.y, from.y + from.height, area.y, area.y + area.height),
-                Toward::Up | Toward::Down => (from.x, from.x + from.width, area.x, area.x + area.width),
+                PaneDirection::Left | PaneDirection::Right => {
+                    (from.y, from.y + from.height, area.y, area.y + area.height)
+                }
+                PaneDirection::Up | PaneDirection::Down => (from.x, from.x + from.width, area.x, area.x + area.width),
             };
             end.min(other_end).saturating_sub(start.max(other_start))
         };
@@ -147,15 +149,15 @@ impl Laid {
 
     /// The pane the keys come to across the panes' own edge on that side: `keys` where it reaches that edge or shows
     /// alone, and else the first pane that reaches it.
-    pub fn entered(&self, edge: Toward, keys: Pane) -> Pane {
+    pub fn entered(&self, edge: PaneDirection, keys: Pane) -> Pane {
         let reach = |area: &Area| match edge {
-            Toward::Left => area.x,
-            Toward::Up => area.y,
-            Toward::Right => area.x + area.width,
-            Toward::Down => area.y + area.height,
+            PaneDirection::Left => area.x,
+            PaneDirection::Up => area.y,
+            PaneDirection::Right => area.x + area.width,
+            PaneDirection::Down => area.y + area.height,
         };
         let reaches = self.panes.iter().map(|(_, area)| reach(area));
-        let far = if matches!(edge, Toward::Left | Toward::Up) { reaches.min() } else { reaches.max() };
+        let far = if matches!(edge, PaneDirection::Left | PaneDirection::Up) { reaches.min() } else { reaches.max() };
         let mut at_edge = self.panes.iter().filter(|(_, area)| Some(reach(area)) == far).map(|(pane, _)| *pane);
         match self.alone || at_edge.clone().any(|pane| pane == keys) {
             true => keys,
@@ -166,10 +168,10 @@ impl Laid {
 
 /// Where the panes do not all keep their least, or one is zoomed, the pane that has the keys shows alone: a companion
 /// under the thread's bar and session row, which keep what the thread is and the limits in view.
-pub fn lay_out(panes: &Panes, width: u16, height: u16) -> Laid {
+pub fn lay_out(panes: &Panes, width: u16, height: u16) -> PaneLayout {
     let whole = Area { x: 0, y: 0, width, height };
     if !panes.zoomed() && fits(panes.tree(), width, height) {
-        return Laid { panes: placed(panes.tree(), width, height), alone: false };
+        return PaneLayout { panes: placed(panes.tree(), width, height), alone: false };
     }
     let panes = match panes.keys() {
         Pane::Thread => vec![(Pane::Thread, whole)],
@@ -181,7 +183,7 @@ pub fn lay_out(panes: &Panes, width: u16, height: u16) -> Laid {
             ]
         }
     };
-    Laid { panes, alone: true }
+    PaneLayout { panes, alone: true }
 }
 
 pub fn fits(node: &Node, width: u16, height: u16) -> bool {

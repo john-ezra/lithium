@@ -17,44 +17,44 @@ const THREAD: &str = "thread";
 
 /// What waits on the composer to go with the next message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Context {
+pub enum MessageContext {
     Comment(Comment),
     /// A thread for the agent to read, as T3 Code's "Add to chat" attaches a side chat.
-    Thread(Reference),
+    Thread(ThreadReference),
 }
 
 /// The comments among them, which alone a draft keeps.
-pub fn of(contexts: &[Context]) -> Vec<Comment> {
-    contexts.iter().filter_map(Context::comment).cloned().collect()
+pub fn of(contexts: &[MessageContext]) -> Vec<Comment> {
+    contexts.iter().filter_map(MessageContext::comment).cloned().collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reference {
+pub struct ThreadReference {
     pub thread: ThreadId,
     pub title: String,
 }
 
-impl Context {
+impl MessageContext {
     pub fn comment(&self) -> Option<&Comment> {
         match self {
-            Context::Comment(comment) => Some(comment),
-            Context::Thread(_) => None,
+            MessageContext::Comment(comment) => Some(comment),
+            MessageContext::Thread(_) => None,
         }
     }
 
     /// As its chip shows it.
     pub fn chip(&self) -> String {
         match self {
-            Context::Comment(comment) => format!("Comment {}", comment.label()),
-            Context::Thread(reference) => format!("Thread {}", reference.title),
+            MessageContext::Comment(comment) => format!("Comment {}", comment.label()),
+            MessageContext::Thread(reference) => format!("Thread {}", reference.title),
         }
     }
 
     /// The marker's words, as T3 Code's `kindDisplayName` names each kind, and its `ref`.
     fn marker(&self, number: usize) -> (&'static str, String, String) {
         match self {
-            Context::Comment(comment) => ("Review comment", comment.label(), format!("{KIND}-{}", number + 1)),
-            Context::Thread(reference) => {
+            MessageContext::Comment(comment) => ("Review comment", comment.label(), format!("{KIND}-{}", number + 1)),
+            MessageContext::Thread(reference) => {
                 ("Thread", reference.title.clone(), format!("{THREAD}_{}", reference.thread.0))
             }
         }
@@ -62,15 +62,15 @@ impl Context {
 
     fn kind(&self) -> &'static str {
         match self {
-            Context::Comment(_) => KIND,
-            Context::Thread(_) => THREAD,
+            MessageContext::Comment(_) => KIND,
+            MessageContext::Thread(_) => THREAD,
         }
     }
 
     fn payload(&self) -> String {
         match self {
-            Context::Comment(comment) => comment.payload(),
-            Context::Thread(Reference { thread, title }) => [
+            MessageContext::Comment(comment) => comment.payload(),
+            MessageContext::Thread(ThreadReference { thread, title }) => [
                 format!("title: {title}"),
                 format!("threadId: {}", thread.0),
                 format!(
@@ -100,14 +100,14 @@ pub struct Point {
 }
 
 /// A line of a file's change, as a comment quotes it.
-pub struct Quoted<'a> {
+pub struct QuotedLine<'a> {
     pub sign: char,
     pub old: Option<u64>,
     pub new: Option<u64>,
     pub text: &'a str,
 }
 
-impl Quoted<'_> {
+impl QuotedLine<'_> {
     pub fn point(&self) -> Option<Point> {
         match (self.sign, self.old, self.new) {
             ('-', Some(number), _) | (_, Some(number), None) => Some(Point { side: Side::Old, number }),
@@ -136,9 +136,9 @@ pub struct Comment {
 
 impl Comment {
     /// `None` where no line is quoted. `rows` are the places of the first and last of `lines`.
-    pub fn new(path: &str, section: &str, rows: (usize, usize), lines: &[Quoted], text: &str) -> Option<Self> {
+    pub fn new(path: &str, section: &str, rows: (usize, usize), lines: &[QuotedLine], text: &str) -> Option<Self> {
         let (first, last) = (lines.first()?.point()?, lines.last()?.point()?);
-        let side = |number: fn(&Quoted) -> Option<u64>| {
+        let side = |number: fn(&QuotedLine) -> Option<u64>| {
             let numbered: Vec<u64> = lines.iter().filter_map(number).collect();
             (numbered.first().copied().unwrap_or(0), numbered.len())
         };
@@ -185,8 +185,8 @@ impl Comment {
 }
 
 /// T3 Code's `rangeLabel`: the first and last line by the new file's number where they have one.
-fn range(lines: &[Quoted]) -> String {
-    let number = |line: &Quoted| line.new.or(line.old);
+fn range(lines: &[QuotedLine]) -> String {
+    let number = |line: &QuotedLine| line.new.or(line.old);
     let (Some(first), Some(last)) = (lines.first().and_then(number), lines.last().and_then(number)) else {
         return "line".to_owned();
     };
@@ -247,12 +247,12 @@ fn escaped(text: &str) -> String {
 
 /// The message's text as the agent receives it: what was typed, a marker for each context, and the envelope. Comments
 /// are numbered among themselves.
-pub fn sent(typed: &str, contexts: &[Context]) -> String {
+pub fn sent(typed: &str, contexts: &[MessageContext]) -> String {
     if contexts.is_empty() {
         return typed.to_owned();
     }
     let mut comments = 0;
-    let marked: Vec<(&Context, (&str, String, String))> = contexts
+    let marked: Vec<(&MessageContext, (&str, String, String))> = contexts
         .iter()
         .map(|context| {
             let marker = context.marker(comments);

@@ -5,9 +5,9 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, Choice, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits,
-    OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread,
-    ThreadId, Todo, TodoState, Used, Window,
+    AcceptedAnswers, Answer, Attachment, Choice, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Limit,
+    LimitReading, Limits, OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Task,
+    TaskStatus, Thread, ThreadId, Todo, TodoState, UsedPercent, Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -755,7 +755,7 @@ async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
         Some(Request {
             call: Some(thread.items[1].id),
             answer: Some(Answer::Deny),
-            takes: Takes { session: true, words: false }
+            takes: AcceptedAnswers { session: true, words: false }
         })
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
@@ -1116,10 +1116,10 @@ async fn what_codex_says_of_the_accounts_limits_is_shown_window_by_window_and_ne
     let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
     let window = |minutes: u32, used: Option<u8>, resets: u64| {
         let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models: None };
-        Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), Some(resets)).unwrap()
+        Limit::new(window, used.map(|used| UsedPercent::try_from(used).unwrap()), Some(resets)).unwrap()
     };
     assert_eq!(
-        windows.iter().map(|Heard { limit, .. }| limit.clone()).collect::<Vec<_>>(),
+        windows.iter().map(|LimitReading { limit, .. }| limit.clone()).collect::<Vec<_>>(),
         [
             window(300, None, 1_800_000_100),
             window(10_080, Some(41), 1_800_500_000),
@@ -1561,10 +1561,10 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     };
     assert_eq!((&before.settings, &after.settings), (&settings, &settings));
     let week = Window { minutes: NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
-    let weekly = Limit::new(week, Used::of_percent(0.0), Some(1_767_830_400)).unwrap();
+    let weekly = Limit::new(week, UsedPercent::of_percent(0.0), Some(1_767_830_400)).unwrap();
     for thread in [&before, &after] {
         let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
-        assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
+        assert_eq!(windows.iter().map(|LimitReading { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
     }
     let request = after.items.iter().find(|item| item.kind == PermissionRequest).unwrap();
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };

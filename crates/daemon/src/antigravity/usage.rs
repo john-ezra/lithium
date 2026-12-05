@@ -1,7 +1,7 @@
 //! `agy` counts two groups of models apart, Gemini's and the other makers', each with a five-hour and a weekly bucket.
 //! Each bucket becomes a window in Lithium's own values, never in `agy`'s words, which are its to change.
 
-use lithium_protocol::{Limit, Models, Used, Window};
+use lithium_protocol::{Limit, Models, UsedPercent, Window};
 use serde::Deserialize;
 use serde_json::Value;
 use std::num::NonZeroU32;
@@ -69,7 +69,7 @@ impl Bucket {
         let window = Window { minutes: NonZeroU32::new(minutes).expect("a window spans time"), models: Some(models) };
         let resets = self.reset_time.and_then(|at| at.parse::<jiff::Timestamp>().ok());
         let resets = resets.and_then(|at| u64::try_from(at.as_second()).ok()).filter(|at| *at > 0);
-        Limit::new(window, Used::of_percent((1.0 - self.remaining_fraction) * 100.0), resets)
+        Limit::new(window, UsedPercent::of_percent((1.0 - self.remaining_fraction) * 100.0), resets)
     }
 }
 
@@ -105,9 +105,9 @@ mod tests {
         let mut heard = limits(&printed(0.25)).unwrap();
         heard.sort_by_key(|limit| (limit.window().minutes, format!("{:?}", limit.window().models)));
         let mut expected = vec![
-            Limit::new(window(300, Models::Gemini), Used::of_percent(0.0), at("2026-12-03T02:36:22Z")),
-            Limit::new(window(10_080, Models::Gemini), Used::of_percent(75.0), at("2026-12-08T08:28:49Z")),
-            Limit::new(window(10_080, Models::ClaudeAndGpt), Used::of_percent(0.0), None),
+            Limit::new(window(300, Models::Gemini), UsedPercent::of_percent(0.0), at("2026-12-03T02:36:22Z")),
+            Limit::new(window(10_080, Models::Gemini), UsedPercent::of_percent(75.0), at("2026-12-08T08:28:49Z")),
+            Limit::new(window(10_080, Models::ClaudeAndGpt), UsedPercent::of_percent(0.0), None),
         ]
         .into_iter()
         .map(Option::unwrap)

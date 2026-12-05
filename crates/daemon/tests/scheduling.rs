@@ -4,7 +4,7 @@ use client::{Client, Run, SocketPath};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduledTask,
 };
-use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,8 +16,8 @@ struct Noting {
 }
 
 impl Agent for Noting {
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        if let Start::Message(text) = start {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if let TurnStart::Message(text) = start {
             self.given.lock().unwrap().push((text.to_owned(), now()));
         }
         Box::pin(async move {

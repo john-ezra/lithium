@@ -85,7 +85,7 @@ use lithium_protocol::{
 use machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
-use screen::Start;
+use screen::StartPage;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -322,8 +322,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         Request::Home { agent } if on.is_some() => {
             let (projects, _) = runtime.block_on(link.list())?;
             match list::projects_in_order(&projects).first() {
-                Some(project) => Start::New { agent, folder: project.folder.clone() },
-                None => Start::Home { agent },
+                Some(project) => StartPage::New { agent, folder: project.folder.clone() },
+                None => StartPage::Home { agent },
             }
         }
         Request::Home { agent } => {
@@ -336,8 +336,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
                 None => Vec::new(),
             };
             match here.filter(|folder| projects.iter().any(|project| project.folder == *folder)) {
-                Some(folder) => Start::New { agent, folder },
-                None => Start::Home { agent },
+                Some(folder) => StartPage::New { agent, folder },
+                None => StartPage::Home { agent },
             }
         }
         Request::Start { agent, folder } => {
@@ -349,11 +349,11 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
                 None => first_thread(&runtime.block_on(link.list())?.1, project.id),
             };
             match first {
-                Some(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
-                None => Start::New { agent, folder: project.folder },
+                Some(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),
+                None => StartPage::New { agent, folder: project.folder },
             }
         }
-        Request::Open(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
+        Request::Open(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
 
     let mut links = vec![(started_on, link)];
@@ -362,7 +362,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     }
 
     let app = App::new(screen::app_options())?;
-    let own = Own { home: std::env::var("HOME").ok(), state, interface };
+    let own = UserPlaces { home: std::env::var("HOME").ok(), state, interface };
     show(&app, links, machines, started_on, path, start, own);
     app.run()?;
     Ok(())
@@ -385,7 +385,7 @@ fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadI
 }
 
 /// The user's own places: their home, by which folders are named as shown, and where the interface keeps what it keeps.
-struct Own {
+struct UserPlaces {
     home: Option<String>,
     state: Option<PathBuf>,
     interface: Interface,
@@ -397,8 +397,8 @@ fn show(
     machines: Machines,
     on: Machine,
     path: PathBuf,
-    start: Start,
-    Own { home, state, interface }: Own,
+    start: StartPage,
+    UserPlaces { home, state, interface }: UserPlaces,
 ) {
     let mut links = Links::new(path, app.proxy());
     for machine in machines.all() {
@@ -409,13 +409,15 @@ fn show(
         }
     }
     let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
-    let terminal = Box::new(notify::Terminal);
+    let terminal = Box::new(notify::TerminalNotifier);
     let notifications = match &state {
         Some(state) => Notifications::in_state(state, terminal),
         None => Notifications::kept_nowhere(terminal),
     };
     let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
-    let visibility = state.as_deref().map_or_else(visibility::Kept::kept_nowhere, visibility::Kept::in_state);
+    let visibility = state
+        .as_deref()
+        .map_or_else(visibility::StoredVisibility::kept_nowhere, visibility::StoredVisibility::in_state);
     let look = match &state {
         Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
         None => theme::Look::kept_nowhere(),

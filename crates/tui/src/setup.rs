@@ -1,9 +1,9 @@
 //! A project's setup command, set as T3 Code sets the script that runs when a worktree is made: the command, and
 //! whether the agent waits for it to finish.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Awaited, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
 use crate::fit::{cut_end, wrapped};
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
@@ -16,7 +16,7 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-pub enum Set {
+pub enum SetupChoice {
     Back,
     /// The project's actions as they are to be kept, the setup command among them or gone.
     Actions(Vec<ProjectAction>),
@@ -117,10 +117,10 @@ impl SetupPage {
         self.field == Field::Command && !ours.iter().any(|ours| key.matches(*ours))
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Set> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<SetupChoice> {
         match () {
-            () if key.matches("escape") => return Some(Set::Back),
-            () if key.matches("enter") => return Some(Set::Actions(self.actions())),
+            () if key.matches("escape") => return Some(SetupChoice::Back),
+            () if key.matches("enter") => return Some(SetupChoice::Actions(self.actions())),
             () if key.matches("up") || key.matches("shift+tab") => self.field = Field::Command,
             () if key.matches("down") || key.matches("tab") => self.field = Field::Waits,
             () if self.field == Field::Waits && key.matches("space") => self.waits = !self.waits,
@@ -160,7 +160,7 @@ impl SetupPage {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.command.in_theme(&theme);
         let width = usize::from(self.room.width());
         let inside = width.saturating_sub(2);
@@ -189,25 +189,25 @@ impl Dialog for SetupPage {
         self.view.visible(false);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if self.passes(key) {
-            return Done::Passed;
+            return DialogOutcome::Passed;
         }
         match SetupPage::key(self, app, key) {
-            Some(Set::Back) => Done::Settings(None),
-            Some(Set::Actions(actions)) => {
+            Some(SetupChoice::Back) => DialogOutcome::Settings(None),
+            Some(SetupChoice::Actions(actions)) => {
                 let project = self.project.expect("the setup command shows only of a project");
                 let set = ClientMessage::SetProjectActions { project: project.id, actions };
-                match around.ask(project.machine, set, Awaited::SetActions) {
-                    true => Done::Settings(None),
-                    false => Done::Settings(Some("Not saved, as the daemon could not be reached.")),
+                match around.ask(project.machine, set, DialogRequest::SetActions) {
+                    true => DialogOutcome::Settings(None),
+                    false => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
                 }
             }
-            None => Done::Took,
+            None => DialogOutcome::Took,
         }
     }
 
-    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
         let field = self.rows.pointed(row)?;
         self.field = field;
         if field == Field::Command {
@@ -216,13 +216,13 @@ impl Dialog for SetupPage {
             app.blur()
         }
         Some(if field == Field::Waits {
-            key_named("space").map_or(Pointed::Marked, Pointed::Press)
+            key_named("space").map_or(PointerAction::Marked, PointerAction::Press)
         } else {
-            Pointed::Marked
+            PointerAction::Marked
         })
     }
 
-    fn draw(&mut self, app: &App, _: &dyn Around) {
+    fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         SetupPage::draw(self, app);
     }
 }

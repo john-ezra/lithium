@@ -93,12 +93,12 @@ fn put_away() -> Click {
 
 /// A popup held beside what it belongs to, which it leaves in sight, undimmed. A click off it still puts it away, as
 /// escape does, so that nothing under it is acted on while it shows.
-pub struct Held {
+pub struct AnchoredPopup {
     pub view: View,
     pub panel: View,
 }
 
-impl Held {
+impl AnchoredPopup {
     pub fn new(app: &App, clicks: &Clicks) -> Self {
         let panel = panel(app).absolute();
         let view = View::new(app)
@@ -134,7 +134,7 @@ pub fn content(app: &App, title: &Text, aside: Option<&Text>, body: &View, keys:
     View::new(app).column().child(&header).child(body).child(&keys).visible(false)
 }
 
-pub fn dress(app: &App, title: &Text, aside: Option<&Text>, keys: &Text) {
+pub fn apply_theme(app: &App, title: &Text, aside: Option<&Text>, keys: &Text) {
     let theme = app.theme();
     title.fg(theme.foreground);
     for quiet in aside.into_iter().chain([keys]) {

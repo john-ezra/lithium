@@ -6,10 +6,10 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reach {
     Open {
-        path: Named,
+        path: NamedPath,
     },
     Exec {
-        path: Named,
+        path: NamedPath,
     },
     Socket {
         family: i32,
@@ -33,13 +33,13 @@ pub enum Reach {
 
 /// `by` is `None` when the observer could not learn the program, which is also recorded as [`Reach::Unseen`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reached {
+pub struct ProgramReach {
     pub by: Option<PathBuf>,
     pub reach: Reach,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Named {
+pub struct NamedPath {
     /// With `.` and `..` taken by name alone.
     pub written: PathBuf,
     /// Every link followed and each `..` taken as the kernel takes them, as far as the path exists, and the rest as
@@ -49,7 +49,7 @@ pub struct Named {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Address {
-    Unix(Named),
+    Unix(NamedPath),
     /// Empty for an unnamed socket.
     Abstract(Vec<u8>),
     Inet(SocketAddr),
@@ -70,7 +70,7 @@ impl fmt::Display for Reach {
     }
 }
 
-impl fmt::Display for Named {
+impl fmt::Display for NamedPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.written.display())?;
         if self.leads_to != self.written {
