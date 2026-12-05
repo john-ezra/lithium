@@ -1,11 +1,9 @@
-//! What the page shows, and the one way it is replaced. A new thread whose start the daemon has been sent holds its
-//! first message, so it keeps the page until that start is over: answered, refused, or given up.
+//! What the page shows, and the one way it is replaced. A new thread whose start the daemon has been sent keeps the page
+//! until that start is over: answered, refused, or given up. The client library holds the start and its first message.
 
 use crate::conversation::Conversation;
-use lithium_client::comments::{self, MessageContext};
-use lithium_protocol::{ClientMessage, NewWorktree, RuntimeMode, Selection, SendId, Upload};
+use lithium_protocol::{RuntimeMode, Selection};
 use std::cell::RefCell;
-use std::io;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -15,10 +13,10 @@ pub enum PageContents {
 }
 
 impl PageContents {
-    pub fn starting(&self) -> Option<&PendingStart> {
+    pub fn starting(&self) -> bool {
         match self {
             PageContents::New(new) => new.starting(),
-            PageContents::Thread(_) => None,
+            PageContents::Thread(_) => false,
         }
     }
 }
@@ -36,7 +34,7 @@ impl Page {
 
     /// `None` while a new thread on the page is starting.
     pub fn leave(&self) -> Option<LeavePermit> {
-        self.0.starting().is_none().then_some(LeavePermit(()))
+        (!self.0.starting()).then_some(LeavePermit(()))
     }
 
     pub fn replace(&mut self, _: LeavePermit, shown: PageContents) -> PageContents {
@@ -53,8 +51,8 @@ impl Page {
     /// The page goes back to its box, and may be left. `None` where no new thread on it is starting.
     pub fn end_start(&mut self) -> Option<EndedStart> {
         let PageContents::New(new) = &mut self.0 else { return None };
-        let Stage::Starting(starting) = std::mem::replace(&mut new.stage, Stage::Typing) else { return None };
-        Some(EndedStart { starting: *starting, folder: new.folder.clone(), leave: LeavePermit(()) })
+        let Stage::Starting { then_new } = std::mem::replace(&mut new.stage, Stage::Typing) else { return None };
+        Some(EndedStart { then_new, folder: new.folder.clone(), leave: LeavePermit(()) })
     }
 }
 
@@ -73,7 +71,8 @@ pub enum PageContentsMut<'a> {
 }
 
 pub struct EndedStart {
-    pub starting: PendingStart,
+    /// Whether a new thread's page follows it.
+    pub then_new: bool,
     pub folder: String,
     pub leave: LeavePermit,
 }
@@ -106,58 +105,19 @@ impl UnstartedThread {
         Self::with(None, agent.map(|agent| Box::new((agent, selection))), folder)
     }
 
-    pub fn starting(&self) -> Option<&PendingStart> {
-        match &self.stage {
-            Stage::Starting(starting) => Some(starting),
-            Stage::Typing => None,
-        }
+    pub fn starting(&self) -> bool {
+        matches!(self.stage, Stage::Starting { .. })
     }
 
-    pub fn start(&mut self, starting: PendingStart) {
+    /// `then_new` says whether a new thread's page follows it.
+    pub fn start(&mut self, then_new: bool) {
         if let Stage::Typing = self.stage {
-            self.stage = Stage::Starting(Box::new(starting));
+            self.stage = Stage::Starting { then_new };
         }
     }
 }
 
 enum Stage {
     Typing,
-    Starting(Box<PendingStart>),
-}
-
-pub struct PendingStart {
-    start: SendId,
-    /// `None` where the daemon has yet to list its agents, which then starts it on its first.
-    pub agent: Option<String>,
-    /// `None` where its agent does not take the user's choice.
-    pub selection: Option<Box<Selection>>,
-    pub worktree: Option<NewWorktree>,
-    /// As typed, without its contexts.
-    pub first: String,
-    pub files: Vec<Upload>,
-    pub contexts: Vec<MessageContext>,
-    pub first_id: SendId,
-    pub then_new: bool,
-    pub alone: bool,
-}
-
-impl PendingStart {
-    pub fn new(
-        (agent, selection): (Option<String>, Option<Selection>),
-        worktree: Option<NewWorktree>,
-        first: &str,
-        (files, contexts): (Vec<Upload>, Vec<MessageContext>),
-    ) -> io::Result<Self> {
-        let (start, first_id) = (SendId::new()?, SendId::new()?);
-        let selection = selection.map(Box::new);
-        let first = first.to_owned();
-        let then_new = false;
-        Ok(Self { start, agent, selection, worktree, first, files, contexts, first_id, then_new, alone: false })
-    }
-
-    pub fn message(&self, folder: &str) -> ClientMessage {
-        let (agent, folder, worktree) = (self.agent.clone(), folder.to_owned(), self.worktree.clone());
-        let first = self.alone.then(|| comments::sent(&self.first, &self.contexts));
-        ClientMessage::Start { agent, folder, worktree, first, send_id: self.start }
-    }
+    Starting { then_new: bool },
 }
