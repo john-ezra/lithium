@@ -204,6 +204,11 @@ pub(crate) struct Activity {
     /// Set by the user, an agent, or a scheduled task, never by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<u64>,
+    /// When the user last sent it a message. A line written as someone else sends one holds what
+    /// [`Self::sent_or_made`] gave before it, so that the thread counts from then still. Absent from a line written
+    /// before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,8 +224,15 @@ impl Activity {
         self.made.max(self.resumed)
     }
 
-    pub(crate) fn resumed_at(self, at: u64) -> Self {
-        Self { resumed: Some(at), ..self }
+    /// What [`lithium_protocol::ThreadSummary::active`] says. A thread whose file does not keep when the user last
+    /// sent counts from whoever last did, as T3 Code counts a thread of an older server from its latest run.
+    pub(crate) fn sent_or_made(self) -> Option<u64> {
+        self.made.max(self.sent.or(self.resumed))
+    }
+
+    /// `unattended` as [`lithium_protocol::WaitingMessage::unattended`] says.
+    pub(crate) fn resumed_at(self, at: u64, unattended: bool) -> Self {
+        Self { resumed: Some(at), sent: if unattended { self.sent_or_made() } else { Some(at) }, ..self }
     }
 }
 
