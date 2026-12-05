@@ -415,7 +415,9 @@ async fn start(
     let (agent, _) = parent.runs_on();
     let held = parent.selection();
     let selection = held.map(|held| match model {
-        Some(id) => Selection { model: Some(daemon.reported_model(&agent, id)), options: Options::new(), ..held },
+        Some(id) => {
+            Selection { model: Some(daemon.agents().reported_model(&agent, id)), options: Options::new(), ..held }
+        }
         None => held,
     });
     let child = match daemon.store().reserve() {
@@ -471,7 +473,7 @@ async fn start(
 fn ran_on(daemon: &Daemon, parent: &Thread, task: u32, relaying: &mpsc::UnboundedSender<RelayMessage>, model: String) {
     let Some(task) = parent.tasks().get(task).filter(|task| task.ended.is_none()) else { return };
     let Some(held) = task.selection else { return };
-    let model = daemon.reported_model(&task.agent, model);
+    let model = daemon.agents().reported_model(&task.agent, model);
     if held.model.as_ref() == Some(&model) {
         return;
     }

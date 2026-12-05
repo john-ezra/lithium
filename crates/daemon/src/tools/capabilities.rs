@@ -54,9 +54,10 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         }
         let agents: Vec<Value> = caller
             .daemon
-            .told_agents(&agent)
+            .accounts()
+            .told_agents(caller.daemon.agents(), &agent)
             .into_iter()
-            .map(|agent| match (caller.daemon.chooses(&agent), caller.daemon.held_models(&agent)) {
+            .map(|agent| match (caller.daemon.agents().chooses(&agent), caller.daemon.agents().held_models(&agent)) {
                 (false, _) => json!({"agent": agent, "note": ON_ITS_DEFAULT}),
                 (true, models) => {
                     let mut said = json!({

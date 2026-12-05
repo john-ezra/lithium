@@ -123,7 +123,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     // A message sent again after a dropped link is answered as before and starts nothing.
                     if let Ok(Some(_)) = &sent {
                         if let Some(selection) = &selection {
-                            daemon.remember(&thread.runs_on().0, selection);
+                            daemon.remembered().remember(&thread.runs_on().0, selection);
                         }
                         daemon.projects().touch(thread.project());
                         crate::naming::title_first(daemon, &thread, send_id);
@@ -192,8 +192,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     served.head.read();
                 }
             }
-            ClientMessage::SetWriter { writer } => daemon.set_writer(writer),
-            ClientMessage::SetDefaultMode { mode } => daemon.set_default_mode(mode),
+            ClientMessage::SetWriter { writer } => daemon.remembered().set_writer(writer, daemon.agents()),
+            ClientMessage::SetDefaultMode { mode } => daemon.remembered().set_default_mode(mode),
             ClientMessage::Organize { thread: id, change } => {
                 let answer = match daemon.organize(id, change) {
                     Ok(()) => DaemonMessage::Organized { thread: id },
@@ -202,7 +202,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 self.writer.send(&answer).await?;
             }
             ClientMessage::ChangeAccount { change } => {
-                let answer = match daemon.change_account(change) {
+                let answer = match daemon.accounts().change(daemon.agents(), daemon.remembered(), change) {
                     Ok(account) => DaemonMessage::AccountChanged { account },
                     Err(reason) => DaemonMessage::Refused { reason },
                 };
@@ -234,7 +234,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 self.read(async move { DaemonMessage::Repositories { request, projects: repositories.await } });
             }
             ClientMessage::Models { agent } => {
-                let models = daemon.models(agent.clone());
+                let models = daemon.agents().models(agent.clone());
                 self.read(async move { DaemonMessage::Models { agent, models: models.await } });
             }
             ClientMessage::Content { sha256 } => {
@@ -247,7 +247,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 });
             }
             ClientMessage::Commands { agent, folder } => {
-                let commands = daemon.commands(&agent, &folder);
+                let commands = daemon.agents().commands(&agent, &folder);
                 self.read(async move { DaemonMessage::Commands { agent, folder, commands: commands.await } });
             }
             ClientMessage::Files { folder, query, request } => {

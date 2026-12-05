@@ -2,12 +2,17 @@
 //! kept before there were accounts runs on it; it is never removed. The values of an account's variables and its API
 //! key are kept in `accounts.json` and nowhere else: never in the log, a thread, or anything a client is sent.
 
-use crate::agent::{Asker, Commander, Constructor, Lister};
-use crate::daemon::Agents;
+use crate::account::Account;
+use crate::agent::{Agent, Asker, Commander, Constructor, Lister};
+use crate::agents::Agents;
+use crate::limits::LimitsPoller;
+use crate::remembered::Remembered;
 use crate::store::replace;
+use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{Account, AccountChange, Limits, SignIn};
+use lithium_protocol::{AccountChange, Limits, SignIn};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -204,12 +209,16 @@ pub(crate) struct Accounts {
     path: PathBuf,
     profiles: PathBuf,
     held: Mutex<Vec<LoadedAccount>>,
+    /// By id, as the threads run on them.
+    running: Mutex<HashMap<String, Account>>,
+    asking: LimitsPoller,
+    list: ListSender,
 }
 
 impl Accounts {
     /// An account of a provider the daemon lacks is kept as it is. A file that is there but cannot be read is left as
     /// it is, since writing over it would lose every account it holds.
-    pub(crate) fn open(path: PathBuf, profiles: PathBuf, agents: &Agents) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, profiles: PathBuf, agents: &Agents, list: ListSender) -> io::Result<Self> {
         let mut stored = match std::fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
@@ -257,10 +266,35 @@ impl Accounts {
                 agents.add(&account.stored.id, &account.stored.provider, account.launching.clone());
             }
         }
-        Ok(Self { path, profiles, held: Mutex::new(held) })
+        let (running, asking) = (Mutex::default(), LimitsPoller::default());
+        Ok(Self { path, profiles, held: Mutex::new(held), running, asking, list })
     }
 
-    pub(crate) fn listed(&self, agents: &Agents, limits: impl Fn(&str) -> Option<Limits>) -> Vec<Account> {
+    /// The one a thread of the agent `name` runs on, started as `launching` says.
+    pub(crate) fn of(&self, name: &str, agent: &dyn Agent, launching: LaunchSetup) -> Account {
+        let mut running = self.running();
+        let made = || Account::telling(agent.hears_limits(), self.list.clone());
+        let account = running.entry(name.to_owned()).or_insert_with(made).clone();
+        account.launched(launching);
+        account
+    }
+
+    /// The one whose limits are asked for outside any turn.
+    pub(crate) fn asked(&self, name: &str) -> Account {
+        let mut running = self.running();
+        running.entry(name.to_owned()).or_insert_with(|| Account::telling(true, self.list.clone())).clone()
+    }
+
+    pub(crate) fn asking(&self) -> &LimitsPoller {
+        &self.asking
+    }
+
+    fn limits(&self, name: &str) -> Option<Limits> {
+        self.running().get(name).map(Account::limits)
+    }
+
+    /// Those whose provider the daemon has.
+    pub(crate) fn listed(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
         let held = self.lock();
         held.iter()
             .filter_map(|account| {
@@ -271,21 +305,56 @@ impl Accounts {
                     Some(_) => SignIn::ApiKey,
                     None => SignIn::Login,
                 };
-                Some(Account {
+                Some(lithium_protocol::Account {
                     id: stored.id.clone(),
                     provider: stored.provider.clone(),
                     name: stored.name.clone(),
                     variables: stored.variables.iter().map(|variable| variable.name.clone()).collect(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
                     sign_in: provider.takes_key.then_some(sign_in),
-                    limits: limits(&stored.id).unwrap_or(unheard),
+                    limits: self.limits(&stored.id).unwrap_or(unheard),
                 })
             })
             .collect()
     }
 
-    /// The file keeps `change` before it is carried out. The error says, for the user, why nothing changed.
-    pub(crate) fn change(&self, agents: &Agents, change: AccountChange) -> Result<String, String> {
+    /// `own` is included so that the built-in test agent is named only to a thread on it.
+    pub(crate) fn told_agents(&self, agents: &Agents, own: &str) -> Vec<String> {
+        let accounts: Vec<String> = self.listed(agents).into_iter().map(|account| account.id).collect();
+        agents.names().into_iter().filter(|agent| agent == own || accounts.contains(agent)).collect()
+    }
+
+    /// The file keeps `change` before it is carried out, and the list is told of it. The error says, for the user, why
+    /// nothing changed.
+    pub(crate) fn change(
+        &self,
+        agents: &Agents,
+        remembered: &Remembered,
+        change: AccountChange,
+    ) -> Result<String, String> {
+        // Every change but a new name starts the account's program otherwise, which may sign it in to another account
+        // of the provider's.
+        let starts_otherwise = !matches!(change, AccountChange::Rename { .. });
+        let id = self.keep(agents, change)?;
+        agents.forget_models(&id);
+        if starts_otherwise {
+            self.asking.afresh(&id, || self.forget_limits(&id));
+        }
+        agents.follow_commands(&self.list);
+        // Fails only where no one follows the list. The agents that write are told again, as an account added or
+        // removed is one more or one fewer.
+        let _ = self.list.send(ListChange::Accounts);
+        remembered.tell_writer();
+        Ok(id)
+    }
+
+    fn forget_limits(&self, name: &str) {
+        if let Some(account) = self.running().get(name) {
+            account.forget();
+        }
+    }
+
+    fn keep(&self, agents: &Agents, change: AccountChange) -> Result<String, String> {
         let mut held = self.lock();
         let (index, mut stored) = match &change {
             AccountChange::Add { provider, name } => {
@@ -388,6 +457,11 @@ impl Accounts {
     fn lock(&self) -> MutexGuard<'_, Vec<LoadedAccount>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the accounts are consistent")
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<String, Account>> {
+        // Nothing panics while the lock is held, so it is never poisoned.
+        self.running.lock().expect("the accounts are consistent")
     }
 }
 
