@@ -168,13 +168,13 @@ impl Dialog for Fork {
         self.view.visible(false);
     }
 
-    /// The fork shows once the daemon answers, as a thread started here does.
+    /// The fork shows once the daemon answers, if the thread it was forked from still shows.
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
         match Fork::key(self, app, key, back) {
             Some(Chosen::Fork { thread, reply }) => {
                 let send_id = SendId::new().expect("the system has randomness");
                 if around.reachable() {
-                    around.ask(around.on(), ClientMessage::Fork { thread, reply, send_id }, Awaited::Fork);
+                    around.ask(around.on(), ClientMessage::Fork { thread, reply, send_id }, Awaited::Fork(thread));
                 }
                 Done::Close
             }
