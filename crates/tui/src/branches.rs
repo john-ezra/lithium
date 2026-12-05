@@ -1,8 +1,9 @@
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
@@ -66,14 +67,6 @@ impl BranchPicker {
         self.input.focus();
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
-    pub fn chooses_base(&self) -> bool {
-        self.base
-    }
-
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
         self.input.on_change(move |cx, _| typed(cx));
     }
@@ -100,11 +93,6 @@ impl BranchPicker {
             () => return None,
         };
         Some(chose)
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.cursor = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
     }
 
     fn take(&self, row: &Row, listed: Option<&BranchList>) -> Option<Chose> {
@@ -211,5 +199,50 @@ fn badge(branch: &Branch) -> Option<&'static str> {
         () if branch.remote.is_some() => Some("remote"),
         () if branch.default => Some("default"),
         () => None,
+    }
+}
+
+impl Dialog for BranchPicker {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, among the branches", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Branch)
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        let Some(chose) = BranchPicker::key(self, key, around.branches(), back) else { return Done::Passed };
+        match chose {
+            None => Done::Draw,
+            Some(Chose::Back) => Done::Close,
+            Some(Chose::Branch(branch)) if self.base => Done::Base(branch.name),
+            Some(Chose::Branch(branch)) => {
+                let shown = branch.local_name().to_owned();
+                Done::Switch { branch: branch.name, shown, create: false }
+            }
+            Some(Chose::Create(name)) => Done::Switch { branch: name.clone(), shown: name, create: true },
+        }
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.cursor = Some(self.window.pointed(row)?);
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        BranchPicker::draw(self, app, around.branches());
     }
 }
