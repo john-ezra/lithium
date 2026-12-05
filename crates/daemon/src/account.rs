@@ -2,7 +2,7 @@
 //! alone: after a restart they are not yet known until heard again.
 
 use crate::accounts::LaunchSetup;
-use crate::thread::{ListChange, ListSender, Record};
+use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{Limit, LimitReading, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,15 +13,15 @@ pub(crate) struct Account(Arc<Mutex<AccountState>>);
 struct AccountState {
     limits: Limits,
     list: Option<ListSender>,
-    threads: Vec<(u64, Arc<Record>)>,
+    threads: Vec<(u64, Shows)>,
     next: u64,
     launching: LaunchSetup,
 }
 
 impl AccountState {
     fn tell(&self) {
-        for (_, record) in &self.threads {
-            record.show_limits(&self.limits);
+        for (_, shows) in &self.threads {
+            shows(&self.limits);
         }
         if let Some(list) = &self.list {
             // Fails only where no one follows the list.
@@ -29,6 +29,9 @@ impl AccountState {
         }
     }
 }
+
+/// Shows the account's limits in one thread.
+type Shows = Box<dyn Fn(&Limits) + Send>;
 
 pub(crate) struct LimitsFollower {
     account: Account,
@@ -69,13 +72,13 @@ impl Account {
         self.lock().limits.clone()
     }
 
-    /// The thread shows the limits until the returned [`LimitsFollower`] is dropped.
-    pub(crate) fn follow(&self, record: &Arc<Record>) -> LimitsFollower {
+    /// The thread `shows` the limits until the returned [`LimitsFollower`] is dropped.
+    pub(crate) fn follow(&self, shows: impl Fn(&Limits) + Send + 'static) -> LimitsFollower {
         let mut held = self.lock();
-        record.show_limits(&held.limits);
+        shows(&held.limits);
         let key = held.next;
         held.next += 1;
-        held.threads.push((key, record.clone()));
+        held.threads.push((key, Box::new(shows)));
         LimitsFollower { account: self.clone(), key }
     }
 

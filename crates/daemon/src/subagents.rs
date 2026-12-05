@@ -3,7 +3,7 @@
 use crate::agent::{Agent, ItemInput, OpenItem, Turn, TurnFailed, TurnFuture, TurnStart};
 use crate::daemon::Daemon;
 use crate::delegation;
-use crate::thread::{Record, SentMessage, TaskStart, Thread};
+use crate::thread::{SentMessage, TaskStart, Thread, TurnRecord};
 use lithium_protocol::{ItemId, ItemKind, Options, Selection, SendId, Task, TaskStatus, ThreadId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,14 +105,14 @@ pub struct NewSubagent {
 
 #[derive(Clone)]
 pub struct Subagents {
-    record: Arc<Record>,
+    record: TurnRecord,
 }
 
 /// Unique across every thread.
 static KEYS: AtomicU64 = AtomicU64::new(0);
 
 impl Subagents {
-    pub(crate) fn of(record: Arc<Record>) -> Self {
+    pub(crate) fn of(record: TurnRecord) -> Self {
         Self { record }
     }
 
@@ -133,7 +133,7 @@ impl Subagents {
     }
 }
 
-fn told(record: &Arc<Record>, within: Option<u64>, started: NewSubagent) -> Subagent {
+fn told(record: &TurnRecord, within: Option<u64>, started: NewSubagent) -> Subagent {
     let subagent = Subagent { key: KEYS.fetch_add(1, Ordering::Relaxed), record: record.clone(), within };
     subagent.say(SubagentEvent::Started { at: subagent.place(), key: subagent.key, started });
     subagent
@@ -142,7 +142,7 @@ fn told(record: &Arc<Record>, within: Option<u64>, started: NewSubagent) -> Suba
 /// Dropping it says the agent tells of the subagent no more.
 pub struct Subagent {
     key: u64,
-    record: Arc<Record>,
+    record: TurnRecord,
     within: Option<u64>,
 }
 
