@@ -61,10 +61,10 @@ use lithium_client::request::Request;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::machines::{MachinesAnswer, Member, UnusedCode};
 use lithium_protocol::{
-    Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head, ItemId,
-    ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice, Reply,
-    Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    Upload, Writer,
+    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
+    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice,
+    Reply, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, WrapMode};
@@ -1493,8 +1493,7 @@ impl Screen {
             () if key.matches("down") => Some(Direction::Forward),
             () => None,
         };
-        // A subagent's child takes no message, to recall one into.
-        let recalls = !took && self.subagent_parent().is_none();
+        let recalls = !took && self.shown_allows(Action::Send);
         let recalled = recalls && direction.is_some_and(|direction| self.recall(direction));
         self.refresh(app);
         self.carry_out(app, &Held::Page(conversation), asks);
@@ -1913,8 +1912,7 @@ impl Screen {
         let views = self.has_views();
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let choosing = self.to_start();
-        // A subagent's child takes no message, and runs only as its provider has it.
-        let subagent = thread.is_some() && self.subagent_parent().is_some();
+        let takes = thread.as_ref().is_some_and(|conversation| conversation.thread().allows(Action::Send));
         if self.lists(command) {
             let (folder, agent, project) = self.here();
             return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
@@ -1951,9 +1949,11 @@ impl Screen {
             }
             Command::Model | Command::Effort | Command::Mode => {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
-                reachable && !self.starting() && chooses && !subagent
+                reachable && !self.starting() && chooses && (thread.is_none() || takes)
             }
-            Command::SettleCurrent => self.shown_summary().is_some_and(|thread| thread.place.archived.is_none()),
+            Command::SettleCurrent => {
+                self.shown_summary().is_some_and(|thread| thread.allows(crate::list::settling(thread)))
+            }
             Command::ThreadActionsCurrent => {
                 !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
             }
@@ -1964,8 +1964,8 @@ impl Screen {
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
             Command::Image => self.message_box.attaching(editing),
-            Command::Queue => reachable && thread.is_some() && !editing && !subagent,
-            Command::SendNow | Command::EditQueued => reachable && thread.is_some() && !subagent,
+            Command::Queue => reachable && takes && !editing,
+            Command::SendNow | Command::EditQueued => reachable && takes,
             Command::SendInBackground => reachable && choosing && self.message_box.typed_any(),
             Command::SendAndNew => reachable && thread.is_some() && !editing && self.message_box.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
@@ -2586,7 +2586,8 @@ impl Screen {
         let naming = choosing && self.choice.has_keyboard();
         let Queue { editing, held } = queue;
         let subagent = self.subagent_parent().is_some();
-        let sends = reachable && !naming && !self.rewinding_shown() && !subagent && !self.unplaced();
+        let takes = matches!(*self.shown, PageContents::New(_)) || self.shown_allows(Action::Send);
+        let sends = reachable && !naming && !self.rewinding_shown() && takes && !self.unplaced();
         let resumes = held && self.message_box.text().trim().is_empty() && !self.message_box.carries();
         let sendable = self.message_box.typed_any();
         let on_button = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::Button);
@@ -4107,13 +4108,14 @@ impl Screen {
         }
     }
 
-    /// A thread shown that is neither a side chat nor a subagent's own, whose conversation is its provider's.
     fn side_chats(&self) -> bool {
+        self.reachable() && !self.starting() && self.shown_allows(Action::SideChat)
+    }
+
+    /// As the copy of the thread shown says; nothing where no thread shows.
+    fn shown_allows(&self, action: Action) -> bool {
         let PageContents::Thread(conversation) = &*self.shown else { return false };
-        let conversation = conversation.borrow();
-        let thread = conversation.thread();
-        let native = thread.delegated_from.as_ref().is_some_and(|from| from.native);
-        self.reachable() && !self.starting() && thread.side_chat_of().is_none() && !native
+        conversation.borrow().thread().allows(action)
     }
 
     /// The thread `id` is a side chat beside, as its summary or its copy here says.

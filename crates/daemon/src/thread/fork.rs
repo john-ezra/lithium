@@ -3,11 +3,9 @@
 
 use super::{Record, Thread};
 use crate::agent::{Agent, Conversation, Fork as Forked};
-use lithium_protocol::{ForkedFrom, Item, ItemId, ItemKind, ProjectId, Selection, Thread as Snapshot, TurnEnd};
+use lithium_protocol::{Action, ForkedFrom, Item, ItemId, ItemKind, ProjectId, Selection, Thread as Snapshot, TurnEnd};
 use std::collections::HashSet;
 use std::sync::Arc;
-
-const PROVIDERS_OWN: &str = "a subagent's conversation is its provider's own, and cannot be forked";
 
 /// As T3 Code titles one until its first message does.
 const SIDE_CHAT: &str = "Side chat";
@@ -132,8 +130,8 @@ fn holder(record: &Arc<Record>, item: ItemId) -> Option<Arc<Record>> {
 fn fork_from(record: &Record, reply: ItemId) -> Result<ForkedFrom, String> {
     let state = record.lock();
     let thread = state.log.thread();
-    if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-        return Err(PROVIDERS_OWN.to_owned());
+    if let Some(refused) = thread.refuses(Action::Fork) {
+        return Err(refused.to_owned());
     }
     let at = thread.items.iter().position(|item| item.id == reply);
     let Some(at) = at.filter(|at| thread.items[*at].kind == ItemKind::AssistantText) else {
@@ -156,11 +154,8 @@ fn fork_from(record: &Record, reply: ItemId) -> Result<ForkedFrom, String> {
 fn side_chat_from(record: &Record) -> Result<ForkedFrom, String> {
     let state = record.lock();
     let thread = state.log.thread();
-    if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-        return Err(PROVIDERS_OWN.to_owned());
-    }
-    if thread.forked_from.as_ref().is_some_and(|from| from.side_chat) {
-        return Err("a side chat cannot start a side chat of its own".to_owned());
+    if let Some(refused) = thread.refuses(Action::SideChat) {
+        return Err(refused.to_owned());
     }
     let cut = |item: &Item| matches!(item.kind, ItemKind::Failure | ItemKind::Interruption);
     let whole = thread.turns.iter().rev().copied().find(|turn| {
