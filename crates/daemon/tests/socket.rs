@@ -4,10 +4,12 @@ use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
     Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
-    Question, Reply, Request, SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
+    Question, Reply, Request, SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadState,
+    ThreadSummary, Unloadable, decode, encode,
 };
 use lithiumd::{
-    Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Agents, FromUser, LocalSocket, REPLY, Start, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture,
+    WakeFuture,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -844,6 +846,59 @@ fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others
     assert!(matches!(refused, Some(DaemonMessage::Refused { .. })), "the orphan was opened: {refused:?}");
     assert_eq!(std::fs::read_to_string(&orphan_file).unwrap(), contents, "the orphan's file was changed");
     assert_eq!(answered.items.last().unwrap().text, REPLY);
+}
+
+/// The list is too long to know by heart, so a thread the daemon does not load would otherwise go missing unsaid.
+#[test]
+fn a_list_says_which_stored_threads_the_daemon_did_not_load_and_why() {
+    let path = SocketPath::new();
+    let first =
+        Run::start(&path, agents(Duration::ZERO).register("gone", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
+    let [loaded, damaged, newer, orphan] = first.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut threads = Vec::new();
+        for agent in ["test", "test", "test", "gone"] {
+            let mut thread = client.start(agent, &temp_folder()).await;
+            client.exchange(&mut thread, "One").await;
+            threads.push(thread.id);
+        }
+        threads.try_into().unwrap()
+    });
+    first.stop();
+    let file = |id: ThreadId| path.state().join("threads").join(format!("{}.jsonl", id.0));
+    let rewrite = |id, line: usize, change: &dyn Fn(&str) -> String| {
+        let contents = std::fs::read_to_string(file(id)).unwrap();
+        let mut lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+        assert!(lines.len() > line + 1, "the line changed would be the last: {contents}");
+        lines[line] = change(&lines[line]);
+        std::fs::write(file(id), lines.join("\n") + "\n").unwrap();
+    };
+    rewrite(damaged, 1, &|_| "{\"type\": not json".to_owned());
+    let version = |version| format!("\"version\":{version},");
+    rewrite(newer, 0, &|header| header.replace(&version(THREAD_VERSION), &version(THREAD_VERSION + 1)));
+
+    let second = Run::start(&path, agents(Duration::ZERO));
+    let (listed, mut not_loaded) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::List).await;
+        let mut listed = Vec::new();
+        loop {
+            match client.message().await {
+                Some(DaemonMessage::List { threads, .. }) => listed = threads.iter().map(|thread| thread.id).collect(),
+                Some(DaemonMessage::NotLoaded { threads }) => break (listed, threads),
+                Some(_) => {}
+                None => panic!("the daemon closed the connection"),
+            }
+        }
+    });
+
+    assert_eq!(listed, [loaded]);
+    not_loaded.sort_unstable_by(|one, other| one.file.cmp(&other.file));
+    let said = |id, why| ThreadNotLoaded { file: file(id).display().to_string(), why };
+    let mut expected =
+        vec![said(damaged, Unloadable::Unreadable), said(newer, Unloadable::Newer), said(orphan, Unloadable::NoAgent)];
+    expected.sort_unstable_by(|one, other| one.file.cmp(&other.file));
+    assert_eq!(not_loaded, expected);
 }
 
 #[test]
