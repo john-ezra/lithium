@@ -195,10 +195,11 @@ pub fn build(
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let clipboard: Clipboard = Rc::new(clipboard);
     let keys = Rc::new(RefCell::new(keys));
-    let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
+    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
     });
+    list.list_every_project(interface.lists_every_project());
     let named = || KeysLine::new(&keys, &clicks);
     let changes = Changes::new(app, &rooms.changes, named(), &clicks);
     let launcher = Launcher::new(app, &rooms.launcher, &clicks);
@@ -4494,6 +4495,11 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
+            Act::EveryProject(every) => {
+                self.interface.list_every_project(every);
+                self.list.list_every_project(every);
+                self.list_changed(app);
+            }
             Act::Accounts => self.cover(app, Over::Accounts),
             Act::Writer => self.cover(app, Over::Writer),
             Act::Project(project) => self.show_defaults(app, project),
@@ -4524,6 +4530,7 @@ impl Screen {
             themes: self.look.offered(),
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
+            every_project: self.interface.lists_every_project(),
             accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
             writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
             mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),

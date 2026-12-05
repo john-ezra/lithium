@@ -111,7 +111,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     linear.json          the Linear API key and each project's teams
     machines/            this machine's key and its group
     keybindings.json     your own keys, if you set any
-    interface.json       which columns are hidden, the panes each thread had open, and the project last used
+    interface.json       which columns are hidden, whether every project is listed, the panes each thread had open, and the project last used
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
