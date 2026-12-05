@@ -2026,7 +2026,11 @@ impl Screen {
         let right =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
-        let on = on.or_else(|| self.link_under(app, event));
+        // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
+        let on = match on {
+            Some(Click::Key(_)) => on,
+            on => self.link_under(app, event).or(on),
+        };
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.refused.visible(false);
