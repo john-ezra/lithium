@@ -160,6 +160,8 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
+| Start a side chat | `thread.sideChat` | Ctrl+Alt+A | A thread's page |
+| Add side chat to the thread's message | `sideChat.addToChat` | Ctrl+Alt+A | A side chat's pane |
 | Show agents | `thread.agents` | Alt+A | The page and the list |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
 | Choose model | `modelPicker.toggle` | Alt+M | The page and the list |

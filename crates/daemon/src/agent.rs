@@ -184,8 +184,20 @@ pub struct Fork {
     /// and the fork carries on from `history` instead.
     pub native: Option<(String, Option<String>)>,
     /// The conversation through that turn, from Lithium's own record, in words for an agent; given ahead of the fork's
-    /// first message by an agent that does not carry the conversation on natively.
-    pub history: String,
+    /// first message by an agent that does not carry the conversation on natively. `None` where nothing was forked.
+    pub history: Option<String>,
+    /// A side chat's, in words for an agent: what it is, and what the thread it is beside has done since that turn.
+    /// Given ahead of its first message however the conversation is carried on.
+    pub note: Option<String>,
+}
+
+impl Fork {
+    /// What goes ahead of the fork's first message, by an agent that carries the conversation on natively or not.
+    pub fn preface(&self, natively: bool) -> Option<String> {
+        let history = self.history.as_deref().filter(|_| !natively);
+        let parts: Vec<&str> = history.into_iter().chain(self.note.as_deref()).collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
 }
 
 /// In words for the user.

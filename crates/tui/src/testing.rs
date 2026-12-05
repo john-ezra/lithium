@@ -5,7 +5,7 @@ use crate::keys::Keys;
 use crate::link::{Disconnected, Reach};
 use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
-use crate::screen::{Start, build};
+use crate::screen::{Start, app_options, build};
 use crate::theme::Look;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
@@ -186,7 +186,7 @@ fn built(
     on: Machine,
     mut sent: impl FnMut(Machine, ClientMessage) + 'static,
 ) -> TestApp {
-    let app = TestApp::new(width, height);
+    let app = TestApp::with_options(width, height, app_options());
     let notifications = Notifications::kept_nowhere(Box::new(Told));
     let home = Some("/home/someone".to_owned());
     build(
@@ -533,6 +533,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         head,
         worktree,
         parent,
+        side_chat: false,
         place,
         unseen,
         titling,

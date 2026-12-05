@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 84;
+pub const PROTOCOL_VERSION: u32 = 85;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +122,13 @@ pub enum ClientMessage {
     Fork {
         thread: ThreadId,
         reply: ItemId,
+        send_id: SendId,
+    },
+    /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended
+    /// whole, or of nothing where none has, that shows none of its items and is told, with its first message, what
+    /// `thread` has done since. Answered as a start is, `send_id` included.
+    SideChat {
+        thread: ThreadId,
         send_id: SendId,
     },
     /// Answered with [`DaemonMessage::List`], then a [`DaemonMessage::Listed`] for each start and each change of a
@@ -1024,9 +1031,13 @@ pub struct ThreadSummary {
     pub head: Option<Head>,
     /// As [`Thread::worktree`] gives it.
     pub worktree: bool,
-    /// The thread that delegated a task to this one, as [`Thread::delegated_from`] gives it.
+    /// The thread that delegated a task to this one, as [`Thread::delegated_from`] gives it, or that this one is a side
+    /// chat beside, as [`Thread::forked_from`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
+    /// It is a side chat beside `parent`, which opens beside it rather than as the thread shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_chat: bool,
     /// As [`Thread::unseen`] gives it.
     #[serde(default)]
     pub unseen: bool,
@@ -1532,14 +1543,18 @@ pub struct DelegatedFrom {
 }
 
 /// A fork's items start with those of the thread it was forked from, through the end of the turn it was forked at, as
-/// that thread holds them while it has them; its own follow, numbered after them.
+/// that thread holds them while it has them; its own follow, numbered after them. A side chat shows none of them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkedFrom {
     pub thread: ThreadId,
-    /// The item that opened the turn.
-    pub turn: ItemId,
-    /// Also the fork's title.
+    /// The item that opened the turn. `None` only for a side chat started before the thread's first turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<ItemId>,
+    /// Its title until its first message titles it.
     pub title: String,
+    /// A side chat beside `thread`, as [`ClientMessage::SideChat`] starts one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_chat: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2790,6 +2805,11 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
+    /// The thread this one is a side chat beside.
+    pub fn side_chat_of(&self) -> Option<ThreadId> {
+        self.forked_from.as_ref().filter(|from| from.side_chat).map(|from| from.thread)
+    }
+
     pub fn title(&self) -> Cow<'_, str> {
         if let Some(renamed) = self.renamed.as_ref().or(self.titled.as_ref()) {
             return Cow::Borrowed(renamed);
@@ -2852,7 +2872,8 @@ impl Thread {
             state: self.state(),
             head: self.head.clone(),
             worktree: self.worktree,
-            parent: self.delegated_from.as_ref().map(|from| from.thread),
+            parent: self.delegated_from.as_ref().map(|from| from.thread).or(self.side_chat_of()),
+            side_chat: self.side_chat_of().is_some(),
             unseen: self.unseen(),
             place: self.place,
             titling: self.titling,

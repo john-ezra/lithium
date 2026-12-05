@@ -181,8 +181,12 @@ mod tests {
         settled(&app);
         let mut fork = earlier();
         fork.id = ThreadId(2);
-        fork.forked_from =
-            Some(ForkedFrom { thread: THREAD, turn: ItemId(0), title: "Earlier question fork".to_owned() });
+        fork.forked_from = Some(ForkedFrom {
+            thread: THREAD,
+            turn: Some(ItemId(0)),
+            title: "Earlier question fork".to_owned(),
+            side_chat: false,
+        });
         app.proxy().send(DaemonMessage::Opened { thread: fork }).unwrap();
         let shown = settled(&app);
 

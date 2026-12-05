@@ -231,7 +231,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
-        forked_from: Some(ForkedFrom { thread: ThreadId(3), turn: ItemId(1), title: text.clone() }),
+        forked_from: Some(ForkedFrom {
+            thread: ThreadId(3),
+            turn: Some(ItemId(1)),
+            title: text.clone(),
+            side_chat: true,
+        }),
         turns: vec![ItemId(0), ItemId(7)],
         inherited_turns: vec![ItemId(8)],
         turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1_764_547_260_000 }],
@@ -293,6 +298,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::RemoveWaiting { thread, item });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() });
+    round_trip(&ClientMessage::SideChat { thread, send_id: SendId::new().unwrap() });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Stop { thread });
     round_trip(&ClientMessage::StopSubagent { thread, task: 2 });
