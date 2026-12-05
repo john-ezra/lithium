@@ -6,7 +6,7 @@ use crate::agent::{
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
 use crate::naming::{ConversationMessage, TitleRequest, TitledFrom};
-use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread};
+use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
@@ -26,8 +26,9 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
-/// A client further behind than this is sent a fresh snapshot instead.
-const EVENT_BACKLOG: usize = 1024;
+mod log;
+
+use log::{Log, Shown};
 
 /// Each change goes here before the thread's own clients hear of it.
 pub(crate) type ListSender = broadcast::Sender<ListChange>;
@@ -229,7 +230,8 @@ impl Thread {
         let mut news = Vec::new();
         for read in reads {
             let WatchRead { host, repository, number, started, watch, snapshot, news: found } = read;
-            let Some(link) = state.thread.pull_requests.iter().find(|link| link.names(&host, &repository, number))
+            let Some(link) =
+                state.log.thread().pull_requests.iter().find(|link| link.names(&host, &repository, number))
             else {
                 continue;
             };
@@ -239,21 +241,18 @@ impl Thread {
             let watched = link.watch.as_deref() != Some(&watch);
             if let Some(snapshot) = snapshot.filter(|snapshot| link.snapshot.as_ref() != Some(snapshot)) {
                 let (host, repository) = (host.clone(), repository.clone());
-                Record::publish_locked(
-                    &mut state,
-                    ThreadEvent::PullRequestSynced { host, repository, number, snapshot },
-                );
+                state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
             }
             if watched {
                 let watch = Box::new(watch);
-                Record::publish_locked(&mut state, ThreadEvent::PullRequestWatched { host, repository, number, watch });
+                state.log.publish(ThreadEvent::PullRequestWatched { host, repository, number, watch });
             }
             news.extend(found);
         }
         let Some((text, summary)) = watch::wake(news) else { return };
-        let (item, held) = (state.next_id(), Record::arrives_held(&state));
+        let (item, held) = (state.log.next_id(), Record::arrives_held(&state));
         let woken = ThreadEvent::WakeWaiting { item, text, tasks: Vec::new(), news: Some(summary), held };
-        let queued = Record::publish_locked(&mut state, woken);
+        let queued = state.log.publish(woken);
         if queued && !held {
             Record::ahead_of_held(&mut state, item);
         }
@@ -299,13 +298,13 @@ impl Thread {
         waits: bool,
     ) -> Option<(ItemId, oneshot::Receiver<()>)> {
         let mut state = self.record.lock();
-        state.events.as_ref()?;
-        let item = state.next_id();
+        state.log.live()?;
+        let item = state.log.next_id();
         let started = ThreadEvent::ItemStarted { item, kind: ItemKind::Setup, text: name.to_owned(), at: None };
-        if !Record::publish_locked(&mut state, started) {
+        if !state.log.publish(started) {
             return None;
         }
-        Record::publish_locked(&mut state, ThreadEvent::InputGiven { item, input: Input::Command { command } });
+        state.log.publish(ThreadEvent::InputGiven { item, input: Input::Command { command } });
         let (stop, stopped) = oneshot::channel();
         state.setup = Some(SettingUp { item: Some(item), waits, stop: Some(stop) });
         drop(state);
@@ -321,15 +320,15 @@ impl Thread {
     pub(crate) fn end_setup(&self, item: ItemId, attachments: Vec<Attachment>, failed: Option<&str>, stopped: bool) {
         let mut state = self.record.lock();
         let Some(setup) = state.setup.take_if(|setup| setup.item == Some(item)) else { return };
-        Record::tell_locked(&mut state, ThreadEvent::SetupPrinted { lines: Vec::new() });
+        state.log.show(Shown::SetupPrinted(Vec::new()));
         for attachment in attachments {
-            Record::publish_locked(&mut state, ThreadEvent::AttachmentAdded { item, attachment });
+            state.log.publish(ThreadEvent::AttachmentAdded { item, attachment });
         }
         let ended = match failed {
             Some(_) => ThreadEvent::ItemFailed { item, at: None },
             None => ThreadEvent::ItemCompleted { item, at: None },
         };
-        Record::publish_locked(&mut state, ended);
+        state.log.publish(ended);
         if let Some(why) = failed.filter(|_| setup.waits && !stopped) {
             state.setup_failed = Some(format!(
                 "The setup command {why}, so this message was not given to the agent. Send it again to start the agent \
@@ -411,7 +410,7 @@ async fn answer(
     mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
     let Answering { record, store, account, checkpoints } = answering;
-    let folder = record.peek().thread.folder.clone();
+    let folder = record.peek().log.thread().folder.clone();
     // An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     let mut listening = true;
     // How many turns the thread had when the last turn here ended and its checkpoint was made, or found not makeable,
@@ -639,7 +638,7 @@ pub struct HeldSummary<'a>(LockedState<'a>);
 
 impl HeldSummary<'_> {
     pub fn summary(&self) -> &ThreadSummary {
-        &self.0.summary
+        self.0.log.summary()
     }
 }
 
@@ -717,19 +716,7 @@ impl ForkPoint {
 }
 
 struct State {
-    thread: Snapshot,
-    /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
-    resting: bool,
-    /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
-    /// one still set aside.
-    rests: u64,
-    next_item: u64,
-    journal: Journal,
-    /// `None` once the thread is deleted, which ends the events of each subscriber.
-    events: Option<Followers>,
-    /// As last sent to `list`.
-    summary: ThreadSummary,
-    list: ListSender,
+    log: Log,
     /// Only a turn this daemon started.
     turn: Option<LiveTurn>,
     /// Handed to the agent and yet to be taken up: the agent's already, through any turn set aside before the agent
@@ -748,7 +735,6 @@ struct State {
     setup: Option<SettingUp>,
     /// Given as the failure of the next message's turn.
     setup_failed: Option<String>,
-    activity: Activity,
     /// The commands the agent waits for that its program stopped listing while no turn ran. They are shown still, since
     /// the agent is woken to their end only as its next turn begins.
     ended: Vec<String>,
@@ -756,29 +742,6 @@ struct State {
     kept: Option<String>,
     /// By the item that opened each turn, as [`crate::agent::Turn::mark`] marked its end.
     marks: HashMap<ItemId, String>,
-}
-
-/// Those told of a thread's changes.
-#[derive(Default)]
-struct Followers {
-    channel: Channel,
-    watchers: Vec<Watcher>,
-}
-
-type Watcher = Box<dyn Fn(&ThreadEvent) + Send>;
-
-/// Made as the first follows and dropped as the last goes: a channel allocates its whole backlog at once, some quarter
-/// of a megabyte, which a thread nobody follows would hold for nothing.
-type Channel = Option<broadcast::Sender<ThreadEvent>>;
-
-impl Followers {
-    fn tell(&self, event: ThreadEvent) {
-        self.watchers.iter().for_each(|watcher| watcher(&event));
-        if let Some(channel) = &self.channel {
-            // No followers is not a failure: the record still holds the change.
-            let _ = channel.send(event);
-        }
-    }
 }
 
 /// A thread's changes from when it was followed, which end once the thread is deleted.
@@ -805,13 +768,7 @@ impl Drop for Changes {
     fn drop(&mut self) {
         let Some(thread) = self.thread.upgrade() else { return };
         let Ok(state) = thread.lock() else { return };
-        let mut state = LockedState(state);
-        // To follow takes this lock, so a count of one is this follower alone.
-        if let Some(followers) = &mut state.events
-            && followers.channel.as_ref().is_some_and(|channel| channel.receiver_count() == 1)
-        {
-            followers.channel = None;
-        }
+        LockedState(state).log.leaving();
     }
 }
 
@@ -860,26 +817,18 @@ struct LiveTurn {
 }
 
 impl State {
-    fn next_id(&mut self) -> ItemId {
-        let id = ItemId(self.next_item);
-        self.next_item += 1;
-        id
-    }
-
     /// Whether the conversation stays in memory: while a turn or the project's setup runs, while anyone follows the
     /// thread, and while it watches a pull request, which reads its commands at each look. [`Snapshot::rest`] says
     /// what else keeps it.
     fn needed(&self) -> bool {
-        let followed = self.events.as_ref().is_some_and(|followers| followers.channel.is_some());
-        self.turn.is_some() || self.setup.is_some() || followed || self.thread.watched().next().is_some()
+        let watching = self.log.thread().watched().next().is_some();
+        self.turn.is_some() || self.setup.is_some() || self.log.followed() || watching
     }
 
-    /// Sets the conversation aside unless something needs it. Only once the file has every change recorded: until
-    /// then the items held here are the only whole copy. From then on the file has every item, since each change to
-    /// one is made with the conversation read back.
+    /// Sets the conversation aside unless something needs it.
     fn settle(&mut self) {
-        if !self.resting && !self.needed() && self.journal.caught_up() && self.thread.rest() {
-            (self.resting, self.rests) = (true, self.rests + 1);
+        if !self.needed() {
+            self.log.rest();
         }
     }
 }
@@ -887,20 +836,9 @@ impl State {
 impl Record {
     fn open(stored: StoredThread, list: ListSender) -> Self {
         let StoredThread { thread, next_item, journal, activity, kept, rested, .. } = stored;
-        let events = Some(Followers::default());
-        let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
-        // No one following the list is not a failure.
-        let _ = list.send(ListChange::Listed(summary.clone()));
         Self {
             state: Arc::new(Mutex::new(State {
-                thread,
-                resting: rested,
-                rests: 0,
-                next_item,
-                journal,
-                events,
-                summary,
-                list,
+                log: Log::open(thread, next_item, journal, activity, rested, list),
                 turn: None,
                 handed: None,
                 terminals: HashMap::new(),
@@ -912,7 +850,6 @@ impl Record {
                 notice: None,
                 setup: None,
                 setup_failed: None,
-                activity,
                 ended: Vec::new(),
                 kept,
                 marks: HashMap::new(),
@@ -947,8 +884,7 @@ impl Record {
     fn through(&self, turn: ItemId) -> Option<InheritedItems> {
         let mut shown = self.inherited();
         let state = self.lock();
-        state.events.as_ref()?;
-        let thread = &state.thread;
+        let thread = state.log.live()?;
         let (at, end) = (thread.turns.iter().position(|opening| *opening == turn)?, turn_end(thread, turn)?);
         let turns = &thread.turns[..=at];
         shown.items.extend_from_slice(&thread.items[..end]);
@@ -959,7 +895,7 @@ impl Record {
 
     /// The thread whose own item `item` is, of this one and those it shows items of.
     fn holder(self: &Arc<Self>, item: ItemId) -> Option<Arc<Self>> {
-        if self.lock().thread.items.iter().any(|own| own.id == item) {
+        if self.lock().log.thread().items.iter().any(|own| own.id == item) {
             return Some(self.clone());
         }
         let (source, turn) = self.inherits()?;
@@ -970,7 +906,7 @@ impl Record {
     /// What a fork through the end of the turn the agent's reply `reply` came in is forked from, once that turn has ended.
     fn fork_from(&self, reply: ItemId) -> Result<ForkedFrom, String> {
         let state = self.lock();
-        let thread = &state.thread;
+        let thread = state.log.thread();
         if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
             return Err(PROVIDERS_OWN.to_owned());
         }
@@ -994,7 +930,7 @@ impl Record {
     /// one from the latest that completed, or nothing where none has.
     fn side_chat_from(&self) -> Result<ForkedFrom, String> {
         let state = self.lock();
-        let thread = &state.thread;
+        let thread = state.log.thread();
         if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
             return Err(PROVIDERS_OWN.to_owned());
         }
@@ -1021,8 +957,7 @@ impl Record {
             false => None,
         };
         let state = self.peek();
-        state.events.as_ref()?;
-        let thread = &state.thread;
+        let thread = state.log.live()?;
         let native = from.turn.and_then(|turn| {
             // With no mark, only a conversation that ends with this turn is carried on whole.
             let whole = thread.turns.last() == Some(&turn) && thread.running_turn.is_none();
@@ -1053,8 +988,7 @@ impl Record {
             None => self.inherited().items,
         };
         let state = self.lock();
-        state.events.as_ref()?;
-        let thread = &state.thread;
+        let thread = state.log.live()?;
         let start = match turn {
             Some(turn) => turn_end(thread, turn)?,
             None => 0,
@@ -1064,7 +998,7 @@ impl Record {
     }
 
     pub(crate) fn id(&self) -> ThreadId {
-        self.peek().thread.id
+        self.peek().log.thread().id
     }
 
     /// The thread with its conversation, read back from its file first where it was set aside: for whatever reads an
@@ -1073,22 +1007,13 @@ impl Record {
     /// read stays set aside, to be read at the next asking.
     fn lock(&self) -> LockedState<'_> {
         let mut state = self.peek();
-        // A deleted thread's file is gone.
-        while state.resting && state.events.is_some() {
-            let (id, rests, lines) = (state.thread.id, state.rests, state.journal.whole_lines());
+        while let Some(aside) = state.log.aside() {
             drop(state);
-            let read = Store::conversation(id, &lines);
+            let read = aside.read();
             state = self.peek();
-            // Read back by another and set aside again meanwhile, perhaps changed since this read.
-            if !state.resting || state.events.is_none() || state.rests != rests {
-                continue;
-            }
-            match read {
-                Ok(items) => (state.thread.items, state.resting) = (items, false),
-                Err(why) => {
-                    eprintln!("lithiumd: cannot read the conversation of thread {}: {why}", id.0);
-                    break;
-                }
+            if let Err(why) = state.log.bring_back(&aside, read) {
+                eprintln!("lithiumd: cannot read the conversation of thread {}: {why}", state.log.thread().id.0);
+                break;
             }
         }
         state
@@ -1103,16 +1028,7 @@ impl Record {
 
     /// `None` once the thread is deleted.
     fn follow(&self, state: &mut State) -> Option<Changes> {
-        let channel = &mut state.events.as_mut()?.channel;
-        let events = match channel {
-            Some(channel) => channel.subscribe(),
-            None => {
-                let (made, events) = broadcast::channel(EVENT_BACKLOG);
-                *channel = Some(made);
-                events
-            }
-        };
-        Some(Changes { events, thread: Arc::downgrade(&self.state) })
+        Some(Changes { events: state.log.follow()?, thread: Arc::downgrade(&self.state) })
     }
 
     /// What a follower is first shown, for one who only reads it. `None` once the thread is deleted.
@@ -1125,8 +1041,7 @@ impl Record {
     /// thread's lock, so it should be quick. `None` once the thread is deleted.
     pub(crate) fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let state = self.lock();
-        state.events.as_ref()?;
-        Some(read(&state.thread))
+        Some(read(state.log.live()?))
     }
 
     /// All of the thread but its conversation, which is left where it is: `read` must read none of its items, which
@@ -1134,8 +1049,7 @@ impl Record {
     /// the thread is deleted.
     pub(crate) fn glance<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let state = self.peek();
-        state.events.as_ref()?;
-        Some(read(&state.thread))
+        Some(read(state.log.live()?))
     }
 
     pub fn events(&self) -> Option<Changes> {
@@ -1145,35 +1059,33 @@ impl Record {
     /// `watcher` is told each change from now on, under the thread's lock, so it must be quick and ask the thread
     /// nothing. It is dropped once the thread is deleted.
     pub(crate) fn watch(&self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
-        if let Some(followers) = &mut self.peek().events {
-            followers.watchers.push(Box::new(watcher));
-        }
+        self.peek().log.watch(watcher);
     }
 
     pub fn project(&self) -> ProjectId {
-        self.peek().thread.project
+        self.peek().log.thread().project
     }
 
     /// An absolute path.
     pub fn folder(&self) -> String {
-        self.peek().thread.folder.clone()
+        self.peek().log.thread().folder.clone()
     }
 
     pub(crate) fn runs_on(&self) -> (String, Settings) {
         let state = self.peek();
-        (state.thread.agent.clone(), state.thread.settings.clone())
+        (state.log.thread().agent.clone(), state.log.thread().settings.clone())
     }
 
     pub(crate) fn task(&self, id: u32) -> Option<Task> {
-        self.peek().thread.task(id).cloned()
+        self.peek().log.thread().task(id).cloned()
     }
 
     pub(crate) fn unended_tasks(&self) -> Vec<Task> {
-        self.peek().thread.tasks.iter().filter(|task| task.ended.is_none()).cloned().collect()
+        self.peek().log.thread().tasks.iter().filter(|task| task.ended.is_none()).cloned().collect()
     }
 
     pub(crate) fn delegated_from(&self) -> Option<DelegatedFrom> {
-        self.peek().thread.delegated_from.clone()
+        self.peek().log.thread().delegated_from.clone()
     }
 
     /// Set once, as a fork is served: from then on it shows what it was forked with ahead of its own items, and is given
@@ -1186,24 +1098,24 @@ impl Record {
     pub(crate) fn open_task_of(&self, child: ThreadId) -> Option<u32> {
         let state = self.peek();
         let open = |task: &&Task| task.machine.is_none() && task.child == child && task.ended.is_none();
-        state.thread.tasks.iter().find(open).map(|task| task.id)
+        state.log.thread().tasks.iter().find(open).map(|task| task.id)
     }
 
     pub(crate) fn disposed(&self, task: u32) -> bool {
-        self.peek().thread.task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
+        self.peek().log.thread().task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
     }
 
     /// Counted from 1.
     pub(crate) fn ended_turn(&self, turn: ItemId) -> Option<usize> {
         let state = self.peek();
-        let thread = &state.thread;
+        let thread = state.log.thread();
         let ended = thread.running_turn != Some(turn);
         thread.turns.iter().position(|opened| *opened == turn).filter(|_| ended).map(|at| at + 1)
     }
 
     pub(crate) fn settled(&self) -> bool {
         let state = self.peek();
-        state.turn.is_none() && state.thread.waiting.is_empty()
+        state.turn.is_none() && state.log.thread().waiting.is_empty()
     }
 
     pub(crate) fn working(&self) -> bool {
@@ -1211,16 +1123,16 @@ impl Record {
     }
 
     pub(crate) fn pull_requests(&self) -> Vec<PullRequestLink> {
-        self.peek().thread.pull_requests.clone()
+        self.peek().log.thread().pull_requests.clone()
     }
 
     pub(crate) fn link_pull_request(&self, link: PullRequestLink) -> Result<bool, &'static str> {
         let mut state = self.peek();
-        if state.thread.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
+        if state.log.thread().pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
             return Ok(true);
         }
         let link = PullRequestLink { linked: Some(crate::projects::now()), ..link };
-        match Self::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }) {
+        match state.log.publish(ThreadEvent::PullRequestLinked { link }) {
             true => Ok(false),
             false => Err("Lithium is stopping, so the link was not kept."),
         }
@@ -1228,12 +1140,12 @@ impl Record {
 
     pub(crate) fn unlink_pull_request(&self, host: &str, repository: &str, number: u64) -> Result<bool, &'static str> {
         let mut state = self.peek();
-        if !state.thread.pull_requests.iter().any(|held| held.names(host, repository, number)) {
+        if !state.log.thread().pull_requests.iter().any(|held| held.names(host, repository, number)) {
             return Ok(false);
         }
         let unlinked =
             ThreadEvent::PullRequestUnlinked { host: host.to_owned(), repository: repository.to_owned(), number };
-        match Self::publish_locked(&mut state, unlinked) {
+        match state.log.publish(unlinked) {
             true => Ok(true),
             false => Err("Lithium is stopping, so the link was not taken away."),
         }
@@ -1242,29 +1154,29 @@ impl Record {
     /// A thread's file that cannot take it loses only the read.
     pub(crate) fn pull_request_read(&self, host: &str, repository: &str, number: u64, snapshot: &PullRequestSnapshot) {
         let mut state = self.peek();
-        let link = state.thread.pull_requests.iter().find(|link| link.names(host, repository, number));
+        let link = state.log.thread().pull_requests.iter().find(|link| link.names(host, repository, number));
         if link.is_none_or(|link| link.snapshot.as_ref() == Some(snapshot)) {
             return;
         }
         let (host, repository, snapshot) = (host.to_owned(), repository.to_owned(), snapshot.clone());
-        Self::publish_locked(&mut state, ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
+        state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
     }
 
     /// A thread's file that cannot take it loses only the finding.
     pub(crate) fn find_pull_request(&self, found: Option<PullRequestLink>) {
         let mut state = self.peek();
-        if state.thread.branch_pull_request != found {
-            Self::publish_locked(&mut state, ThreadEvent::PullRequestFound { found: found.map(Box::new) });
+        if state.log.thread().branch_pull_request != found {
+            state.log.publish(ThreadEvent::PullRequestFound { found: found.map(Box::new) });
         }
     }
 
     pub(crate) fn activity(&self) -> Activity {
-        self.peek().activity
+        self.peek().log.activity()
     }
 
     pub(crate) fn commands_since(&self, since: Option<ItemId>) -> Vec<(ItemId, String)> {
         let state = self.lock();
-        let items = &state.thread.items;
+        let items = &state.log.thread().items;
         let from = since.and_then(|since| items.iter().position(|item| item.id == since)).map_or(0, |at| at + 1);
         let completed = |item: &&Item| item.kind == ItemKind::ToolCall && item.state == ItemState::Complete;
         items[from..].iter().filter(completed).filter_map(|item| Some((item.id, command_of(item)?))).collect()
@@ -1272,7 +1184,7 @@ impl Record {
 
     pub(crate) fn command(&self, item: ItemId) -> Option<String> {
         let state = self.lock();
-        let call = state.thread.items.iter().rev().find(|held| held.id == item)?;
+        let call = state.log.thread().items.iter().rev().find(|held| held.id == item)?;
         (call.kind == ItemKind::ToolCall).then(|| command_of(call))?
     }
 
@@ -1283,11 +1195,11 @@ impl Record {
         snapshot: Option<PullRequestSnapshot>,
     ) -> Result<(), &'static str> {
         let mut state = self.peek();
-        if state.thread.place.settled.is_some() || state.thread.place.archived.is_some() {
+        if state.log.thread().place.settled.is_some() || state.log.thread().place.archived.is_some() {
             return Err("This thread is settled or archived, so it cannot watch pull requests.");
         }
         let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
-        let linked = state.thread.pull_requests.iter().any(|held| held.names(&host, &repository, number));
+        let linked = state.log.thread().pull_requests.iter().any(|held| held.names(&host, &repository, number));
         let link = PullRequestLink { linked: Some(crate::projects::now()), ..link };
         let synced = |snapshot| ThreadEvent::PullRequestSynced {
             host: host.clone(),
@@ -1301,9 +1213,9 @@ impl Record {
             number,
             watch: Box::new(watch),
         };
-        let kept = (linked || Self::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }))
-            && snapshot.is_none_or(|snapshot| Self::publish_locked(&mut state, synced(snapshot)))
-            && Self::publish_locked(&mut state, watched);
+        let kept = (linked || state.log.publish(ThreadEvent::PullRequestLinked { link }))
+            && snapshot.is_none_or(|snapshot| state.log.publish(synced(snapshot)))
+            && state.log.publish(watched);
         kept.then_some(()).ok_or("Lithium is stopping, so the watch was not kept.")
     }
 
@@ -1315,7 +1227,7 @@ impl Record {
         change: impl FnOnce(&mut PullRequestWatch),
     ) -> Result<bool, &'static str> {
         let mut state = self.peek();
-        let link = state.thread.pull_requests.iter().find(|link| link.names(host, repository, number));
+        let link = state.log.thread().pull_requests.iter().find(|link| link.names(host, repository, number));
         let Some(watch) = link.and_then(PullRequestLink::watching) else { return Ok(false) };
         let mut changed = watch.clone();
         change(&mut changed);
@@ -1324,7 +1236,7 @@ impl Record {
         }
         let (host, repository) = (host.to_owned(), repository.to_owned());
         let watched = ThreadEvent::PullRequestWatched { host, repository, number, watch: Box::new(changed) };
-        match Self::publish_locked(&mut state, watched) {
+        match state.log.publish(watched) {
             true => Ok(true),
             false => Err("Lithium is stopping, so the change to the watch was not kept."),
         }
@@ -1340,33 +1252,33 @@ impl Record {
     }
 
     pub(crate) fn issues(&self) -> Vec<IssueLink> {
-        self.peek().thread.issues.clone()
+        self.peek().log.thread().issues.clone()
     }
 
     /// Recorded in the file before anyone is told. `None` where the file can no longer be written.
     pub(crate) fn link_issue(&self, link: IssueLink) -> Option<bool> {
         let mut state = self.peek();
-        if state.thread.issues.iter().any(|held| held.names(&link.team, &link.key)) {
+        if state.log.thread().issues.iter().any(|held| held.names(&link.team, &link.key)) {
             return Some(true);
         }
-        Self::publish_locked(&mut state, ThreadEvent::IssueLinked { link }).then_some(false)
+        state.log.publish(ThreadEvent::IssueLinked { link }).then_some(false)
     }
 
     /// `None` where the file can no longer be written.
     pub(crate) fn unlink_issue(&self, team: &str, key: &str) -> Option<Option<IssueLink>> {
         let mut state = self.peek();
-        let Some(held) = state.thread.issues.iter().find(|held| held.names(team, key)).cloned() else {
+        let Some(held) = state.log.thread().issues.iter().find(|held| held.names(team, key)).cloned() else {
             return Some(None);
         };
         let event = ThreadEvent::IssueUnlinked { team: held.team.clone(), key: held.key.clone() };
-        Self::publish_locked(&mut state, event).then_some(Some(held))
+        state.log.publish(event).then_some(Some(held))
     }
 
     /// Not recorded in the thread's file: where the folder stands is Git's to say.
     pub fn set_head(&self, head: Option<Head>) {
         let mut state = self.peek();
-        if state.thread.head != head {
-            Self::tell_locked(&mut state, ThreadEvent::HeadChanged { head });
+        if state.log.thread().head != head {
+            state.log.show(Shown::Head(head));
         }
     }
 
@@ -1380,14 +1292,14 @@ impl Record {
         if !running {
             state.terminals.remove(&number);
         }
-        if state.thread.terminals.contains(&number) != running {
-            Self::tell_locked(&mut state, ThreadEvent::Terminal { number, running });
+        if state.log.thread().terminals.contains(&number) != running {
+            state.log.show(Shown::Terminal { number, running });
         }
     }
 
     pub fn hold_summary(&self) -> Option<HeldSummary<'_>> {
         let state = self.peek();
-        state.events.is_some().then_some(HeldSummary(state))
+        state.log.live().is_some().then_some(HeldSummary(state))
     }
 
     pub fn edit_waiting(&self, message: ItemId, text: String) -> Result<(), String> {
@@ -1406,7 +1318,7 @@ impl Record {
     pub(crate) fn setup_printed(&self, lines: Vec<String>) {
         let mut state = self.peek();
         if state.setup.as_ref().is_some_and(|setup| setup.item.is_some()) {
-            Self::tell_locked(&mut state, ThreadEvent::SetupPrinted { lines });
+            state.log.show(Shown::SetupPrinted(lines));
         }
     }
 
@@ -1423,13 +1335,12 @@ impl Record {
     }
 
     pub(crate) fn title(&self) -> String {
-        self.peek().thread.title().into_owned()
+        self.peek().log.thread().title().into_owned()
     }
 
     pub(crate) fn begin_title_again(&self) -> Option<TitleRequest> {
         let mut state = self.lock();
-        state.events.as_ref()?;
-        let said = state.thread.items.iter().filter(|item| item.state != ItemState::Open);
+        let said = state.log.live()?.items.iter().filter(|item| item.state != ItemState::Open);
         let said = said.filter_map(|item| {
             let user = match item.kind {
                 ItemKind::UserMessage => true,
@@ -1480,27 +1391,27 @@ impl Record {
     }
 
     pub(crate) fn latest_item(&self) -> Option<ItemId> {
-        self.lock().thread.items.last().map(|item| item.id)
+        self.lock().log.thread().items.last().map(|item| item.id)
     }
 
     pub(crate) fn running_turn(&self) -> Option<ItemId> {
-        self.peek().thread.running_turn
+        self.peek().log.thread().running_turn
     }
 
     pub(crate) fn selection(&self) -> Option<Selection> {
-        self.peek().thread.selection.clone()
+        self.peek().log.thread().selection.clone()
     }
 
     pub(crate) fn select(&self, selection: Selection) {
         let mut state = self.peek();
-        if state.thread.selection.as_ref().is_some_and(|held| *held != selection) {
-            Self::publish_locked(&mut state, ThreadEvent::Selected { selection });
+        if state.log.thread().selection.as_ref().is_some_and(|held| *held != selection) {
+            state.log.publish(ThreadEvent::Selected { selection });
         }
     }
 
     /// Returns whether it was recorded, which it is unless the store has closed.
     pub(crate) fn publish(&self, event: ThreadEvent) -> bool {
-        Self::publish_locked(&mut self.lock(), event)
+        self.lock().log.publish(event)
     }
 
     /// A turn the agent started opens in the conversation at once; a message's, once the agent takes the message up.
@@ -1510,11 +1421,11 @@ impl Record {
     ) -> Option<(ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
         let mut state = self.lock();
         let (item, pending) = match opening {
-            TurnOpener::Message(_) if state.journal.closed() => return None,
+            TurnOpener::Message(_) if state.log.closed() => return None,
             TurnOpener::Message(message) => (message.id, Some(message.id)),
             TurnOpener::Woke(text) => {
-                let item = state.next_id();
-                if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text: text.clone(), at: None }) {
+                let item = state.log.next_id();
+                if !state.log.publish(ThreadEvent::Woke { item, text: text.clone(), at: None }) {
                     return None;
                 }
                 (item, None)
@@ -1525,8 +1436,8 @@ impl Record {
         let ended = std::mem::take(&mut state.ended);
         if !ended.is_empty() {
             let went = |command: &BackgroundCommand| command.id.as_ref().is_some_and(|id| ended.contains(id));
-            let commands = state.thread.commands.iter().filter(|command| !went(command)).cloned().collect();
-            Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
+            let commands = state.log.thread().commands.iter().filter(|command| !went(command)).cloned().collect();
+            state.log.show(Shown::Commands(commands));
         }
         Some((item, from_user, interrupted))
     }
@@ -1535,12 +1446,12 @@ impl Record {
         let mut state = self.lock();
         if let Some(message) = state.turn.as_mut().and_then(|turn| turn.pending.take()) {
             state.handed = state.handed.filter(|handed| *handed != message);
-            Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message, at: None });
+            state.log.publish(ThreadEvent::TurnStarted { message, at: None });
             if let Some(text) = state.notice.take() {
-                let item = state.next_id();
+                let item = state.log.next_id();
                 let notice = ThreadEvent::ItemStarted { item, kind: ItemKind::Notice, text, at: None };
-                Self::publish_locked(&mut state, notice);
-                Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item, at: None });
+                state.log.publish(notice);
+                state.log.publish(ThreadEvent::ItemCompleted { item, at: None });
             }
         }
     }
@@ -1558,13 +1469,13 @@ impl Record {
             if Self::interrupted(&state) {
                 return Err(TurnFailed(INTERRUPTED.to_owned()));
             }
-            state.journal.hand_over(message).map_err(|reason| agent::unsaved(&reason))?;
+            state.log.hand_over(message).map_err(|reason| agent::unsaved(&reason))?;
             state.handed = Some(message);
         }
         if let Some(selection) = selection
-            && state.thread.selection.as_ref().is_some_and(|held| held != selection)
+            && state.log.thread().selection.as_ref().is_some_and(|held| held != selection)
         {
-            Self::publish_locked(&mut state, ThreadEvent::Selected { selection: selection.clone() });
+            state.log.publish(ThreadEvent::Selected { selection: selection.clone() });
         }
         Ok(())
     }
@@ -1576,8 +1487,8 @@ impl Record {
         if untouched {
             state.turn = None;
             // The turn ends with no event of its own that would say its start is over.
-            if state.thread.starting.is_some() {
-                Self::tell_locked(&mut state, ThreadEvent::Starting { starting: None });
+            if state.log.thread().starting.is_some() {
+                state.log.show(Shown::Starting(None));
             }
         }
         untouched
@@ -1585,7 +1496,7 @@ impl Record {
 
     /// Also the number of the folder's checkpoint once they had all ended.
     pub(crate) fn turns(&self) -> usize {
-        self.peek().thread.turns.len()
+        self.peek().log.thread().turns.len()
     }
 
     fn rewindable(&self, message: ItemId) -> Result<(usize, usize), String> {
@@ -1593,7 +1504,7 @@ impl Record {
         if state.turn.is_some() {
             return Err(INTERRUPT_FIRST.to_owned());
         }
-        let thread = &state.thread;
+        let thread = state.log.thread();
         let users = thread.items.iter().any(|item| {
             item.id == message && item.kind == ItemKind::UserMessage && thread.woken_by(message).next().is_none()
         });
@@ -1603,13 +1514,13 @@ impl Record {
     }
 
     fn rewound(&self, message: ItemId) -> bool {
-        Self::publish_locked(&mut self.lock(), ThreadEvent::Rewound { message })
+        self.lock().log.publish(ThreadEvent::Rewound { message })
     }
 
     pub(crate) fn end_turn(&self) {
         let mut state = self.lock();
         state.turn = None;
-        Self::publish_locked(&mut state, ThreadEvent::TurnCompleted { at: None });
+        state.log.publish(ThreadEvent::TurnCompleted { at: None });
         Self::wake_locked(&mut state);
     }
 
@@ -1620,20 +1531,22 @@ impl Record {
         task: impl FnOnce(u32, Option<ItemId>) -> Task,
     ) -> Result<TaskStart, String> {
         let mut state = self.lock();
-        let held = state.thread.tasks.iter().find(|held| request.is_some() && held.request.as_deref() == request);
+        let held = state.log.thread().tasks.iter().find(|held| request.is_some() && held.request.as_deref() == request);
         if let Some(held) = held {
             return Ok(TaskStart::Again(held.clone()));
         }
-        let id = u32::try_from(state.thread.tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
-        let task =
-            Task { started: Some(crate::projects::now()), ..task(id, state.thread.items.last().map(|item| item.id)) };
+        let id =
+            u32::try_from(state.log.thread().tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
+        let task = Task {
+            started: Some(crate::projects::now()),
+            ..task(id, state.log.thread().items.last().map(|item| item.id))
+        };
         let started = ThreadEvent::TaskStarted { task: Box::new(task.clone()) };
-        match state.journal.record_whole(&started) {
+        match state.log.publish_whole(started) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
             Err(RecordFailure::Failed(why)) => return Err(why),
         }
-        Self::tell_locked(&mut state, started);
         Ok(TaskStart::New(task))
     }
 
@@ -1643,15 +1556,13 @@ impl Record {
         let mut state = self.peek();
         let mut told = false;
         for (task, status, result) in ended {
-            let Some(native) = state.thread.task(task).filter(|task| task.ended.is_none()).map(Task::is_native) else {
+            let Some(native) = state.log.thread().task(task).filter(|task| task.ended.is_none()).map(Task::is_native)
+            else {
                 continue;
             };
-            Self::publish_locked(
-                &mut state,
-                ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) },
-            );
+            state.log.publish(ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) });
             match native && !unread {
-                true => drop(Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task })),
+                true => drop(state.log.publish(ThreadEvent::TaskDelivered { task })),
                 false => told = true,
             }
         }
@@ -1660,34 +1571,34 @@ impl Record {
 
     pub(crate) fn runs_of(&self, native: &str) -> Vec<Task> {
         let state = self.peek();
-        state.thread.tasks.iter().filter(|task| task.native.as_deref() == Some(native)).cloned().collect()
+        state.log.thread().tasks.iter().filter(|task| task.native.as_deref() == Some(native)).cloned().collect()
     }
 
     pub(crate) fn select_task(&self, task: u32, selection: Selection) {
         let mut state = self.peek();
-        if state.thread.task(task).is_some_and(|task| task.ended.is_none()) {
-            Self::publish_locked(&mut state, ThreadEvent::TaskSelected { task, selection });
+        if state.log.thread().task(task).is_some_and(|task| task.ended.is_none()) {
+            state.log.publish(ThreadEvent::TaskSelected { task, selection });
         }
     }
 
     pub(crate) fn progress(&self, task: u32, progress: String) {
         let mut state = self.peek();
-        if state.thread.task(task).is_some_and(|task| task.ended.is_none()) {
-            Self::tell_locked(&mut state, ThreadEvent::TaskProgressed { task, progress });
+        if state.log.thread().task(task).is_some_and(|task| task.ended.is_none()) {
+            state.log.show(Shown::TaskProgressed { task, progress });
         }
     }
 
     pub(crate) fn deliver(&self, task: u32) {
         let mut state = self.peek();
-        if state.thread.task(task).is_some_and(|task| task.ended.is_some() && task.delivered.is_none()) {
-            Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
+        if state.log.thread().task(task).is_some_and(|task| task.ended.is_some() && task.delivered.is_none()) {
+            state.log.publish(ThreadEvent::TaskDelivered { task });
         }
     }
 
     pub(crate) fn dispose(&self, task: u32) {
         let mut state = self.peek();
-        if state.thread.task(task).is_some_and(|task| task.delivered.is_none()) {
-            Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
+        if state.log.thread().task(task).is_some_and(|task| task.delivered.is_none()) {
+            state.log.publish(ThreadEvent::TaskDelivered { task });
         }
     }
 
@@ -1699,18 +1610,18 @@ impl Record {
     /// Its agent is told with the next message instead, as [`Self::wait`] does.
     fn wake_unless_settled(&self) -> bool {
         let mut state = self.peek();
-        state.turn.is_none() && state.thread.place.settled.is_none() && Self::wake_locked(&mut state)
+        state.turn.is_none() && state.log.thread().place.settled.is_none() && Self::wake_locked(&mut state)
     }
 
     fn wake_locked(state: &mut State) -> bool {
         let ended: Vec<&Task> =
-            state.thread.tasks.iter().filter(|task| task.ended.is_some() && task.delivered.is_none()).collect();
+            state.log.thread().tasks.iter().filter(|task| task.ended.is_some() && task.delivered.is_none()).collect();
         if ended.is_empty() {
             return false;
         }
         let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
-        let (item, held) = (state.next_id(), Self::arrives_held(state));
-        let woken = Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks, news: None, held });
+        let (item, held) = (state.log.next_id(), Self::arrives_held(state));
+        let woken = state.log.publish(ThreadEvent::WakeWaiting { item, text, tasks, news: None, held });
         if woken && !held {
             Self::ahead_of_held(state, item);
         }
@@ -1724,8 +1635,8 @@ impl Record {
 
     pub(crate) fn end(&self, item: ItemId, event: ThreadEvent) {
         let mut state = self.lock();
-        if state.thread.items.iter().rev().any(|open| open.id == item && open.state == ItemState::Open) {
-            Self::publish_locked(&mut state, event);
+        if state.log.thread().items.iter().rev().any(|open| open.id == item && open.state == ItemState::Open) {
+            state.log.publish(event);
         }
     }
 
@@ -1733,17 +1644,17 @@ impl Record {
     /// was waiting for it, so it is left to run again first, as T3 Code prepares a run again that a restart cut short.
     fn end_setup_cut_short(&self, setting_up: bool) {
         let mut state = self.peek();
-        let thread = &state.thread;
+        let thread = state.log.thread();
         let open = thread.items.iter().position(|item| item.kind == ItemKind::Setup && item.state == ItemState::Open);
         let again = open.is_some_and(|at| {
             !thread.items[at..].iter().any(|item| thread.turns.contains(&item.id)) && thread.next_waiting().is_some()
         });
         if let Some(at) = open {
-            let item = state.thread.items[at].id;
+            let item = state.log.thread().items[at].id;
             let text = "The daemon stopped while the setup command ran.".to_owned();
             let attachment = Attachment::Inline { media_type: "text/plain".to_owned(), text };
-            Self::publish_locked(&mut state, ThreadEvent::AttachmentAdded { item, attachment });
-            Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item, at: None });
+            state.log.publish(ThreadEvent::AttachmentAdded { item, attachment });
+            state.log.publish(ThreadEvent::ItemFailed { item, at: None });
         }
         if setting_up || again {
             state.setup = Some(SettingUp { item: None, waits: true, stop: None });
@@ -1753,7 +1664,8 @@ impl Record {
     pub(crate) fn end_open(&self, ending: impl Fn(ItemId, ItemKind) -> ThreadEvent) {
         let mut state = self.lock();
         let open: Vec<_> = state
-            .thread
+            .log
+            .thread()
             .items
             .iter()
             // A setup command runs beside the turns, and ends as it does.
@@ -1761,28 +1673,28 @@ impl Record {
             .map(|item| (item.id, item.kind))
             .collect();
         for (item, kind) in open {
-            Self::publish_locked(&mut state, ending(item, kind));
+            state.log.publish(ending(item, kind));
         }
     }
 
     fn open_asking(state: &State) -> Vec<ItemId> {
         let open = |item: &&Item| item.kind.asks_the_user() && item.state == ItemState::Open;
-        state.thread.items.iter().filter(open).map(|item| item.id).collect()
+        state.log.thread().items.iter().filter(open).map(|item| item.id).collect()
     }
 
     fn answerable(state: &State, id: ItemId) -> Option<&Item> {
         let open = |item: &&Item| item.id == id && item.kind.asks_the_user() && item.state == ItemState::Open;
-        state.thread.items.iter().rev().find(open).filter(|_| !Self::interrupted(state))
+        state.log.thread().items.iter().rev().find(open).filter(|_| !Self::interrupted(state))
     }
 
     fn interrupt_turn(&self, turn: Option<ItemId>, hold: bool) {
         let mut state = self.lock();
         // A subagent's child shows what its provider runs, which the user does not interrupt from here.
-        if state.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+        if state.log.thread().delegated_from.as_ref().is_some_and(|from| from.native) {
             return;
         }
         let pending = state.turn.as_ref().and_then(|running| running.pending);
-        if turn.is_some_and(|turn| state.thread.running_turn != Some(turn) && pending != Some(turn)) {
+        if turn.is_some_and(|turn| state.log.thread().running_turn != Some(turn) && pending != Some(turn)) {
             return;
         }
         if hold && state.turn.as_ref().is_some_and(|running| running.interrupt.is_some()) {
@@ -1792,7 +1704,7 @@ impl Record {
             return;
         };
         for item in Self::open_asking(&state) {
-            Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item, at: None });
+            state.log.publish(ThreadEvent::ItemFailed { item, at: None });
         }
         // An agent whose turn is ending as this comes no longer listens, and its turn ends as it would have.
         let _ = interrupt.send(());
@@ -1804,7 +1716,7 @@ impl Record {
         let fits = Self::answerable(&state, item)
             .and_then(|item| item.request.as_ref())
             .is_some_and(|request| answer.fits(request));
-        if fits && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer: answer.clone(), at: None }) {
+        if fits && state.log.publish(ThreadEvent::Answered { item, answer: answer.clone(), at: None }) {
             Self::tell_agent(&state, FromUser::Answer { request: item, answer });
         }
     }
@@ -1815,7 +1727,7 @@ impl Record {
         let mut replies = questions.replies.clone();
         let last = replies.len() + 1 == questions.asked.len();
         if !questions.takes(question, &reply)
-            || !Self::publish_locked(&mut state, ThreadEvent::Replied { item, reply: reply.clone(), at: None })
+            || !state.log.publish(ThreadEvent::Replied { item, reply: reply.clone(), at: None })
         {
             return;
         }
@@ -1827,9 +1739,9 @@ impl Record {
 
     fn see(&self, turn: Option<ItemId>) {
         let mut state = self.peek();
-        let ended = state.thread.ended;
-        if ended.is_some() && turn.is_none_or(|turn| ended == Some(turn)) && turn != state.thread.seen {
-            Self::publish_locked(&mut state, ThreadEvent::Seen { turn });
+        let ended = state.log.thread().ended;
+        if ended.is_some() && turn.is_none_or(|turn| ended == Some(turn)) && turn != state.log.thread().seen {
+            state.log.publish(ThreadEvent::Seen { turn });
         }
     }
 
@@ -1847,23 +1759,23 @@ impl Record {
         takes: AcceptedAnswers,
     ) -> ItemId {
         let mut state = self.lock();
-        let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input, takes, at: None });
+        let item = state.log.next_id();
+        state.log.publish(ThreadEvent::Asked { item, text, call, input, takes, at: None });
         Self::fail_if_interrupted(&mut state, item);
         item
     }
 
     pub(crate) fn ask_questions(&self, questions: Vec<Question>) -> ItemId {
         let mut state = self.lock();
-        let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Questioned { item, questions, at: None });
+        let item = state.log.next_id();
+        state.log.publish(ThreadEvent::Questioned { item, questions, at: None });
         Self::fail_if_interrupted(&mut state, item);
         item
     }
 
     fn fail_if_interrupted(state: &mut State, item: ItemId) {
         if Self::interrupted(state) {
-            Self::publish_locked(state, ThreadEvent::ItemFailed { item, at: None });
+            state.log.publish(ThreadEvent::ItemFailed { item, at: None });
         }
     }
 
@@ -1895,7 +1807,7 @@ impl Record {
 
     pub(crate) fn withdraw_waiting(&self) {
         let mut state = self.peek();
-        if let Some(last) = state.thread.waiting.last() {
+        if let Some(last) = state.log.thread().waiting.last() {
             state.withdrawn = Some(last.id);
         }
     }
@@ -1903,7 +1815,7 @@ impl Record {
     /// For the agent alone: no client is sent it, and the thread does not hold it.
     pub(crate) fn keep(&self, kept: &str) {
         let mut state = self.peek();
-        state.journal.keep(kept);
+        state.log.keep(kept);
         state.kept = Some(kept.to_owned());
     }
 
@@ -1914,39 +1826,39 @@ impl Record {
     /// Only a change is written, so each is written once however often the provider says the same.
     pub(crate) fn settle(&self, said: Settings) {
         let mut state = self.peek();
-        let held = &state.thread.settings;
+        let held = &state.log.thread().settings;
         let (mode, runtime_mode, plan) = match said.mode {
             Some(mode) => (Some(mode), said.runtime_mode, said.plan),
             None => (held.mode.clone(), held.runtime_mode, held.plan),
         };
         let settings = Settings { model: said.model.or_else(|| held.model.clone()), mode, runtime_mode, plan };
         if settings != *held {
-            Self::publish_locked(&mut state, ThreadEvent::SettingsChanged { settings });
+            state.log.publish(ThreadEvent::SettingsChanged { settings });
         }
     }
 
     /// Not recorded in the thread's file: limits are the account's, which the daemon does not keep.
     pub(crate) fn show_limits(&self, limits: &Limits) {
         let mut state = self.peek();
-        if state.thread.limits != *limits {
-            Self::tell_locked(&mut state, ThreadEvent::LimitsChanged { limits: limits.clone() });
+        if state.log.thread().limits != *limits {
+            state.log.show(Shown::Limits(limits.clone()));
         }
     }
 
     /// Not recorded in the thread's file: the provider says it again in the next turn.
     pub(crate) fn show_context(&self, context: ContextUsage) {
         let mut state = self.peek();
-        if state.thread.context != Some(context) {
-            Self::tell_locked(&mut state, ThreadEvent::ContextChanged { context });
+        if state.log.thread().context != Some(context) {
+            state.log.show(Shown::Context(context));
         }
     }
 
     /// Not recorded in the thread's file, as a provider starts only while the daemon runs.
     pub(crate) fn show_starting(&self, starting: Option<&str>) {
         let mut state = self.peek();
-        if state.thread.starting.as_deref() != starting {
+        if state.log.thread().starting.as_deref() != starting {
             let starting = starting.map(str::to_owned);
-            Self::tell_locked(&mut state, ThreadEvent::Starting { starting });
+            state.log.show(Shown::Starting(starting));
         }
     }
 
@@ -1957,7 +1869,7 @@ impl Record {
         let mut state = self.peek();
         let idle = state.turn.is_none();
         let (mut shown, mut ended) = (Vec::new(), Vec::new());
-        for was in state.thread.commands.iter().filter(|was| was.awaited) {
+        for was in state.log.thread().commands.iter().filter(|was| was.awaited) {
             match commands.iter_mut().find(|command| command.id == was.id) {
                 Some(command) => command.awaited = true,
                 None if idle => {
@@ -1969,8 +1881,8 @@ impl Record {
         }
         shown.append(&mut commands);
         state.ended = ended;
-        if state.thread.commands != shown {
-            Self::tell_locked(&mut state, ThreadEvent::Commands { commands: shown });
+        if state.log.thread().commands != shown {
+            state.log.show(Shown::Commands(shown));
         }
     }
 
@@ -1978,15 +1890,15 @@ impl Record {
     pub(crate) fn end_commands(&self) {
         let mut state = self.peek();
         state.ended.clear();
-        if !state.thread.commands.is_empty() {
-            Self::tell_locked(&mut state, ThreadEvent::Commands { commands: Vec::new() });
+        if !state.log.thread().commands.is_empty() {
+            state.log.show(Shown::Commands(Vec::new()));
         }
     }
 
     /// Those of `ids` that can be waited for, which are now waited for or not as `awaited` says.
     pub(crate) fn await_commands(&self, ids: &[String], awaited: bool) -> Vec<String> {
         let mut state = self.peek();
-        let (mut commands, mut matched) = (state.thread.commands.clone(), Vec::new());
+        let (mut commands, mut matched) = (state.log.thread().commands.clone(), Vec::new());
         for command in &mut commands {
             if let Some(id) = command.id.as_ref().filter(|id| ids.contains(id)) {
                 command.awaited = awaited;
@@ -1999,16 +1911,16 @@ impl Record {
             commands.retain(|command| !command.id.as_ref().is_some_and(went));
             state.ended.retain(|id| !matched.contains(id));
         }
-        if state.thread.commands != commands {
-            Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
+        if state.log.thread().commands != commands {
+            state.log.show(Shown::Commands(commands));
         }
         matched
     }
 
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let mut state = self.lock();
-        let item = state.next_id();
-        Self::publish_locked(&mut state, starting(item));
+        let item = state.log.next_id();
+        state.log.publish(starting(item));
         item
     }
 
@@ -2021,10 +1933,10 @@ impl Record {
         unattended: bool,
     ) -> Result<Option<ItemId>, String> {
         let mut state = self.lock();
-        if state.thread.holds(send_id) {
+        if state.log.thread().holds(send_id) {
             return Ok(None);
         }
-        if state.thread.place.archived.is_some() {
+        if state.log.thread().place.archived.is_some() {
             return Err("this thread is archived, and takes no message until it is unarchived".to_owned());
         }
         // The agent hears first of tasks it was not told of, as a settled thread's agent is not when the daemon comes
@@ -2033,19 +1945,16 @@ impl Record {
             Self::wake_locked(&mut state);
         }
         // Only a choice the agent takes is kept.
-        let selection = selection.filter(|_| state.thread.selection.is_some());
-        let (item, held, send_id) = (ItemId(state.next_item), Self::arrives_held(&state), Some(send_id));
+        let selection = selection.filter(|_| state.log.thread().selection.is_some());
+        let (item, held, send_id) = (state.log.upcoming_id(), Self::arrives_held(&state), Some(send_id));
         let first = state.naming_branch.is_some().then(|| (text.clone(), attachments.clone()));
         let waiting = ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments, held, unattended };
-        match state.journal.record_whole(&waiting) {
+        match state.log.publish_whole(waiting) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Ok(None),
             Err(RecordFailure::Failed(why)) => return Err(why),
         }
-        state.next_id();
-        state.activity = state.activity.resumed_at(crate::projects::now(), unattended);
-        state.journal.activity(state.activity);
-        Self::tell_locked(&mut state, waiting);
+        state.log.next_id();
         if !held {
             Self::ahead_of_held(&mut state, item);
         }
@@ -2057,14 +1966,14 @@ impl Record {
     }
 
     fn arrives_held(state: &State) -> bool {
-        state.turn.is_some() && state.thread.holds_queue()
+        state.turn.is_some() && state.log.thread().holds_queue()
     }
 
     /// A move the file cannot take leaves it last, as it came.
     fn ahead_of_held(state: &mut State, item: ItemId) {
-        let first = state.thread.waiting.iter().find(|waiting| waiting.held).map(|waiting| waiting.id);
+        let first = state.log.thread().waiting.iter().find(|waiting| waiting.held).map(|waiting| waiting.id);
         if let Some(before) = first {
-            Self::publish_locked(state, ThreadEvent::WaitingMoved { item, before: Some(before) });
+            state.log.publish(ThreadEvent::WaitingMoved { item, before: Some(before) });
         }
     }
 
@@ -2079,9 +1988,9 @@ impl Record {
                 && Some(waiting.id) != state.handed
                 && withdrawn.is_none_or(|last| waiting.id.0 > last.0)
         };
-        let items: Vec<ItemId> = state.thread.waiting.iter().filter(holds).map(|waiting| waiting.id).collect();
+        let items: Vec<ItemId> = state.log.thread().waiting.iter().filter(holds).map(|waiting| waiting.id).collect();
         if !items.is_empty() {
-            Self::publish_locked(state, ThreadEvent::Held { items });
+            state.log.publish(ThreadEvent::Held { items });
         }
     }
 
@@ -2092,12 +2001,12 @@ impl Record {
 
     fn release_locked(state: &mut State, which: impl Fn(&WaitingMessage) -> bool) -> bool {
         let released = |waiting: &&WaitingMessage| waiting.held && which(waiting);
-        let items: Vec<ItemId> = state.thread.waiting.iter().filter(released).map(|waiting| waiting.id).collect();
-        !items.is_empty() && Self::publish_locked(state, ThreadEvent::Released { items })
+        let items: Vec<ItemId> = state.log.thread().waiting.iter().filter(released).map(|waiting| waiting.id).collect();
+        !items.is_empty() && state.log.publish(ThreadEvent::Released { items })
     }
 
     fn end_watches_locked(state: &mut State) {
-        let ended: Vec<ThreadEvent> = (state.thread.pull_requests.iter())
+        let ended: Vec<ThreadEvent> = (state.log.thread().pull_requests.iter())
             .filter_map(|link| {
                 let watch = Box::new(PullRequestWatch { ended: true, ..link.watching()?.clone() });
                 let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
@@ -2105,41 +2014,40 @@ impl Record {
             })
             .collect();
         for event in ended {
-            Self::publish_locked(state, event);
+            state.log.publish(event);
         }
     }
 
     fn unsettle_locked(state: &mut State) {
-        if state.thread.place.settled.is_some() {
-            Self::publish_locked(state, ThreadEvent::Unsettled);
+        if state.log.thread().place.settled.is_some() {
+            state.log.publish(ThreadEvent::Unsettled);
         }
     }
 
     fn working_locked(state: &State) -> bool {
         // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
-        state.turn.is_some() || state.thread.running_turn.is_some() || !state.thread.waiting.is_empty()
+        state.turn.is_some() || state.log.thread().running_turn.is_some() || !state.log.thread().waiting.is_empty()
     }
 
     pub(crate) fn move_to(&self, project: ProjectId) -> Result<(), String> {
         let state = &mut self.peek();
-        if state.thread.project == project {
+        if state.log.thread().project == project {
             return Ok(());
         }
         if Self::working_locked(state) {
             return Err("it still has work in progress. Finish or stop it first.".to_owned());
         }
         let event = ThreadEvent::ProjectChanged { project };
-        match state.journal.record_whole(&event) {
+        match state.log.publish_whole(event) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
             Err(RecordFailure::Failed(why)) => return Err(why),
         }
-        Self::tell_locked(state, event);
         Ok(())
     }
 
     fn organize_locked(state: &mut State, change: OrganizeAction, now: u64) -> Result<(), String> {
-        let thread = &state.thread;
+        let thread = state.log.thread();
         let place = thread.place;
         // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
         let running = state.turn.is_some() || thread.running_turn.is_some();
@@ -2177,14 +2085,13 @@ impl Record {
             OrganizeAction::Archive => Some(ThreadEvent::Archived { at: now }),
         };
         let Some(event) = event else { return Ok(()) };
-        match state.journal.record_whole(&event) {
+        let ends_watches = matches!(event, ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. });
+        let renamed = matches!(event, ThreadEvent::Renamed { .. });
+        match state.log.publish_whole(event) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
             Err(RecordFailure::Failed(why)) => return Err(why),
         }
-        let ends_watches = matches!(event, ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. });
-        let renamed = matches!(event, ThreadEvent::Renamed { .. });
-        Self::tell_locked(state, event);
         if ends_watches {
             Self::end_watches_locked(state);
         }
@@ -2197,8 +2104,8 @@ impl Record {
 
     pub(crate) fn begin_title(&self, send_id: SendId) -> Option<TitleRequest> {
         let mut state = self.lock();
-        let thread = &state.thread;
-        if thread.renamed.is_some() || thread.delegated_from.is_some() || state.events.is_none() {
+        let thread = state.log.thread();
+        if thread.renamed.is_some() || thread.delegated_from.is_some() || state.log.live().is_none() {
             return None;
         }
         let items = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
@@ -2221,26 +2128,26 @@ impl Record {
         let request = state.next_title;
         state.next_title += 1;
         state.titling = Some(request);
-        if !state.thread.titling {
-            Self::tell_locked(state, ThreadEvent::Titling { running: true });
+        if !state.log.thread().titling {
+            state.log.show(Shown::Titling(true));
         }
         request
     }
 
     fn stop_titling(state: &mut State) {
         state.titling = None;
-        if state.thread.titling {
-            Self::tell_locked(state, ThreadEvent::Titling { running: false });
+        if state.log.thread().titling {
+            state.log.show(Shown::Titling(false));
         }
     }
 
     pub(crate) fn titled(&self, request: u64, came_to: &RetitleOutcome) -> bool {
         let mut state = self.peek();
-        if state.titling != Some(request) || state.events.is_none() {
+        if state.titling != Some(request) || state.log.live().is_none() {
             return false;
         }
         if let RetitleOutcome::Renamed { title } = came_to {
-            Self::publish_locked(&mut state, ThreadEvent::Titled { title: title.clone() });
+            state.log.publish(ThreadEvent::Titled { title: title.clone() });
         }
         Self::stop_titling(&mut state);
         true
@@ -2251,14 +2158,14 @@ impl Record {
         let given =
             state.turn.as_ref().is_some_and(|turn| turn.pending == Some(message)) || state.handed == Some(message);
         let withdrawn = state.withdrawn.is_some_and(|last| message.0 <= last.0);
-        let waits = state.thread.users_waiting(message) && !given && !withdrawn;
-        waits.then(|| state.thread.waiting.iter().find(|waiting| waiting.id == message)).flatten()
+        let waits = state.log.thread().users_waiting(message) && !given && !withdrawn;
+        waits.then(|| state.log.thread().waiting.iter().find(|waiting| waiting.id == message)).flatten()
     }
 
     pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) {
         let state = self.peek();
         let Some(running) = &state.turn else { return };
-        let taken_up = running.pending.is_none() && state.thread.running_turn == Some(turn);
+        let taken_up = running.pending.is_none() && state.log.thread().running_turn == Some(turn);
         let Some(waiting) = Self::users_waiting(&state, message) else { return };
         if taken_up && running.interrupt.is_some() && !is_command(&waiting.text) {
             let _ = running.to_agent.send(FromUser::Steer(message));
@@ -2273,9 +2180,7 @@ impl Record {
             return None;
         }
         let waiting = Self::users_waiting(&state, message)?.clone();
-        let steered = timed(ThreadEvent::Steered { message, at: None });
-        state.journal.record_whole(&steered).ok()?;
-        Self::tell_locked(&mut state, steered);
+        state.log.publish_whole(ThreadEvent::Steered { message, at: None }).ok()?;
         Some(waiting)
     }
 
@@ -2289,12 +2194,11 @@ impl Record {
         if Self::users_waiting(state, message).is_none() {
             return Err("the message is not queued".to_owned());
         }
-        match state.journal.record_whole(&change) {
+        match state.log.publish_whole(change) {
             Ok(()) => {}
             Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
             Err(RecordFailure::Failed(why)) => return Err(why),
         }
-        Self::tell_locked(state, change);
         Ok(())
     }
 
@@ -2303,7 +2207,7 @@ impl Record {
         if before.is_some_and(|before| before == message || Self::users_waiting(&state, before).is_none()) {
             return Err("the message it was to go before is not queued".to_owned());
         }
-        let waiting = &state.thread.waiting;
+        let waiting = &state.log.thread().waiting;
         let next = waiting.iter().skip_while(|waiting| waiting.id != message).nth(1).map(|waiting| waiting.id);
         if next == before && Self::users_waiting(&state, message).is_some() {
             return Ok(());
@@ -2312,13 +2216,13 @@ impl Record {
     }
 
     fn next_waiting(&self) -> Option<WaitingMessage> {
-        self.peek().thread.next_waiting().cloned()
+        self.peek().log.thread().next_waiting().cloned()
     }
 
     fn first_to_answer(&self) -> Option<WaitingMessage> {
         let state = self.peek();
         let setting_up = state.setup.as_ref().is_some_and(|setup| setup.waits);
-        state.thread.next_waiting().filter(|_| !state.naming && !setting_up).cloned()
+        state.log.thread().next_waiting().filter(|_| !state.naming && !setting_up).cloned()
     }
 
     pub(crate) fn subscribe(&self) -> Option<(Snapshot, Changes)> {
@@ -2329,9 +2233,8 @@ impl Record {
 
     /// The thread as a follower is first shown it, `inherited` ahead of its own; `None` once it is deleted.
     fn shown(&self, inherited: InheritedItems, state: &State) -> Option<Snapshot> {
-        state.events.as_ref()?;
         let InheritedItems { items, turns, turn_ends } = inherited;
-        let mut thread = state.thread.clone();
+        let mut thread = state.log.live()?.clone();
         thread.items.splice(0..0, items);
         thread.inherited_turns = turns;
         thread.turn_ends.splice(0..0, turn_ends);
@@ -2340,72 +2243,12 @@ impl Record {
 
     fn delete(&self, store: &Store) -> io::Result<()> {
         let mut state = self.peek();
-        if state.events.is_none() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
-        }
-        store.delete(state.thread.id, &state.journal)?;
-        // Before its events end, as a change is told to the list before the thread's clients.
-        let _ = state.list.send(ListChange::Unlisted(state.thread.id));
-        state.events = None;
+        state.log.delete(store)?;
         state.turn = None;
         // Dropping its stop tells the command that the thread is gone.
         state.setup = None;
         Ok(())
     }
-
-    fn publish_locked(state: &mut State, event: ThreadEvent) -> bool {
-        let event = timed(event);
-        // Recorded before any client hears of it, so a client never sees a change the file lacks, bar appended text the
-        // journal is still holding back. Once the store has closed, a change goes nowhere.
-        if !state.journal.record(&event) {
-            return false;
-        }
-        Self::tell_locked(state, event);
-        true
-    }
-
-    fn tell_locked(state: &mut State, event: ThreadEvent) {
-        // A thread deleted has told its clients and the list its last.
-        if state.events.is_none() {
-            return;
-        }
-        state.thread.apply(&event);
-        // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
-        // without building one.
-        let summary = &state.summary;
-        if state.thread.state() != summary.state
-            || state.thread.project != summary.project
-            || state.thread.title() != summary.title
-            || state.thread.head != summary.head
-            || state.thread.unseen() != summary.unseen
-            || state.thread.place != summary.place
-            || state.thread.titling != summary.titling
-            || state.thread.pull_request_badge() != summary.pull_request
-            || state.thread.tasks_running() != summary.tasks_running
-            || state.thread.commands_running() != summary.commands_running
-            || state.activity.sent_or_made() != summary.active
-            || !state
-                .thread
-                .remote_children()
-                .eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
-        {
-            state.summary = ThreadSummary { active: state.activity.sent_or_made(), ..state.thread.summary() };
-            // Before the thread's clients, any of whom may change another thread the moment they hear of this.
-            let _ = state.list.send(ListChange::Listed(state.summary.clone()));
-        }
-        if let Some(followers) = &state.events {
-            followers.tell(event);
-        }
-    }
-}
-
-/// The clock is read here alone, as the change is recorded, so that the thread's file keeps the time and a thread read
-/// back from it holds the same.
-fn timed(mut event: ThreadEvent) -> ThreadEvent {
-    if let Some(at) = event.at_mut() {
-        *at = Some(crate::projects::now());
-    }
-    event
 }
 
 #[cfg(test)]
@@ -3421,10 +3264,10 @@ mod tests {
         let reply = crate::test_agent::REPLY;
 
         exchange(&thread, "First").await;
-        assert!(thread.record.peek().resting, "an idle thread no one follows kept its conversation");
+        assert!(thread.record.peek().log.aside().is_some(), "an idle thread no one follows kept its conversation");
         let (opened, following) = thread.subscribe().unwrap();
         exchange(&thread, "Second").await;
-        assert!(!thread.record.peek().resting, "a followed thread's conversation was set aside");
+        assert!(thread.record.peek().log.aside().is_none(), "a followed thread's conversation was set aside");
         drop(following);
         exchange(&thread, "Third").await;
 

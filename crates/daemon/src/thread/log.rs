@@ -1,0 +1,303 @@
+//! A thread's snapshot, its file, and those who follow it, held together. A change reaches the snapshot and the
+//! followers only once the file has it, and the list hears of it before the followers do; a change that is never
+//! written goes through [`Shown`], which no change the file keeps can be made into.
+
+use super::{ListChange, ListSender};
+use crate::store::{Activity, Journal, RecordFailure, Store, WholeLines};
+use lithium_protocol::{
+    BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, TerminalNumber, Thread as Snapshot, ThreadEvent,
+    ThreadId, ThreadSummary,
+};
+use std::io;
+use tokio::sync::broadcast;
+
+/// A follower further behind than this is sent a fresh snapshot instead.
+const EVENT_BACKLOG: usize = 1024;
+
+pub(super) struct Log {
+    thread: Snapshot,
+    /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
+    resting: bool,
+    /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
+    /// one still set aside.
+    rests: u64,
+    next_item: u64,
+    journal: Journal,
+    /// `None` once the thread is deleted, which ends the events of each follower.
+    followers: Option<Followers>,
+    /// As last sent to `list`.
+    summary: ThreadSummary,
+    list: ListSender,
+    activity: Activity,
+}
+
+/// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
+/// only while the daemon runs, or its source says it again.
+pub(super) enum Shown {
+    Head(Option<Head>),
+    Terminal { number: TerminalNumber, running: bool },
+    Commands(Vec<BackgroundCommand>),
+    Limits(Limits),
+    Context(ContextUsage),
+    Starting(Option<String>),
+    Titling(bool),
+    SetupPrinted(Vec<String>),
+    TaskProgressed { task: u32, progress: String },
+}
+
+impl From<Shown> for ThreadEvent {
+    fn from(shown: Shown) -> Self {
+        match shown {
+            Shown::Head(head) => Self::HeadChanged { head },
+            Shown::Terminal { number, running } => Self::Terminal { number, running },
+            Shown::Commands(commands) => Self::Commands { commands },
+            Shown::Limits(limits) => Self::LimitsChanged { limits },
+            Shown::Context(context) => Self::ContextChanged { context },
+            Shown::Starting(starting) => Self::Starting { starting },
+            Shown::Titling(running) => Self::Titling { running },
+            Shown::SetupPrinted(lines) => Self::SetupPrinted { lines },
+            Shown::TaskProgressed { task, progress } => Self::TaskProgressed { task, progress },
+        }
+    }
+}
+
+/// A conversation set aside, found under the thread's lock, to be read back from the file outside it.
+pub(super) struct SetAside {
+    id: ThreadId,
+    rests: u64,
+    lines: WholeLines,
+}
+
+impl SetAside {
+    /// Blocks on the disk.
+    pub(super) fn read(&self) -> Result<Vec<Item>, String> {
+        Store::conversation(self.id, &self.lines)
+    }
+}
+
+/// Those told of a thread's changes.
+#[derive(Default)]
+struct Followers {
+    channel: Channel,
+    watchers: Vec<Watcher>,
+}
+
+type Watcher = Box<dyn Fn(&ThreadEvent) + Send>;
+
+/// Made as the first follows and dropped as the last goes: a channel allocates its whole backlog at once, some quarter
+/// of a megabyte, which a thread nobody follows would hold for nothing.
+type Channel = Option<broadcast::Sender<ThreadEvent>>;
+
+impl Followers {
+    fn tell(&self, event: ThreadEvent) {
+        self.watchers.iter().for_each(|watcher| watcher(&event));
+        if let Some(channel) = &self.channel {
+            // No followers is not a failure: the log still holds the change.
+            let _ = channel.send(event);
+        }
+    }
+}
+
+impl Log {
+    pub(super) fn open(
+        thread: Snapshot,
+        next_item: u64,
+        journal: Journal,
+        activity: Activity,
+        rested: bool,
+        list: ListSender,
+    ) -> Self {
+        let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
+        // No one following the list is not a failure.
+        let _ = list.send(ListChange::Listed(summary.clone()));
+        let followers = Some(Followers::default());
+        Self { thread, resting: rested, rests: 0, next_item, journal, followers, summary, list, activity }
+    }
+
+    /// Its conversation may be set aside, as [`Snapshot::rest`] says, until [`Self::bring_back`] has it.
+    pub(super) fn thread(&self) -> &Snapshot {
+        &self.thread
+    }
+
+    /// The thread, unless it has been deleted.
+    pub(super) fn live(&self) -> Option<&Snapshot> {
+        self.followers.as_ref().map(|_| &self.thread)
+    }
+
+    pub(super) fn summary(&self) -> &ThreadSummary {
+        &self.summary
+    }
+
+    pub(super) fn activity(&self) -> Activity {
+        self.activity
+    }
+
+    /// Whether the store has closed, after which the file takes nothing more.
+    pub(super) fn closed(&self) -> bool {
+        self.journal.closed()
+    }
+
+    pub(super) fn next_id(&mut self) -> ItemId {
+        let id = self.upcoming_id();
+        self.next_item += 1;
+        id
+    }
+
+    /// What [`Self::next_id`] will give, for an item numbered only once the file has it.
+    pub(super) fn upcoming_id(&self) -> ItemId {
+        ItemId(self.next_item)
+    }
+
+    /// A write that fails now is made with the next that succeeds. False only once the store has closed, when the
+    /// change goes nowhere.
+    pub(super) fn publish(&mut self, event: ThreadEvent) -> bool {
+        self.commit(event, |journal, event| journal.record(event).then_some(()).ok_or(RecordFailure::Closed)).is_ok()
+    }
+
+    /// Unless the file has `event` whole now, nothing of it is written, now or later, and no one is told.
+    pub(super) fn publish_whole(&mut self, event: ThreadEvent) -> Result<(), RecordFailure> {
+        self.commit(event, Journal::record_whole)
+    }
+
+    /// The one place a change is written and then told.
+    fn commit(
+        &mut self,
+        event: ThreadEvent,
+        write: impl FnOnce(&Journal, &ThreadEvent) -> Result<(), RecordFailure>,
+    ) -> Result<(), RecordFailure> {
+        let event = timed(event);
+        write(&self.journal, &event)?;
+        // The summary tells when a message was last sent, so it changes with the message, before anyone is told.
+        if let ThreadEvent::MessageWaiting { unattended, .. } = &event {
+            self.activity = self.activity.resumed_at(crate::projects::now(), *unattended);
+            self.journal.activity(self.activity);
+        }
+        self.tell(event);
+        Ok(())
+    }
+
+    pub(super) fn show(&mut self, shown: Shown) {
+        self.tell(shown.into());
+    }
+
+    fn tell(&mut self, event: ThreadEvent) {
+        // A thread deleted has told its followers and the list its last.
+        if self.followers.is_none() {
+            return;
+        }
+        self.thread.apply(&event);
+        // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
+        // without building one.
+        let (thread, summary) = (&self.thread, &self.summary);
+        if thread.state() != summary.state
+            || thread.project != summary.project
+            || thread.title() != summary.title
+            || thread.head != summary.head
+            || thread.unseen() != summary.unseen
+            || thread.place != summary.place
+            || thread.titling != summary.titling
+            || thread.pull_request_badge() != summary.pull_request
+            || thread.tasks_running() != summary.tasks_running
+            || thread.commands_running() != summary.commands_running
+            || self.activity.sent_or_made() != summary.active
+            || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
+        {
+            self.summary = ThreadSummary { active: self.activity.sent_or_made(), ..thread.summary() };
+            // Before the thread's followers, any of whom may change another thread the moment they hear of this.
+            let _ = self.list.send(ListChange::Listed(self.summary.clone()));
+        }
+        if let Some(followers) = &self.followers {
+            followers.tell(event);
+        }
+    }
+
+    /// For the agent alone, never told: that the message was handed to it, whole in the file or not at all.
+    pub(super) fn hand_over(&self, message: ItemId) -> Result<(), String> {
+        self.journal.hand_over(message)
+    }
+
+    /// For the agent alone, never told: what it last kept.
+    pub(super) fn keep(&self, kept: &str) {
+        self.journal.keep(kept);
+    }
+
+    /// `None` once the thread is deleted.
+    pub(super) fn follow(&mut self) -> Option<broadcast::Receiver<ThreadEvent>> {
+        let channel = &mut self.followers.as_mut()?.channel;
+        Some(match channel {
+            Some(channel) => channel.subscribe(),
+            None => {
+                let (made, events) = broadcast::channel(EVENT_BACKLOG);
+                *channel = Some(made);
+                events
+            }
+        })
+    }
+
+    /// For a follower about to go, which holds its events still.
+    pub(super) fn leaving(&mut self) {
+        // To follow takes the thread's lock, so a count of one is this follower alone.
+        if let Some(followers) = &mut self.followers
+            && followers.channel.as_ref().is_some_and(|channel| channel.receiver_count() == 1)
+        {
+            followers.channel = None;
+        }
+    }
+
+    pub(super) fn followed(&self) -> bool {
+        self.followers.as_ref().is_some_and(|followers| followers.channel.is_some())
+    }
+
+    /// Nothing once the thread is deleted.
+    pub(super) fn watch(&mut self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+        if let Some(followers) = &mut self.followers {
+            followers.watchers.push(Box::new(watcher));
+        }
+    }
+
+    /// Sets the conversation aside, unless the file lacks a change: until it has them all, the items held here are the
+    /// only whole copy. From then on the file has every item, since each change to one is made with the conversation
+    /// read back.
+    pub(super) fn rest(&mut self) {
+        if !self.resting && self.journal.caught_up() && self.thread.rest() {
+            (self.resting, self.rests) = (true, self.rests + 1);
+        }
+    }
+
+    /// `None` unless the conversation is set aside and the thread not deleted, whose file is gone.
+    pub(super) fn aside(&self) -> Option<SetAside> {
+        let aside = self.resting && self.followers.is_some();
+        aside.then(|| SetAside { id: self.thread.id, rests: self.rests, lines: self.journal.whole_lines() })
+    }
+
+    /// Puts back what `aside` read, unless the conversation was read back meanwhile, perhaps to change and be set aside
+    /// again since. The error is the read's, where it still counts.
+    pub(super) fn bring_back(&mut self, aside: &SetAside, read: Result<Vec<Item>, String>) -> Result<(), String> {
+        if !self.resting || self.followers.is_none() || self.rests != aside.rests {
+            return Ok(());
+        }
+        self.thread.items = read?;
+        self.resting = false;
+        Ok(())
+    }
+
+    /// The list is told before the followers' events end, as it is told each change before they are.
+    pub(super) fn delete(&mut self, store: &Store) -> io::Result<()> {
+        if self.followers.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
+        }
+        store.delete(self.thread.id, &self.journal)?;
+        let _ = self.list.send(ListChange::Unlisted(self.thread.id));
+        self.followers = None;
+        Ok(())
+    }
+}
+
+/// The clock is read here alone, as the change is recorded, so that the thread's file keeps the time and a thread read
+/// back from it holds the same.
+fn timed(mut event: ThreadEvent) -> ThreadEvent {
+    if let Some(at) = event.at_mut() {
+        *at = Some(crate::projects::now());
+    }
+    event
+}
