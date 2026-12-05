@@ -1692,113 +1692,125 @@ async fn a_start_claude_code_refuses_fails_the_turn_with_its_reason_and_says_the
     assert_eq!(conversation(&thread), [(UserMessage, "First", false), (Failure, failed.as_str(), false)]);
 }
 
-const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
-
-fn unaskable(id: u64) -> Value {
-    json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": UNASKABLE}})
-}
-
 fn asks_for_ls(id: u64) -> String {
     json!({"type": "permission_request", "id": id, "tool_name": "Bash", "input": {"command": "ls"},
         "options": {"toolUseID": "toolu_sub", "agentID": "agent-1"}})
     .to_string()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_permission_request_between_turns_is_denied_at_once() {
-    let mut first = reply("One");
-    first.push(asks_for_ls(1));
-    let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
-
-    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
-
-    assert_eq!(conversation(&thread), ANSWERED);
-    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
+fn allows_ls(id: u64) -> Value {
+    json!({"type": "permission_result", "id": id, "result": {"behavior": "allow", "updatedInput": {"command": "ls"}}})
 }
 
+async fn allow_every_request(client: &mut Client, thread: &mut Thread, open: usize) {
+    let asking = |thread: &Thread| {
+        let open = |item: &&Item| item.kind == PermissionRequest && item.state == ItemState::Open;
+        thread.items.iter().filter(open).map(|item| item.id).collect::<Vec<_>>()
+    };
+    client.follow_until(thread, |thread| asking(thread).len() == open).await;
+    for item in asking(thread) {
+        client.send(ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }).await;
+    }
+}
+
+/// The second request comes only once Claude has ended the turn, so both are open only in a turn that outlasted that.
+/// Claude is in no turn then, so a message sent into this one would be answered in a turn Claude began after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_permission_request_still_open_when_claudes_turn_ends_is_denied() {
+async fn requests_open_after_claude_ends_its_turn_keep_it_open_for_their_answers_and_a_message_sent_into_it_waits() {
     let mut first = reply("One");
     first.insert(2, asks_for_ls(1));
+    first.push(asks_for_ls(2));
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
+    start_daemon(&path, scripted(vec![vec![first, vec![], vec![], reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let id = thread.id;
+    let send = |text: &str, steer| ClientMessage::Send {
+        steer,
+        thread: id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments: Vec::new(),
+    };
 
-    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
+    let conversing = async {
+        client.send(send("First", None)).await;
+        let open = |thread: &Thread| thread.items.iter().filter(|item| item.state == ItemState::Open).count();
+        client.follow_until(&mut thread, |thread| open(thread) == 2).await;
+        client.send(send("Second", thread.running_turn)).await;
+        allow_every_request(&mut client, &mut thread, 2).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Two")).await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("a turn never ended");
 
-    let kinds: Vec<_> = conversation(&thread).iter().map(|&(kind, text, _)| (kind, text)).collect();
-    let expected = [
-        (UserMessage, "First"),
-        (AssistantText, "One"),
-        (PermissionRequest, "Bash ls"),
-        (UserMessage, "Second"),
-        (AssistantText, "Two"),
-    ];
-    assert_eq!(kinds, expected);
-    assert_eq!(thread.items[2].request.as_ref().and_then(|request| request.answer.as_ref()), None);
-    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    assert_eq!(launches, [vec![options(None), user("First"), unaskable(1), user("Second")]]);
-}
-
-fn asks_questions(id: u64, input: Value) -> String {
-    json!({"type": "permission_request", "id": id, "tool_name": "AskUserQuestion", "input": input,
-        "options": {"toolUseID": "toolu_q"}})
-    .to_string()
-}
-
-fn which_library() -> Value {
-    json!({"questions": [{"question": "Which library?", "header": "Library", "multiSelect": false,
-        "options": [{"label": "date-fns", "description": "Small"}, {"label": "Luxon", "description": "Zones"}]}]})
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn questions_asked_between_turns_are_refused_at_once_and_claude_is_told_to_ask_them_in_its_reply() {
-    let mut first = reply("One");
-    first.push(asks_questions(1, which_library()));
-    let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
-
-    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
-
-    assert_eq!(conversation(&thread), ANSWERED);
-    let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny",
-        "message": "The user cannot be asked while no turn is running. Ask them in your reply instead."}});
-    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    assert_eq!(launches, [vec![options(None), user("First"), refused, user("Second")]]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn questions_still_asking_as_their_turn_ends_fail_and_claude_is_told_to_ask_them_in_its_reply() {
-    let mut first = reply("One");
-    first.insert(2, asks_questions(1, which_library()));
-    let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![first, vec![], reply("Two")]], given.clone()));
-
-    let thread = converse_in_time(&path.0, &["First", "Second"]).await;
-
+    let asked = (PermissionRequest, "Bash ls", false);
     assert_eq!(
         conversation(&thread),
         [
             (UserMessage, "First", false),
             (AssistantText, "One", false),
-            (Question, "", true),
+            asked,
+            asked,
             (UserMessage, "Second", false),
             (AssistantText, "Two", false),
         ]
     );
-    assert_eq!(
-        thread.items[2].questions.as_ref().map(|asked| (asked.asked.len(), &asked.replies)),
-        Some((1, &Vec::new()))
-    );
-    let refused = json!({"type": "permission_result", "id": 1, "result": {"behavior": "deny",
-        "message": "The user cannot be asked while no turn is running. Ask them in your reply instead."}});
+    assert_eq!(thread.turns.len(), 2, "the requests were not asked in the turn of the message");
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
-    assert_eq!(launches, [vec![options(None), user("First"), refused, user("Second")]]);
+    assert_eq!(launches, [vec![options(None), user("First"), allows_ls(1), allows_ls(2), user("Second")]]);
+}
+
+/// The recording keeps nothing of the account, the machine, or the user's configuration: paths and identifiers were
+/// replaced, all but what Lithium reads was left out, and the Agent tool's streamed input was joined into one piece.
+/// Claude's background agent asks to write a file only after Claude has ended the turn that started it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_request_of_a_background_agent_between_turns_opens_a_turn_and_its_answer_reaches_claude() {
+    let recording = Recording::read_recorded("lithium/background_request.jsonl");
+    let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let send = ClientMessage::Send {
+        steer: None,
+        thread: thread.id,
+        text: prompt.clone(),
+        send_id: SendId::new().unwrap(),
+        selection: client::supervised(),
+        attachments: Vec::new(),
+    };
+    let reported = "The subagent finished: it reports creating `c.txt` with \"alpha\" on the first line and \"beta\" on \
+                    the second, read from `a.txt` and `b.txt`. I have not opened the file myself to confirm.";
+
+    let conversing = async {
+        client.send(send).await;
+        allow_every_request(&mut client, &mut thread, 1).await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == reported)).await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("a turn never ended");
+
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
+    let finished = "I've created `/work/project/c.txt`. `a.txt` held \"alpha\" and `b.txt` held \"beta\", so the new \
+                    file has \"alpha\" on the first line and \"beta\" on the second.";
+    let shown = conversation(&thread);
+    let (asked, rest) = (shown[2], [&shown[..2], &shown[3..]].concat());
+    assert_eq!(
+        rest,
+        [
+            (UserMessage, prompt.as_str(), false),
+            (AssistantText, "started", false),
+            (PermissionRequest, "Write /work/project/c.txt", false),
+            (Wake, finished, false),
+            (AssistantText, reported, false),
+        ]
+    );
+    assert!(asked.0 == Wake && asked.1.contains("\"Combine a.txt and b.txt\""), "{asked:?} does not say who asks");
+    let request = thread.items[3].request.as_ref();
+    assert_eq!(request.and_then(|request| request.answer.as_ref()), Some(&Answer::Allow));
 }
 
 /// The recording keeps nothing of the account, the machine, or the user's configuration: paths and identifiers were
@@ -1980,26 +1992,6 @@ fn through_small_pipes<Playing: Future<Output = ()> + Send + 'static>(
         Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
     };
     Claude::new(launch, Some(PROGRAM.to_owned()))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_ends_at_once_though_its_adapter_is_not_reading_the_denial_its_end_sends() {
-    let claude = through_small_pipes(64, |mut lines, mut output| async move {
-        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
-        let mut turn = reply("One");
-        turn.insert(2, asks_for_ls(1));
-        write(&mut output, &turn, message["uuid"].as_str().unwrap()).await;
-        // It reads nothing more, and keeps its pipes open.
-        let _open = (lines, output);
-        std::future::pending().await
-    });
-    let path = SocketPath::new();
-    start_daemon(&path, claude);
-
-    let thread = converse_in_time(&path.0, &["First"]).await;
-
-    let kinds: Vec<_> = conversation(&thread).iter().map(|&(kind, text, _)| (kind, text)).collect();
-    assert_eq!(kinds, [(UserMessage, "First"), (AssistantText, "One"), (PermissionRequest, "Bash ls")]);
 }
 
 async fn answered_writing_in_the_turn(not_utf8: &'static [u8]) -> Thread {

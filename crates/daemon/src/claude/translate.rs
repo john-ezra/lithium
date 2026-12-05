@@ -240,10 +240,10 @@ pub enum Between {
     /// The sentence is for the user. It may start Claude's next turn.
     Notified(String),
     Failed,
-    /// No turn is running to ask in.
-    Asked(u64),
-    /// No turn is running to ask in.
-    Questioned(u64),
+    /// A request for permission, or questions, which a turn must hold for the user to answer.
+    Asked,
+    /// The request it names needs no answer any more.
+    Withdrawn,
     /// The whole of it, which Claude Code says each time it changes.
     Background(Background),
     Nothing,
@@ -251,9 +251,9 @@ pub enum Between {
     Skipped(&'static str),
 }
 
-/// The system's `init` begins a turn. `permission_request` is not here: one may come at any time, from a subagent of
-/// Claude's working in the background.
-const OF_A_TURN: &[&str] = &["stream_event", "assistant", "user", "result", "permission_withdrawn"];
+/// The system's `init` begins a turn. `permission_request` and `permission_withdrawn` are not here: a request may come
+/// at any time, from a subagent of Claude's working in the background.
+const OF_A_TURN: &[&str] = &["stream_event", "assistant", "user", "result"];
 
 /// `command_lifecycle` is not declared by the SDK, but Claude Code writes it; `autocompact_state` is not declared
 /// either, but the SDK passes it on.
@@ -311,7 +311,7 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// Claude Code begins each turn with the system's `init`, so that alone begins one; any other line of a turn's can only
 /// be of one that has ended.
 pub fn between(line: &str) -> Between {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tool_name, tasks, .. }) =
+    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tasks, .. }) =
         serde_json::from_str(line)
     else {
         return Between::Skipped("a line that is not a message");
@@ -330,10 +330,10 @@ pub fn between(line: &str) -> Between {
         ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
         ("permission_request", _) => match id {
-            Some(id) if tool_name.as_deref() == Some(QUESTION_TOOL) => Between::Questioned(id),
-            Some(id) => Between::Asked(id),
+            Some(_) => Between::Asked,
             None => Between::Skipped("a permission request of no id"),
         },
+        ("permission_withdrawn", _) => Between::Withdrawn,
         (kind, _) if OF_A_TURN.contains(&kind) => Between::Skipped("a line of a turn that had ended"),
         (kind, _) if NOTHING.contains(&kind) => Between::Nothing,
         _ => Between::Skipped("a message of a type the daemon does not know"),
@@ -690,6 +690,28 @@ pub fn answer(line: &str, id: u64) -> Option<Answered> {
     }
 }
 
+/// What a request for permission, or questions, asks, read apart from any turn. `None` for any other line.
+pub fn request(line: &str) -> Option<Step> {
+    let asks = |step: &Step| {
+        matches!(step, Step::Ask { .. } | Step::Questions { .. } | Step::Proposed { .. } | Step::Refuse { .. })
+    };
+    Translator::default().read(line).ok()?.into_iter().find(asks)
+}
+
+/// Claude Code's id for the subagent that makes a request, where one does.
+pub fn asker(line: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Asking {
+        options: Asker,
+    }
+    #[derive(Deserialize)]
+    struct Asker {
+        #[serde(rename = "agentID")]
+        agent: String,
+    }
+    Some(serde_json::from_str::<Asking>(line).ok()?.options.agent)
+}
+
 pub fn reports_failure(line: &str) -> bool {
     matches!(decode(line), Ok(Message::AdapterError { .. }))
 }
@@ -713,6 +735,14 @@ impl Translator {
         self.steers.push(message.clone());
         self.unread.push(message);
         self.steered = true;
+    }
+
+    /// Claude has ended the turn, which goes on for what it still asks the user. A turn Claude begins in it is one it
+    /// started by itself.
+    pub fn outlast(&mut self) {
+        self.answers = None;
+        self.steers.clear();
+        self.nameless_failure = None;
     }
 
     pub fn unread(&self) -> &[String] {
