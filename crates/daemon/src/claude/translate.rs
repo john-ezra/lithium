@@ -1,28 +1,22 @@
 //! Depends on nothing but the lines, so that a recorded session replays exactly.
 
-use crate::agent::{CompactionOutcome, ItemInput};
+use crate::agent::item::{self, Key, Keys, TextBlock};
+use crate::agent::reading::{Each, Fields, Maybe, lenient};
+use crate::agent::{CompactionOutcome, ItemInput, first_line};
 use lithium_protocol::{
     BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
     TodoState, UsedPercent, Window, decode,
 };
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::IgnoredAny;
 use serde_json::{Map, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Key(u64);
-
-impl Key {
-    pub fn number(self) -> u64 {
-        self.0
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
+    Item(item::Step<Key>),
     /// Claude's last request, on `model`, filled `used` tokens of its context window.
     Used {
         model: String,
@@ -32,25 +26,6 @@ pub enum Step {
     Windows(Vec<(String, u64)>),
     /// Tokens the conversation fills after Claude Code compacted it, of the window of the model Claude last ran on.
     UsedAfterCompaction(u64),
-    Start {
-        key: Key,
-        kind: ItemKind,
-        text: String,
-    },
-    Append {
-        key: Key,
-        text: String,
-    },
-    Input {
-        key: Key,
-        given: ItemInput,
-    },
-    Complete {
-        key: Key,
-    },
-    Fail {
-        key: Key,
-    },
     /// `detail` is none when the input has no fields, `call` when the turn does not hold the call, and `for_session`
     /// when Claude Code offers nothing that would allow it again. `removal` is Claude Code's warning on a command its
     /// check of removals flags as dangerous, by no rule of the user's.
@@ -79,11 +54,6 @@ pub enum Step {
         request: u64,
         why: &'static str,
     },
-    Attach {
-        key: Key,
-        media_type: String,
-        content: Vec<u8>,
-    },
     Session(String),
     /// A message of Claude's own in the session's transcript, where a later adapter may resume to take the conversation
     /// back to there. A turn's last is where the turn left the conversation.
@@ -104,6 +74,12 @@ pub enum Step {
     Skipped(SkipReason),
     /// What a call of one of [`TODO_TOOLS`] that ran did to the list, which [`Todos`] keeps.
     Todos(TodoChange),
+}
+
+impl From<item::Step<Key>> for Step {
+    fn from(step: item::Step<Key>) -> Self {
+        Self::Item(step)
+    }
 }
 
 /// Claude's tools for its list of its own work: `TodoWrite` says the list whole, and Claude Code's task tools, which
@@ -601,72 +577,13 @@ pub struct Translator {
     compacting: bool,
 }
 
-#[derive(Default)]
-struct Keys(u64);
-
-impl Keys {
-    fn next(&mut self) -> Key {
-        self.0 += 1;
-        Key(self.0)
-    }
-}
-
 /// Its whole copy is the message itself, and shows only what the stream did not.
 struct StreamedMessage {
     id: String,
-    blocks: HashMap<usize, TextBlock>,
+    blocks: HashMap<usize, TextBlock<Key>>,
     /// Also the index of the next to come: Claude Code sends each block whole in a message of its own, and a message
     /// sent whole instead of streamed has them all.
     whole: usize,
-}
-
-/// It becomes an item only once it holds more than whitespace, so neither blank lines before a tool call nor thinking
-/// with no text make one.
-struct TextBlock {
-    kind: ItemKind,
-    text: String,
-    item: Option<Key>,
-    ended: bool,
-}
-
-impl TextBlock {
-    fn new(kind: ItemKind) -> Self {
-        Self { kind, text: String::new(), item: None, ended: false }
-    }
-
-    fn show(&mut self, text: &str, keys: &mut Keys, steps: &mut Vec<Step>) {
-        if self.ended || text.is_empty() {
-            return;
-        }
-        self.text.push_str(text);
-        match self.item {
-            Some(key) => steps.push(Step::Append { key, text: text.to_owned() }),
-            None if !self.text.trim().is_empty() => {
-                let key = keys.next();
-                self.item = Some(key);
-                steps.push(Step::Start { key, kind: self.kind, text: self.text.clone() });
-            }
-            None => {}
-        }
-    }
-
-    /// A whole text that does not go on from what the block has shown cannot be added to it, so it is not shown, and
-    /// the result is false.
-    fn settle(&mut self, whole: &str, keys: &mut Keys, steps: &mut Vec<Step>) -> bool {
-        let rest = whole.strip_prefix(self.text.as_str());
-        if let Some(rest) = rest {
-            self.show(rest, keys, steps);
-        }
-        self.end(steps);
-        rest.is_some()
-    }
-
-    fn end(&mut self, steps: &mut Vec<Step>) {
-        if let (Some(key), false) = (self.item, self.ended) {
-            steps.push(Step::Complete { key });
-        }
-        self.ended = true;
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -785,7 +702,8 @@ impl Translator {
         };
         self.unread.remove(at);
         let key = self.keys.next();
-        steps.extend([Step::Start { key, kind: ItemKind::Notice, text: DROPPED.to_owned() }, Step::Complete { key }]);
+        let dropped = item::Step::Start { key, kind: ItemKind::Notice, text: DROPPED.to_owned() };
+        steps.extend([dropped, item::Step::Complete { key }].map(Step::Item));
         if self.unread.is_empty() && std::mem::take(&mut self.held) {
             steps.push(Step::TurnEnded(Ok(())));
         }
@@ -816,10 +734,7 @@ impl Translator {
 
     fn cut_off(&mut self, steps: &mut Vec<Step>) {
         for block in self.streaming.iter_mut().flat_map(|streaming| streaming.blocks.values_mut()) {
-            if let (Some(key), false) = (block.item, block.ended) {
-                steps.push(Step::Fail { key });
-            }
-            block.ended = true;
+            block.cut_off(steps);
         }
     }
 
@@ -954,10 +869,10 @@ impl Translator {
             }
             Message::PermissionWithdrawn { id } => {
                 if let Some((key, call)) = self.requests.remove(&id) {
-                    steps.push(Step::Fail { key });
+                    steps.push(Step::Item(item::Step::Fail { key }));
                     // Claude withdraws a request when the tool is not to run after all.
                     if let Some(call) = call.and_then(|call| self.tools.remove(&call)) {
-                        steps.push(Step::Fail { key: call });
+                        steps.push(Step::Item(item::Step::Fail { key: call }));
                     }
                 }
             }
@@ -1012,7 +927,7 @@ impl Translator {
                 _ => None,
             })
             .collect();
-        for (_, block) in blocks.read("block", "a user message", steps) {
+        for (_, block) in read(blocks, "block", "a user message", steps) {
             if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
                 if own == Some(tool_use_id.as_str()) {
                     continue;
@@ -1056,8 +971,8 @@ impl Translator {
         };
         self.compacting = false;
         let key = self.keys.next();
-        steps.push(Step::Start { key, kind: ItemKind::Compaction, text: ended.words() });
-        steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
+        steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::Compaction, text: ended.words() }));
+        steps.push(Step::Item(if ended.failed() { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 
     fn stream(&mut self, event: StreamEvent, steps: &mut Vec<Step>) {
@@ -1079,9 +994,10 @@ impl Translator {
                     // A tool call is shown once its input is whole, from the whole message.
                     _ => return,
                 };
+                let keys = &mut self.keys;
                 streaming.blocks.entry(index).or_insert_with(|| TextBlock::new(kind)).show(
                     &text,
-                    &mut self.keys,
+                    || keys.next(),
                     steps,
                 );
             }
@@ -1090,7 +1006,7 @@ impl Translator {
                 delta: Delta::Text { text } | Delta::Thinking { thinking: text },
             } => {
                 if let Some(block) = streaming.blocks.get_mut(&index) {
-                    block.show(&text, &mut self.keys, steps);
+                    block.show(&text, || self.keys.next(), steps);
                 }
             }
             _ => {}
@@ -1099,7 +1015,7 @@ impl Translator {
 
     fn whole(&mut self, message: AssistantMessage, steps: &mut Vec<Step>) {
         let count = message.content.0.len();
-        let blocks = message.content.read("block", "an assistant message", steps);
+        let blocks = read(message.content, "block", "an assistant message", steps);
         let (first, mut streamed) = match self.streaming.as_mut().filter(|streaming| streaming.id == message.id) {
             Some(streaming) => {
                 streaming.whole += count;
@@ -1128,8 +1044,8 @@ impl Translator {
                         self.listing.insert(id.clone(), (name, input.into_value()));
                     }
                     self.tools.insert(id, key);
-                    steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
-                    steps.push(Step::Input { key, given });
+                    steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text }));
+                    steps.push(Step::Item(item::Step::Input { key, given }));
                     continue;
                 }
                 ContentBlock::Other => continue,
@@ -1139,7 +1055,7 @@ impl Translator {
                 Some(blocks) => blocks.entry(first + position).or_insert(unstreamed),
                 None => &mut unstreamed,
             };
-            if !shown.settle(&text, &mut self.keys, steps) {
+            if !shown.settle(&text, || self.keys.next(), steps) {
                 steps.push(Step::Skipped(SkipReason::Unsettled { position }));
             }
         }
@@ -1152,20 +1068,20 @@ impl Translator {
             (Some(key), _) => key,
             (None, Some(summary)) if ended == Ended::Failed => {
                 let key = self.keys.next();
-                steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: summary });
+                steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text: summary }));
                 key
             }
             (None, _) => return,
         };
         if ended == Ended::Stopped {
-            steps.push(Step::Fail { key });
+            steps.push(Step::Item(item::Step::Fail { key }));
             return;
         }
         let failed = ended == Ended::Failed;
         let parts = match content {
             ToolResultContent::Text(text) => vec![ToolResultPart::Text { text }],
             ToolResultContent::Parts(parts) => {
-                parts.read("part", "a tool result", steps).into_iter().map(|(_, part)| part).collect()
+                read(parts, "part", "a tool result", steps).into_iter().map(|(_, part)| part).collect()
             }
             ToolResultContent::None => Vec::new(),
         };
@@ -1187,10 +1103,10 @@ impl Translator {
                 ToolResultPart::Image { source: ImageSource::Other } | ToolResultPart::Other => continue,
             };
             if !content.is_empty() {
-                steps.push(Step::Attach { key, media_type, content });
+                steps.push(Step::Item(item::Step::Attach { key, media_type, content }));
             }
         }
-        steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+        steps.push(Step::Item(if failed { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 }
 
@@ -1533,14 +1449,6 @@ fn mode_words(mode: String) -> String {
     words.to_owned()
 }
 
-/// `None` for a value of any other shape, as for one that is missing.
-pub(super) fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
-        Some(Maybe::Expected(value)) => Some(value),
-        Some(Maybe::Unexpected(_)) | None => None,
-    })
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StreamEvent {
@@ -1642,40 +1550,18 @@ struct UserMessage {
     content: UserContent,
 }
 
-/// Read item by item, so that an item of a shape the types do not expect costs only itself.
-#[derive(Deserialize)]
-#[serde(transparent)]
-pub(super) struct Each<T>(Vec<Maybe<T>>);
-
-/// Not read by way of a JSON value, which would put the fields of a tool's input in alphabetical order.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Maybe<T> {
-    Expected(T),
-    Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
-}
-
-impl<T> Each<T> {
-    pub(super) fn readable(self) -> impl Iterator<Item = T> {
-        self.0.into_iter().filter_map(|item| match item {
-            Maybe::Expected(value) => Some(value),
-            Maybe::Unexpected(_) => None,
-        })
-    }
-
-    /// Positions count from 0. Each item that could not be read is a [`Step::Skipped`], named as the `item` of `list`
-    /// it was, counting from 1.
-    fn read(self, item: &'static str, list: &'static str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
-        let mut read = Vec::new();
-        for (position, result) in self.0.into_iter().enumerate() {
-            let number = position + 1;
-            match result {
-                Maybe::Expected(value) => read.push((position, value)),
-                Maybe::Unexpected(_) => steps.push(Step::Skipped(SkipReason::Unexpected { item, number, list })),
-            }
+/// Positions count from 0. Each item that could not be read is a [`Step::Skipped`], named as the `item` of `list` it
+/// was, counting from 1.
+fn read<T>(each: Each<T>, item: &'static str, list: &'static str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
+    let mut read = Vec::new();
+    for (position, result) in each.0.into_iter().enumerate() {
+        let number = position + 1;
+        match result {
+            Maybe::Expected(value) => read.push((position, value)),
+            Maybe::Unexpected(_) => steps.push(Step::Skipped(SkipReason::Unexpected { item, number, list })),
         }
-        read
     }
+    read
 }
 
 #[derive(Deserialize)]
@@ -1782,32 +1668,28 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// In the order the model wrote them.
-struct Input(Vec<(String, serde_json::Value)>);
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Input(Fields);
 
 impl Input {
     /// The first line of the first text among its fields that is more than whitespace. That is the path, command,
     /// pattern, or address for most tools, so no tool needs naming here.
     fn summary(&self, name: String) -> String {
-        let first_line = |text: &str| text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
-        match self.0.iter().find_map(|(_, value)| value.as_str().and_then(first_line)) {
+        match self.0.0.iter().find_map(|(_, value)| value.as_str().and_then(first_line)) {
             Some(gist) => format!("{name} {gist}"),
             None => name,
         }
     }
 
     fn detail(&self) -> Option<String> {
-        let fields = self.0.iter().map(|(name, value)| match value {
-            serde_json::Value::String(text) => format!("{name}: {text}"),
-            value => format!("{name}: {value}"),
-        });
-        Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
+        Some(self.0.lines()).filter(|detail| !detail.is_empty())
     }
 
     fn given(&self, name: &str) -> ItemInput {
         let field = |names: &[&str]| {
             names.iter().find_map(|wanted| {
-                let (_, value) = self.0.iter().find(|(name, _)| name == wanted)?;
+                let (_, value) = self.0.0.iter().find(|(name, _)| name == wanted)?;
                 value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned)
             })
         };
@@ -1820,42 +1702,11 @@ impl Input {
             }
             _ => None,
         };
-        given.unwrap_or_else(|| {
-            let fields: Vec<String> = self
-                .0
-                .iter()
-                .map(|(name, value)| format!("{}:{value}", serde_json::Value::from(name.as_str())))
-                .collect();
-            ItemInput::Tool(format!("{{{}}}", fields.join(",")))
-        })
+        given.unwrap_or_else(|| ItemInput::Tool(self.0.json()))
     }
 
     fn into_value(self) -> serde_json::Value {
-        serde_json::Value::Object(self.0.into_iter().collect())
-    }
-}
-
-impl<'de> Deserialize<'de> for Input {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Fields;
-
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Input;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a tool's input")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Input, A::Error> {
-                let mut read = Vec::new();
-                while let Some(field) = fields.next_entry()? {
-                    read.push(field);
-                }
-                Ok(Input(read))
-            }
-        }
-
-        deserializer.deserialize_map(Fields)
+        serde_json::Value::Object(self.0.0.into_iter().collect())
     }
 }
 
@@ -1891,8 +1742,8 @@ mod tests {
         let (mut texts, mut given) = (Vec::new(), Vec::new());
         for step in steps {
             match step {
-                Step::Start { text, .. } => texts.push(text),
-                Step::Input { given: input, .. } => given.push(input),
+                Step::Item(item::Step::Start { text, .. }) => texts.push(text),
+                Step::Item(item::Step::Input { given: input, .. }) => given.push(input),
                 other => panic!("{other:?}"),
             }
         }
@@ -2021,7 +1872,7 @@ mod tests {
     }
 
     fn attach(key: u64, media_type: &str, content: &[u8]) -> Step {
-        Step::Attach { key: Key(key), media_type: media_type.to_owned(), content: content.to_vec() }
+        Step::Item(item::Step::Attach { key: Key(key), media_type: media_type.to_owned(), content: content.to_vec() })
     }
 
     #[test]
@@ -2044,10 +1895,10 @@ mod tests {
             steps[4..],
             [
                 attach(1, "text/plain", b"one string"),
-                Step::Complete { key: Key(1) },
+                Step::Item(item::Step::Complete { key: Key(1) }),
                 attach(2, "text/plain", b"first part"),
                 attach(2, "image/png", b"\x89PNG\r\n\x1a\n"),
-                Step::Complete { key: Key(2) },
+                Step::Item(item::Step::Complete { key: Key(2) }),
             ]
         );
     }
@@ -2069,8 +1920,12 @@ mod tests {
         assert_eq!(
             assistant[1..],
             [
-                Step::Start { key: Key(1), kind: ItemKind::AssistantText, text: "Still shown.".to_owned() },
-                Step::Complete { key: Key(1) },
+                Step::Item(item::Step::Start {
+                    key: Key(1),
+                    kind: ItemKind::AssistantText,
+                    text: "Still shown.".to_owned()
+                }),
+                Step::Item(item::Step::Complete { key: Key(1) }),
             ]
         );
         assert_eq!(
@@ -2080,7 +1935,10 @@ mod tests {
         let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[2..] else {
             panic!("the unexpected shapes were not said to be skipped: {steps:?}");
         };
-        assert_eq!(steps[4..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
+        assert_eq!(
+            steps[4..],
+            [attach(1, "text/plain", b"still read"), Step::Item(item::Step::Complete { key: Key(1) })]
+        );
         assert_eq!(block.to_string(), "block 1 of a user message, which is not of the expected shape");
         assert_eq!(part.to_string(), "part 1 of a tool result, which is not of the expected shape");
         assert!(!format!("{steps:?}").contains("MARKER"), "a skipped block is quoted: {steps:?}");
@@ -2090,8 +1948,10 @@ mod tests {
         let mut texts: Vec<(Key, String)> = Vec::new();
         for step in steps {
             match step {
-                Step::Start { key, text, .. } => texts.push((*key, text.clone())),
-                Step::Append { key, text } => texts.iter_mut().find(|(item, _)| item == key).unwrap().1.push_str(text),
+                Step::Item(item::Step::Start { key, text, .. }) => texts.push((*key, text.clone())),
+                Step::Item(item::Step::Append { key, text }) => {
+                    texts.iter_mut().find(|(item, _)| item == key).unwrap().1.push_str(text)
+                }
                 _ => {}
             }
         }
@@ -2179,7 +2039,7 @@ mod tests {
         ];
         for (steps, how) in cases {
             assert_eq!(item_texts(steps), ["The whole reply."], "{how}: {steps:?}");
-            let completed = steps.iter().filter(|step| matches!(step, Step::Complete { .. })).count();
+            let completed = steps.iter().filter(|step| matches!(step, Step::Item(item::Step::Complete { .. }))).count();
             assert_eq!(completed, 1, "{how}: not completed once: {steps:?}");
         }
     }
@@ -2200,7 +2060,7 @@ mod tests {
             steps.iter().filter_map(|step| if let Step::Skipped(what) = step { Some(what) } else { None }).collect();
         let [what] = &skipped[..] else { panic!("not said to be skipped once: {steps:?}") };
         assert_eq!(**what, SkipReason::Unsettled { position: 0 });
-        let completed = steps.iter().filter(|step| **step == Step::Complete { key: Key(1) }).count();
+        let completed = steps.iter().filter(|step| **step == Step::Item(item::Step::Complete { key: Key(1) })).count();
         assert_eq!(completed, 1, "{steps:?}");
     }
 
@@ -2215,7 +2075,7 @@ mod tests {
             stream_event(json!({"type": "message_start", "message": {"id": "n"}})),
         ]);
 
-        assert_eq!(steps.last(), Some(&Step::Complete { key: Key(1) }), "{steps:?}");
+        assert_eq!(steps.last(), Some(&Step::Item(item::Step::Complete { key: Key(1) })), "{steps:?}");
     }
 
     #[test]
@@ -2227,7 +2087,10 @@ mod tests {
 
         assert_eq!(
             steps[2..],
-            [attach(1, "text/plain", b"This command requires approval\nmore"), Step::Fail { key: Key(1) }]
+            [
+                attach(1, "text/plain", b"This command requires approval\nmore"),
+                Step::Item(item::Step::Fail { key: Key(1) })
+            ]
         );
     }
 
@@ -2283,7 +2146,7 @@ mod tests {
         assert_eq!(text, "Write /notes.txt");
         assert_eq!(detail.as_deref(), Some("file_path: /notes.txt\ncontent: Two\nlines\nmode: 420"));
         assert_eq!(given, &serde_json::from_str::<serde_json::Value>(input).unwrap());
-        assert_eq!(withdrawn, [Step::Fail { key: *key }]);
+        assert_eq!(withdrawn, [Step::Item(item::Step::Fail { key: *key })]);
     }
 
     fn request(id: u64, input: &str, options: &str) -> String {
@@ -2294,7 +2157,9 @@ mod tests {
     fn a_permission_request_names_its_call_and_keeps_claudes_words() {
         let mut translator = Translator::default();
         let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
-        let [Step::Start { key: call, .. }, Step::Input { .. }] = called[..] else { panic!("no call: {called:?}") };
+        let [Step::Item(item::Step::Start { key: call, .. }), Step::Item(item::Step::Input { .. })] = called[..] else {
+            panic!("no call: {called:?}")
+        };
 
         let options = r#"{"toolUseID":"toolu_1","title":"Claude wants to remove build"}"#;
         let known = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, options)).unwrap();
@@ -2372,7 +2237,7 @@ mod tests {
         let mut translator = Translator::default();
         translator.read(&asks_questions(7, &questions_input()).to_string()).unwrap();
         let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
-        assert_eq!(withdrawn, [Step::Fail { key: *key }], "a question withdrawn stays open");
+        assert_eq!(withdrawn, [Step::Item(item::Step::Fail { key: *key })], "a question withdrawn stays open");
     }
 
     #[test]
@@ -2432,9 +2297,13 @@ mod tests {
         assert_eq!(
             steps,
             [
-                Step::Start { key: Key(1), kind: ItemKind::ToolCall, text: "AskUserQuestion".to_owned() },
+                Step::Item(item::Step::Start {
+                    key: Key(1),
+                    kind: ItemKind::ToolCall,
+                    text: "AskUserQuestion".to_owned()
+                }),
                 attach(1, "text/plain", b"The user cannot be asked"),
-                Step::Fail { key: Key(1) },
+                Step::Item(item::Step::Fail { key: Key(1) }),
             ]
         );
     }
@@ -2467,14 +2336,19 @@ mod tests {
     fn a_request_withdrawn_fails_with_the_call_it_was_about() {
         let mut translator = Translator::default();
         let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
-        let [Step::Start { key: call, .. }, Step::Input { .. }] = called[..] else { panic!("no call: {called:?}") };
+        let [Step::Item(item::Step::Start { key: call, .. }), Step::Item(item::Step::Input { .. })] = called[..] else {
+            panic!("no call: {called:?}")
+        };
         let asked = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, r#"{"toolUseID":"toolu_1"}"#));
         let [Step::Ask { key: request, .. }] = asked.unwrap()[..] else { panic!("not asked") };
 
         let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":1}"#).unwrap();
         let result = translator.read(&tool_result("toolu_1", true, json!("Interrupted")).to_string()).unwrap();
 
-        assert_eq!(withdrawn, [Step::Fail { key: request }, Step::Fail { key: call }]);
+        assert_eq!(
+            withdrawn,
+            [Step::Item(item::Step::Fail { key: request }), Step::Item(item::Step::Fail { key: call })]
+        );
         assert_eq!(result, [], "the call was ended already");
     }
 
@@ -2498,9 +2372,15 @@ mod tests {
 
         let denied = attach(2, "text/plain", b"The user denied permission to use this tool.");
         let missing = attach(3, "text/plain", b"cat: missing: No such file or directory");
-        let fail = |key| Step::Fail { key: Key(key) };
+        let fail = |key| Step::Item(item::Step::Fail { key: Key(key) });
         assert_eq!(
-            steps.iter().filter(|step| !matches!(step, Step::Start { .. } | Step::Input { .. })).collect::<Vec<_>>(),
+            steps
+                .iter()
+                .filter(|step| !matches!(
+                    step,
+                    Step::Item(item::Step::Start { .. }) | Step::Item(item::Step::Input { .. })
+                ))
+                .collect::<Vec<_>>(),
             [&fail(1), &denied, &fail(2), &missing, &fail(3)]
         );
     }

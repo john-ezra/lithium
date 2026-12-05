@@ -1,6 +1,7 @@
 //! What an agent says of its subagents must be done in the order said, which [`run`] keeps.
 
-use crate::agent::{Agent, ItemInput, OpenItem, Turn, TurnFailed, TurnFuture, TurnStart};
+use crate::agent::item;
+use crate::agent::{Agent, Turn, TurnFailed, TurnFuture, TurnStart};
 use crate::daemon::Daemon;
 use crate::delegation;
 use crate::thread::{SentMessage, TaskStart, Thread, TurnRecord};
@@ -191,15 +192,7 @@ impl Drop for Subagent {
 }
 
 /// Items are named by the agent's own numbers for them.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Step {
-    Start { item: u64, kind: ItemKind, text: String },
-    Append { item: u64, text: String },
-    Input { item: u64, given: ItemInput },
-    Attach { item: u64, media_type: String, content: Vec<u8> },
-    Complete { item: u64 },
-    Fail { item: u64 },
-}
+pub type Step = item::Step<u64>;
 
 enum RelayMessage {
     Step(Step),
@@ -234,7 +227,7 @@ impl Agent for Relay {
             // The provider has the prompt already, and the child runs from now on what the subagent was asked to.
             turn.handing_over()?;
             turn.taken_up();
-            let mut items: HashMap<u64, OpenItem> = HashMap::new();
+            let mut items = item::Open::default();
             loop {
                 let step = match relayed.recv().await {
                     Some(RelayMessage::Step(step)) => step,
@@ -258,37 +251,7 @@ impl Agent for Relay {
                         None => return std::future::pending().await,
                     },
                 };
-                match step {
-                    Step::Start { item, kind, text } => drop(items.insert(item, turn.start_item(kind, &text))),
-                    Step::Append { item, text } => {
-                        if let Some(open) = items.get(&item) {
-                            turn.append(open, &text);
-                        }
-                    }
-                    Step::Input { item, given } => {
-                        if let Some(open) = items.get(&item) {
-                            turn.give_input(open, given).await;
-                        }
-                    }
-                    Step::Attach { item, media_type, content } => {
-                        if let Some(open) = items.get(&item)
-                            && let Err(error) = turn.attach(open, &media_type, content).await
-                        {
-                            let missing = format!("The daemon could not keep this {media_type}: {error}");
-                            let _ = turn.attach(open, "text/plain", missing.into_bytes()).await;
-                        }
-                    }
-                    Step::Complete { item } => {
-                        if let Some(open) = items.remove(&item) {
-                            turn.complete(open);
-                        }
-                    }
-                    Step::Fail { item } => {
-                        if let Some(open) = items.remove(&item) {
-                            turn.fail(open);
-                        }
-                    }
-                }
+                items.apply(turn, step).await;
             }
         })
     }
@@ -299,8 +262,7 @@ fn ended(turn: &mut Turn, status: TaskStatus, result: String) -> Result<(), Turn
         TaskStatus::Completed => {}
         TaskStatus::Failed => return Err(TurnFailed(result)),
         TaskStatus::Cancelled | TaskStatus::Interrupted => {
-            let stopped = turn.start_item(ItemKind::Interruption, STOPPED);
-            turn.complete(stopped);
+            turn.say(ItemKind::Interruption, STOPPED);
         }
     }
     Ok(())
