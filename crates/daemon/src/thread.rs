@@ -1328,7 +1328,7 @@ impl Record {
     fn open(stored: StoredThread, list: Listing) -> Self {
         let StoredThread { thread, next_item, journal, activity, kept, rested, .. } = stored;
         let events = Some(Followers::default());
-        let summary = thread.summary();
+        let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
         // No one following the list is not a failure.
         let _ = list.send(ListChange::Listed(summary.clone()));
         Self {
@@ -2097,12 +2097,12 @@ impl Record {
             Err(Unrecorded::Failed(why)) => return Err(why),
         }
         state.next_id();
+        state.activity = state.activity.resumed_at(crate::projects::now(), unattended);
+        state.journal.activity(state.activity);
         Self::tell_locked(&mut state, waiting);
         if !held {
             Self::ahead_of_held(&mut state, item);
         }
-        state.activity = state.activity.resumed_at(crate::projects::now());
-        state.journal.activity(state.activity);
         Self::unsettle_locked(&mut state);
         if let (Some(naming), Some(first)) = (state.naming_branch.take(), first) {
             state.naming = naming.send(first).is_ok();
@@ -2441,12 +2441,13 @@ impl Record {
             || state.thread.pull_request_badge() != summary.pull_request
             || state.thread.tasks_running() != summary.tasks_running
             || state.thread.commands_running() != summary.commands_running
+            || state.activity.sent_or_made() != summary.active
             || !state
                 .thread
                 .remote_children()
                 .eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
         {
-            state.summary = state.thread.summary();
+            state.summary = ThreadSummary { active: state.activity.sent_or_made(), ..state.thread.summary() };
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.
             let _ = state.list.send(ListChange::Listed(state.summary.clone()));
         }

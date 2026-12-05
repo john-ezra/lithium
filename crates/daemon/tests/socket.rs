@@ -1039,11 +1039,17 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         tasks_running: 0,
         commands_running: 0,
         remote_children: Vec::new(),
+        active: None,
     }
 }
 
 fn ended(summary: ThreadSummary) -> ThreadSummary {
     ThreadSummary { unseen: true, ..summary }
+}
+
+/// The daemon's clock gives it, so no test knows it beforehand.
+fn unclocked(summaries: impl IntoIterator<Item = ThreadSummary>) -> Vec<ThreadSummary> {
+    summaries.into_iter().map(|summary| ThreadSummary { active: None, ..summary }).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1084,7 +1090,7 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
     }
 
     assert_eq!(
-        listed,
+        unclocked(listed),
         [
             ended(summary(&idle, "Say hello", ThreadState::Idle)),
             ended(summary(&failed, "Break", ThreadState::Failed)),
@@ -1094,7 +1100,7 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
     let Some(DaemonMessage::Refused { reason }) = again else { panic!("the list was followed twice: {again:?}") };
     assert!(reason.contains("already follows the list"), "{reason}");
     assert_eq!(
-        changes,
+        unclocked(changes),
         [
             summary(&fresh, "", ThreadState::Idle),
             summary(&fresh, "Another", ThreadState::Working),
@@ -1119,7 +1125,7 @@ async fn the_list_shows_a_thread_unseen_from_when_its_turn_ends_until_it_is_seen
     client.send(ClientMessage::MarkUnread { thread: thread.id }).await;
     let marked = watcher.listed().await;
 
-    assert_eq!(listed, [ended(summary(&thread, "Hi", ThreadState::Idle))]);
+    assert_eq!(unclocked(listed), [ended(summary(&thread, "Hi", ThreadState::Idle))]);
     assert_eq!((seen.unseen, marked.unseen), (false, true));
 }
 
@@ -1262,7 +1268,11 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
     let moves = [Working, Asking, Working].map(|state| summary(&thread, title, state));
     let moves = moves.into_iter().chain([ended(summary(&thread, title, Idle))]);
     let expected: Vec<_> = [summary(&thread, "", Idle)].into_iter().chain(moves.clone()).chain(moves).collect();
-    assert_eq!(changes, expected, "the woken turn did not move the thread in the list as a message's turn does");
+    assert_eq!(
+        unclocked(changes),
+        expected,
+        "the woken turn did not move the thread in the list as a message's turn does"
+    );
 
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
     start_daemon(&path, waking(&bell));
@@ -1299,7 +1309,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
         summary(&thread, title, Working),
         ended(summary(&thread, title, Idle)),
     ];
-    assert_eq!(changes, expected, "a woken turn that failed did not show as failed, or took the title");
+    assert_eq!(unclocked(changes), expected, "a woken turn that failed did not show as failed, or took the title");
 }
 
 #[test]
@@ -1539,5 +1549,5 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
         ["First", REPLY, "Again", REPLY]
     );
     let carrying_on = [ThreadSummary { state: Working, unseen: false, ..after[0].clone() }, after[0].clone()];
-    assert_eq!(listed, carrying_on, "the list did not follow the thread carrying on");
+    assert_eq!(unclocked(listed), unclocked(carrying_on), "the list did not follow the thread carrying on");
 }
