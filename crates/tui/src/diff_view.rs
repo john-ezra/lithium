@@ -25,6 +25,10 @@ use std::sync::Arc;
 
 const SIDE_BY_SIDE_LEAST: u16 = 80;
 
+/// How many files from the last one read the chosen file is when those that follow are wanted, so that they are read
+/// before the user steps to them.
+const AHEAD: usize = 10;
+
 enum State {
     Reading,
     Read(Diff),
@@ -60,6 +64,8 @@ pub struct DiffView {
     below: usize,
     /// The change's rows drawn last.
     shown: Range<usize>,
+    /// Why the files after those read are not, for a diff that comes a part at a time.
+    unread: Option<String>,
 }
 
 /// The view's own keys that do something as it shows now, for its pane to name among the pane's.
@@ -194,6 +200,7 @@ impl DiffView {
             comments: Vec::new(),
             below: 0,
             shown: 0..0,
+            unread: None,
         }
     }
 
@@ -214,6 +221,7 @@ impl DiffView {
         self.state = State::Reading;
         self.laid = None;
         self.marking = None;
+        self.unread = None;
     }
 
     /// Which file was chosen, and where it was scrolled to.
@@ -348,6 +356,23 @@ impl DiffView {
         }
     }
 
+    /// The files after those read, for a diff that comes a part at a time, or why they could not be read.
+    pub fn more(&mut self, app: &App, said: Result<&Diff, &str>) {
+        let State::Read(diff) = &mut self.state else { return };
+        match said {
+            Ok(more) => {
+                self.sent.extend(more.files.iter().map(|file| file.path.clone()));
+                diff.files.extend(cleaned(app, more).files);
+            }
+            Err(reason) => self.unread = Some(shown_reason(app, reason)),
+        }
+    }
+
+    /// Whether the chosen file is near enough the last one read for those that follow to be wanted.
+    pub fn nears_last(&self) -> bool {
+        self.chosen + AHEAD >= self.files_read()
+    }
+
     /// What it is of, once read.
     pub fn since(&self) -> Option<&Since> {
         match &self.state {
@@ -479,7 +504,7 @@ impl DiffView {
         }
     }
 
-    fn files_read(&self) -> usize {
+    pub fn files_read(&self) -> usize {
         match &self.state {
             State::Read(diff) => diff.files.len(),
             _ => 0,
@@ -512,6 +537,9 @@ impl DiffView {
                         format!("Only the first {listed} files Git does not track are listed.")
                     }
                 });
+            }
+            if let Some(why) = &self.unread {
+                partial.push(format!("The files after these could not be read: {why}"));
             }
         }
         let narrow = (self.side_by_side && width < SIDE_BY_SIDE_LEAST)
@@ -834,6 +862,10 @@ fn said(file: &FileDiff) -> Option<String> {
         Contents::Repository => "A repository of its own, whose files do not show.".to_owned(),
         Contents::Unread => "Not read, as a note above says.".to_owned(),
         Contents::Unreadable => "The daemon could not read it.".to_owned(),
+        Contents::Withheld => match file.lines {
+            Some(_) => "GitHub lists this file without its lines, as its change is too long.".to_owned(),
+            None => "GitHub lists this file without lines: it is binary, or none of its lines changed.".to_owned(),
+        },
     })
 }
 
