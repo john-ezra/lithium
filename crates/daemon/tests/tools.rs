@@ -402,7 +402,9 @@ async fn a_token_the_daemon_never_issued_is_refused() {
     let _claude = start_daemon(&path);
     let mut bridge = Bridged::with_token(&path, &ToolsToken::new().unwrap().to_string());
 
-    bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+    // The bridge may have ended, refused, before the line is written.
+    let _ = bridge.input.write_all(&encode(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))).await;
+    let _ = bridge.input.flush().await;
 
     assert_eq!(bridge.line().await, None);
     assert_eq!(bridge.ended().await.code(), Some(1));
