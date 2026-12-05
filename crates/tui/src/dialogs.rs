@@ -31,6 +31,7 @@ use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogKind {
@@ -107,14 +108,14 @@ pub trait DialogSurroundings {
     /// Named only where there are several machines.
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String>;
     fn list(&self) -> &List;
-    fn thread(&self) -> Option<Ref<'_, Thread>>;
+    fn thread(&self) -> Option<Arc<Thread>>;
     /// The page's folder, its agent, and the project of the thread shown.
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>);
     /// The project the new thread shown is in.
     fn new_project(&self) -> Option<ProjectAt>;
     fn home(&self) -> Option<&str>;
     /// Of the folder of the new thread shown.
-    fn branches(&self) -> Option<&BranchList>;
+    fn branches(&self) -> Option<BranchList>;
     /// The title of the thread shown, and the agents related to it.
     fn agents(&self) -> Option<(String, Lineage)>;
     /// The writer the daemon uses, and those it offers.
@@ -122,7 +123,7 @@ pub trait DialogSurroundings {
     fn held(&self, app: &App) -> SettingsValues;
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
-    fn disconnected(&self, name: &str) -> Option<&Disconnected>;
+    fn disconnected(&self, name: &str) -> Option<Disconnected>;
     fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers once, and waits for that answer once sent.
     fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;

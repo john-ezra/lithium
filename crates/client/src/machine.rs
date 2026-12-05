@@ -81,8 +81,8 @@ impl ChildLocator {
     }
 }
 
-pub fn linked_to(members: &[Member]) -> impl Iterator<Item = String> {
-    members.iter().filter(|member| !member.off && member.can_be_dialed()).map(|member| member.name.clone())
+pub fn linked_to(members: &[Member]) -> Vec<String> {
+    members.iter().filter(|member| !member.off && member.can_be_dialed()).map(|member| member.name.clone()).collect()
 }
 
 pub const THIS_MACHINE: &str = "this machine";
@@ -104,7 +104,7 @@ pub struct MachinesChange {
 }
 
 impl Machines {
-    pub fn new(linked: impl IntoIterator<Item = String>) -> Self {
+    pub fn new(linked: Vec<String>) -> Self {
         let machines =
             Self(Rc::new(RefCell::new(Registry { named: vec![(Machine::HERE, THIS_MACHINE.to_owned())], next: 1 })));
         machines.pair_with(linked);
@@ -112,14 +112,13 @@ impl Machines {
     }
 
     pub fn here_only() -> Self {
-        Self::new([])
+        Self::new(Vec::new())
     }
 
     /// A machine that went stays named until it is forgotten, so that whoever cleans up after it can still say which
     /// machine it was.
-    pub fn pair_with(&self, linked: impl IntoIterator<Item = String>) -> MachinesChange {
+    pub fn pair_with(&self, mut linked: Vec<String>) -> MachinesChange {
         let mut registry = self.0.borrow_mut();
-        let mut linked: Vec<String> = linked.into_iter().collect();
         let mut went = Vec::new();
         for (machine, held) in registry.named.iter().skip(1) {
             match linked.iter().position(|name| name == held) {
@@ -143,9 +142,8 @@ impl Machines {
     }
 
     /// As the registry stood when asked, whatever changes it meanwhile.
-    pub fn all(&self) -> impl Iterator<Item = Machine> + use<> {
-        let all: Vec<Machine> = self.0.borrow().named.iter().map(|(machine, _)| *machine).collect();
-        all.into_iter()
+    pub fn all(&self) -> Vec<Machine> {
+        self.0.borrow().named.iter().map(|(machine, _)| *machine).collect()
     }
 
     pub fn has(&self, machine: Machine) -> bool {

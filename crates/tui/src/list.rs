@@ -20,9 +20,9 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository, PullRequestBadge,
-    PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
-    ThreadSummary, UncommittedCounts,
+    Action, ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository,
+    PullRequestBadge, PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId,
+    ThreadNotLoaded, ThreadState, ThreadSummary, UncommittedCounts,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -1478,15 +1478,19 @@ impl List {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
             Command::Rename => shown && (thread.is_some() || project),
-            Command::Retitle => shown && thread.is_some_and(|thread| !thread.titling),
-            Command::Pin | Command::Settle => shown && thread.is_some(),
+            Command::Retitle => shown && thread.is_some(),
+            Command::Pin => shown && thread.is_some_and(|thread| thread.allows(Action::Pin)),
+            Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(thread))),
             Command::Defaults => shown && project,
             Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
-            Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
+            Command::Archive => shown && thread.is_some_and(|thread| thread.allows(Action::Archive)),
+            Command::Unread => shown && thread.is_some_and(|thread| thread.allows(Action::MarkUnread)),
             Command::TurnIntoProject => {
-                shown && self.chosen_thread(app).is_some_and(|(at, thread)| self.alone(at) && !runs(thread.state))
+                let moves =
+                    |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
+                shown && self.chosen_thread(app).is_some_and(moves)
             }
-            Command::Unarchive => self.archive && thread.is_some(),
+            Command::Unarchive => self.archive && thread.is_some_and(|thread| thread.allows(Action::Unarchive)),
             Command::Delete => thread.is_some() || (shown && project),
             Command::ThreadActions => thread.is_some(),
             Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
@@ -1646,7 +1650,8 @@ impl List {
 
     /// With none up, this one alone, so that what is typed is refused as unsent.
     fn can_add_on(&self) -> Vec<Machine> {
-        let mut up: Vec<Machine> = self.machines.all().filter(|machine| !self.down.contains_key(machine)).collect();
+        let mut up: Vec<Machine> =
+            self.machines.all().into_iter().filter(|machine| !self.down.contains_key(machine)).collect();
         up.sort_by_cached_key(|machine| (*machine != Machine::HERE, self.machines.name(*machine).to_lowercase()));
         if up.is_empty() {
             up.push(Machine::HERE);
@@ -2564,6 +2569,11 @@ pub fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
 fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// What settling or un-settling it, as the one command does, asks of its daemon.
+pub(crate) fn settling(thread: &ThreadSummary) -> Action {
+    if thread.place.settled.is_some() { Action::Unsettle } else { Action::Settle }
 }
 
 pub(crate) fn runs(state: ThreadState) -> bool {

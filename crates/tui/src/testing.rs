@@ -1,11 +1,11 @@
 use crate::conversation::ARM_AFTER;
-use crate::drafts::Drafts;
 use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use crate::waker::AppWaker;
+use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
@@ -13,8 +13,8 @@ use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Transpo
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
-    AcceptedAnswers, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Item, ItemId, ItemKind,
-    ItemState, Project, ProjectId, Question, RequestId, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
+    AcceptedAnswers, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Item, ItemId,
+    ItemKind, ItemState, Project, ProjectId, Question, RequestId, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
     ThreadSummary, decode,
 };
 use lithium_testing::TestFolder;
@@ -145,6 +145,7 @@ pub(crate) fn earlier() -> Thread {
         selection: None,
         ended: Some(ItemId(0)),
         seen: Some(ItemId(0)),
+        rewinds: true,
     }
 }
 
@@ -179,7 +180,7 @@ pub(crate) fn among(
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
-    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()));
+    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()).collect());
     let sent = Rc::new(RefCell::new(Vec::new()));
     let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
         let sent = sent.clone();
@@ -693,7 +694,21 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         commands_running: 0,
         remote_children: Vec::new(),
         active: None,
+        allowed: listed_allows(state, unseen),
     }
+}
+
+/// What the daemon would list a thread as allowing, as far as its state tells.
+fn listed_allows(state: ThreadState, unseen: bool) -> Vec<Action> {
+    let runs = matches!(state, ThreadState::Working | ThreadState::Asking);
+    let allows = |action: &Action| match action {
+        Action::Archive => !runs && state != ThreadState::Waiting,
+        Action::Settle | Action::ChangeProject => !runs,
+        Action::MarkUnread => !unseen,
+        Action::Unarchive => false,
+        _ => true,
+    };
+    Action::LISTED.into_iter().filter(allows).collect()
 }
 
 pub(crate) fn threads() -> Vec<ThreadSummary> {

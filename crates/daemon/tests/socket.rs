@@ -3,7 +3,7 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind,
+    AcceptedAnswers, Action, Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind,
     ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Thread, ThreadEvent, ThreadId,
     ThreadNotLoaded, ThreadState, ThreadSummary, decode, encode,
 };
@@ -262,8 +262,8 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
 }
 
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
-    let (started_by, project) = (started.started_by, started.project);
-    Thread { started_by, project, limits: Limits::NoSource, ..Thread::new(started.id, agent, folder) }
+    let (started_by, project, rewinds) = (started.started_by, started.project, started.rewinds);
+    Thread { started_by, project, limits: Limits::NoSource, rewinds, ..Thread::new(started.id, agent, folder) }
 }
 
 fn said(id: u64, text: &str, send_id: SendId) -> Item {
@@ -1101,7 +1101,19 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         commands_running: 0,
         remote_children: Vec::new(),
         active: None,
+        allowed: listed_allows(state),
     }
+}
+
+/// As the daemon lists a thread in that state, none of whose turns the user has seen.
+fn listed_allows(state: ThreadState) -> Vec<Action> {
+    let runs = matches!(state, ThreadState::Working | ThreadState::Asking);
+    let allows = |action: &Action| match action {
+        Action::Archive | Action::Settle | Action::ChangeProject => !runs,
+        Action::Unarchive | Action::MarkUnread => false,
+        _ => true,
+    };
+    Action::LISTED.into_iter().filter(allows).collect()
 }
 
 fn ended(summary: ThreadSummary) -> ThreadSummary {
@@ -1649,7 +1661,9 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
     use ThreadState::{Asking, Failed, Idle, Working};
     assert_eq!(states, [Idle, Failed, Asking, Working], "the first run did not leave each state: {before:#?}");
     let stopped_in = |summary: &ThreadSummary| match summary.state {
-        Asking | Working => ThreadSummary { state: Failed, unseen: true, ..summary.clone() },
+        Asking | Working => {
+            ThreadSummary { state: Failed, unseen: true, allowed: listed_allows(Failed), ..summary.clone() }
+        }
         _ => summary.clone(),
     };
     assert_eq!(after, before.iter().map(stopped_in).collect::<Vec<_>>());
@@ -1657,6 +1671,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
         carried_on.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
         ["First", REPLY, "Again", REPLY]
     );
-    let carrying_on = [ThreadSummary { state: Working, unseen: false, ..after[0].clone() }, after[0].clone()];
+    let working = ThreadSummary { state: Working, unseen: false, allowed: listed_allows(Working), ..after[0].clone() };
+    let carrying_on = [working, after[0].clone()];
     assert_eq!(unclocked(listed), unclocked(carrying_on), "the list did not follow the thread carrying on");
 }

@@ -18,7 +18,6 @@ mod details;
 mod dialog;
 mod dialogs;
 mod diff_view;
-mod drafts;
 mod family;
 mod find;
 mod fit;
@@ -71,8 +70,8 @@ mod window;
 mod worktree;
 mod writer;
 
-use drafts::Drafts;
 use interface::Interface;
+use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
 use lithium_client::machine::{self, Machine, Machines};
@@ -371,7 +370,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 async fn paired(path: &Path) -> io::Result<Vec<String>> {
     let mut link = Link::connect_for_machines(path).await?;
     match link.ask(&MachinesRequest::List).await? {
-        MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members).collect()),
+        MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members)),
         _ => Err(io::Error::other("the daemon answered with what was not asked")),
     }
 }

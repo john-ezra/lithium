@@ -14,7 +14,6 @@ use lithium_protocol::{Account, ClientMessage, Model, ModelList, ModelOption, Op
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::Ref;
 use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,7 +125,7 @@ impl WriterPage {
     }
 
     /// `None` until the agent's models are listed since the page showed.
-    fn list(&self, agent: &str) -> Option<Ref<'_, ModelList>> {
+    fn list(&self, agent: &str) -> Option<ModelList> {
         self.heard.contains(agent).then(|| self.models.list(self.on, agent)).flatten()
     }
 
@@ -173,11 +172,11 @@ impl WriterPage {
 
     fn listing(&self) -> (Vec<Model>, Option<String>, Vec<ModelOption>) {
         let Some(writer) = &self.writer else { return Default::default() };
-        match self.list(&writer.agent).as_deref() {
-            Some(ModelList::Listed { models, options, default, .. }) => {
-                let current = writer.model.clone().or_else(|| default.clone());
-                let offered = current.as_ref().and_then(|id| options.get(id)).cloned();
-                (models.clone(), current, offered.unwrap_or_default())
+        match self.list(&writer.agent) {
+            Some(ModelList::Listed { models, mut options, default, .. }) => {
+                let current = writer.model.clone().or(default);
+                let offered = current.as_ref().and_then(|id| options.remove(id));
+                (models, current, offered.unwrap_or_default())
             }
             _ => Default::default(),
         }
@@ -223,7 +222,7 @@ impl WriterPage {
             lines.push(choice(Choice::Agent(agent.clone()), name, String::new(), chosen));
         }
         lines.push(ChooserLine::Heading("Model".to_owned()));
-        let said = match self.list(&writer.agent).as_deref() {
+        let said = match self.list(&writer.agent).as_ref() {
             None => Some("Asking the provider which models it offers.".to_owned()),
             Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
             Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The provider lists none.".to_owned()),

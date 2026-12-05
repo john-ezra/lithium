@@ -22,19 +22,20 @@ use lithium_client::comments;
 use lithium_client::daemons::ThreadCopy;
 use lithium_client::machine::{ChildLocator, ThreadAt};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
+    Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
+    Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::{InlineSpan, MarkdownColors};
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -246,7 +247,7 @@ impl Conversation {
         conversation
     }
 
-    pub fn thread(&self) -> Ref<'_, Thread> {
+    pub fn thread(&self) -> Arc<Thread> {
         self.thread.read()
     }
 
@@ -918,10 +919,13 @@ impl Conversation {
 
     /// The conversation's gap parts only the items that show, so one with nothing to show must take no place.
     fn place(&self, id: ItemId) {
-        let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) = (self.items.get(&id), self.item_at(id)) else {
+        let thread = self.thread.read();
+        let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) =
+            (self.items.get(&id), item_at(&thread, &self.at, id))
+        else {
             return;
         };
-        let shows = self.gathered.get(&id).map_or(body.shows(&item), |head| *head == id);
+        let shows = self.gathered.get(&id).map_or(body.shows(item), |head| *head == id);
         column.visible(shows && !self.hidden(id) && !self.delegations.contains_key(&id));
     }
 
@@ -1208,10 +1212,6 @@ impl Conversation {
         line.lines.under.set_text(rows.join("\n").fg(theme.muted)).visible(!rows.is_empty());
     }
 
-    fn item_at(&self, id: ItemId) -> Option<Ref<'_, Item>> {
-        Ref::filter_map(self.thread.read(), |thread| item_at(thread, &self.at, id)).ok()
-    }
-
     fn follow_asking(&mut self, app: &App) {
         let shown = |item: &Item| {
             let replied = item.questions.as_ref().map_or(0, |questions| questions.replies.len());
@@ -1281,13 +1281,12 @@ impl Conversation {
 
     fn asking_item(&self) -> Option<(&OpenRequest, AskedItem<'_>)> {
         let asking = self.asking.as_ref()?;
-        let own = Ref::filter_map(self.thread.read(), |thread| match asking.thread == thread.id {
-            true => item(thread, asking.item),
-            false => None,
-        });
-        let item = match own {
-            Ok(own) => AskedItem::Own(own),
-            Err(_) => AskedItem::Delegated(asked_in(None, &self.delegated, asking.thread, asking.item)?),
+        let thread = self.thread.read();
+        // Searched from the end: almost always one of the newest.
+        let own = (asking.thread == thread.id).then(|| thread.items.iter().rposition(|item| item.id == asking.item));
+        let item = match own.flatten() {
+            Some(at) => AskedItem::Own(thread, at),
+            None => AskedItem::Delegated(asked_in(None, &self.delegated, asking.thread, asking.item)?),
         };
         Some((asking, item))
     }
@@ -2248,27 +2247,24 @@ impl Conversation {
         waiting.filter(|id| thread.users_waiting(*id)).collect()
     }
 
-    /// While no turn shows as running, the message answered next, which the daemon may be giving the agent.
-    fn interruptible(&self) -> Option<ItemId> {
-        let first = self.thread.read().next_waiting().map(|message| message.id);
-        self.thread.read().running_turn.or(first).filter(|_| self.reachable)
-    }
-
     pub fn interrupts(&self) -> bool {
-        self.interruptible().is_some()
+        self.reachable && self.thread.read().allows(Action::Interrupt)
     }
 
     pub fn stopping(&self) -> Option<ClientMessage> {
-        if self.reachable && self.stops() {
-            return Some(ClientMessage::Stop { thread: self.thread.read().id });
+        let thread = self.thread.read();
+        match thread.id {
+            _ if !self.reachable => None,
+            id if thread.allows(Action::Stop) => Some(ClientMessage::Stop { thread: id }),
+            id if thread.allows(Action::Interrupt) => {
+                Some(ClientMessage::Interrupt { thread: id, turn: thread.interrupting()? })
+            }
+            _ => None,
         }
-        Some(ClientMessage::Interrupt { thread: self.thread.read().id, turn: self.interruptible()? })
     }
 
-    /// A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
-        let running = self.thread.read().tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
-        running || self.thread.read().watched().next().is_some() || self.open_setup().is_some()
+        self.thread.read().allows(Action::Stop)
     }
 
     fn open_setup(&self) -> Option<ItemId> {
@@ -2584,7 +2580,8 @@ fn asked_in<'a>(
 
 /// Asked in the thread shown, and read from its copy, or in one under it.
 enum AskedItem<'a> {
-    Own(Ref<'a, Item>),
+    /// At that place in the snapshot.
+    Own(Arc<Thread>, usize),
     Delegated(&'a Item),
 }
 
@@ -2593,7 +2590,7 @@ impl Deref for AskedItem<'_> {
 
     fn deref(&self) -> &Item {
         match self {
-            AskedItem::Own(item) => item,
+            AskedItem::Own(thread, at) => &thread.items[*at],
             AskedItem::Delegated(item) => item,
         }
     }

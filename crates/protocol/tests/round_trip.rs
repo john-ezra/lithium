@@ -1,5 +1,5 @@
 use lithium_protocol::{
-    AcceptedAnswers, Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile,
+    AcceptedAnswers, Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile,
     CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
     DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, ForkedFrom,
     FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink,
@@ -144,6 +144,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         pull_requests: vec![link.clone(), watched],
         branch_pull_request: Some(found.clone()),
         watch_wakes: vec![WatchWake { item: ItemId(7), summary: text.clone() }],
+        rewinds: true,
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
@@ -564,6 +565,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         state,
         title: text.clone(),
         unseen: state == ThreadState::Idle,
+        allowed: Action::LISTED.to_vec(),
         ..snapshot.summary()
     });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
