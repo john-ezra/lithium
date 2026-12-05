@@ -3735,7 +3735,8 @@ impl Screen {
         self.leave_for(app, leave, machine, Shown::Thread(conversation));
     }
 
-    /// Whether the page was left for `shown`.
+    /// Whether the page was left for `shown`, which it is not while a new thread on it is starting.
+    #[must_use = "what follows showing a page must not run where the page was not left"]
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) -> bool {
         let Some(leave) = self.shown.leave() else { return false };
         self.leave_for(app, leave, machine, shown);
@@ -4093,8 +4094,9 @@ impl Screen {
             Done::New { machine, folder, text } => {
                 let (_, agent, _) = self.here();
                 let new = self.new_from_here(machine, agent, folder);
-                self.show_page(app, machine, Shown::New(new));
-                if let Some(text) = text {
+                if self.show_page(app, machine, Shown::New(new))
+                    && let Some(text) = text
+                {
                     self.message.set_text(&text);
                     self.follow_box(app, false);
                 }
@@ -4325,12 +4327,13 @@ impl Screen {
                 Shown::New(new) => (new.named.clone(), new.carried.clone()),
                 Shown::Thread(_) => (None, None),
             };
-            self.show_home(app, None, named, carried);
-            self.find_home(app);
-            if machines {
-                self.cover(app, Kind::Machines);
-            } else if listing {
-                self.show_list(app);
+            if self.show_home(app, None, named, carried) {
+                self.find_home(app);
+                if machines {
+                    self.cover(app, Kind::Machines);
+                } else if listing {
+                    self.show_list(app);
+                }
             }
         }
         self.disconnected.remove(&machine);
@@ -6095,7 +6098,7 @@ impl Screen {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { machine, agent, folder }) => {
                 let new = self.new_from_here(machine, agent, folder);
-                self.show_page(app, machine, Shown::New(new));
+                _ = self.show_page(app, machine, Shown::New(new));
             }
             Some(Chosen::Defaults(project)) => return self.project_settings(app, project),
             Some(Chosen::Back) => self.reveal(app),
@@ -6312,8 +6315,9 @@ impl Screen {
                 self.submitted.entry(id).or_default().push(first);
                 if then_new {
                     let new = self.new_from_here(machine, Some(agent), folder);
-                    self.show_page(app, machine, Shown::New(new));
-                    self.note("Started in background.".to_owned());
+                    if self.show_page(app, machine, Shown::New(new)) {
+                        self.note("Started in background.".to_owned());
+                    }
                     self.refresh(app);
                 }
             }
@@ -6431,15 +6435,17 @@ impl Screen {
                 match self.list.newest_in(id) {
                     Some(thread) => self.open(app, thread),
                     None => {
-                        self.show_page(app, machine, Shown::New(New::carried(agent, None, folder)));
-                        self.list.choose_project(id);
+                        if self.show_page(app, machine, Shown::New(New::carried(agent, None, folder))) {
+                            self.list.choose_project(id);
+                        }
                     }
                 }
             }
             Some(Opening::NoProject) => {
                 let new = self.new_from_here(machine, agent, folder);
-                self.show_page(app, machine, Shown::New(new));
-                self.list.choose_project(id);
+                if self.show_page(app, machine, Shown::New(new)) {
+                    self.list.choose_project(id);
+                }
             }
             Some(Opening::ProjectFromThread(title)) => self.list.turned(app, &title),
             _ => {}
@@ -6454,24 +6460,26 @@ impl Screen {
         }
         let (named, carried) = (named.clone(), carried.clone());
         let listed = self.over.column() == Some(Column::Threads);
-        self.show_home(app, Some(id), named, carried);
-        if listed {
+        if self.show_home(app, Some(id), named, carried) && listed {
             self.show_list(app);
         }
     }
 
+    #[must_use = "what follows showing a page must not run where the page was not left"]
     fn show_home(
         &mut self,
         app: &App,
         besides: Option<ProjectAt>,
         named: Option<String>,
         carried: Option<Box<(String, Option<Selection>)>>,
-    ) {
+    ) -> bool {
         let home = self.home(besides);
         let (machine, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
-        if self.show_page(app, machine, Shown::New(New::with(named, carried, folder))) {
+        let left = self.show_page(app, machine, Shown::New(New::with(named, carried, folder)));
+        if left {
             self.homing = home.is_none();
         }
+        left
     }
 
     fn find_home(&mut self, app: &App) {
@@ -6804,7 +6812,7 @@ impl Screen {
     fn new_in_project(&mut self, app: &App) {
         let (folder, agent) = self.project_here();
         let new = self.new_from_here(self.on, agent, folder);
-        self.show_page(app, self.on, Shown::New(new));
+        _ = self.show_page(app, self.on, Shown::New(new));
     }
 
     fn resume(&mut self, app: &App, id: ThreadAt) {

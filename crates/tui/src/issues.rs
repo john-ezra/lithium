@@ -31,6 +31,8 @@ pub struct Here<'a> {
     pub thread: Option<ThreadId>,
     pub linked: &'a [IssueLink],
     pub project: Option<(ProjectId, &'a str)>,
+    /// Not while a new thread being started keeps the page.
+    pub starts: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,7 +285,7 @@ impl Issues {
                 self.window.to_first();
             }
             () if key.matches("l") => return self.link(here),
-            () if key.matches("n") => {
+            () if key.matches("n") && here.starts => {
                 let (team, issue) = self.rows_listed().get(self.cursor).copied()?;
                 let text = format!("{} {}\n{}", issue.key, issue.title, issue.url);
                 return Some(Asked::Start { project: team.project, text });
@@ -498,7 +500,7 @@ impl Issues {
                     } else {
                         Hint::own("l", "link")
                     }),
-                    (reachable && chosen.is_some()).then_some(Hint::own("n", "new thread")),
+                    (reachable && chosen.is_some() && here.starts).then_some(Hint::own("n", "new thread")),
                     (reachable && self.connected() && here.project.is_some()).then_some(Hint::own("t", "teams")),
                     reachable.then_some(Hint::own("r", "refresh")),
                     (reachable && connected).then_some(Hint::own("x", "disconnect")),
@@ -582,7 +584,7 @@ impl Dialog for Issues {
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
         let (thread, linked, project) = here_of(around);
         let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-        let here = Here { thread, linked: &linked, project };
+        let here = Here { thread, linked: &linked, project, starts: !around.starting() };
         let asked = Issues::key(self, key, &here, around.reachable(), back);
         self.asked(asked, around)
     }
@@ -612,7 +614,7 @@ impl Dialog for Issues {
     fn draw(&mut self, app: &App, around: &dyn Around) {
         let (thread, linked, project) = here_of(around);
         let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-        let here = Here { thread, linked: &linked, project };
+        let here = Here { thread, linked: &linked, project, starts: !around.starting() };
         let machine = around.machine_named(app, self.on);
         Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
     }
