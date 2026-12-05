@@ -5,7 +5,11 @@ use crate::keys::Keys;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
-use lithium_client::link::{Disconnected, Transport};
+use crate::waker::AppWaker;
+use lithium_client::inbox::Inbox;
+/// Sent by a test where a link would tell the app its connection is back.
+pub(crate) use lithium_client::link::Reconnected;
+use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Transport};
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
@@ -13,9 +17,11 @@ use lithium_protocol::{
     ProjectId, Question, SendId, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use lithium_testing::TestFolder;
+use opentui::prelude::App;
 use opentui::testing::TestApp;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) const THREAD: ThreadId = ThreadId(1);
 
@@ -191,6 +197,7 @@ fn built(
     sent: impl FnMut(Machine, ClientMessage) + 'static,
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
+    let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
     let notifications = Notifications::kept_nowhere(Box::new(RecordingNotifier));
     let home = Some("/home/someone".to_owned());
     build(
@@ -215,8 +222,53 @@ fn built(
             true
         },
         Box::new(Sent(Box::new(sent))),
+        inbox,
     );
     app
+}
+
+/// What a link would hear of another machine's daemon, sent to the app as a test's own message; this machine's daemon's
+/// is sent bare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FromMachine<M> {
+    pub machine: Machine,
+    pub said: M,
+}
+
+/// What a test sends the app reaches the library's inbox as the links would hand it over, in the order sent, and the
+/// screen takes it in the same turn, as it takes what the links hear in the turn the links' wake comes in.
+pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clone + 'static) {
+    let hear = |inbox: &Inbox| {
+        let (inbox, take) = (inbox.clone(), take.clone());
+        move |app: &App, machine, heard| {
+            _ = inbox.hear(machine, heard);
+            take(app);
+        }
+    };
+    let said = hear(inbox);
+    app.on_message(move |cx, message: &DaemonMessage| {
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(message.clone())));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, said: message }: &FromMachine<DaemonMessage>| {
+        said(cx.app(), *machine, Heard::Said(Box::new(message.clone())));
+    });
+    let dropped = hear(inbox);
+    app.on_message(move |cx, disconnected: &Disconnected| {
+        dropped(cx.app(), Machine::HERE, Heard::Dropped(disconnected.clone()));
+    });
+    let dropped = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<Disconnected>| {
+        dropped(cx.app(), *machine, Heard::Dropped(said.clone()));
+    });
+    let back = hear(inbox);
+    app.on_message(move |cx, Reconnected: &Reconnected| back(cx.app(), Machine::HERE, Heard::Reconnected));
+    let back = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, .. }: &FromMachine<Reconnected>| {
+        back(cx.app(), *machine, Heard::Reconnected);
+    });
+    let answered = hear(inbox);
+    app.on_message(move |cx, reply: &MachinesReply| answered(cx.app(), Machine::HERE, Heard::Machines(reply.clone())));
 }
 
 /// Records what the screen sends, and takes it while [`LINK_TAKES`] says the link does.
