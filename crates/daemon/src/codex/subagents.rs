@@ -6,8 +6,9 @@ use super::protocol::{
     About, ActivityKind, AgentState, AgentStatus, CollabTool, ItemNotification, MessagePhase, Notification, RequestId,
     ThreadItem, TurnStatus, UserContent,
 };
-use super::translate::{Step as Translated, Translator, command_title, first_line};
-use crate::subagents::{NewSubagent, Step, Subagent, Subagents};
+use super::translate::{Step as Translated, Translator, command_title};
+use crate::agent::first_line;
+use crate::subagents::{NewSubagent, Subagent, Subagents};
 use lithium_protocol::TaskStatus;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -306,15 +307,7 @@ impl Native {
         let mut resolved = Vec::new();
         for step in translator.read(notification) {
             let step = match step {
-                Translated::Start { key, kind, text } => Step::Start { item: self.number(key), kind, text },
-                Translated::Append { key, text } => Step::Append { item: self.number(key), text },
-                Translated::Input { key, given } => Step::Input { item: self.number(key), given },
-                Translated::Attach { key, content } => {
-                    let media_type = "text/plain".to_owned();
-                    Step::Attach { item: self.number(key), media_type, content: content.into_bytes() }
-                }
-                Translated::Complete { key } => Step::Complete { item: self.number(key) },
-                Translated::Fail { key } => Step::Fail { item: self.number(key) },
+                Translated::Item(step) => step.keyed(|key| self.number(key)),
                 Translated::Resolved(id) => {
                     resolved.push(id);
                     continue;

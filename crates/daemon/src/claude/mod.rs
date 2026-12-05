@@ -12,9 +12,10 @@ pub use translate::takes_up;
 
 use crate::account::Account;
 use crate::accounts::LaunchSetup;
+use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
-    RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, RewindFuture, Turn,
+    TurnFailed, TurnFuture, TurnStart, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -39,7 +40,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use translate::{BetweenTurns, CallAnswer, Key, NamelessFailure, Step, Taking, Todos, Translator};
+use translate::{BetweenTurns, CallAnswer, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
@@ -818,7 +819,7 @@ impl LiveAdapter {
 
 struct TurnReader {
     translator: Translator,
-    items: HashMap<Key, OpenItem>,
+    items: item::Open<Key>,
     asked: HashMap<ItemId, OpenRequest>,
     /// By the identifier it was sent with.
     steers: HashMap<String, String>,
@@ -1027,7 +1028,7 @@ impl ClaudeAgent {
     ) -> Result<(), Unfinished> {
         let mut reading = TurnReader {
             translator: Translator::answering(answering.clone()),
-            items: HashMap::new(),
+            items: item::Open::default(),
             asked: HashMap::new(),
             steers: HashMap::new(),
             // A turn Claude began by itself says so in its first line.
@@ -1094,8 +1095,7 @@ impl ClaudeAgent {
                         BetweenTurns::Turn => {
                             reading.over = false;
                             for why in std::mem::take(&mut kept.notified) {
-                                let notice = turn.start_item(ItemKind::Notice, &why);
-                                turn.complete(notice);
+                                turn.say(ItemKind::Notice, &why);
                             }
                             (vec![line], false)
                         }
@@ -1197,35 +1197,14 @@ impl ClaudeAgent {
                 continue;
             }
             match step {
-                Step::Start { key, kind, text } => {
-                    items.insert(key, turn.start_item(kind, &text));
-                }
-                Step::Append { key, text } => {
-                    if let Some(item) = items.get(&key) {
-                        turn.append(item, &text);
-                    }
-                }
-                Step::Input { key, given } => {
-                    if let Some(item) = items.get(&key) {
-                        turn.give_input(item, given).await;
-                    }
-                }
-                Step::Complete { key } => {
-                    if let Some(item) = items.remove(&key) {
-                        turn.complete(item);
-                    }
-                }
-                Step::Fail { key } => {
-                    if let Some(item) = items.remove(&key) {
-                        // A request fails when Claude withdraws it, and is then no longer open.
+                Step::Item(step) => {
+                    // A request fails when Claude withdraws it, and is then no longer open.
+                    if let item::Step::Fail { key } = &step
+                        && let Some(item) = items.get(key)
+                    {
                         asked.remove(&item.id());
-                        turn.fail(item);
                     }
-                }
-                Step::Attach { key, media_type, content } => {
-                    if let Some(item) = items.get(&key) {
-                        attach(turn, item, &media_type, content).await;
-                    }
+                    items.apply(turn, step).await;
                 }
                 Step::Ask { key, request, text, detail, input, call, for_session, .. } => {
                     let call = call.and_then(|call| items.get(&call));
@@ -1242,8 +1221,7 @@ impl ClaudeAgent {
                 }
                 Step::Proposed { request, plan } => {
                     if let Some(plan) = plan {
-                        let item = turn.start_item(ItemKind::AssistantText, &plan);
-                        turn.complete(item);
+                        turn.say(ItemKind::AssistantText, &plan);
                     }
                     kept.adapter.send(&denial(request, PLAN_SHOWN));
                 }
@@ -1273,8 +1251,7 @@ impl ClaudeAgent {
                         && kept.mode() != BYPASS
                         && !std::mem::replace(&mut self.not_bypassing, true)
                     {
-                        let notice = turn.start_item(ItemKind::Notice, NOT_BYPASSING);
-                        turn.complete(notice);
+                        turn.say(ItemKind::Notice, NOT_BYPASSING);
                     }
                 }
                 Step::Limits(limits) => turn.limits(limits),
@@ -1323,16 +1300,7 @@ fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, OpenRequest>) {
 
 fn say_unread(turn: &mut Turn, reading: &TurnReader) {
     for text in reading.translator.unread().iter().filter_map(|message| reading.steers.get(message)) {
-        let notice = turn.start_item(ItemKind::Notice, &unread(text));
-        turn.complete(notice);
-    }
-}
-
-async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec<u8>) {
-    if let Err(error) = turn.attach(item, media_type, content).await {
-        // Short text stays in the conversation, which keeping it there cannot fail.
-        let missing = format!("The daemon could not keep this {media_type}: {error}");
-        let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+        turn.say(ItemKind::Notice, &unread(text));
     }
 }
 
