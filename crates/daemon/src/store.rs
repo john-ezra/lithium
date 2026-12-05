@@ -10,8 +10,8 @@ pub(crate) use journal::{Journal, Unrecorded};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId,
-    Upload, decode, encode,
+    Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, ProjectId, SendId, Thread, ThreadEvent,
+    ThreadId, Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -75,6 +75,8 @@ pub(crate) struct LoadedThread {
     /// Set when the daemon stopped after handing the message over and before the agent took it up.
     pub handed: Option<ItemId>,
     pub activity: Activity,
+    /// As [`StoredThread::rested`] says.
+    pub rested: bool,
     file: ThreadFile,
 }
 
@@ -85,6 +87,8 @@ pub(crate) struct StoredThread {
     pub origin: Origin,
     pub handed: Option<ItemId>,
     pub activity: Activity,
+    /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
+    pub rested: bool,
     pub journal: Journal,
 }
 
@@ -320,17 +324,23 @@ impl Store {
     }
 
     /// Must be called before any thread is deleted, since it ends by removing content no thread file refers to. A file
-    /// this daemon cannot load, as one of a later version, still keeps what it refers to. Blocks on the disk.
+    /// this daemon cannot load, as one of a later version, still keeps what it refers to. Each thread comes with its
+    /// conversation set aside where nothing works in it, so that no more than one is held whole at a time. Blocks on
+    /// the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
         for id in thread_ids(&self.0.threads)? {
             let path = self.thread_path(id);
             let read = self.read(&path);
             let referred = read.as_ref().map(|bytes| content::mentions(bytes)).unwrap_or_default();
             self.0.content.note(id, referred);
-            each(match read {
+            let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
                 Err(error) => Err(LoadError { path, reason: error.to_string() }),
-            });
+            };
+            each(loaded.map(|mut loaded| {
+                loaded.rested = loaded.thread.rest();
+                loaded
+            }));
         }
         if let Err(error) = self.sweep() {
             eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");
@@ -510,6 +520,7 @@ impl Store {
             origin: origin.clone(),
             handed: None,
             activity,
+            rested: false,
             journal: self.journal(open, file),
         })
     }
@@ -538,16 +549,23 @@ impl Store {
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, rested: false, file })
+    }
+
+    /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
+    /// nothing of the conversation, says why they could not be. Blocks on the disk.
+    pub(crate) fn conversation(id: ThreadId, journal: &Journal) -> Result<Vec<Item>, String> {
+        let lines = journal.read().map_err(|error| error.to_string())?;
+        replay(id, &lines).map(|replayed| replayed.thread.items)
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, rested, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, origin, handed, activity, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, origin, handed, activity, rested, journal: self.journal(&open, file) }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.

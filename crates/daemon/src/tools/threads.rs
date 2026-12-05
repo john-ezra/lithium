@@ -262,7 +262,7 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
 }
 
 fn delivered_by(parent: &Thread, machine: Option<&str>, child: ThreadId) -> Option<Task> {
-    let tasks = parent.read(|thread| thread.tasks.clone())?;
+    let tasks = parent.glance(|thread| thread.tasks.clone())?;
     let told = |task: &Task| {
         task.machine.as_deref() == machine && task.child == child && task.ended.is_some() && task.delivered.is_none()
     };
@@ -484,7 +484,7 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let requested = |run: ItemId| json!({"threadId": id.0, "runId": run.0, "status": "interrupt_requested"});
         let no_active = json!({"threadId": id.0, "runId": null, "status": "no_active_run"});
         // A message being handed to its agent still waits, first in the queue, while its turn already runs.
-        let next = target.read(|thread| thread.next_waiting().map(|message| message.id)).flatten();
+        let next = target.glance(|thread| thread.next_waiting().map(|message| message.id)).flatten();
         let handed = || target.turn_running().then(|| runs.iter().find(|run| Some(run.id) == next)).flatten();
         if stop {
             let running = active.or_else(handed).map(|run| run.id);

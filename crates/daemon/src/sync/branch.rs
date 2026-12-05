@@ -62,7 +62,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     }
     let mut groups: HashMap<Branch, Group> = HashMap::new();
     for thread in daemon.threads() {
-        let read = thread.read(|held| {
+        let read = thread.glance(|held| {
             let Some(Head::Branch(branch)) = &held.head else { return None };
             let swept = held.place.settled.is_none() && held.delegated_from.is_none();
             let looked_at = held.place.archived.is_none() && (swept || asked.contains(&held.id));
@@ -238,7 +238,7 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None, None).await.unwrap();
         thread.set_head(Some(Head::Branch("work".to_owned())));
         let kept = || {
-            let found = thread.read(|held| held.branch_pull_request.clone()).unwrap();
+            let found = thread.glance(|held| held.branch_pull_request.clone()).unwrap();
             found.map(|found| (found.number, found.standing()))
         };
 

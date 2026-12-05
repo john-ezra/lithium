@@ -411,7 +411,7 @@ fn within(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> Vec<ThreadId> {
         thread.delegated_from.as_ref().map(|from| from.thread).or(thread.side_chat_of())
     };
     let mut inside: Vec<(ThreadId, ThreadId)> =
-        threads.iter().filter_map(|(child, served)| Some((*child, served.thread.read(parent)??))).collect();
+        threads.iter().filter_map(|(child, served)| Some((*child, served.thread.glance(parent)??))).collect();
     inside.sort_unstable_by_key(|(child, _)| child.0);
     let mut found = vec![id];
     let mut next = 0;
@@ -1352,7 +1352,15 @@ impl Daemon {
             let searched = tokio::task::spawn_blocking(move || {
                 let mut searching = Searching::new(&query);
                 for (_, thread) in &threads {
-                    thread.read(|snapshot| searching.read(snapshot, titles.get(&snapshot.project).map(String::as_str)));
+                    // A conversation set aside is read back only for a thread whose messages are searched.
+                    let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
+                    let read = |held: &lithium_protocol::Thread| {
+                        searching.read(held, titles.get(&held.project).map(String::as_str));
+                    };
+                    match whole {
+                        true => thread.read(read),
+                        false => thread.glance(read),
+                    };
                 }
                 searching.found()
             });
@@ -1424,10 +1432,10 @@ impl Daemon {
     /// not one archived before it.
     pub(crate) fn organize(&self, id: ThreadId, change: Organize) -> Result<(), String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
-        let archived = thread.read(|thread| thread.place.archived).flatten();
+        let archived = thread.glance(|thread| thread.place.archived).flatten();
         self.organize_one(&thread, change.clone())?;
         for chat in self.side_chats_of(id) {
-            let took = chat.read(|chat| chat.place.archived).flatten();
+            let took = chat.glance(|chat| chat.place.archived).flatten();
             let follows = match &change {
                 Organize::Archive => took.is_none(),
                 Organize::Unarchive => took.zip(archived).is_some_and(|(took, archived)| took >= archived),
@@ -1490,7 +1498,7 @@ impl Daemon {
     /// Its side chats, which live inside it, as T3 Code's do.
     fn side_chats_of(&self, id: ThreadId) -> Vec<Arc<Thread>> {
         let threads = self.lock();
-        let beside = |served: &&Served| served.thread.read(|thread| thread.side_chat_of() == Some(id)) == Some(true);
+        let beside = |served: &&Served| served.thread.glance(|thread| thread.side_chat_of() == Some(id)) == Some(true);
         threads.values().filter(beside).map(|served| served.thread.clone()).collect()
     }
 
