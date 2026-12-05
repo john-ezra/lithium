@@ -4085,18 +4085,23 @@ impl Screen {
             }
         };
         let left_on = self.on;
+        // Before the page is replaced, so that a pane restored for the thread left shows the copy held and asks the
+        // daemon for none.
+        if let Shown::Thread(left) = &self.shown {
+            let left = left.borrow().thread().clone();
+            self.followed.insert(At::new(left_on, left.id), left);
+        }
         match self.replace_shown(app, machine, shown) {
             Shown::Thread(left) => {
-                let left = left.borrow().thread().clone();
+                let left = left.borrow();
+                let left = left.thread();
                 if let Some(started_by) = left.started_by {
                     let kept = Written { text: typed.text.clone(), comments: comments::of(&typed.contexts) };
                     self.kept_drafts.keep_now(started_by, kept);
                 }
-                let id = At::new(left_on, left.id);
                 if !typed.is_empty() {
-                    self.drafts.insert(id, typed);
+                    self.drafts.insert(At::new(left_on, left.id), typed);
                 }
-                self.followed.insert(id, left);
             }
             // Nothing else keeps a new thread's page, so what was typed on it is kept here.
             Shown::New(new) if !typed.text.is_empty() || !typed.files.is_empty() || !typed.contexts.is_empty() => {
