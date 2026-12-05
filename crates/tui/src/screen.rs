@@ -7394,9 +7394,10 @@ impl Screen {
                 files.append(&mut self.attached);
                 contexts.append(&mut self.contexts);
                 self.body.clear();
-                // A thread without a project worked in a folder of its own, so the new one in its place takes another.
-                let scratch = self.offered(id.machine).and_then(|offered| offered.scratch.clone());
-                let folder = scratch.filter(|_| self.alone()).unwrap_or_else(|| thread.folder.clone());
+                // Not the thread's own folder, which may be a worktree deleted with it, or one made for it alone where
+                // it had no project.
+                let project = self.list.on(id.machine).project(thread.project);
+                let folder = project.map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
                 self.replace_shown(app, id.machine, Shown::New(New::named(Some(thread.agent.clone()), folder)));
                 self.empty_box();
                 self.notes =
