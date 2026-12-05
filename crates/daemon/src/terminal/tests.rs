@@ -30,9 +30,8 @@ impl Scratch {
     }
 
     fn terminals(&self, arguments: &[&str]) -> Terminals {
-        let home = format!("HOME={}", self.folder.display());
-        let shell = ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"];
-        Terminals::with_shell(shell.iter().chain(arguments))
+        let arguments = arguments.iter().map(|&argument| argument.to_owned());
+        Terminals::with_shell(lithium_testing::shell(&self.folder).into_iter().chain(arguments))
     }
 }
 

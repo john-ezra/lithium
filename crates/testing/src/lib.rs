@@ -52,6 +52,15 @@ impl TestFolder {
     }
 }
 
+/// The command that starts `sh` as a test's terminal, with its home at `home` so that it reads no one's start-up files,
+/// and with no prompt: a shell without a line editor, as dash, which is `/bin/sh` on Debian, prints its prompt after
+/// the kernel has echoed what was typed before the shell started, so what the command writes would follow the prompt
+/// on its line.
+pub fn shell(home: &Path) -> Vec<String> {
+    let home = format!("HOME={}", home.display());
+    ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=", "/bin/sh"].map(str::to_owned).into()
+}
+
 /// A folder that cannot be removed at once gets back the permissions a test may have taken, and removal is retried
 /// while something the test started still writes in it. A test otherwise passing then fails, since what got in the way
 /// was its own; one already failing, which a second panic would abort, says so on its stderr.

@@ -88,12 +88,11 @@ pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketA
     path.1.lock().unwrap().push(run);
 }
 
-/// `sh` with its home beside the socket, so that it reads no one's start-up files and keeps any history there.
+/// `sh` with its home beside the socket.
 pub fn isolated_terminals(path: &SocketPath) -> Terminals {
     let home = path.0.parent().unwrap().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let home = format!("HOME={}", home.display());
-    Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
+    Terminals::with_shell(lithium_testing::shell(&home))
 }
 
 /// Given [`HUNG`] for each read, diff, and cleanup of a start, so that no test fails only because the machine is slow.
