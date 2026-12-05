@@ -366,7 +366,7 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     }
 }
 
-/// Makes a fork's agent again, as [`Thread::fork`] says, in the fork's folder.
+/// Makes a fork's agent again, as [`Record::fork`](crate::thread::Record::fork) says, in the fork's folder.
 fn remaking(constructor: Constructor, folder: &str) -> Remake {
     let folder = PathBuf::from(folder);
     Box::new(move |conversation| constructor(&folder, conversation))
