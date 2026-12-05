@@ -342,7 +342,7 @@ mod tests {
     use super::threads::{StartKind, UnansweredStart, follow};
     use super::*;
     use crate::agent::tests::{TestThread, started};
-    use crate::daemon::Agents;
+    use crate::agents::Agents;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
