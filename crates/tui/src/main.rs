@@ -63,6 +63,7 @@ mod thread_command;
 mod todos;
 mod update;
 mod viewer;
+mod visibility;
 mod window;
 mod worktree;
 mod writer;
@@ -407,6 +408,7 @@ fn show(
         None => Notifications::kept_nowhere(terminal),
     };
     let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
+    let visibility = state.as_deref().map_or_else(visibility::Kept::kept_nowhere, visibility::Kept::in_state);
     let look = match &state {
         Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
         None => theme::Look::kept_nowhere(),
@@ -420,6 +422,7 @@ fn show(
         machines,
         drafts,
         notifications,
+        visibility,
         look,
         keys,
         interface,
