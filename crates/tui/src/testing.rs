@@ -4,13 +4,13 @@ use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::link::{Disconnected, Reach};
 use crate::machine::{Machine, Machines};
-use crate::notify::{Notifications, Tell};
-use crate::screen::{Start, app_options, build};
+use crate::notify::{Notifications, Notifier};
+use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
-    SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    AcceptedAnswers, Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project,
+    ProjectId, Question, SendId, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::testing::TestApp;
@@ -142,17 +142,17 @@ pub(crate) fn earlier() -> Thread {
 }
 
 pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    starting(width, height, Start::Thread(Box::new(thread)))
+    starting(width, height, StartPage::Thread(Box::new(thread)))
 }
 
-pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+pub(crate) fn starting(width: u16, height: u16, start: StartPage) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     starting_with(width, height, start, Drafts::none())
 }
 
 pub(crate) fn starting_with(
     width: u16,
     height: u16,
-    start: Start,
+    start: StartPage,
     drafts: Drafts,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -168,7 +168,7 @@ pub(crate) type SentTo = Rc<RefCell<Vec<(Machine, ClientMessage)>>>;
 pub(crate) fn among(
     width: u16,
     height: u16,
-    start: Start,
+    start: StartPage,
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
@@ -184,14 +184,14 @@ pub(crate) fn among(
 fn built(
     width: u16,
     height: u16,
-    start: Start,
+    start: StartPage,
     drafts: Drafts,
     machines: Machines,
     on: Machine,
     mut sent: impl FnMut(Machine, ClientMessage) + 'static,
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
-    let notifications = Notifications::kept_nowhere(Box::new(Told));
+    let notifications = Notifications::kept_nowhere(Box::new(RecordingNotifier));
     let home = Some("/home/someone".to_owned());
     build(
         &app,
@@ -201,7 +201,7 @@ fn built(
         machines,
         drafts,
         notifications,
-        crate::visibility::Kept::kept_nowhere(),
+        crate::visibility::StoredVisibility::kept_nowhere(),
         Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         LAST_PROJECT.take().map_or_else(Interface::kept_nowhere, |last| {
@@ -263,9 +263,9 @@ thread_local! {
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
-struct Told;
+struct RecordingNotifier;
 
-impl Tell for Told {
+impl Notifier for RecordingNotifier {
     fn ring(&mut self, _: &opentui::prelude::App) {
         TOLD.with_borrow_mut(|told| told.push("bell".to_owned()));
     }
@@ -279,7 +279,7 @@ impl Tell for Told {
     }
 }
 
-pub(crate) fn told() -> Vec<String> {
+pub(crate) fn notifications() -> Vec<String> {
     TOLD.take()
 }
 
@@ -431,7 +431,7 @@ pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> DaemonMessage
         text: text.to_owned(),
         call,
         input: None,
-        takes: Takes::default(),
+        takes: AcceptedAnswers::default(),
         at: None,
     })
 }

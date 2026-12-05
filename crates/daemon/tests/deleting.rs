@@ -5,7 +5,7 @@ use lithium_protocol::{
     Attachment, Bytes, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
     Upload,
 };
-use lithiumd::{Agent, Agents, Start, TestAgent, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, TestAgent, Turn, TurnFuture, TurnStart};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ fn image() -> Vec<u8> {
 struct Attaching;
 
 impl Agent for Attaching {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let item = turn.start_item(ItemKind::AssistantText, "Here it is");
             turn.attach(&item, "image/png", image()).await.expect("keep the image");
@@ -29,7 +29,7 @@ impl Agent for Attaching {
 struct Reading;
 
 impl Agent for Reading {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let mut read = Vec::new();
             for file in turn.attachments() {
@@ -46,7 +46,7 @@ impl Agent for Reading {
 struct Running;
 
 impl Agent for Running {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let _call = turn.start_item(ItemKind::ToolCall, "Bash sleep 60");
             std::future::pending().await

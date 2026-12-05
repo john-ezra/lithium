@@ -46,14 +46,14 @@ pub struct PullRequestDetail {
 /// A pull request by its address, each name in lowercase as every link to one is kept, so that the daemon and its
 /// clients name it alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PullRequestAt {
+pub struct PullRequestAddress {
     pub host: String,
     pub owner: String,
     pub name: String,
     pub number: u64,
 }
 
-impl PullRequestAt {
+impl PullRequestAddress {
     /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub fn parse(url: &str) -> Option<Self> {
         let rest = url.trim().strip_prefix("https://")?;
@@ -251,7 +251,7 @@ pub enum PullRequestAct {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "acted", rename_all = "snake_case")]
-pub enum PullRequestActed {
+pub enum PullRequestActOutcome {
     Done,
     /// How it stands after: still open where GitHub holds the merge, as a merge queue does.
     Merged {

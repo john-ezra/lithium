@@ -1,6 +1,6 @@
 //! What is read goes to the connection that asked, and nowhere else: nothing of it is kept or logged.
 
-use lithium_protocol::{Folder, Listed};
+use lithium_protocol::{Folder, FolderListing};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,10 +15,10 @@ const LINKS_AT_ONCE: usize = 2;
 
 static LINKS_ASKED: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) async fn listed(path: String, from: Option<String>) -> Listed {
+pub(crate) async fn listed(path: String, from: Option<String>) -> FolderListing {
     let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
     let Some(target) = target(&path, from.as_deref(), home.as_deref()) else {
-        return Listed::Unread { missing: false };
+        return FolderListing::Unread { missing: false };
     };
     let whole = path.ends_with('/') || path == "~";
     let (parent, prefix) = match target.rsplit_once('/') {
@@ -32,7 +32,7 @@ pub(crate) async fn listed(path: String, from: Option<String>) -> Listed {
     let entries = match read.await.unwrap_or_else(|error| Err(io::Error::other(error))) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Vec::new(),
-        Err(error) => return Listed::Unread { missing: error.kind() == io::ErrorKind::NotFound },
+        Err(error) => return FolderListing::Unread { missing: error.kind() == io::ErrorKind::NotFound },
     };
     let hidden = whole || prefix.starts_with('.');
     let prefix = prefix.to_lowercase();
@@ -62,7 +62,7 @@ pub(crate) async fn listed(path: String, from: Option<String>) -> Listed {
         }
     }
     folders.sort_by_cached_key(|folder| (folder.name.to_lowercase(), folder.name.clone()));
-    Listed::Folders { parent, folders }
+    FolderListing::Folders { parent, folders }
 }
 
 /// As the folder says, without following it.

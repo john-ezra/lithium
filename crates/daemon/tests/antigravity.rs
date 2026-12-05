@@ -6,9 +6,9 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Question
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, Choice, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits,
-    OptionValue, Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
-    Todo, TodoState,
+    AcceptedAnswers, Answer, Attachment, Choice, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind,
+    ItemState, Limits, OptionValue, Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
+    TaskStatus, Thread, Todo, TodoState,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -439,7 +439,7 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
         ]
     );
     let (allowed, denied) = (&thread.items[2], &thread.items[6]);
-    let takes = Takes::default();
+    let takes = AcceptedAnswers::default();
     assert_eq!(allowed.request, Some(Request { call: Some(thread.items[1].id), answer: Some(Answer::Allow), takes }));
     assert_eq!(denied.request, Some(Request { call: Some(thread.items[5].id), answer: Some(Answer::Deny), takes }));
     let [Attachment::Inline { text, .. }] = &allowed.attachments[..] else { panic!("{allowed:#?}") };

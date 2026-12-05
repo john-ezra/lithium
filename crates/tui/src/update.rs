@@ -59,7 +59,7 @@ pub enum Installer {
 const CURRENT: &str = "current";
 
 #[derive(Deserialize)]
-struct Installed {
+struct InstalledVersion {
     version: String,
     install_path: PathBuf,
 }
@@ -170,7 +170,7 @@ impl Installer {
         {
             return Ok(Self::Script { versions: versions.to_owned(), script: version.join("install.sh") });
         }
-        let holds = |version: &Installed| {
+        let holds = |version: &InstalledVersion| {
             let folder = version.install_path.canonicalize().unwrap_or_else(|_| version.install_path.clone());
             program.starts_with(folder)
         };
@@ -193,7 +193,8 @@ impl Installer {
         match self {
             Self::Mise { mise, tool } => {
                 let versions = installed(mise)?.remove(tool);
-                let newest = versions.as_deref().and_then(<[Installed]>::last).map(|newest| newest.version.clone());
+                let newest =
+                    versions.as_deref().and_then(<[InstalledVersion]>::last).map(|newest| newest.version.clone());
                 newest.ok_or_else(|| format!("mise does not list {tool} as installed: nothing was restarted"))
             }
             Self::Script { versions, .. } => {
@@ -253,7 +254,7 @@ fn in_use(versions: &Path) -> Option<PathBuf> {
 }
 
 /// mise lists a tool's versions oldest first.
-fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<Installed>>, String> {
+fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, String> {
     let unrun = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => "there is no mise on PATH".to_owned(),
         _ => format!("cannot run mise: {error}"),

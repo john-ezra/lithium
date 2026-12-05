@@ -5,12 +5,12 @@ use serde::{Deserialize, Deserializer};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Kept {
+enum StoredModelId {
     Id(String),
     Named { id: String },
 }
 
-impl Kept {
+impl StoredModelId {
     fn id(self) -> String {
         match self {
             Self::Id(id) | Self::Named { id } => id,
@@ -19,9 +19,9 @@ impl Kept {
 }
 
 pub fn required<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    Kept::deserialize(deserializer).map(Kept::id)
+    StoredModelId::deserialize(deserializer).map(StoredModelId::id)
 }
 
 pub fn optional<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<Kept>::deserialize(deserializer)?.map(Kept::id))
+    Ok(Option::<StoredModelId>::deserialize(deserializer)?.map(StoredModelId::id))
 }

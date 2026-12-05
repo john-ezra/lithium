@@ -10,7 +10,7 @@ use crate::delegation::remote;
 use crate::machines::{MachinesReply, carry};
 use crate::terminal::TerminalFollower;
 use crate::thread::Thread;
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
+use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
 use lithium_protocol::{DaemonMessage, DecodeError, Hello, TerminalNumber, ThreadId, decode, encode};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -49,13 +49,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     let Some(line) = lines.next_line().await? else {
         return Ok(());
     };
-    match decode::<Opening>(&line).map_err(|error| unreadable(1, error))? {
-        Opening::Threads(hello) if hello.is_compatible() => {}
-        Opening::Threads(_) => return Ok(()),
+    match decode::<ConnectionHello>(&line).map_err(|error| unreadable(1, error))? {
+        ConnectionHello::Threads(hello) if hello.is_compatible() => {}
+        ConnectionHello::Threads(_) => return Ok(()),
         // A link is made only for a client of this machine's own.
-        Opening::Machines(_) if linked => return Ok(()),
-        Opening::Machines(hello) => return machines(lines, writer, hello, daemon).await,
-        Opening::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
+        ConnectionHello::Machines(_) if linked => return Ok(()),
+        ConnectionHello::Machines(hello) => return machines(lines, writer, hello, daemon).await,
+        ConnectionHello::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
     }
 
     let mut connection = Connection::new(daemon, linked, writer);

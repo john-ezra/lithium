@@ -2,7 +2,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
-use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
 
 type Prompts = Arc<Mutex<Vec<String>>>;
@@ -12,8 +12,8 @@ struct Noting {
 }
 
 impl Agent for Noting {
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        if let Start::Message(text) = start {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if let TurnStart::Message(text) = start {
             self.given.lock().unwrap().push(text.to_owned());
         }
         Box::pin(async move {
@@ -33,7 +33,7 @@ struct Streaming {
 const HELD_AFTER: u32 = 149;
 
 impl Agent for Streaming {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         let go_on = self.go_on.take();
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");

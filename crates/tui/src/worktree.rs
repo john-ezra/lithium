@@ -9,7 +9,7 @@ const SAYS: [&str; 3] = ["in a new worktree on branch ", "new worktree, branch "
 
 const BRANCH_LEAST: usize = 20;
 
-pub struct Choice {
+pub struct WorktreeChoice {
     pub view: View,
     says: Text,
     branch: Input,
@@ -17,7 +17,7 @@ pub struct Choice {
     room: Room,
 }
 
-impl Choice {
+impl WorktreeChoice {
     pub fn new(app: &App, room: &Room, message: &Textarea) -> Self {
         let says = Text::new(app, SAYS[0]).shrink(0.0).wrap(WrapMode::None);
         let branch = Input::new(app).placeholder("named by the daemon").grow(1.0);

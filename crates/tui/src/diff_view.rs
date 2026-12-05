@@ -3,8 +3,8 @@
 //! and a reason as one line each as they are taken, and each line of a change through [`printable`] as it is laid out
 //! in rows. Only the rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
-use crate::click::{Clicked, Clicks, Pointed};
-use crate::comments::{Comment, Point, Quoted, Side};
+use crate::click::{Clicks, PointerAction, RowClick};
+use crate::comments::{Comment, Point, QuotedLine, Side};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
@@ -52,7 +52,7 @@ pub struct DiffView {
     change: Window<usize>,
     listed: Window<usize>,
     side_by_side: bool,
-    laid: Option<Laid>,
+    laid: Option<FileLayout>,
     room: Room,
     /// Offered only where a comment can be sent with a message, which a pull request's pane is not.
     marks: bool,
@@ -79,7 +79,7 @@ pub struct Hints {
 
 /// What marking lines asks of the pane.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Marked {
+pub enum MarkRequest {
     /// To write a comment on the lines marked.
     Write,
     Remove(Comment),
@@ -91,14 +91,14 @@ struct Parts {
     change: usize,
 }
 
-struct Laid {
+struct FileLayout {
     file: usize,
     width: u16,
     side_by_side: bool,
     /// What its code was colored in, and each of its lines' colors, which a new width or way lays out again as they
     /// are.
     syntax: Arc<SyntaxTheme>,
-    colored: Vec<Colored>,
+    colored: Vec<LineColors>,
     digits: usize,
     rows: Vec<Row>,
     comments: Vec<Comment>,
@@ -158,13 +158,13 @@ enum Tone {
     Comment(usize),
 }
 
-enum Hunked<'a> {
+enum HunkLine<'a> {
     Header { old: Number, new: Number, text: &'a str },
     Line(Kind, &'a str),
 }
 
 /// A line of a file's change, numbered as its sides number it. Git's notes are none.
-struct Numbered<'a> {
+struct NumberedLine<'a> {
     kind: Kind,
     old: Option<Number>,
     new: Option<Number>,
@@ -251,7 +251,7 @@ impl DiffView {
     /// The lines marked, with `text` said of them in `section`.
     pub fn comment(&self, section: &str, text: &str) -> Option<Comment> {
         let (file, lines, marked) = (self.chosen_file()?, self.chosen_lines()?, self.marked()?);
-        let quoted: Vec<Quoted> = lines[marked.clone()].iter().map(quoted).collect();
+        let quoted: Vec<QuotedLine> = lines[marked.clone()].iter().map(quoted).collect();
         Comment::new(&file.path, section, (*marked.start(), *marked.end()), &quoted, text)
     }
 
@@ -271,7 +271,7 @@ impl DiffView {
         }
     }
 
-    fn chosen_lines(&self) -> Option<Vec<Numbered<'_>>> {
+    fn chosen_lines(&self) -> Option<Vec<NumberedLine<'_>>> {
         match &self.chosen_file()?.contents {
             Contents::Hunks(hunks) => Some(numbered(&hunked(hunks))),
             _ => None,
@@ -297,14 +297,14 @@ impl DiffView {
         placed.into_iter().rev().find(|(lines, _)| lines.contains(&at)).map(|(_, comment)| comment.clone())
     }
 
-    fn mark(&mut self, key: &KeyEvent) -> Option<Option<Marked>> {
+    fn mark(&mut self, key: &KeyEvent) -> Option<Option<MarkRequest>> {
         let (from, at) = self.marking?;
         let last = self.line_count().checked_sub(1)?;
         if key.matches("enter") {
-            return Some(Some(Marked::Write));
+            return Some(Some(MarkRequest::Write));
         }
         if key.matches("x") {
-            return Some(self.comment_at(at).map(Marked::Remove));
+            return Some(self.comment_at(at).map(MarkRequest::Remove));
         }
         let page = self.shown.len().max(1);
         let to = |by: isize| at.saturating_add_signed(by).min(last);
@@ -393,7 +393,7 @@ impl DiffView {
 
     /// While lines are marked, the keys that move the mark, Enter, and X; else C, which begins marking. `None` for any
     /// other key, which [`Self::key`] takes.
-    pub fn mark_key(&mut self, app: &App, key: &KeyEvent) -> Option<Option<Marked>> {
+    pub fn mark_key(&mut self, app: &App, key: &KeyEvent) -> Option<Option<MarkRequest>> {
         if let Some(marked) = self.mark(key) {
             return Some(marked);
         }
@@ -436,10 +436,10 @@ impl DiffView {
     }
 
     /// A line clicked is marked, as C marks the line at the top, or, while lines are marked, the marking reaches it.
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
         if let Some(line) = self.change.pointed(row).filter(|_| self.marks) {
             self.marking = Some(self.marking.map_or((line, line), |(from, _)| (from, line)));
-            return Some(Pointed::Marked);
+            return Some(PointerAction::Marked);
         }
         let chosen = self.listed.pointed(row)?;
         if chosen != self.chosen {
@@ -447,7 +447,7 @@ impl DiffView {
         }
         self.chosen = chosen;
         self.change.to_first();
-        Some(Pointed::Marked)
+        Some(PointerAction::Marked)
     }
 
     /// The keys line, naming the keys `keys` gives from the view's own. Its keys name scrolling only where the change
@@ -639,7 +639,7 @@ impl DiffView {
         let comments: Vec<Comment> =
             self.comments.iter().filter(|comment| comment.path == file.path).cloned().collect();
         let syntax = theme::syntax();
-        let colored = |laid: &Laid| laid.file == self.chosen && Arc::ptr_eq(&laid.syntax, &syntax);
+        let colored = |laid: &FileLayout| laid.file == self.chosen && Arc::ptr_eq(&laid.syntax, &syntax);
         let laid = self.laid.take();
         let fresh = laid.as_ref().is_some_and(|laid| {
             colored(laid) && (laid.width, laid.side_by_side, &laid.comments) == (width, side_by_side, &comments)
@@ -671,7 +671,7 @@ impl DiffView {
         }
     }
 
-    fn drawn(&self, app: &App, laid: &Laid, row: &Row, marked: Option<&RangeInclusive<usize>>) -> View {
+    fn drawn(&self, app: &App, laid: &FileLayout, row: &Row, marked: Option<&RangeInclusive<usize>>) -> View {
         let theme = app.theme();
         let colors = &crate::theme::diff(&theme);
         let theme = &theme;
@@ -717,7 +717,7 @@ impl DiffView {
     fn pane(
         &self,
         app: &App,
-        laid: &Laid,
+        laid: &FileLayout,
         half: Option<&Half>,
         width: usize,
         marked: Option<&RangeInclusive<usize>>,
@@ -874,11 +874,11 @@ fn lay_out(
     file: &FileDiff,
     number: usize,
     (width, side_by_side): (u16, bool),
-    (syntax, colored): (Arc<SyntaxTheme>, Option<Vec<Colored>>),
+    (syntax, colored): (Arc<SyntaxTheme>, Option<Vec<LineColors>>),
     comments: Vec<Comment>,
-) -> Laid {
+) -> FileLayout {
     let inside = usize::from(width).saturating_sub(2);
-    let laid = |colored, digits, rows| Laid {
+    let laid = |colored, digits, rows| FileLayout {
         file: number,
         width,
         side_by_side,
@@ -910,13 +910,13 @@ fn lay_out(
         let (mut old, mut new, mut at) = (0, 0, 0);
         for (line, colored) in hunked.iter().zip(&colored) {
             match line {
-                Hunked::Header { old: from, new: to, text } => {
+                HunkLine::Header { old: from, new: to, text } => {
                     (old, new) = (*from, *to);
                     rows.extend(
                         broken(app, &printable(text), inside).into_iter().map(|piece| Row::Whole(piece, Tone::Hunk)),
                     );
                 }
-                Hunked::Line(kind, text) => {
+                HunkLine::Line(kind, text) => {
                     let numbers = match kind {
                         Kind::Context => (Some(old), Some(new)),
                         Kind::Added => (None, Some(new)),
@@ -938,13 +938,13 @@ fn lay_out(
         2 * digits + 4
     };
     set_comments(app, &numbered(&hunked), &comments, (indent, inside), &mut rows);
-    Laid { comments, ..laid(colored, digits, rows) }
+    FileLayout { comments, ..laid(colored, digits, rows) }
 }
 
 /// Each under the last row that shows its last line, as T3 Code shows a comment under the lines it is on.
 fn set_comments(
     app: &App,
-    lines: &[Numbered],
+    lines: &[NumberedLine],
     comments: &[Comment],
     (indent, inside): (usize, usize),
     rows: &mut Vec<Row>,
@@ -971,7 +971,7 @@ fn set_comments(
 }
 
 /// Where a line is among `lines`, by its number on its side, or else on the other side, as T3 Code finds one.
-fn place(lines: &[Numbered], point: Point) -> Option<usize> {
+fn place(lines: &[NumberedLine], point: Point) -> Option<usize> {
     let on = |side: Side| {
         lines.iter().position(|line| match side {
             Side::Old => line.old == Some(point.number),
@@ -985,15 +985,15 @@ fn place(lines: &[Numbered], point: Point) -> Option<usize> {
     on(point.side).or_else(|| on(other))
 }
 
-fn numbered<'a>(hunked: &[Hunked<'a>]) -> Vec<Numbered<'a>> {
+fn numbered<'a>(hunked: &[HunkLine<'a>]) -> Vec<NumberedLine<'a>> {
     let (mut old, mut new, mut lines) = (0, 0, Vec::new());
     for line in hunked {
         match *line {
-            Hunked::Header { old: from, new: to, .. } => (old, new) = (from, to),
-            Hunked::Line(Kind::Note, _) => {}
-            Hunked::Line(kind, text) => {
+            HunkLine::Header { old: from, new: to, .. } => (old, new) = (from, to),
+            HunkLine::Line(Kind::Note, _) => {}
+            HunkLine::Line(kind, text) => {
                 let (on_old, on_new) = (kind != Kind::Added, kind != Kind::Removed);
-                lines.push(Numbered { kind, old: on_old.then_some(old), new: on_new.then_some(new), text });
+                lines.push(NumberedLine { kind, old: on_old.then_some(old), new: on_new.then_some(new), text });
                 old += Number::from(on_old);
                 new += Number::from(on_new);
             }
@@ -1002,17 +1002,17 @@ fn numbered<'a>(hunked: &[Hunked<'a>]) -> Vec<Numbered<'a>> {
     lines
 }
 
-fn quoted<'a>(line: &Numbered<'a>) -> Quoted<'a> {
+fn quoted<'a>(line: &NumberedLine<'a>) -> QuotedLine<'a> {
     let sign = match line.kind {
         Kind::Added => '+',
         Kind::Removed => '-',
         Kind::Context | Kind::Note => ' ',
     };
-    Quoted { sign, old: line.old, new: line.new, text: line.text }
+    QuotedLine { sign, old: line.old, new: line.new, text: line.text }
 }
 
 #[derive(Clone, Copy)]
-struct Shown<'a> {
+struct VisibleLine<'a> {
     number: Option<Number>,
     kind: Kind,
     text: &'a str,
@@ -1022,16 +1022,16 @@ struct Shown<'a> {
 
 fn pair_rows(
     app: &App,
-    hunked: &[Hunked],
-    colored: &[Colored],
+    hunked: &[HunkLine],
+    colored: &[LineColors],
     inside: usize,
     room: (usize, usize),
     rows: &mut Vec<Row>,
 ) {
     let (mut old, mut new, mut at) = (0, 0, 0);
     // The lines removed and added since the last line on both sides, which pair up once the next comes.
-    let (mut removed, mut added): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
-    let flush = |removed: &mut Vec<Shown>, added: &mut Vec<Shown>, rows: &mut Vec<Row>| {
+    let (mut removed, mut added): (Vec<VisibleLine>, Vec<VisibleLine>) = (Vec::new(), Vec::new());
+    let flush = |removed: &mut Vec<VisibleLine>, added: &mut Vec<VisibleLine>, rows: &mut Vec<Row>| {
         for at in 0..removed.len().max(added.len()) {
             pair(app, removed.get(at).copied(), added.get(at).copied(), room, rows);
         }
@@ -1040,37 +1040,43 @@ fn pair_rows(
     };
     for (line, colored) in hunked.iter().zip(colored) {
         match *line {
-            Hunked::Header { old: from, new: to, text } => {
+            HunkLine::Header { old: from, new: to, text } => {
                 flush(&mut removed, &mut added, rows);
                 (old, new) = (from, to);
                 let pieces = broken(app, &printable(text), inside);
                 rows.extend(pieces.into_iter().map(|piece| Row::Whole(piece, Tone::Hunk)));
             }
-            Hunked::Line(Kind::Removed, text) => {
+            HunkLine::Line(Kind::Removed, text) => {
                 if !added.is_empty() {
                     flush(&mut removed, &mut added, rows);
                 }
                 let line = Some(at);
-                removed.push(Shown { number: Some(old), kind: Kind::Removed, text, line, colored: &colored.old });
+                removed.push(VisibleLine { number: Some(old), kind: Kind::Removed, text, line, colored: &colored.old });
                 (old, at) = (old + 1, at + 1);
             }
-            Hunked::Line(Kind::Added, text) => {
-                added.push(Shown { number: Some(new), kind: Kind::Added, text, line: Some(at), colored: &colored.new });
+            HunkLine::Line(Kind::Added, text) => {
+                added.push(VisibleLine {
+                    number: Some(new),
+                    kind: Kind::Added,
+                    text,
+                    line: Some(at),
+                    colored: &colored.new,
+                });
                 (new, at) = (new + 1, at + 1);
             }
             // Belongs to the line before it: on its side, or on both after a line on both.
-            Hunked::Line(Kind::Note, text) => {
-                let note = Shown { number: None, kind: Kind::Note, text, line: None, colored: &[] };
+            HunkLine::Line(Kind::Note, text) => {
+                let note = VisibleLine { number: None, kind: Kind::Note, text, line: None, colored: &[] };
                 match (removed.is_empty(), added.is_empty()) {
                     (_, false) => added.push(note),
                     (false, true) => removed.push(note),
                     (true, true) => pair(app, Some(note), Some(note), room, rows),
                 }
             }
-            Hunked::Line(Kind::Context, text) => {
+            HunkLine::Line(Kind::Context, text) => {
                 flush(&mut removed, &mut added, rows);
                 let side = |number, colored| {
-                    Some(Shown { number: Some(number), kind: Kind::Context, text, line: Some(at), colored })
+                    Some(VisibleLine { number: Some(number), kind: Kind::Context, text, line: Some(at), colored })
                 };
                 pair(app, side(old, &colored.old), side(new, &colored.new), room, rows);
                 (old, new, at) = (old + 1, new + 1, at + 1);
@@ -1080,9 +1086,9 @@ fn pair_rows(
     flush(&mut removed, &mut added, rows);
 }
 
-fn pair(app: &App, left: Option<Shown>, right: Option<Shown>, room: (usize, usize), rows: &mut Vec<Row>) {
-    let pieces = |side: Option<Shown>, room: usize| -> Vec<Half> {
-        let Some(Shown { number, kind, text, line, colored }) = side else { return Vec::new() };
+fn pair(app: &App, left: Option<VisibleLine>, right: Option<VisibleLine>, room: (usize, usize), rows: &mut Vec<Row>) {
+    let pieces = |side: Option<VisibleLine>, room: usize| -> Vec<Half> {
+        let Some(VisibleLine { number, kind, text, line, colored }) = side else { return Vec::new() };
         let pieces = pieces(app, text, colored, room).into_iter().enumerate();
         pieces.map(|(at, text)| Half { number: number.filter(|_| at == 0), kind, text, line }).collect()
     };
@@ -1097,12 +1103,12 @@ fn pair(app: &App, left: Option<Shown>, right: Option<Shown>, room: (usize, usiz
 
 /// A line's colors on the side before the change and the side after, each empty where the line is not on that side.
 #[derive(Default)]
-struct Colored {
+struct LineColors {
     old: Vec<Span<'static>>,
     new: Vec<Span<'static>>,
 }
 
-impl Colored {
+impl LineColors {
     fn side(&self, old: bool) -> &[Span<'static>] {
         if old { &self.old } else { &self.new }
     }
@@ -1110,13 +1116,13 @@ impl Colored {
 
 /// Each side's lines are read as one text, as the file reads before the change and after it, so that a line inside a
 /// comment or a string that began lines before is colored as one.
-fn color(hunked: &[Hunked], path: &str) -> Vec<Colored> {
-    let mut colored: Vec<Colored> = hunked.iter().map(|_| Colored::default()).collect();
+fn color(hunked: &[HunkLine], path: &str) -> Vec<LineColors> {
+    let mut colored: Vec<LineColors> = hunked.iter().map(|_| LineColors::default()).collect();
     for old in [true, false] {
         let on = |kind: Kind| kind == Kind::Context || kind == if old { Kind::Removed } else { Kind::Added };
         let (at, lines): (Vec<usize>, Vec<String>) = (hunked.iter().enumerate())
             .filter_map(|(at, line)| match line {
-                Hunked::Line(kind, text) if on(*kind) => Some((at, printable(text))),
+                HunkLine::Line(kind, text) if on(*kind) => Some((at, printable(text))),
                 _ => None,
             })
             .unzip();
@@ -1155,7 +1161,7 @@ fn pieces(app: &App, text: &str, colored: &[Span<'static>], room: usize) -> Vec<
         .collect()
 }
 
-fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
+fn hunked(hunks: &str) -> Vec<HunkLine<'_>> {
     hunks
         .split_inclusive('\n')
         .map(|line| line.strip_suffix('\n').unwrap_or(line))
@@ -1166,31 +1172,31 @@ fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
                     let digits = line[from..].split(|char: char| !char.is_ascii_digit()).next()?;
                     digits.parse::<u32>().ok().map(Number::from)
                 };
-                Hunked::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
+                HunkLine::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
             }
             // Each mark Git starts a line with is one byte.
-            Some(b'+') => Hunked::Line(Kind::Added, &line[1..]),
-            Some(b'-') => Hunked::Line(Kind::Removed, &line[1..]),
-            Some(b' ') => Hunked::Line(Kind::Context, &line[1..]),
-            Some(b'\\') => Hunked::Line(Kind::Note, line),
+            Some(b'+') => HunkLine::Line(Kind::Added, &line[1..]),
+            Some(b'-') => HunkLine::Line(Kind::Removed, &line[1..]),
+            Some(b' ') => HunkLine::Line(Kind::Context, &line[1..]),
+            Some(b'\\') => HunkLine::Line(Kind::Note, line),
             // A line Git would not write, shown whole.
-            _ => Hunked::Line(Kind::Context, line),
+            _ => HunkLine::Line(Kind::Context, line),
         })
         .collect()
 }
 
-fn digits(hunked: &[Hunked]) -> usize {
+fn digits(hunked: &[HunkLine]) -> usize {
     let (mut most, mut old, mut new) = (1, 0, 0);
     for line in hunked {
         let numbered = match line {
-            Hunked::Header { old: from, new: to, .. } => {
+            HunkLine::Header { old: from, new: to, .. } => {
                 (old, new) = (*from, *to);
                 continue;
             }
-            Hunked::Line(Kind::Context, _) => (Some(&mut old), Some(&mut new)),
-            Hunked::Line(Kind::Removed, _) => (Some(&mut old), None),
-            Hunked::Line(Kind::Added, _) => (None, Some(&mut new)),
-            Hunked::Line(Kind::Note, _) => (None, None),
+            HunkLine::Line(Kind::Context, _) => (Some(&mut old), Some(&mut new)),
+            HunkLine::Line(Kind::Removed, _) => (Some(&mut old), None),
+            HunkLine::Line(Kind::Added, _) => (None, Some(&mut new)),
+            HunkLine::Line(Kind::Note, _) => (None, None),
         };
         for number in [numbered.0, numbered.1].into_iter().flatten() {
             most = most.max(*number);

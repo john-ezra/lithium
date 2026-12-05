@@ -3,7 +3,7 @@ use super::{Connection, Hold};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
 use crate::thread::{ForkAt, SentMessage};
-use lithium_protocol::{ClientMessage, DaemonMessage, Retitled};
+use lithium_protocol::{ClientMessage, DaemonMessage, RetitleOutcome};
 use std::io;
 use tokio::io::AsyncWrite;
 
@@ -364,7 +364,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 }
                 // Answered when the writing ends, not in turn, so a `Refused` would seem to answer another question.
                 None => {
-                    let retitled = Retitled::Failed { reason: no_such_thread(id) };
+                    let retitled = RetitleOutcome::Failed { reason: no_such_thread(id) };
                     self.writer.send(&DaemonMessage::Retitled { thread: id, retitled }).await?;
                 }
             },

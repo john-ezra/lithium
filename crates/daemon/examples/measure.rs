@@ -7,7 +7,7 @@
 use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Hello, Home, ItemKind, SendId, Thread, ThreadEvent, decode, encode,
 };
-use lithiumd::{Agent, Agents, Git, LocalSocket, Start, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
+use lithiumd::{Agent, Agents, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFuture, TurnStart, serve};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -235,7 +235,7 @@ impl Default for Working {
 }
 
 impl Agent for Working {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns += 1;
             let reply = self.words.prose(1_500, 6_000);

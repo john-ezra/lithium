@@ -3,15 +3,15 @@
 //! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
 //! never the thread shown.
 
-use crate::click::{Clicked, Pointed};
-use crate::companions::{self, Around, CompanionPane, Done, Drawing};
+use crate::click::{PointerAction, RowClick};
+use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
-use crate::conversation::{Conversation, Key};
+use crate::conversation::{Conversation, ConversationKeyOutcome};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::list::Stands;
+use crate::list::ThreadStanding;
 use crate::machine::ThreadAt;
 use crate::page;
 use crate::panes::Companion;
@@ -166,7 +166,7 @@ impl ChildPane {
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
                 let wants = self.conversation.as_ref().and_then(|conversation| conversation.borrow().wants(app));
-                let wants = page::Wants { request: wants, message: typed, ..page::Wants::default() };
+                let wants = page::WantedRows { request: wants, message: typed, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }
             false => page::Rows { conversation: height.saturating_sub(1 + keys), ..page::Rows::default() },
@@ -219,73 +219,75 @@ impl CompanionPane for ChildPane {
         }
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, _around: &Around) -> Option<Done> {
+    fn answer(&mut self, _app: &App, key: &KeyEvent, _around: &PaneSurroundings) -> Option<PaneOutcome> {
         let deletes = ChildPane::answer(self, key)?;
-        Some(if deletes { Done::DeleteSideChat(self.id) } else { Done::Draw })
+        Some(if deletes { PaneOutcome::DeleteSideChat(self.id) } else { PaneOutcome::Draw })
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, _around: &Around) -> (bool, Done) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
         match self.side_chat {
             true => self.side_chat_key(app, key),
             false => self.child_key(app, key),
         }
     }
 
-    fn point(&mut self, app: &App, row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
-        let Some(conversation) = self.conversation().cloned() else { return (None, Done::Nothing) };
-        let Some(did) = conversation.borrow_mut().point(app, row) else { return (None, Done::Nothing) };
-        (Some(Pointed::Marked), Done::Act(self.id.machine, did))
+    fn point(&mut self, app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+        let Some(conversation) = self.conversation().cloned() else { return (None, PaneOutcome::Nothing) };
+        let Some(did) = conversation.borrow_mut().point(app, row) else { return (None, PaneOutcome::Nothing) };
+        (Some(PointerAction::Marked), PaneOutcome::Act(self.id.machine, did))
     }
 
-    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         self.draw_around(app, around, drawing);
     }
 
-    fn released(&mut self, _around: &Around) -> Done {
+    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
         match self.side_chat {
-            true => Done::Draft(self.id, self.writing.text()),
-            false => Done::Nothing,
+            true => PaneOutcome::Draft(self.id, self.writing.text()),
+            false => PaneOutcome::Nothing,
         }
     }
 }
 
 impl ChildPane {
     /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
-    fn side_chat_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Done) {
+    fn side_chat_key(&mut self, app: &App, key: &KeyEvent) -> (bool, PaneOutcome) {
         let typed = self.writing.text();
         let conversation = self.conversation().cloned();
         let did = conversation.as_ref().map(|conversation| conversation.borrow_mut().key(app, key));
         let running = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
         let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         match did {
-            Some(Key::Passed) | None if key.matches("enter") => (true, Done::Send { thread: self.id, typed, running }),
-            Some(Key::Passed) | None if key.matches("escape") => match finding {
+            Some(ConversationKeyOutcome::Passed) | None if key.matches("enter") => {
+                (true, PaneOutcome::Send { thread: self.id, typed, running })
+            }
+            Some(ConversationKeyOutcome::Passed) | None if key.matches("escape") => match finding {
                 Some(finding) => {
                     finding.borrow_mut().end_find(app);
-                    (true, Done::DrawAll)
+                    (true, PaneOutcome::DrawAll)
                 }
-                None => (true, Done::Close),
+                None => (true, PaneOutcome::Close),
             },
-            Some(Key::Passed) | None => (false, Done::DrawAll),
-            Some(did) => (true, Done::Act(self.id.machine, did)),
+            Some(ConversationKeyOutcome::Passed) | None => (false, PaneOutcome::DrawAll),
+            Some(did) => (true, PaneOutcome::Act(self.id.machine, did)),
         }
     }
 
     /// It takes no message: Enter opens it as the thread shown, which does.
-    fn child_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Done) {
+    fn child_key(&mut self, app: &App, key: &KeyEvent) -> (bool, PaneOutcome) {
         let conversation = self.conversation().cloned();
         let did = conversation.as_ref().and_then(|conversation| conversation.borrow_mut().read(app, key));
         let done = match did {
-            Some(did) => Done::Act(self.id.machine, did),
-            None if key.matches("enter") && conversation.is_some() => Done::Open(self.id),
-            None if key.matches("escape") => Done::Close,
-            None => Done::DrawAll,
+            Some(did) => PaneOutcome::Act(self.id.machine, did),
+            None if key.matches("enter") && conversation.is_some() => PaneOutcome::Open(self.id),
+            None if key.matches("escape") => PaneOutcome::Close,
+            None => PaneOutcome::DrawAll,
         };
         (!key.matches("ctrl+c"), done)
     }
 
     /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
-    pub fn draw_around(&self, app: &App, around: &Around, drawing: &Drawing) {
+    pub fn draw_around(&self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         let theme = app.theme();
         let conversation = self.conversation().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
@@ -301,7 +303,7 @@ impl ChildPane {
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (around.down(self.id.machine), thread) {
             (Some(down), _) => down,
-            (None, Some(thread)) => Stands::of(thread).word(&theme).0,
+            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0,
             (None, None) => "",
         };
         let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {

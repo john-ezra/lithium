@@ -8,7 +8,7 @@ use lithium_reach::stand_in::{
     ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, DELEGATE, DELEGATED, RAN, REFUSED, RESUMED, STOPPED, TOLD,
     WAIT as WAIT_TO_BE_INTERRUPTED, WAITING,
 };
-use lithium_reach::{Address, Allowed, Observation, Observed, Places, Reach, Reached};
+use lithium_reach::{Address, Observation, ObservedProcess, Places, ProgramReach, Reach, ReachPolicy};
 use std::cell::{OnceCell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -42,7 +42,7 @@ enum Expected {
 }
 
 impl Expected {
-    fn seen_in(&self, reaches: &[Reached]) -> bool {
+    fn seen_in(&self, reaches: &[ProgramReach]) -> bool {
         reaches.iter().any(|reached| match (self, &reached.reach) {
             (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
             | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
@@ -101,7 +101,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
     let runs = runs.into_inner();
     for run in &runs {
         println!("  {}", run.name);
-        if let Some(Reached { by, reach }) = &run.observation.ended_at {
+        if let Some(ProgramReach { by, reach }) = &run.observation.ended_at {
             println!("    ended by the observer, before the kernel ran it, at: {}: {reach}", program(by.as_deref()));
         }
         for (by, reaches) in by_program(&run.observation.reaches) {
@@ -148,7 +148,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
     ExitCode::FAILURE
 }
 
-fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<Allowed, String> {
+fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<ReachPolicy, String> {
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let mut programs = places.programs.clone();
     programs.extend([canonical(&daemon_runs.shell)?, canonical(&daemon_runs.silent)?]);
@@ -156,12 +156,12 @@ fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -
         programs.extend([canonical(&claude.node)?, canonical(&claude.claude)?, adapter_directory()]);
     }
     let git = vec![canonical(&daemon_runs.git)?, daemon_runs.git_programs.clone()];
-    Ok(Allowed::new(Places { programs, git, ..places.clone() }))
+    Ok(ReachPolicy::new(Places { programs, git, ..places.clone() }))
 }
 
-fn by_program(reaches: &[Reached]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
+fn by_program(reaches: &[ProgramReach]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
     let mut programs: Vec<(Option<&Path>, Vec<&Reach>)> = Vec::new();
-    for Reached { by, reach } in reaches {
+    for ProgramReach { by, reach } in reaches {
         let by = by.as_deref();
         let at = match programs.iter().position(|(program, _)| *program == by) {
             Some(at) => at,
@@ -228,11 +228,11 @@ fn converse_with_the_test_agent(
     let reply_ends = lithiumd::REPLY.split_whitespace().last().expect("the reply has words");
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
-    let first = Running::new("lithiumd, first run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let first = RunRecorder::new("lithiumd, first run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     first.until_it_answers(&places.socket)?;
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
-    let starting = Running::new("lithium, starting a thread and sending a message", starting, runs);
+    let starting = RunRecorder::new("lithium, starting a thread and sending a message", starting, runs);
     // Idle shows only once the interface has connected.
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
@@ -261,7 +261,7 @@ fn converse_with_the_test_agent(
 
     let (coming_back, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let coming_back =
-        Running::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
+        RunRecorder::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
     terminal.wait_for("terminal open", WAIT)?;
     terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(&heard, WAIT)?;
@@ -286,11 +286,11 @@ fn converse_with_the_test_agent(
     std::fs::write(worktree.join(NOTES), "Notes\n").map_err(changing)?;
     std::os::unix::fs::symlink(NOTES, worktree.join(LINK)).map_err(changing)?;
 
-    let second = Running::new("lithiumd, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let second = RunRecorder::new("lithiumd, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening =
-        Running::new("lithium, opening the thread again, showing what changed, and deleting it", opening, runs);
+        RunRecorder::new("lithium, opening the thread again, showing what changed, and deleting it", opening, runs);
     for word in drawn_words(lithiumd::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
@@ -330,12 +330,12 @@ fn converse_with_claude(
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
-    let started = Running::new("lithiumd, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let started = RunRecorder::new("lithiumd, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
     started.until_it_answers(&places.socket)?;
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref(), places.folder.as_os_str()])?;
     let starting =
-        Running::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
+        RunRecorder::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.lithium.userdata(), &[others]);
@@ -368,10 +368,10 @@ fn converse_with_claude(
     started.finish(adapter())?;
 
     let resumed =
-        Running::new("lithiumd, with Claude, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+        RunRecorder::new("lithiumd, with Claude, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     resumed.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
-    let opening = Running::new("lithium, opening the thread on Claude again and sending a message", opening, runs);
+    let opening = RunRecorder::new("lithium, opening the thread on Claude again and sending a message", opening, runs);
     terminal.wait_for("idle", WAIT)?;
     send(&mut terminal, MESSAGE)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 7)?;
@@ -789,14 +789,14 @@ fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
 }
 
 /// Ended, and its run recorded with nothing expected of it, if the conversation fails before it is finished.
-struct Running<'r> {
+struct RunRecorder<'r> {
     name: &'static str,
-    program: Option<Observed>,
+    program: Option<ObservedProcess>,
     runs: &'r RefCell<Vec<Run>>,
 }
 
-impl<'r> Running<'r> {
-    fn new(name: &'static str, program: Observed, runs: &'r RefCell<Vec<Run>>) -> Self {
+impl<'r> RunRecorder<'r> {
+    fn new(name: &'static str, program: ObservedProcess, runs: &'r RefCell<Vec<Run>>) -> Self {
         Self { name, program: Some(program), runs }
     }
 
@@ -830,7 +830,7 @@ impl<'r> Running<'r> {
     }
 }
 
-impl Drop for Running<'_> {
+impl Drop for RunRecorder<'_> {
     fn drop(&mut self) {
         if let Some(program) = self.program.take()
             && let Ok(observation) = program.finish(Duration::ZERO)
@@ -855,12 +855,12 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
     command
 }
 
-fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) -> Result<Observed, String> {
+fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) -> Result<ObservedProcess, String> {
     let log = File::options().create(true).append(true).open(log).map_err(|error| format!("cannot log: {error}"))?;
     let mut daemon = command(places, program, Some(&runs.path));
     daemon.envs(runs.git_settings()).env("SHELL", &runs.shell);
     daemon.stdin(Stdio::null()).stdout(log.try_clone().map_err(|error| error.to_string())?).stderr(log);
-    Observed::start(daemon).map_err(|error| format!("cannot start the daemon: {error}"))
+    ObservedProcess::start(daemon).map_err(|error| format!("cannot start the daemon: {error}"))
 }
 
 /// Closing before sending a hello back ends the connection without the daemon doing anything more.
@@ -876,12 +876,13 @@ fn answers(socket: &Path, deadline: Instant) -> bool {
         && decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible())
 }
 
-fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(Observed, Terminal), String> {
+fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(ObservedProcess, Terminal), String> {
     let mut terminal = Terminal::open(100, 30).map_err(|error| format!("cannot open a terminal: {error}"))?;
     let mut interface = command(places, program, None);
     interface.args(args);
     terminal.attach(&mut interface).map_err(|error| format!("cannot open a terminal: {error}"))?;
-    let interface = Observed::start(interface).map_err(|error| format!("cannot start the interface: {error}"))?;
+    let interface =
+        ObservedProcess::start(interface).map_err(|error| format!("cannot start the interface: {error}"))?;
     Ok((interface, terminal))
 }
 
@@ -924,18 +925,18 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_reach::Named;
+    use lithium_reach::NamedPath;
     use std::os::unix::process::ExitStatusExt;
 
     fn run(reaches: Vec<Reach>) -> Run {
-        let reaches = reaches.into_iter().map(|reach| Reached { by: None, reach }).collect();
+        let reaches = reaches.into_iter().map(|reach| ProgramReach { by: None, reach }).collect();
         let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0), ended_at: None };
         let expected = vec![Expected::Connect("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
         Run { name: "lithiumd", observation, expected }
     }
 
-    fn named(path: &str) -> Named {
-        Named { written: path.into(), leads_to: path.into() }
+    fn named(path: &str) -> NamedPath {
+        NamedPath { written: path.into(), leads_to: path.into() }
     }
 
     #[test]

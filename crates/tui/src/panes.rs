@@ -9,7 +9,8 @@ use lithium_protocol::TerminalNumber;
 use serde::{Deserialize, Serialize};
 
 /// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by
-/// what it shows. `Child` names a thread beside the one shown: where it is on screen, or, as kept, as [`Beside`] says.
+/// what it shows. `Child` names a thread beside the one shown: where it is on screen, or, as kept, as [`StoredChild`]
+/// says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Companion<Child = ThreadAt> {
@@ -42,7 +43,7 @@ impl<Child> Companion<Child> {
 /// chat by its own number, as it is no task's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum Beside {
+pub enum StoredChild {
     Task(u32),
     SideChat { side_chat: u64 },
 }
@@ -63,18 +64,18 @@ pub enum Axis {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Toward {
+pub enum PaneDirection {
     Left,
     Right,
     Up,
     Down,
 }
 
-impl Toward {
+impl PaneDirection {
     fn axis(self) -> Axis {
         match self {
-            Toward::Left | Toward::Right => Axis::Across,
-            Toward::Up | Toward::Down => Axis::Down,
+            PaneDirection::Left | PaneDirection::Right => Axis::Across,
+            PaneDirection::Up | PaneDirection::Down => Axis::Down,
         }
     }
 }
@@ -188,7 +189,7 @@ impl Node {
 
     /// As tmux does: in the nearest split along that axis, the edge after its part, or before it if its part is the
     /// last, as far as both parts keep their least. `None` where no split along that axis holds it.
-    fn resize(&mut self, pane: Pane, toward: Toward, cells: u16, width: u16, height: u16) -> Option<bool> {
+    fn resize(&mut self, pane: Pane, toward: PaneDirection, cells: u16, width: u16, height: u16) -> Option<bool> {
         let Node::Split(axis, parts) = self else { return None };
         let at = parts.iter().position(|(part, _)| part.holds(pane))?;
         let sizes = frame::sizes(*axis, parts, width, height);
@@ -200,7 +201,7 @@ impl Node {
             return None;
         }
         let before = at.min(parts.len() - 2);
-        let grows = matches!(toward, Toward::Right | Toward::Down);
+        let grows = matches!(toward, PaneDirection::Right | PaneDirection::Down);
         let (from, to) = if grows { (before + 1, before) } else { (before, before + 1) };
         let moved = cells.min(sizes[from].saturating_sub(frame::least_along(*axis, &parts[from].0)));
         if moved > 0 {
@@ -365,7 +366,7 @@ impl Panes {
 
     /// A pane zoomed gives way to every pane first, as tmux's resize-pane does, which changes what shows even where no
     /// edge moves.
-    pub fn resize(&mut self, toward: Toward, cells: u16, width: u16, height: u16) -> bool {
+    pub fn resize(&mut self, toward: PaneDirection, cells: u16, width: u16, height: u16) -> bool {
         let unzoomed = std::mem::take(&mut self.zoomed);
         self.tree.resize(self.keys, toward, cells, width, height) == Some(true) || unzoomed
     }

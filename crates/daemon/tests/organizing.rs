@@ -1,7 +1,9 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use lithium_protocol::{ClientMessage, DaemonMessage, Organize, Retitled, SendId, ThreadId, ThreadState, Writer};
+use lithium_protocol::{
+    ClientMessage, DaemonMessage, OrganizeAction, RetitleOutcome, SendId, ThreadId, ThreadState, Writer,
+};
 use lithiumd::{Agents, TestAgent, WriteFn, WriteInput};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -11,7 +13,7 @@ fn agents() -> Agents {
     Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
 }
 
-async fn organize(client: &mut Client, thread: ThreadId, change: Organize) -> DaemonMessage {
+async fn organize(client: &mut Client, thread: ThreadId, change: OrganizeAction) -> DaemonMessage {
     client.send(ClientMessage::Organize { thread, change }).await;
     loop {
         match client.message().await {
@@ -33,11 +35,11 @@ fn how_the_user_organized_a_thread_is_kept_and_listed_after_the_daemon_restarts(
         client.exchange(&mut one, "Fix the flaky test").await;
         client.exchange(&mut other, "Plan the release").await;
         let changes = [
-            (one.id, Organize::Rename("  Flaky test  ".to_owned())),
-            (one.id, Organize::Pin),
-            (other.id, Organize::Pin),
-            (other.id, Organize::Settle),
-            (other.id, Organize::Archive),
+            (one.id, OrganizeAction::Rename("  Flaky test  ".to_owned())),
+            (one.id, OrganizeAction::Pin),
+            (other.id, OrganizeAction::Pin),
+            (other.id, OrganizeAction::Settle),
+            (other.id, OrganizeAction::Archive),
         ];
         for (thread, change) in changes {
             assert_eq!(organize(&mut client, thread, change).await, DaemonMessage::Organized { thread });
@@ -66,8 +68,8 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
         let mut client = Client::join(&path.0).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Fix the flaky test").await;
-        organize(&mut client, thread.id, Organize::Settle).await;
-        organize(&mut client, thread.id, Organize::Archive).await;
+        organize(&mut client, thread.id, OrganizeAction::Settle).await;
+        organize(&mut client, thread.id, OrganizeAction::Archive).await;
         let send_id = SendId::new().unwrap();
         let text = "Once more".to_owned();
         client
@@ -88,7 +90,7 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
             }
         }
         let archived = Client::join(&path.0).await.open(thread.id).await;
-        organize(&mut client, thread.id, Organize::Unarchive).await;
+        organize(&mut client, thread.id, OrganizeAction::Unarchive).await;
         client.exchange(&mut thread, "Once more").await;
         let answered = Client::join(&path.0).await.open(thread.id).await;
 
@@ -140,7 +142,7 @@ fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_
         let mut client = Client::join(&path.0).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Plan the release").await;
-        organize(&mut client, thread.id, Organize::Rename("Release".to_owned())).await;
+        organize(&mut client, thread.id, OrganizeAction::Rename("Release".to_owned())).await;
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         client.send(ClientMessage::SetWriter { writer }).await;
         client.send(ClientMessage::RegenerateTitle { thread: thread.id }).await;
@@ -155,7 +157,7 @@ fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_
     });
 
     let asked = asked.lock().unwrap();
-    assert_eq!(retitled, Retitled::Renamed { title: "Release Checklist".to_owned() });
+    assert_eq!(retitled, RetitleOutcome::Renamed { title: "Release Checklist".to_owned() });
     assert_eq!(listed[0].title, "Release Checklist");
     assert!(asked[0].contains("The previous title was \"Release\"."), "{}", asked[0]);
     assert!(asked[0].contains("Thread contents:\nUSER:\nPlan the release\n\nASSISTANT:\n"), "{}", asked[0]);

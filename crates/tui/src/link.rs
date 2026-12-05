@@ -63,7 +63,7 @@ pub struct Reconnected;
 
 /// For this machine's daemon the app is told `said` bare.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct On<M> {
+pub struct FromMachine<M> {
     pub machine: Machine,
     pub said: M,
 }
@@ -72,12 +72,12 @@ pub trait Reach {
     fn link(&mut self, machine: Machine, name: &str);
     /// The app is told nothing more of it.
     fn unlink(&mut self, machine: Machine);
-    /// Asks on a connection of its own. The answer reaches the app as [`Answered`], numbered `request`.
+    /// Asks on a connection of its own. The answer reaches the app as [`MachinesReply`], numbered `request`.
     fn ask(&mut self, request: u64, asked: MachinesRequest);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Answered {
+pub struct MachinesReply {
     pub request: u64,
     pub answer: Result<MachinesAnswer, String>,
 }
@@ -86,11 +86,11 @@ pub struct Answered {
 pub struct Links {
     path: PathBuf,
     proxy: AppProxy,
-    carried: Rc<RefCell<HashMap<Machine, Carried>>>,
+    carried: Rc<RefCell<HashMap<Machine, LinkTask>>>,
 }
 
 /// Aborting `task` ends the link.
-struct Carried {
+struct LinkTask {
     outbox: Outbox,
     task: AbortHandle,
 }
@@ -135,7 +135,7 @@ impl Reach for Links {
         tokio::spawn(async move {
             let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
             let answer = answering.await.map_err(|error| error.to_string());
-            deliver(|| proxy.send(Answered { request, answer: answer.clone() })).await;
+            deliver(|| proxy.send(MachinesReply { request, answer: answer.clone() })).await;
         });
     }
 }
@@ -155,7 +155,7 @@ impl Outbox {
     }
 }
 
-enum Failed {
+enum ConnectFailure {
     /// Worth trying again: a daemon starting, or an older one upgraded and restarted, changes it.
     Unanswered(io::Error),
     /// Answers the same however often it is asked, so it is not tried again.
@@ -164,7 +164,7 @@ enum Failed {
 
 /// An older daemon is tried again, since upgrading and restarting it brings the two level; a newer one is not, since
 /// only a newer `lithium` speaks to it.
-fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> Failed {
+fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectFailure {
     let versions = format!("protocol {theirs}, where this lithium speaks {ours}");
     match theirs < ours {
         true => {
@@ -172,19 +172,21 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> Failed {
                 Some(on) => format!("update {on}, with lithium update there, and restart its daemon"),
                 None => "restart it, with lithiumd service restart".to_owned(),
             };
-            Failed::Unanswered(io::Error::other(format!("{daemon} runs an older Lithium ({versions}): {upgrade}")))
+            ConnectFailure::Unanswered(io::Error::other(format!(
+                "{daemon} runs an older Lithium ({versions}): {upgrade}"
+            )))
         }
-        false => Failed::Refused(io::Error::other(format!(
+        false => ConnectFailure::Refused(io::Error::other(format!(
             "{daemon} runs a newer Lithium ({versions}): quit lithium and open it again, once lithium update has \
              updated this machine"
         ))),
     }
 }
 
-impl From<Failed> for io::Error {
-    fn from(failed: Failed) -> Self {
+impl From<ConnectFailure> for io::Error {
+    fn from(failed: ConnectFailure) -> Self {
         match failed {
-            Failed::Unanswered(error) | Failed::Refused(error) => error,
+            ConnectFailure::Unanswered(error) | ConnectFailure::Refused(error) => error,
         }
     }
 }
@@ -202,26 +204,32 @@ impl Link {
         Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN).await?)
     }
 
-    async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
+    async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
         let opening = encode(&MachinesHello::current());
         let mut link = Self::meet(path, user, hello_within, &opening).await?;
-        let line = next_line(&mut link.lines).await.map_err(Failed::Unanswered)?;
+        let line = next_line(&mut link.lines).await.map_err(ConnectFailure::Unanswered)?;
         link.received += 1;
-        let hello: MachinesHello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
+        let hello: MachinesHello =
+            decode(&line).map_err(|error| ConnectFailure::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
             return Err(unmatched("the daemon", None, hello.machines, MACHINES_VERSION));
         }
         Ok(link)
     }
 
-    async fn reach(path: &Path, on: Option<&str>, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
+    async fn reach(
+        path: &Path,
+        on: Option<&str>,
+        user: LocalUser,
+        hello_within: Duration,
+    ) -> Result<Self, ConnectFailure> {
         let Some(on) = on else { return Self::connect_as(path, user, hello_within).await };
         let mut link = Self::for_machines(path, user, hello_within).await?;
-        match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(Failed::Unanswered)? {
+        match link.ask(&MachinesRequest::Link { name: on.to_owned() }).await.map_err(ConnectFailure::Unanswered)? {
             MachinesAnswer::Done => {}
-            MachinesAnswer::Unreachable { reason } => return Err(Failed::Unanswered(io::Error::other(reason))),
-            MachinesAnswer::Refused { reason } => return Err(Failed::Refused(io::Error::other(reason))),
-            _ => return Err(Failed::Refused(io::Error::other("the daemon answered with what was not asked"))),
+            MachinesAnswer::Unreachable { reason } => return Err(ConnectFailure::Unanswered(io::Error::other(reason))),
+            MachinesAnswer::Refused { reason } => return Err(ConnectFailure::Refused(io::Error::other(reason))),
+            _ => return Err(ConnectFailure::Refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
             link.writer.write_all(&encode(&Hello::current())).await?;
@@ -230,14 +238,14 @@ impl Link {
         let line = tokio::time::timeout(hello_within, exchange)
             .await
             .map_err(|_| {
-                Failed::Unanswered(io::Error::new(
+                ConnectFailure::Unanswered(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("the daemon on {on} did not say hello within {} seconds", hello_within.as_secs_f32()),
                 ))
             })?
-            .map_err(Failed::Unanswered)?;
+            .map_err(ConnectFailure::Unanswered)?;
         link.received += 1;
-        let hello: Hello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
+        let hello: Hello = decode(&line).map_err(|error| ConnectFailure::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
             return Err(unmatched(&format!("the daemon on {on}"), Some(on), hello.protocol, PROTOCOL_VERSION));
         }
@@ -252,13 +260,18 @@ impl Link {
         decode(&line).map_err(|error| unreadable(self.received, error))
     }
 
-    async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, Failed> {
+    async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
         Self::meet(path, user, hello_within, &encode(&Hello::current())).await
     }
 
-    async fn meet(path: &Path, user: LocalUser, hello_within: Duration, opening: &[u8]) -> Result<Self, Failed> {
+    async fn meet(
+        path: &Path,
+        user: LocalUser,
+        hello_within: Duration,
+        opening: &[u8],
+    ) -> Result<Self, ConnectFailure> {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Failed::Unanswered(io::Error::new(
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::Unanswered(io::Error::new(
                 error.kind(),
                 format!(
                     "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
@@ -267,21 +280,21 @@ impl Link {
                 ),
             )),
             // The socket and the directories to it are this account's own wherever its daemon serves.
-            io::ErrorKind::PermissionDenied => Failed::Refused(io::Error::new(
+            io::ErrorKind::PermissionDenied => ConnectFailure::Refused(io::Error::new(
                 error.kind(),
                 format!(
                     "the socket at {} is not this account's to use, so another account may serve it: {error}",
                     path.display()
                 ),
             )),
-            _ => Failed::Unanswered(error),
+            _ => ConnectFailure::Unanswered(error),
         })?;
         let peer = stream.peer_cred().map_err(|error| {
             let reason = format!("cannot tell who serves the socket at {}: {error}", path.display());
-            Failed::Unanswered(io::Error::new(error.kind(), reason))
+            ConnectFailure::Unanswered(io::Error::new(error.kind(), reason))
         })?;
         user.check_peer(peer.uid()).map_err(|error| {
-            Failed::Refused(io::Error::new(
+            ConnectFailure::Refused(io::Error::new(
                 error.kind(),
                 format!(
                     "the socket at {} is served by another account, so lithium will not use it: {error}",
@@ -305,7 +318,7 @@ impl Link {
         let line = tokio::time::timeout(hello_within, exchange)
             .await
             .map_err(|_| {
-                Failed::Unanswered(io::Error::new(
+                ConnectFailure::Unanswered(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "the program listening at {} did not say hello within {} seconds, as a daemon does at once",
@@ -314,10 +327,10 @@ impl Link {
                     ),
                 ))
             })?
-            .map_err(Failed::Unanswered)?;
+            .map_err(ConnectFailure::Unanswered)?;
         let no_daemon = |why: String| {
             let reason = format!("the program listening at {} is no daemon of this kind: {why}", path.display());
-            Failed::Refused(io::Error::new(io::ErrorKind::InvalidData, reason))
+            ConnectFailure::Refused(io::Error::new(io::ErrorKind::InvalidData, reason))
         };
         let line = String::from_utf8(line)
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
@@ -398,8 +411,8 @@ impl Link {
     }
 
     /// No timer runs while the link is up.
-    fn carry(mut self, machine: Machine, path: PathBuf, proxy: AppProxy) -> Carried {
-        let told = Told { machine, proxy };
+    fn carry(mut self, machine: Machine, path: PathBuf, proxy: AppProxy) -> LinkTask {
+        let told = AppSender { machine, proxy };
         for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
             let _ = told.send(held);
@@ -408,22 +421,22 @@ impl Link {
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         let on = self.on.clone();
         let task = tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told)).abort_handle();
-        Carried { outbox, task }
+        LinkTask { outbox, task }
     }
 
     /// Holds nothing up for a link not yet up: the app is told at once it is [`Disconnected`], as when a link drops.
-    fn later(machine: Machine, on: String, path: PathBuf, proxy: AppProxy) -> Carried {
-        let told = Told { machine, proxy };
+    fn later(machine: Machine, on: String, path: PathBuf, proxy: AppProxy) -> LinkTask {
+        let told = AppSender { machine, proxy };
         let (connection, _) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         let reason = format!("lithium has yet to reach {on}");
         let _ = told.send(Disconnected { reason, retrying: true });
         let task = tokio::spawn(keep(None, path, Some(on), outbox.clone(), told)).abort_handle();
-        Carried { outbox, task }
+        LinkTask { outbox, task }
     }
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
-    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, told: &Told) -> Option<String> {
+    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, told: &AppSender) -> Option<String> {
         let Self { mut lines, received, mut writer, .. } = self;
         let transmit = async {
             while let Some(message) = queue.recv().await {
@@ -443,11 +456,11 @@ impl Link {
 
 /// A link that drops again soon after it came back goes on from the wait reached, so a daemon that keeps dropping it is
 /// tried no more often than [`LONGEST_WAIT`]; one that stayed up that long starts over.
-struct Waits {
+struct Backoff {
     next: Duration,
 }
 
-impl Waits {
+impl Backoff {
     fn new() -> Self {
         Self { next: Duration::ZERO }
     }
@@ -470,9 +483,9 @@ async fn keep(
     path: PathBuf,
     on: Option<String>,
     outbox: Outbox,
-    told: Told,
+    told: AppSender,
 ) {
-    let mut waits = Waits::new();
+    let mut waits = Backoff::new();
     loop {
         if let Some((up, queue)) = link.take() {
             let since = Instant::now();
@@ -485,13 +498,13 @@ async fn keep(
         tokio::time::sleep(waits.take()).await;
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
-            Err(Failed::Unanswered(error)) => {
+            Err(ConnectFailure::Unanswered(error)) => {
                 if !told.tell(Disconnected { reason: error.to_string(), retrying: true }).await {
                     return;
                 }
                 continue;
             }
-            Err(Failed::Refused(error)) => {
+            Err(ConnectFailure::Refused(error)) => {
                 told.tell(Disconnected { reason: error.to_string(), retrying: false }).await;
                 return;
             }
@@ -510,16 +523,16 @@ async fn keep(
     }
 }
 
-struct Told {
+struct AppSender {
     machine: Machine,
     proxy: AppProxy,
 }
 
-impl Told {
+impl AppSender {
     fn send<M: Send + 'static>(&self, message: M) -> Result<(), ProxyError> {
         match self.machine {
             Machine::HERE => self.proxy.send(message),
-            machine => self.proxy.send(On { machine, said: message }),
+            machine => self.proxy.send(FromMachine { machine, said: message }),
         }
     }
 
@@ -550,7 +563,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &Told) -> Option<String> {
+async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &AppSender) -> Option<String> {
     loop {
         let message = match lines.next_line().await {
             Ok(Some(line)) => {
@@ -581,8 +594,8 @@ mod tests {
 
     #[test]
     fn the_waits_between_tries_grow_to_a_few_seconds_and_start_over_once_the_link_has_stayed_up() {
-        let mut waits = Waits::new();
-        let millis = |waits: &mut Waits, count| (0..count).map(|_| waits.take().as_millis()).collect::<Vec<_>>();
+        let mut waits = Backoff::new();
+        let millis = |waits: &mut Backoff, count| (0..count).map(|_| waits.take().as_millis()).collect::<Vec<_>>();
 
         let first = millis(&mut waits, 7);
         waits.dropped_after(LONGEST_WAIT - Duration::from_millis(1));
@@ -609,7 +622,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), Link::connect_as(&path, expected, HELLO_WITHIN)).await
         });
 
-        let Err(Failed::Refused(refused)) = link.expect("the interface refused at once") else {
+        let Err(ConnectFailure::Refused(refused)) = link.expect("the interface refused at once") else {
             panic!("the interface took the stranger, or would try it again");
         };
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
@@ -633,7 +646,7 @@ mod tests {
         });
         drop(listener);
 
-        let Err(Failed::Unanswered(error)) = link.expect("the interface gave up in time") else {
+        let Err(ConnectFailure::Unanswered(error)) = link.expect("the interface gave up in time") else {
             panic!("the interface took the listener, or would not try again");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
@@ -646,7 +659,7 @@ mod tests {
         (directory, path)
     }
 
-    fn met_saying(path: &Path, first: &'static [u8]) -> Result<Link, Failed> {
+    fn met_saying(path: &Path, first: &'static [u8]) -> Result<Link, ConnectFailure> {
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         let listening = std::thread::spawn(move || {
             use std::io::{BufRead, Write};
@@ -670,9 +683,9 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let not_hello = met_saying(&path, b"SSH-2.0-OpenSSH\n");
 
-        assert!(matches!(cut_off, Err(Failed::Unanswered(_))), "a hello cut off was not to be tried again");
+        assert!(matches!(cut_off, Err(ConnectFailure::Unanswered(_))), "a hello cut off was not to be tried again");
         for (what, met) in [("not UTF-8", not_text), ("no hello", not_hello)] {
-            let Err(Failed::Refused(error)) = met else { panic!("a first line {what} was to be tried again") };
+            let Err(ConnectFailure::Refused(error)) = met else { panic!("a first line {what} was to be tried again") };
             assert!(error.to_string().contains("is no daemon of this kind"), "{error}");
         }
     }
@@ -701,7 +714,7 @@ mod tests {
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         let app = opentui::testing::TestApp::new(20, 5);
-        let told = Told { machine: Machine::HERE, proxy: app.proxy() };
+        let told = AppSender { machine: Machine::HERE, proxy: app.proxy() };
 
         let kept = runtime.block_on(async {
             tokio::time::timeout(LONGEST_WAIT * 2, keep(Some((link, queue)), path.clone(), None, outbox, told)).await

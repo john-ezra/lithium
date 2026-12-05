@@ -3,7 +3,7 @@
 use crate::agent::{CompactionOutcome, ItemInput};
 use lithium_protocol::{
     BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
-    TodoState, Used, Window, decode,
+    TodoState, UsedPercent, Window, decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -1514,7 +1514,7 @@ impl RateLimitInfo {
             _ => return None,
         };
         let window = Window { minutes: NonZeroU32::new(minutes)?, models };
-        let used = Used::of_percent(self.utilization? * 100.0)?;
+        let used = UsedPercent::of_percent(self.utilization? * 100.0)?;
         Limit::new(window, Some(used), self.resets_at)
     }
 }
@@ -1912,7 +1912,7 @@ mod tests {
 
     fn window(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>) -> Step {
         let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
-        Step::Limits(vec![Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap()])
+        Step::Limits(vec![Limit::new(window, used.map(|used| UsedPercent::try_from(used).unwrap()), resets).unwrap()])
     }
 
     /// Use is in whole percent, and never 100 before all of it is used.

@@ -24,7 +24,7 @@ const COMMENTS: &str = ".comments";
 
 /// What a thread's box holds that outlasts the interface.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Written {
+pub struct SavedDraft {
     pub text: String,
     pub comments: Vec<Comment>,
 }
@@ -35,8 +35,8 @@ pub struct Drafts(Rc<Inner>);
 
 struct Inner {
     folder: Option<PathBuf>,
-    known: RefCell<HashMap<SendId, Written>>,
-    due: RefCell<Option<(SendId, Written)>>,
+    known: RefCell<HashMap<SendId, SavedDraft>>,
+    due: RefCell<Option<(SendId, SavedDraft)>>,
     /// Counts each pause begun, so that only the latest writes.
     pauses: Cell<u64>,
     /// Names the draft's file while it is written.
@@ -64,7 +64,7 @@ impl Drafts {
     }
 
     /// Comments that cannot be read are none.
-    pub fn read(&self, thread: SendId) -> Written {
+    pub fn read(&self, thread: SendId) -> SavedDraft {
         if let Some((due, typed)) = &*self.0.due.borrow()
             && *due == thread
         {
@@ -76,7 +76,7 @@ impl Drafts {
         };
         let text = read("").unwrap_or_default();
         let comments = read(COMMENTS).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
-        let typed = Written { text, comments };
+        let typed = SavedDraft { text, comments };
         self.0.known.borrow_mut().insert(thread, typed.clone());
         typed
     }
@@ -87,7 +87,7 @@ impl Drafts {
         if known {
             return;
         }
-        let typed = Written { text: text.to_owned(), comments: comments.to_vec() };
+        let typed = SavedDraft { text: text.to_owned(), comments: comments.to_vec() };
         self.0.known.borrow_mut().insert(thread, typed.clone());
         if let Some((other, typed)) = self.0.due.replace(Some((thread, typed)))
             && other != thread
@@ -104,7 +104,7 @@ impl Drafts {
         });
     }
 
-    pub fn keep_now(&self, thread: SendId, typed: Written) {
+    pub fn keep_now(&self, thread: SendId, typed: SavedDraft) {
         if self.0.due.borrow().as_ref().is_some_and(|(due, _)| *due == thread) {
             self.0.due.replace(None);
         }
@@ -118,7 +118,7 @@ impl Drafts {
     }
 
     pub fn forget(&self, thread: SendId) {
-        self.keep_now(thread, Written::default());
+        self.keep_now(thread, SavedDraft::default());
         self.0.known.borrow_mut().remove(&thread);
     }
 }
@@ -131,7 +131,7 @@ impl Inner {
     }
 
     /// A draft the disk will not take is not kept, and the box still holds it.
-    fn write(&self, thread: SendId, Written { text, comments }: &Written) {
+    fn write(&self, thread: SendId, SavedDraft { text, comments }: &SavedDraft) {
         let comments = match comments.is_empty() {
             true => String::new(),
             false => serde_json::to_string(comments).expect("comments are written as JSON"),

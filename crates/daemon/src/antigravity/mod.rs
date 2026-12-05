@@ -12,8 +12,8 @@ mod write;
 
 use crate::accounts::{LaunchSetup, Setup};
 use crate::agent::{
-    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed,
-    TurnFuture, WakeFuture,
+    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, OpenItem, Turn, TurnFailed, TurnFuture,
+    TurnStart, WakeFuture,
 };
 use crate::child::group::{Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
@@ -27,7 +27,9 @@ use agent_client_protocol_schema::v1::{
     PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest,
     SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use lithium_protocol::{Answer, CommandList, ItemId, Limit, Model, ModelList, Selection, Takes, TaskStatus, ThreadId};
+use lithium_protocol::{
+    AcceptedAnswers, Answer, CommandList, ItemId, Limit, Model, ModelList, Selection, TaskStatus, ThreadId,
+};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -918,7 +920,7 @@ impl AntigravityAgent {
                         continue;
                     }
                     let call = request.call.and_then(|call| items.get(&call));
-                    let takes = Takes { session: request.allow_always.is_some(), words: false };
+                    let takes = AcceptedAnswers { session: request.allow_always.is_some(), words: false };
                     let item = turn.ask(&request.text, call, Some(&request.detail), takes).await;
                     if interrupted {
                         connection.adapter.send(&rpc::reply(id, cancelled()));
@@ -1031,10 +1033,10 @@ impl Agent for AntigravityAgent {
         Box::pin(async move { groups.end_all_of(thread).await })
     }
 
-    fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             // Antigravity starts no turn by itself, so the thread never hands it one.
-            let Start::Message(text) = start else {
+            let TurnStart::Message(text) = start else {
                 return Ok(());
             };
             let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));

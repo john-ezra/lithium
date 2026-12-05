@@ -1,10 +1,10 @@
 //! The keys that rewind act, and are named, only once the question has shown, its message chosen and unchanged, for
 //! [`ARM_AFTER`], and only while the keys line has room to name them.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -28,7 +28,7 @@ const KEEP: Hint = Hint::own("ctrl+y", "revert and keep changes");
 const REVERT: Hint = Hint::own("ctrl+w", "revert files too");
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum RewindChoice {
     Rewind { thread: ThreadId, message: ItemId, files: bool, prompt: String },
     Back,
 }
@@ -106,10 +106,10 @@ impl Rewind {
     }
 
     /// A key held down, where the terminal says so, is pressed once.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<RewindChoice> {
         let last = self.messages.len().saturating_sub(1);
         let moved = match () {
-            () if key.matches("escape") || back => return Some(Chosen::Back),
+            () if key.matches("escape") || back => return Some(RewindChoice::Back),
             () if key.matches("up") => self.cursor.saturating_sub(1),
             () if key.matches("down") => (self.cursor + 1).min(last),
             () if key.kind == KeyEventKind::Repeat => return None,
@@ -119,7 +119,7 @@ impl Rewind {
                     return None;
                 }
                 let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
-                return Some(Chosen::Rewind { thread, message, files, prompt });
+                return Some(RewindChoice::Rewind { thread, message, files, prompt });
             }
             () => return None,
         };
@@ -134,7 +134,7 @@ impl Rewind {
     /// not act.
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.said.fg(theme.muted);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -209,7 +209,7 @@ impl Dialog for Rewind {
         true
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         if let Some(thread) = around.thread() {
             self.show(app, &thread);
         }
@@ -225,21 +225,23 @@ impl Dialog for Rewind {
         (self.armed, self.showing) = (Rc::default(), None);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, _: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Rewind::key(self, app, key, back) {
-            Some(Chosen::Rewind { thread, message, files, prompt }) => Done::Rewind { thread, message, files, prompt },
-            Some(Chosen::Back) => Done::Close,
-            None => Done::Took,
+            Some(RewindChoice::Rewind { thread, message, files, prompt }) => {
+                DialogOutcome::Rewind { thread, message, files, prompt }
+            }
+            Some(RewindChoice::Back) => DialogOutcome::Close,
+            None => DialogOutcome::Took,
         }
     }
 
     /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = self.window.pointed(row)?;
-        Some(Pointed::Marked)
+        Some(PointerAction::Marked)
     }
 
-    fn draw(&mut self, app: &App, _: &dyn Around) {
+    fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Rewind::draw(self, app);
     }
 }

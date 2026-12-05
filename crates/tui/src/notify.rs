@@ -55,7 +55,7 @@ impl Mode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Watched {
+pub struct WatchedThread {
     pub state: ThreadState,
     /// Includes a thread under it.
     pub asks: bool,
@@ -63,41 +63,41 @@ pub struct Watched {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Why {
+pub enum NotifyReason {
     Completed,
     Failed,
     Input,
 }
 
-impl Why {
+impl NotifyReason {
     pub fn title(self) -> &'static str {
         match self {
-            Why::Completed => "Thread completed",
-            Why::Failed => "Thread failed",
-            Why::Input => "Input needed",
+            NotifyReason::Completed => "Thread completed",
+            NotifyReason::Failed => "Thread failed",
+            NotifyReason::Input => "Input needed",
         }
     }
 
-    fn between(before: Watched, now: Watched) -> Option<Self> {
+    fn between(before: WatchedThread, now: WatchedThread) -> Option<Self> {
         let ran = crate::list::runs(before.state);
         match () {
-            () if now.asks && !before.asks => Some(Why::Input),
-            () if now.state == ThreadState::Failed && before.state != ThreadState::Failed => Some(Why::Failed),
-            () if ran && now.state == ThreadState::Idle && now.unseen => Some(Why::Completed),
+            () if now.asks && !before.asks => Some(NotifyReason::Input),
+            () if now.state == ThreadState::Failed && before.state != ThreadState::Failed => Some(NotifyReason::Failed),
+            () if ran && now.state == ThreadState::Idle && now.unseen => Some(NotifyReason::Completed),
             () => None,
         }
     }
 }
 
-pub trait Tell {
+pub trait Notifier {
     fn ring(&mut self, app: &App);
     fn show(&mut self, app: &App, title: &str, body: &str);
     fn shows(&self, app: &App) -> bool;
 }
 
-pub struct Terminal;
+pub struct TerminalNotifier;
 
-impl Tell for Terminal {
+impl Notifier for TerminalNotifier {
     fn ring(&mut self, app: &App) {
         let _ = app.session().write(b"\x07");
     }
@@ -114,18 +114,18 @@ impl Tell for Terminal {
 pub struct Notifications {
     mode: Mode,
     file: Option<PathBuf>,
-    watched: HashMap<ThreadAt, Watched>,
-    tell: Box<dyn Tell>,
+    watched: HashMap<ThreadAt, WatchedThread>,
+    tell: Box<dyn Notifier>,
 }
 
 impl Notifications {
-    pub fn in_state(state: &Path, tell: Box<dyn Tell>) -> Self {
+    pub fn in_state(state: &Path, tell: Box<dyn Notifier>) -> Self {
         let file = state.join("notifications");
         let mode = std::fs::read_to_string(&file).map_or(Mode::Off, |word| Mode::from_word(word.trim()));
         Self { mode, file: Some(file), watched: HashMap::new(), tell }
     }
 
-    pub fn kept_nowhere(tell: Box<dyn Tell>) -> Self {
+    pub fn kept_nowhere(tell: Box<dyn Notifier>) -> Self {
         Self { mode: Mode::Off, file: None, watched: HashMap::new(), tell }
     }
 
@@ -145,11 +145,16 @@ impl Notifications {
         None
     }
 
-    pub fn watch<'a>(&mut self, app: &App, focused: bool, rows: impl Iterator<Item = (ThreadAt, &'a str, Watched)>) {
+    pub fn watch<'a>(
+        &mut self,
+        app: &App,
+        focused: bool,
+        rows: impl Iterator<Item = (ThreadAt, &'a str, WatchedThread)>,
+    ) {
         let mut told = Vec::new();
         let mut watched = HashMap::new();
         for (id, title, now) in rows {
-            if let Some(why) = self.watched.get(&id).and_then(|before| Why::between(*before, now)) {
+            if let Some(why) = self.watched.get(&id).and_then(|before| NotifyReason::between(*before, now)) {
                 told.push((why, title));
             }
             watched.insert(id, now);

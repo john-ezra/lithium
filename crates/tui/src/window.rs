@@ -1,4 +1,4 @@
-use crate::click::{Click, Clicked, Clicks};
+use crate::click::{Click, Clicks, RowClick};
 use opentui::input::KeyEvent;
 use opentui::prelude::Widget;
 use std::cell::{Cell, RefCell};
@@ -48,7 +48,7 @@ impl<T: Clone + PartialEq> Window<T> {
 
     pub fn row(&self, widget: &impl Widget, mark: T) {
         let mut drawn = self.drawn.borrow_mut();
-        self.clicks.on(widget, Click::Row(Clicked { among: self.among, at: drawn.len() }));
+        self.clicks.on(widget, Click::Row(RowClick { among: self.among, at: drawn.len() }));
         drawn.push(mark);
     }
 
@@ -62,14 +62,14 @@ impl<T: Clone + PartialEq> Window<T> {
         let mut drawn = self.drawn.borrow_mut();
         let (among, first) = (self.among, drawn.len());
         drawn.extend(marks);
-        self.clicks.within(widget, move |_, _, y| Some(Click::Text(Clicked { among, at: first + pick(y) })));
+        self.clicks.within(widget, move |_, _, y| Some(Click::Text(RowClick { among, at: first + pick(y) })));
     }
 
     pub fn key(&self, widget: &impl Widget, key: KeyEvent) {
         self.clicks.on(widget, Click::Key(key));
     }
 
-    pub fn pointed(&self, row: Clicked) -> Option<T> {
+    pub fn pointed(&self, row: RowClick) -> Option<T> {
         self.drawn.borrow().get(row.at).filter(|_| row.among == self.among).cloned()
     }
 

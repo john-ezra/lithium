@@ -1,4 +1,4 @@
-use crate::agent::{Agent, FromUser, Lister, RewindFuture, Start, Turn, TurnFuture};
+use crate::agent::{Agent, FromUser, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
 use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
-    fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             turn.handing_over()?;
             let mut reply = turn.start_item(ItemKind::AssistantText, "");

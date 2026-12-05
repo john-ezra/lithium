@@ -7,9 +7,10 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    AccountChange, Answer, Attachment, Bytes, ClientMessage, CommandList, DaemonMessage, Heard, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, ModelList, Organize, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
-    Takes, TaskStatus, Thread, ThreadEvent, ThreadId, Todo, TodoState, Upload, Used, Window,
+    AcceptedAnswers, AccountChange, Answer, Attachment, Bytes, ClientMessage, CommandList, DaemonMessage, Item, ItemId,
+    ItemKind, ItemState, Limit, LimitReading, Limits, ModelList, OrganizeAction, Reply, Request, RuntimeMode,
+    Selection, SendId, Setting, Settings, TaskStatus, Thread, ThreadEvent, ThreadId, Todo, TodoState, Upload,
+    UsedPercent, Window,
 };
 use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts};
 use serde::Deserialize;
@@ -698,7 +699,7 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     let call = Some(thread.items[2].id);
     assert_eq!(
         request.request,
-        Some(Request { call, answer: Some(Answer::Allow), takes: Takes { session: true, words: true } })
+        Some(Request { call, answer: Some(Answer::Allow), takes: AcceptedAnswers { session: true, words: true } })
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(
@@ -721,7 +722,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
     let call = Some(thread.items[1].id);
     assert_eq!(
         thread.items[2].request,
-        Some(Request { call, answer: Some(Answer::Deny), takes: Takes { session: true, words: true } })
+        Some(Request { call, answer: Some(Answer::Deny), takes: AcceptedAnswers { session: true, words: true } })
     );
 }
 
@@ -1921,8 +1922,8 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
     assert_eq!(thread.settings, settings);
     let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
     let week = Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
-    let weekly = Limit::new(week, Used::of_percent(77.0), Some(1_767_744_000)).unwrap();
-    assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
+    let weekly = Limit::new(week, UsedPercent::of_percent(77.0), Some(1_767_744_000)).unwrap();
+    assert_eq!(windows.iter().map(|LimitReading { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1956,9 +1957,10 @@ async fn the_limits_claude_code_answers_after_a_turn_show_fables_weekly_window_a
     let Limits::Heard { windows } = &thread.limits else { unreachable!() };
     let week = |models| Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models };
     let resets = Some(1_796_407_199);
-    let every = Limit::new(week(None), Used::of_percent(90.0), resets).unwrap();
-    let fable = Limit::new(week(Some(lithium_protocol::Models::Fable)), Used::of_percent(100.0), resets).unwrap();
-    let heard: Vec<&Limit> = windows.iter().map(|Heard { limit, .. }| limit).collect();
+    let every = Limit::new(week(None), UsedPercent::of_percent(90.0), resets).unwrap();
+    let fable =
+        Limit::new(week(Some(lithium_protocol::Models::Fable)), UsedPercent::of_percent(100.0), resets).unwrap();
+    let heard: Vec<&Limit> = windows.iter().map(|LimitReading { limit, .. }| limit).collect();
     assert!(heard.len() == 2 && heard.contains(&&every) && heard.contains(&&fable), "{heard:?}");
 }
 
@@ -3359,7 +3361,7 @@ fn restarted_under_subagent(
         let mut child = client.open(thread.tasks[0].child).await;
         client.follow_until(&mut child, |child| child.items.iter().any(|item| item.kind == ToolCall)).await;
         if settle {
-            let change = Organize::Settle;
+            let change = OrganizeAction::Settle;
             client.send(ClientMessage::Organize { thread: thread.id, change }).await;
             while !matches!(client.message().await, Some(DaemonMessage::Organized { .. })) {}
         }

@@ -2,16 +2,16 @@
 //! prompts it recalls, an edit of a waiting message it holds, and what it parks for each thread whose box is not on
 //! screen, in memory and on disk, and for threads no page can come back to.
 
-use crate::attach::{self, Pasted};
+use crate::attach::{self, PasteOutcome};
 use crate::click::Clicks;
-use crate::comments::{self, Comment, Context, Reference};
-use crate::conversation::{Conversation, Editing};
-use crate::drafts::{Drafts, Written};
+use crate::comments::{self, Comment, MessageContext, ThreadReference};
+use crate::conversation::{ActiveEdit, Conversation};
+use crate::drafts::{Drafts, SavedDraft};
 use crate::fit::cut_end;
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::machine::{Machine, ThreadAt};
-use crate::menu::{self, Keyed, Menu};
+use crate::menu::{self, Menu, MenuKeyOutcome};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
@@ -30,17 +30,17 @@ pub const PLACEHOLDER: &str = "Message the agent";
 const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
 
 #[derive(Clone, Copy)]
-pub enum Edited {
+pub enum EditOutcome {
     Saved,
     Cancelled,
     Removed,
     SentNow,
 }
 
-pub struct Kept {
+pub struct KeptMessage {
     pub text: String,
     pub files: Vec<Upload>,
-    pub contexts: Vec<Context>,
+    pub contexts: Vec<MessageContext>,
     pub whose: String,
 }
 
@@ -49,7 +49,7 @@ pub struct Draft {
     /// With an `edit`, what the box held before that edit began.
     pub text: String,
     pub files: Vec<Upload>,
-    pub contexts: Vec<Context>,
+    pub contexts: Vec<MessageContext>,
     pub notes: Vec<String>,
     pub edit: Option<Edit>,
 }
@@ -78,7 +78,7 @@ impl Edit {
     ) -> (String, Option<&'static str>) {
         let Self { message, original, typed } = self;
         if conversation.borrow().thread().users_waiting(message) {
-            conversation.borrow_mut().edit_again(app, Editing { message, original, draft });
+            conversation.borrow_mut().edit_again(app, ActiveEdit { message, original, draft });
             return (typed, None);
         }
         if typed == comments::typed(&original) || typed.trim().is_empty() {
@@ -90,7 +90,7 @@ impl Edit {
 
 /// Where what is typed for a thread is: the page's box, as it shows the thread or a new one, a side chat's pane's
 /// box, or parked, without a box on screen.
-pub enum Holder {
+pub enum DraftLocation {
     Page,
     Beside(ThreadAt, Textarea),
     Parked(ThreadAt),
@@ -103,7 +103,7 @@ pub struct MessageBox {
     tray: Text,
     attached: Vec<Upload>,
     /// On the thread's changes, for its next message.
-    contexts: Vec<Context>,
+    contexts: Vec<MessageContext>,
     pub menu: Menu,
     menu_rows: Cell<u16>,
     recalled: Option<(ThreadAt, recall::Position)>,
@@ -111,7 +111,7 @@ pub struct MessageBox {
     kept_drafts: Drafts,
     /// Oldest first. No page can drop them: they belong to a thread the daemon no longer has, or a new thread left
     /// before it started.
-    kept: Vec<Kept>,
+    kept: Vec<KeptMessage>,
 }
 
 impl MessageBox {
@@ -170,11 +170,11 @@ impl MessageBox {
         !self.attached.is_empty() || !self.contexts.is_empty()
     }
 
-    pub fn carried(&self) -> (Vec<Upload>, Vec<Context>) {
+    pub fn carried(&self) -> (Vec<Upload>, Vec<MessageContext>) {
         (self.attached.clone(), self.contexts.clone())
     }
 
-    pub fn contexts(&self) -> &[Context] {
+    pub fn contexts(&self) -> &[MessageContext] {
         &self.contexts
     }
 
@@ -203,16 +203,16 @@ impl MessageBox {
     /// in. `Err` says why what it named was refused.
     pub fn paste(&mut self, text: &str, home: Option<&str>) -> Result<bool, String> {
         match attach::pasted(text, &self.attached, home) {
-            Pasted::Text => return Ok(false),
-            Pasted::Files(files) => self.attached.extend(files),
-            Pasted::Long(file) => self.attached.push(file),
-            Pasted::Refused(why) => return Err(why),
+            PasteOutcome::Text => return Ok(false),
+            PasteOutcome::Files(files) => self.attached.extend(files),
+            PasteOutcome::Long(file) => self.attached.push(file),
+            PasteOutcome::Refused(why) => return Err(why),
         }
         Ok(true)
     }
 
     pub fn comment(&mut self, comment: Comment) {
-        self.contexts.push(Context::Comment(comment));
+        self.contexts.push(MessageContext::Comment(comment));
     }
 
     pub fn uncomment(&mut self, comment: &Comment) {
@@ -222,9 +222,9 @@ impl MessageBox {
     }
 
     pub fn add_thread(&mut self, thread: ThreadId, title: String) {
-        let added = |context: &Context| matches!(context, Context::Thread(reference) if reference.thread == thread);
+        let added = |context: &MessageContext| matches!(context, MessageContext::Thread(reference) if reference.thread == thread);
         if !self.contexts.iter().any(added) {
-            self.contexts.push(Context::Thread(Reference { thread, title }));
+            self.contexts.push(MessageContext::Thread(ThreadReference { thread, title }));
         }
     }
 
@@ -236,7 +236,7 @@ impl MessageBox {
     }
 
     /// Puts back what was taken, as the page comes to a thread. The menu is left to follow it.
-    pub fn put_back(&mut self, text: String, files: Vec<Upload>, contexts: Vec<Context>) {
+    pub fn put_back(&mut self, text: String, files: Vec<Upload>, contexts: Vec<MessageContext>) {
         self.message.set_text(text);
         self.attached = files;
         self.contexts = contexts;
@@ -244,9 +244,9 @@ impl MessageBox {
 
     /// Takes all the box holds, as the page leaves what it showed: an edit of a waiting message under way, which has
     /// ended, leaves the box holding again what it did before that edit.
-    pub fn take(&mut self, edited: Option<Editing>, notes: Vec<String>) -> Draft {
+    pub fn take(&mut self, edited: Option<ActiveEdit>, notes: Vec<String>) -> Draft {
         let (text, edit) = match edited {
-            Some(Editing { message, original, draft }) => {
+            Some(ActiveEdit { message, original, draft }) => {
                 (draft, Some(Edit { message, original, typed: self.message.text() }))
             }
             None => (self.message.text(), None),
@@ -297,7 +297,7 @@ impl MessageBox {
     /// What the menu takes of a key: `Some` once it has, saying whether what it chose asks for the models.
     pub fn menu_key(&mut self, key: &KeyEvent) -> Option<bool> {
         let keyed = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0)?;
-        let Keyed::Chose { text, cursor, chooser } = keyed else { return Some(false) };
+        let MenuKeyOutcome::Chose { text, cursor, chooser } = keyed else { return Some(false) };
         self.message.set_text(&text);
         if let Ok(cell) = self.message.buffer().byte_index_to_cell_offset(cursor) {
             self.message.set_cursor_offset(cell);
@@ -309,14 +309,14 @@ impl MessageBox {
     pub fn follow_menu(
         &mut self,
         edited: bool,
-        context: Option<menu::Context>,
+        context: Option<menu::MenuContext>,
         mut send: impl FnMut(ClientMessage) -> bool,
     ) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
         let asks = match context {
             Some(context) => self.menu.follow(&text, cursor, edited, context),
-            None => self.menu.follow("", 0, edited, menu::Context::default()),
+            None => self.menu.follow("", 0, edited, menu::MenuContext::default()),
         };
         for ask in asks {
             if !send(ask) {
@@ -354,14 +354,14 @@ impl MessageBox {
         // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
         let tray = if rows > 1 { tray } else { 0 };
         let files = self.attached.iter().map(attach::upload_label);
-        let contexts = self.contexts.iter().map(Context::chip);
+        let contexts = self.contexts.iter().map(MessageContext::chip);
         let labels: Vec<String> = files.chain(contexts).map(|label| format!("[{label}]")).collect();
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
         self.message.height(rows - tray).visible(shows);
         self.view.height(rows + page::BOX_ROWS + footer);
     }
 
-    pub fn dress(&self, theme: &Theme, edge: Color) {
+    pub fn apply_theme(&self, theme: &Theme, edge: Color) {
         self.tray.fg(theme.muted);
         self.view.border_color(edge).bg(theme.input_bg);
         self.message.in_theme(theme);
@@ -394,49 +394,49 @@ impl MessageBox {
     /// the box holds again what it held before the edit.
     pub fn end_edit(
         &self,
-        Editing { message: item, original, draft }: Editing,
-        how: Edited,
+        ActiveEdit { message: item, original, draft }: ActiveEdit,
+        how: EditOutcome,
         (thread, running): (ThreadId, Option<ItemId>),
         mut send: impl FnMut(ClientMessage),
     ) {
         // The contexts it was sent with stay with it.
         let typed = self.message.text();
         let text = typed.clone() + comments::split(&original).1;
-        if matches!(how, Edited::Saved | Edited::SentNow) && text != original && !typed.trim().is_empty() {
+        if matches!(how, EditOutcome::Saved | EditOutcome::SentNow) && text != original && !typed.trim().is_empty() {
             send(ClientMessage::EditWaiting { thread, item, text });
         }
         match how {
-            Edited::Removed => send(ClientMessage::RemoveWaiting { thread, item }),
-            Edited::SentNow => {
+            EditOutcome::Removed => send(ClientMessage::RemoveWaiting { thread, item }),
+            EditOutcome::SentNow => {
                 if let Some(turn) = running {
                     send(ClientMessage::SendNow { thread, item, turn });
                 }
             }
-            Edited::Saved | Edited::Cancelled => {}
+            EditOutcome::Saved | EditOutcome::Cancelled => {}
         }
         self.message.set_text(draft);
     }
 
     /// An edit whose message no longer waits leaves the box holding what it did before, unless what it held then was
     /// nothing and the box has been changed since.
-    pub fn edit_gone(&self, Editing { original, draft, .. }: Editing) {
+    pub fn edit_gone(&self, ActiveEdit { original, draft, .. }: ActiveEdit) {
         if !draft.is_empty() || self.message.text() == comments::typed(&original) {
             self.message.set_text(draft);
         }
     }
 
     /// The box on screen that `holder` names.
-    pub fn box_of(&self, holder: &Holder) -> Option<Textarea> {
+    pub fn box_of(&self, holder: &DraftLocation) -> Option<Textarea> {
         match holder {
-            Holder::Page => Some(self.message.clone()),
-            Holder::Beside(_, typed) => Some(typed.clone()),
-            Holder::Parked(_) => None,
+            DraftLocation::Page => Some(self.message.clone()),
+            DraftLocation::Beside(_, typed) => Some(typed.clone()),
+            DraftLocation::Parked(_) => None,
         }
     }
 
-    pub fn text_of(&self, holder: &Holder) -> String {
+    pub fn text_of(&self, holder: &DraftLocation) -> String {
         match holder {
-            Holder::Parked(id) => self.drafts.get(id).map(|draft| draft.text.clone()).unwrap_or_default(),
+            DraftLocation::Parked(id) => self.drafts.get(id).map(|draft| draft.text.clone()).unwrap_or_default(),
             holder => self.box_of(holder).map(|typed| typed.text()).unwrap_or_default(),
         }
     }
@@ -445,24 +445,24 @@ impl MessageBox {
     /// not the page's, and is kept on disk, as the thread has a start of its own. Says whether the page's box changed.
     pub fn put(
         &mut self,
-        holder: Holder,
+        holder: DraftLocation,
         texts: Vec<String>,
         mut files: Vec<Upload>,
-        mut contexts: Vec<Context>,
+        mut contexts: Vec<MessageContext>,
         started_by: Option<SendId>,
     ) -> bool {
         let text = above(texts, &self.text_of(&holder));
         let (attached, pending) = match &holder {
-            Holder::Page => {
+            DraftLocation::Page => {
                 self.message.set_text(text);
                 (&mut self.attached, &mut self.contexts)
             }
-            Holder::Beside(id, typed) => {
+            DraftLocation::Beside(id, typed) => {
                 typed.set_text(text);
                 let draft = self.drafts.entry(*id).or_default();
                 (&mut draft.files, &mut draft.contexts)
             }
-            Holder::Parked(id) => {
+            DraftLocation::Parked(id) => {
                 let draft = self.drafts.entry(*id).or_default();
                 draft.text = text;
                 (&mut draft.files, &mut draft.contexts)
@@ -472,12 +472,12 @@ impl MessageBox {
         *attached = files;
         contexts.append(pending);
         *pending = contexts;
-        let (Holder::Beside(id, _) | Holder::Parked(id)) = &holder else { return true };
+        let (DraftLocation::Beside(id, _) | DraftLocation::Parked(id)) = &holder else { return true };
         if let Some(started_by) = started_by
             && let Some(draft) = self.drafts.get(id)
         {
             let comments = comments::of(&draft.contexts);
-            self.kept_drafts.keep_now(started_by, Written { text: self.text_of(&holder), comments });
+            self.kept_drafts.keep_now(started_by, SavedDraft { text: self.text_of(&holder), comments });
         }
         false
     }
@@ -485,8 +485,8 @@ impl MessageBox {
     /// What was typed for a thread whose box is not on screen: kept here since its box went, or else on disk.
     pub fn draft_of(&mut self, id: ThreadAt, started_by: Option<SendId>) -> Option<Draft> {
         let kept = |started_by| {
-            let Written { text, comments } = self.kept_drafts.read(started_by);
-            let contexts = comments.into_iter().map(Context::Comment).collect();
+            let SavedDraft { text, comments } = self.kept_drafts.read(started_by);
+            let contexts = comments.into_iter().map(MessageContext::Comment).collect();
             Draft { text, contexts, ..Draft::default() }
         };
         self.drafts.remove(&id).or_else(|| started_by.map(kept))
@@ -496,7 +496,7 @@ impl MessageBox {
     /// own, and here while it holds anything.
     pub fn park(&mut self, id: ThreadAt, started_by: Option<SendId>, typed: Draft) {
         if let Some(started_by) = started_by {
-            let kept = Written { text: typed.text.clone(), comments: comments::of(&typed.contexts) };
+            let kept = SavedDraft { text: typed.text.clone(), comments: comments::of(&typed.contexts) };
             self.kept_drafts.keep_now(started_by, kept);
         }
         if !typed.is_empty() {
@@ -508,7 +508,7 @@ impl MessageBox {
     pub fn keep_draft(&mut self, id: ThreadAt, started_by: Option<SendId>, text: String) {
         if let Some(started_by) = started_by {
             let comments = self.drafts.get(&id).map(|draft| comments::of(&draft.contexts)).unwrap_or_default();
-            self.kept_drafts.keep_now(started_by, Written { text: text.clone(), comments });
+            self.kept_drafts.keep_now(started_by, SavedDraft { text: text.clone(), comments });
         }
         let draft = self.drafts.entry(id).or_default();
         draft.text = text;
@@ -547,16 +547,16 @@ impl MessageBox {
         self.kept_drafts.flush();
     }
 
-    pub fn keep(&mut self, kept: Kept) {
+    pub fn keep(&mut self, kept: KeptMessage) {
         self.kept.push(kept);
     }
 
-    pub fn kept(&self) -> &[Kept] {
+    pub fn kept(&self) -> &[KeptMessage] {
         &self.kept
     }
 
     /// The oldest kept, which leaves the kept as it is put in the box.
-    pub fn take_kept(&mut self) -> Option<Kept> {
+    pub fn take_kept(&mut self) -> Option<KeptMessage> {
         (!self.kept.is_empty()).then(|| self.kept.remove(0))
     }
 }

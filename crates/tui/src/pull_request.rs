@@ -4,8 +4,8 @@
 //! acts on it as T3 Code's panel offers, through the daemon's own steps for the agent's tools.
 
 use crate::actions::Line as Row;
-use crate::click::{Clicked, Clicks, Pointed};
-use crate::companions::{self, CompanionPane, Done, Drawing};
+use crate::click::{Clicks, PointerAction, RowClick};
+use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
 use crate::fit::{columns, cut_end, one_line, shown_reason};
@@ -21,7 +21,7 @@ use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_protocol::{
     CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
-    PullRequestAct, PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
     PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
@@ -147,10 +147,10 @@ pub struct PullRequestPane {
     room: Room,
     face: Face,
     read: Option<PullRequestDetail>,
-    asking: Option<Asking>,
+    asking: Option<PullRequestPrompt>,
     /// The act sent and not yet answered.
     acting: Option<(u64, PullRequestAct)>,
-    said: Option<Said>,
+    said: Option<ActStatus>,
     /// The review thread marked, by its id, which a reply or a resolve acts on.
     marked: Option<String>,
     /// Whether the discussions T3 Code's filter leaves out show.
@@ -168,7 +168,7 @@ pub struct PullRequestPane {
     /// In seconds since the Unix epoch.
     asked_at: u64,
     /// What the body was last built from, so that it is built again only when that changes.
-    built: Option<Built>,
+    built: Option<BuildInputs>,
     /// The latest request for its changes; none until they first show.
     changes_asked: Option<u64>,
     /// The page of its files after those read, with the request for it once it is asked for; none when all are read.
@@ -182,7 +182,7 @@ enum Face {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Asked {
+pub enum PullRequestPaneRequest {
     /// The pull request, and its changes if they have been read.
     Read,
     /// Its changes, shown for the first time.
@@ -191,7 +191,7 @@ pub enum Asked {
     Act(PullRequestAct),
 }
 
-enum Asking {
+enum PullRequestPrompt {
     /// Pinned to the head shown when it was asked, as T3 Code pins a merge to the head its reader was shown.
     Merge { head: String, methods: Vec<MergeMethod>, at: usize },
     /// As T3 Code asks again before closing.
@@ -200,13 +200,13 @@ enum Asking {
     Write(Option<String>),
 }
 
-struct Said {
+struct ActStatus {
     words: String,
-    how: How,
+    how: ActProgress,
 }
 
 #[derive(Clone, Copy)]
-enum How {
+enum ActProgress {
     Running,
     Done,
     Failed,
@@ -214,7 +214,7 @@ enum How {
 }
 
 #[derive(Clone, PartialEq)]
-struct Built {
+struct BuildInputs {
     read: Option<PullRequestDetail>,
     failed: Option<String>,
     all: bool,
@@ -315,8 +315,8 @@ impl PullRequestPane {
                 (self.read, self.failed) = (Some(read.clone()), None);
                 // A confirmation asked of how it stood no longer stands once it stands otherwise.
                 let open = read.state == PullRequestState::Open;
-                if matches!(self.asking, Some(Asking::Merge { .. }) if !open || read.is_draft)
-                    || matches!(self.asking, Some(Asking::Close) if !open)
+                if matches!(self.asking, Some(PullRequestPrompt::Merge { .. }) if !open || read.is_draft)
+                    || matches!(self.asking, Some(PullRequestPrompt::Close) if !open)
                 {
                     self.asking = None;
                 }
@@ -422,24 +422,27 @@ impl PullRequestPane {
 
     /// Its own keys: the rest, the screen's, but for those a box being written in takes, which the `bool` says are
     /// not taken. `watch` is whether the thread's agent watches it, where the thread can say; `None` where it cannot.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, watch: Option<bool>) -> (bool, Option<Asked>) {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, watch: Option<bool>) -> (bool, Option<PullRequestPaneRequest>) {
         if self.asking.is_some() {
             return self.asking_key(app, key);
         }
         if key.matches("escape") {
             // A mark shows only on the summary.
             let unmarked = self.face == Face::Summary && self.marked.take().is_some();
-            return (true, (!unmarked).then_some(Asked::Close));
+            return (true, (!unmarked).then_some(PullRequestPaneRequest::Close));
         }
         if key.matches("r") {
-            return (true, Some(Asked::Read));
+            return (true, Some(PullRequestPaneRequest::Read));
         }
         if key.matches("c") {
             self.face = match self.face {
                 Face::Summary => Face::Changes,
                 Face::Changes => Face::Summary,
             };
-            return (true, (self.face == Face::Changes && !self.reads_changes()).then_some(Asked::Changes));
+            return (
+                true,
+                (self.face == Face::Changes && !self.reads_changes()).then_some(PullRequestPaneRequest::Changes),
+            );
         }
         if self.face == Face::Changes {
             self.changes.key(app, key);
@@ -447,7 +450,7 @@ impl PullRequestPane {
         }
         let offered = self.offered(watch);
         let read = self.read.as_ref();
-        let act = |act| (true, Some(Asked::Act(act)));
+        let act = |act| (true, Some(PullRequestPaneRequest::Act(act)));
         match () {
             () if key.matches("tab") || key.matches("shift+tab") => self.mark_next(key.matches("tab")),
             () if key.matches("h") && offered.hidden.is_some() => self.all = !self.all,
@@ -459,9 +462,9 @@ impl PullRequestPane {
                     return (true, None);
                 };
                 let last = LAST_METHOD.get().and_then(|last| methods.iter().position(|method| *method == last));
-                self.asking = Some(Asking::Merge { head, methods, at: last.unwrap_or(0) });
+                self.asking = Some(PullRequestPrompt::Merge { head, methods, at: last.unwrap_or(0) });
             }
-            () if key.matches("x") && offered.close == Some(true) => self.asking = Some(Asking::Close),
+            () if key.matches("x") && offered.close == Some(true) => self.asking = Some(PullRequestPrompt::Close),
             () if key.matches("x") && offered.close == Some(false) => return act(PullRequestAct::Open { open: true }),
             () if key.matches("d")
                 && let Some(ready) = offered.ready =>
@@ -485,11 +488,11 @@ impl PullRequestPane {
         (!key.matches("ctrl+c"), None)
     }
 
-    fn asking_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<Asked>) {
+    fn asking_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<PullRequestPaneRequest>) {
         let idle = self.acting.is_none();
         let Some(asking) = &mut self.asking else { return (false, None) };
         if key.matches("escape") {
-            if let Asking::Write(on) = asking {
+            if let PullRequestPrompt::Write(on) = asking {
                 let text = self.writing.text();
                 match text.trim().is_empty() {
                     true => drop(self.drafts.remove(on)),
@@ -501,18 +504,18 @@ impl PullRequestPane {
             return (true, None);
         }
         let act = match asking {
-            Asking::Merge { methods, at, .. } if key.matches("up") || key.matches("down") => {
+            PullRequestPrompt::Merge { methods, at, .. } if key.matches("up") || key.matches("down") => {
                 let count = methods.len();
                 *at = if key.matches("down") { (*at + 1) % count } else { (*at + count - 1) % count };
                 LAST_METHOD.set(Some(methods[*at]));
                 return (true, None);
             }
-            Asking::Merge { head, methods, at } if key.matches("enter") && idle => {
+            PullRequestPrompt::Merge { head, methods, at } if key.matches("enter") && idle => {
                 LAST_METHOD.set(Some(methods[*at]));
                 PullRequestAct::Merge { method: methods[*at], head: head.clone() }
             }
-            Asking::Close if key.matches("enter") && idle => PullRequestAct::Open { open: false },
-            Asking::Write(on) if key.matches("enter") => {
+            PullRequestPrompt::Close if key.matches("enter") && idle => PullRequestAct::Open { open: false },
+            PullRequestPrompt::Write(on) if key.matches("enter") => {
                 let body = self.writing.text();
                 if !idle || body.trim().is_empty() {
                     return (true, None);
@@ -525,20 +528,20 @@ impl PullRequestPane {
                 }
             }
             // The rest are the box's to take, but while it posts.
-            Asking::Write(_) => return (!idle && !key.matches("ctrl+c"), None),
+            PullRequestPrompt::Write(_) => return (!idle && !key.matches("ctrl+c"), None),
             _ => return (!key.matches("ctrl+c"), None),
         };
         // A box being written in stays until what it holds is posted, so that a failure loses none of it.
         if !matches!(act, PullRequestAct::Comment { .. } | PullRequestAct::Reply { .. }) {
             self.asking = None;
         }
-        (true, Some(Asked::Act(act)))
+        (true, Some(PullRequestPaneRequest::Act(act)))
     }
 
     fn write(&mut self, app: &App, on: Option<String>) {
         self.writing.set_text(self.drafts.get(&on).map_or("", String::as_str));
         self.writing.placeholder(if on.is_some() { "Reply" } else { "Comment" });
-        self.asking = Some(Asking::Write(on));
+        self.asking = Some(PullRequestPrompt::Write(on));
         // A widget hidden takes no keyboard.
         self.writing_box.visible(true);
         self.focus(app);
@@ -546,7 +549,7 @@ impl PullRequestPane {
 
     /// Gives the box being written in the keyboard, where there is one and it is not posting.
     pub fn focus(&self, app: &App) {
-        if matches!(self.asking, Some(Asking::Write(_))) && self.acting.is_none() {
+        if matches!(self.asking, Some(PullRequestPrompt::Write(_))) && self.acting.is_none() {
             app.blur();
             self.writing.focus();
         }
@@ -571,9 +574,9 @@ impl PullRequestPane {
     }
 
     /// What its keys may do now, as T3 Code offers each only where it applies.
-    fn offered(&self, watch: Option<bool>) -> Offered {
+    fn offered(&self, watch: Option<bool>) -> OfferedActs {
         let idle = self.acting.is_none();
-        let Some(read) = &self.read else { return Offered { write: idle, ..Offered::default() } };
+        let Some(read) = &self.read else { return OfferedActs { write: idle, ..OfferedActs::default() } };
         let open = read.state == PullRequestState::Open;
         let marked = self
             .marked
@@ -581,7 +584,7 @@ impl PullRequestPane {
             .and_then(|marked| read.discussions.iter().find(|discussion| discussion.id.as_ref() == Some(marked)));
         let hidden = read.discussions.iter().filter(|discussion| !kept(discussion)).count();
         let PullRequestAccess { writes, updates, authored } = read.access;
-        Offered {
+        OfferedActs {
             write: idle,
             merge: idle && writes && open && !read.is_draft && read.head.is_some() && !read.merge_methods.is_empty(),
             ready: (idle && updates && open).then_some(read.is_draft),
@@ -596,21 +599,22 @@ impl PullRequestPane {
     /// Only this act's answer is taken; then the pull request is read again, as T3 Code reads it after an action.
     pub fn acting(&mut self, request: u64, act: PullRequestAct) {
         let (doing, ..) = words(&act);
-        self.said = Some(Said { words: format!("{doing}…"), how: How::Running });
+        self.said = Some(ActStatus { words: format!("{doing}…"), how: ActProgress::Running });
         self.acting = Some((request, act));
     }
 
     /// Whether it was this pane's act that answered.
-    pub fn acted(&mut self, app: &App, request: u64, said: Result<&PullRequestActed, &str>) -> bool {
+    pub fn acted(&mut self, app: &App, request: u64, said: Result<&PullRequestActOutcome, &str>) -> bool {
         let Some((_, act)) = self.acting.take_if(|(acting, _)| *acting == request) else { return false };
         let (_, done, not) = words(&act);
         self.said = Some(match said {
-            Ok(PullRequestActed::Merged { state: PullRequestState::Open }) => {
-                Said { words: "GitHub took the merge, and has not merged it yet.".to_owned(), how: How::Done }
-            }
-            Ok(PullRequestActed::Reran { checks }) => reran(app, checks),
-            Ok(_) => Said { words: done.to_owned(), how: How::Done },
-            Err(why) => Said { words: format!("{not}: {}", shown_reason(app, why)), how: How::Failed },
+            Ok(PullRequestActOutcome::Merged { state: PullRequestState::Open }) => ActStatus {
+                words: "GitHub took the merge, and has not merged it yet.".to_owned(),
+                how: ActProgress::Done,
+            },
+            Ok(PullRequestActOutcome::Reran { checks }) => reran(app, checks),
+            Ok(_) => ActStatus { words: done.to_owned(), how: ActProgress::Done },
+            Err(why) => ActStatus { words: format!("{not}: {}", shown_reason(app, why)), how: ActProgress::Failed },
         });
         if said.is_ok() {
             self.posted(&act);
@@ -626,7 +630,7 @@ impl PullRequestPane {
             _ => return,
         };
         self.drafts.remove(&on);
-        if matches!(&self.asking, Some(Asking::Write(writing)) if *writing == on) {
+        if matches!(&self.asking, Some(PullRequestPrompt::Write(writing)) if *writing == on) {
             self.asking = None;
             self.writing.set_text("");
         }
@@ -636,7 +640,8 @@ impl PullRequestPane {
     pub fn not_acted(&mut self, app: &App, why: &str) {
         if let Some((_, act)) = self.acting.take() {
             let (_, _, not) = words(&act);
-            self.said = Some(Said { words: format!("{not}: {}", shown_reason(app, why)), how: How::Failed });
+            self.said =
+                Some(ActStatus { words: format!("{not}: {}", shown_reason(app, why)), how: ActProgress::Failed });
         }
     }
 
@@ -645,22 +650,22 @@ impl PullRequestPane {
         if let Some((_, act)) = self.acting.take() {
             let (doing, ..) = words(&act);
             let words = format!("{doing} may not have finished: {}", shown_reason(app, why));
-            self.said = Some(Said { words, how: How::Unknown });
+            self.said = Some(ActStatus { words, how: ActProgress::Unknown });
         }
     }
 
     /// A review thread clicked is marked; a way of merging clicked is chosen, as Enter chooses it.
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        if let Some(Asking::Merge { at, .. }) = &mut self.asking
+    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
+        if let Some(PullRequestPrompt::Merge { at, .. }) = &mut self.asking
             && let Some(chosen) = self.choices.pointed(row)
         {
             *at = chosen;
-            return Some(Pointed::enter());
+            return Some(PointerAction::enter());
         }
         match self.face {
             Face::Summary => {
                 self.marked = Some(self.discussions.pointed(row)?);
-                Some(Pointed::Marked)
+                Some(PointerAction::Marked)
             }
             Face::Changes => self.changes.point(row),
         }
@@ -692,8 +697,8 @@ impl PullRequestPane {
         })
     }
 
-    pub fn draw(&mut self, app: &App, around: Around) {
-        let Around { title, status, lit, others: [threads, next], now, watch } = around;
+    pub fn draw(&mut self, app: &App, around: PullRequestSurroundings) {
+        let PullRequestSurroundings { title, status, lit, others: [threads, next], now, watch } = around;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, _) = self.room.size();
@@ -713,13 +718,15 @@ impl PullRequestPane {
         let keys = match (self.face, &self.asking) {
             (_, Some(asking)) => {
                 let hints = match asking {
-                    Asking::Merge { methods, .. } => vec![
+                    PullRequestPrompt::Merge { methods, .. } => vec![
                         Some(Hint::own("enter", "merge")),
                         (methods.len() > 1).then(|| Hint::own("↑↓", "way")),
                         Some(Hint::own("esc", "cancel")),
                     ],
-                    Asking::Close => vec![Some(Hint::own("enter", "close")), Some(Hint::own("esc", "cancel"))],
-                    Asking::Write(on) => vec![
+                    PullRequestPrompt::Close => {
+                        vec![Some(Hint::own("enter", "close")), Some(Hint::own("esc", "cancel"))]
+                    }
+                    PullRequestPrompt::Write(on) => vec![
                         Some(Hint::own("enter", if on.is_some() { "reply" } else { "comment" })),
                         Some(Hint::own("shift+enter", "new line")),
                         Some(Hint::own("esc", "cancel")),
@@ -775,7 +782,7 @@ impl PullRequestPane {
     /// The review threads it builds, and the mark left on one still there, are what the keys line then offers.
     fn draw_body(&mut self, app: &App, theme: Theme, width: u16, now: u64) {
         theme::scrollbars(&self.scroll, &theme);
-        let built = Built {
+        let built = BuildInputs {
             read: self.read.clone(),
             failed: self.failed.clone(),
             all: self.all,
@@ -811,7 +818,7 @@ impl PullRequestPane {
     fn draw_asking(&mut self, app: &App, inside: usize) {
         let theme = app.theme();
         let writing = match &self.asking {
-            Some(Asking::Write(on)) => Some(on),
+            Some(PullRequestPrompt::Write(on)) => Some(on),
             _ => None,
         };
         self.writing_box.visible(writing.is_some()).border_color(theme.border);
@@ -831,7 +838,7 @@ impl PullRequestPane {
         self.choices.afresh();
         let number = self.read.as_ref().map(|read| read.url.rsplit('/').next().unwrap_or_default().to_owned());
         let rows = match &self.asking {
-            Some(Asking::Merge { methods, at, .. }) => {
+            Some(PullRequestPrompt::Merge { methods, at, .. }) => {
                 let base = self.read.as_ref().map(|read| one_line(app, &read.base_branch)).unwrap_or_default();
                 let question = format!("Merge #{} into {base}?", number.unwrap_or_default());
                 let mut rows = vec![Row::text(cut_end(app, &question, inside), theme.warning)];
@@ -842,11 +849,11 @@ impl PullRequestPane {
                 }
                 rows
             }
-            Some(Asking::Close) => {
+            Some(PullRequestPrompt::Close) => {
                 let question = format!("Close #{} without merging?", number.unwrap_or_default());
                 vec![Row::text(cut_end(app, &question, inside), theme.warning)]
             }
-            Some(Asking::Write(_)) | None => Vec::new(),
+            Some(PullRequestPrompt::Write(_)) | None => Vec::new(),
         };
         self.ask.visible(!rows.is_empty());
         for row in rows {
@@ -859,17 +866,17 @@ impl PullRequestPane {
         self.said_text.visible(self.said.is_some());
         let Some(said) = &self.said else { return };
         let color = match said.how {
-            How::Running => theme.muted,
-            How::Done => theme.success,
-            How::Failed => theme.error,
-            How::Unknown => theme.warning,
+            ActProgress::Running => theme.muted,
+            ActProgress::Done => theme.success,
+            ActProgress::Failed => theme.error,
+            ActProgress::Unknown => theme.warning,
         };
         self.said_text.fg(color).set_text(said.words.as_str());
     }
 }
 
 /// What the pane draws with, of what is around it.
-pub struct Around<'a> {
+pub struct PullRequestSurroundings<'a> {
     pub title: &'a str,
     pub status: &'a str,
     pub lit: bool,
@@ -882,7 +889,7 @@ pub struct Around<'a> {
 }
 
 #[derive(Default)]
-struct Offered {
+struct OfferedActs {
     write: bool,
     merge: bool,
     /// Whether it would be marked ready, or made a draft again.
@@ -934,13 +941,13 @@ fn words(act: &PullRequestAct) -> (&'static str, &'static str, &'static str) {
 }
 
 /// GitHub re-runs some checks and refuses others, so each refusal is said.
-fn reran(app: &App, checks: &[lithium_protocol::CheckRerun]) -> Said {
+fn reran(app: &App, checks: &[lithium_protocol::CheckRerun]) -> ActStatus {
     let refused: Vec<_> = checks.iter().filter_map(|check| Some((&check.name, check.refused.as_ref()?))).collect();
     let ran = checks.len() - refused.len();
     let running = format!("Re-running {ran} failed {}", plural(ran, "check"));
     let Some((name, why)) = refused.first() else {
         let words = if ran == 0 { "No check had failed.".to_owned() } else { format!("{running}.") };
-        return Said { words, how: How::Done };
+        return ActStatus { words, how: ActProgress::Done };
     };
     let refusal = format!("{} was not: {}", one_line(app, name), shown_reason(app, why));
     let others = match refused.len() - 1 {
@@ -948,8 +955,8 @@ fn reran(app: &App, checks: &[lithium_protocol::CheckRerun]) -> Said {
         more => format!(" ({more} more not)"),
     };
     match ran {
-        0 => Said { words: format!("Not re-run: {refusal}{others}"), how: How::Failed },
-        _ => Said { words: format!("{running}; {refusal}{others}"), how: How::Unknown },
+        0 => ActStatus { words: format!("Not re-run: {refusal}{others}"), how: ActProgress::Failed },
+        _ => ActStatus { words: format!("{running}; {refusal}{others}"), how: ActProgress::Unknown },
     }
 }
 
@@ -965,7 +972,7 @@ type Line = Vec<Span<'static>>;
 
 impl Pen<'_> {
     /// Each review thread drawn goes into `threads`, in the order drawn.
-    fn body(&self, built: &Built, threads: &mut Vec<(String, View)>) -> Vec<View> {
+    fn body(&self, built: &BuildInputs, threads: &mut Vec<(String, View)>) -> Vec<View> {
         let failed =
             built.failed.as_deref().map(|failed| self.lines(vec![vec![failed.to_owned().fg(self.theme.error)]]));
         let Some(read) = &built.read else {
@@ -1235,7 +1242,7 @@ impl CompanionPane for PullRequestPane {
         companions::commands(self.opened_by(), &[Command::Threads, Command::Changes, Command::Terminal])
     }
 
-    fn engaged(&mut self, app: &App, around: &companions::Around) {
+    fn engaged(&mut self, app: &App, around: &companions::PaneSurroundings) {
         self.read_again(app, around);
     }
 
@@ -1243,35 +1250,46 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::focus(self, app);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &companions::Around) -> (bool, Done) {
+    fn key(
+        &mut self,
+        app: &App,
+        key: &KeyEvent,
+        back: bool,
+        around: &companions::PaneSurroundings,
+    ) -> (bool, PaneOutcome) {
         if back {
-            return (true, Done::Close);
+            return (true, PaneOutcome::Close);
         }
         let watch = self.watch(around);
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
-            Some(Asked::Read) => self.read_again(app, around),
-            Some(Asked::Changes) => self.read_changes(app, None, around),
-            Some(Asked::Close) => return (true, Done::Close),
-            Some(Asked::Act(act)) => self.act(app, act, around),
+            Some(PullRequestPaneRequest::Read) => self.read_again(app, around),
+            Some(PullRequestPaneRequest::Changes) => self.read_changes(app, None, around),
+            Some(PullRequestPaneRequest::Close) => return (true, PaneOutcome::Close),
+            Some(PullRequestPaneRequest::Act(act)) => self.act(app, act, around),
             None => self.read_more(app, around),
         }
-        (took, Done::Draw)
+        (took, PaneOutcome::Draw)
     }
 
-    fn point(&mut self, app: &App, row: Clicked, around: &companions::Around) -> (Option<Pointed>, Done) {
+    fn point(
+        &mut self,
+        app: &App,
+        row: RowClick,
+        around: &companions::PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
         let pointed = PullRequestPane::point(self, row);
         self.read_more(app, around);
-        (pointed, Done::Nothing)
+        (pointed, PaneOutcome::Nothing)
     }
 
-    fn heard(
+    fn receive(
         &mut self,
         app: &App,
         _machine: Machine,
         message: &DaemonMessage,
-        around: &companions::Around,
-    ) -> Option<Done> {
+        around: &companions::PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         match message {
             DaemonMessage::PullRequest { request, pull_request, .. } => {
                 self.read_answered(app, *request, Ok(pull_request), around)
@@ -1295,32 +1313,32 @@ impl CompanionPane for PullRequestPane {
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
     /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &companions::Around) -> Done {
+    fn event(&mut self, app: &App, event: &ThreadEvent, around: &companions::PaneSurroundings) -> PaneOutcome {
         match event {
             ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
                 if PullRequestId::named(host, repository, *number) == self.id =>
             {
                 self.synced(app, snapshot, around);
-                Done::Nothing
+                PaneOutcome::Nothing
             }
             ThreadEvent::PullRequestFound { found: Some(found) }
                 if let Some(snapshot) = &found.snapshot
                     && PullRequestId::of(found) == self.id =>
             {
                 self.synced(app, snapshot, around);
-                Done::Nothing
+                PaneOutcome::Nothing
             }
             ThreadEvent::PullRequestWatched { host, repository, number, .. }
                 if PullRequestId::named(host, repository, *number) == self.id =>
             {
-                Done::Draw
+                PaneOutcome::Draw
             }
-            _ => Done::Nothing,
+            _ => PaneOutcome::Nothing,
         }
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
-    fn draw(&mut self, app: &App, around: &companions::Around, drawing: &Drawing) {
+    fn draw(&mut self, app: &App, around: &companions::PaneSurroundings, drawing: &PaneDrawFacts) {
         let theme = app.theme();
         let lit = around.has_keys(Companion::PullRequest(self.id));
         let others = [drawing.key(Command::Threads), drawing.key(Command::NextPane)];
@@ -1342,16 +1360,20 @@ impl CompanionPane for PullRequestPane {
             (None, None, None) => "reading".to_owned(),
         };
         let (now, watch) = (around.now(), self.watch(around));
-        PullRequestPane::draw(self, app, Around { title: &title, status: &status, lit, others, now, watch });
+        PullRequestPane::draw(
+            self,
+            app,
+            PullRequestSurroundings { title: &title, status: &status, lit, others, now, watch },
+        );
     }
 
-    fn disconnected(&mut self, app: &App, around: &companions::Around) {
+    fn disconnected(&mut self, app: &App, around: &companions::PaneSurroundings) {
         self.changes_unanswered(app, DROPPED);
         self.act_unanswered(app, DROPPED);
         self.refocus(app, around);
     }
 
-    fn reconnected(&mut self, app: &App, around: &companions::Around) {
+    fn reconnected(&mut self, app: &App, around: &companions::PaneSurroundings) {
         self.read_again(app, around);
     }
 }
@@ -1362,7 +1384,7 @@ impl PullRequestPane {
         self.requests.get()
     }
 
-    pub fn read(&mut self, app: &App, around: &companions::Around) {
+    pub fn read(&mut self, app: &App, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id().filter(|thread| around.up(thread.machine)) else { return };
         let request = self.request();
         let ((host, repository), number) = (self.id.place(), self.id.number());
@@ -1374,7 +1396,7 @@ impl PullRequestPane {
     }
 
     /// As T3 Code's refresh reads its code tab again once it has shown.
-    fn read_again(&mut self, app: &App, around: &companions::Around) {
+    fn read_again(&mut self, app: &App, around: &companions::PaneSurroundings) {
         let changes = self.reads_changes();
         self.read(app, around);
         if changes {
@@ -1383,13 +1405,13 @@ impl PullRequestPane {
     }
 
     /// Where its changes come a page at a time and the user has come near the last file read.
-    fn read_more(&mut self, app: &App, around: &companions::Around) {
+    fn read_more(&mut self, app: &App, around: &companions::PaneSurroundings) {
         if let Some(page) = self.wants_more() {
             self.read_changes(app, Some(page), around);
         }
     }
 
-    fn read_changes(&mut self, app: &App, page: Option<u32>, around: &companions::Around) {
+    fn read_changes(&mut self, app: &App, page: Option<u32>, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         let request = self.request();
@@ -1411,13 +1433,13 @@ impl PullRequestPane {
         app: &App,
         request: u64,
         said: Result<&PullRequestDetail, &String>,
-        around: &companions::Around,
-    ) -> Option<Done> {
+        around: &companions::PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         let moved = self.answered(app, request, said.map_err(String::as_str))?;
         if moved {
             self.read_changes(app, None, around);
         }
-        Some(Done::Draw)
+        Some(PaneOutcome::Draw)
     }
 
     fn changes_read(
@@ -1425,16 +1447,16 @@ impl PullRequestPane {
         app: &App,
         request: u64,
         said: Result<(&Diff, Option<u32>), &String>,
-        around: &companions::Around,
-    ) -> Option<Done> {
+        around: &companions::PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         if !self.changes_answered(app, request, said.map_err(String::as_str)) {
             return None;
         }
         self.read_more(app, around);
-        Some(Done::Draw)
+        Some(PaneOutcome::Draw)
     }
 
-    fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, around: &companions::Around) {
+    fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, around: &companions::PaneSurroundings) {
         if self.differs(snapshot) {
             self.read(app, around);
         }
@@ -1442,7 +1464,7 @@ impl PullRequestPane {
 
     /// Whether the thread's agent watches it, where the thread can watch it or does, as T3 Code offers its toggle only
     /// to a thread that is not a subagent's, settled, or archived.
-    fn watch(&self, around: &companions::Around) -> Option<bool> {
+    fn watch(&self, around: &companions::PaneSurroundings) -> Option<bool> {
         let thread = around.thread()?;
         let watching = self.id.in_thread(&thread).is_some_and(|link| link.watching().is_some());
         let starts =
@@ -1450,7 +1472,7 @@ impl PullRequestPane {
         (watching || starts).then_some(watching)
     }
 
-    fn act(&mut self, app: &App, act: PullRequestAct, around: &companions::Around) {
+    fn act(&mut self, app: &App, act: PullRequestAct, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         let request = self.request();
@@ -1467,15 +1489,15 @@ impl PullRequestPane {
         &mut self,
         app: &App,
         request: u64,
-        said: Result<&PullRequestActed, &String>,
-        around: &companions::Around,
-    ) -> Option<Done> {
+        said: Result<&PullRequestActOutcome, &String>,
+        around: &companions::PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         if !self.acted(app, request, said.map_err(String::as_str)) {
             return None;
         }
         self.read_again(app, around);
         self.refocus(app, around);
-        Some(Done::Draw)
+        Some(PaneOutcome::Draw)
     }
 
     /// Closed, it takes the answer to its act, and shows it when it opens again.
@@ -1488,7 +1510,7 @@ impl PullRequestPane {
     }
 
     /// A box whose post failed takes the keyboard back, where its pane has the keys.
-    fn refocus(&self, app: &App, around: &companions::Around) {
+    fn refocus(&self, app: &App, around: &companions::PaneSurroundings) {
         if around.has_keys(Companion::PullRequest(self.id)) {
             PullRequestPane::focus(self, app);
         }

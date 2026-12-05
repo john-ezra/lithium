@@ -1,13 +1,13 @@
 //! The dialogs that show over everything, one at a time, each with the keys while it shows. A dialog keeps what it
-//! shows. It reads what it needs of the screen around it, and talks to the daemon, through [`Around`], and hands back
-//! as [`Done`] whatever it wants done to the screen.
+//! shows. It reads what it needs of the screen around it, and talks to the daemon, through [`DialogSurroundings`], and
+//! hands back as [`DialogOutcome`] whatever it wants done to the screen.
 
 use crate::accounts::Accounts;
 use crate::actions::Actions;
 use crate::agents::{Agents, Lineage};
 use crate::branches::BranchPicker;
 use crate::chooser::{Chooser, Part};
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
 use crate::fork::Fork;
 use crate::issues::Issues;
@@ -21,7 +21,7 @@ use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
 use crate::schedules::Schedules;
 use crate::search::Search;
-use crate::settings::{Act, Apart, Held, Section, Settings};
+use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
 use lithium_protocol::{Account, BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
@@ -31,7 +31,7 @@ use std::cell::Ref;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub enum DialogKind {
     Chooser,
     Branches,
     Projects,
@@ -69,7 +69,7 @@ pub trait Dialog {
     }
 
     /// Once it covers the page.
-    fn shown(&mut self, _app: &App, _around: &mut dyn Around) {}
+    fn shown(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
 
     fn hide(&mut self);
 
@@ -77,20 +77,20 @@ pub trait Dialog {
     fn shown_again(&mut self, _app: &App) {}
 
     /// `back` is the key of [`Dialog::opened_by`].
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done;
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome;
 
-    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed>;
+    fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction>;
 
-    fn paste(&mut self, _app: &App, _text: &str) -> Done {
-        Done::Passed
+    fn paste(&mut self, _app: &App, _text: &str) -> DialogOutcome {
+        DialogOutcome::Passed
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around);
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings);
 }
 
 /// What a dialog reaches of the screen around it. Nothing here may reach the dialogs, since the one asking is lent out
 /// of them while it asks.
-pub trait Around {
+pub trait DialogSurroundings {
     /// The machine of the page shown.
     fn on(&self) -> Machine;
     /// Whether the daemon of the page can be told of the thread shown.
@@ -118,19 +118,19 @@ pub trait Around {
     fn accounts(&self, machine: Machine) -> Vec<Account>;
     /// The writer the daemon uses, and those it offers.
     fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)>;
-    fn held(&self, app: &App) -> Held;
+    fn held(&self, app: &App) -> SettingsValues;
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<&Disconnected>;
     fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers in turn, and waits for that answer once sent.
-    fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> bool;
+    fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
     fn reach(&mut self) -> &mut dyn Reach;
 }
 
 /// What the daemon answers in turn to what a dialog asked of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Awaited {
+pub enum DialogRequest {
     /// From that thread.
     Fork(ThreadId),
     SetDefaults,
@@ -139,7 +139,7 @@ pub enum Awaited {
 }
 
 /// What the screen does once a dialog has taken a key or an answer.
-pub enum Done {
+pub enum DialogOutcome {
     /// The key is not the dialog's.
     Passed,
     Took,
@@ -200,7 +200,7 @@ pub enum Done {
         prompt: String,
     },
     Act(Act),
-    Apart(Apart),
+    Apart(SeparatePage),
 }
 
 pub struct Dialogs {
@@ -270,43 +270,43 @@ impl Dialogs {
         }
     }
 
-    pub fn get(&self, kind: Kind) -> &dyn Dialog {
+    pub fn get(&self, kind: DialogKind) -> &dyn Dialog {
         match kind {
-            Kind::Chooser => &self.chooser,
-            Kind::Branches => &self.branches,
-            Kind::Projects => &self.projects,
-            Kind::Agents => &self.agents,
-            Kind::Actions => &self.actions,
-            Kind::Rewind => &self.rewind,
-            Kind::Fork => &self.fork,
-            Kind::Issues => &self.issues,
-            Kind::Search | Kind::Keys => &self.search,
-            Kind::Accounts => &self.accounts,
-            Kind::Schedules => &self.schedules,
-            Kind::Writer => &self.writer,
-            Kind::Setup => &self.setup,
-            Kind::Machines => &self.machines,
-            Kind::Settings => &self.settings,
+            DialogKind::Chooser => &self.chooser,
+            DialogKind::Branches => &self.branches,
+            DialogKind::Projects => &self.projects,
+            DialogKind::Agents => &self.agents,
+            DialogKind::Actions => &self.actions,
+            DialogKind::Rewind => &self.rewind,
+            DialogKind::Fork => &self.fork,
+            DialogKind::Issues => &self.issues,
+            DialogKind::Search | DialogKind::Keys => &self.search,
+            DialogKind::Accounts => &self.accounts,
+            DialogKind::Schedules => &self.schedules,
+            DialogKind::Writer => &self.writer,
+            DialogKind::Setup => &self.setup,
+            DialogKind::Machines => &self.machines,
+            DialogKind::Settings => &self.settings,
         }
     }
 
-    pub fn get_mut(&mut self, kind: Kind) -> &mut dyn Dialog {
+    pub fn get_mut(&mut self, kind: DialogKind) -> &mut dyn Dialog {
         match kind {
-            Kind::Chooser => &mut self.chooser,
-            Kind::Branches => &mut self.branches,
-            Kind::Projects => &mut self.projects,
-            Kind::Agents => &mut self.agents,
-            Kind::Actions => &mut self.actions,
-            Kind::Rewind => &mut self.rewind,
-            Kind::Fork => &mut self.fork,
-            Kind::Issues => &mut self.issues,
-            Kind::Search | Kind::Keys => &mut self.search,
-            Kind::Accounts => &mut self.accounts,
-            Kind::Schedules => &mut self.schedules,
-            Kind::Writer => &mut self.writer,
-            Kind::Setup => &mut self.setup,
-            Kind::Machines => &mut self.machines,
-            Kind::Settings => &mut self.settings,
+            DialogKind::Chooser => &mut self.chooser,
+            DialogKind::Branches => &mut self.branches,
+            DialogKind::Projects => &mut self.projects,
+            DialogKind::Agents => &mut self.agents,
+            DialogKind::Actions => &mut self.actions,
+            DialogKind::Rewind => &mut self.rewind,
+            DialogKind::Fork => &mut self.fork,
+            DialogKind::Issues => &mut self.issues,
+            DialogKind::Search | DialogKind::Keys => &mut self.search,
+            DialogKind::Accounts => &mut self.accounts,
+            DialogKind::Schedules => &mut self.schedules,
+            DialogKind::Writer => &mut self.writer,
+            DialogKind::Setup => &mut self.setup,
+            DialogKind::Machines => &mut self.machines,
+            DialogKind::Settings => &mut self.settings,
         }
     }
 }

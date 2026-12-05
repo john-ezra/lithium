@@ -2,7 +2,7 @@ use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
 use lithium_protocol::{
-    DefaultModel, NewSchedule, ProjectId, Remembered, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
+    DefaultModel, NewSchedule, ProjectId, RememberedChoice, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
     ScheduledTask, Selection, ThreadId, ThreadMode,
 };
 use std::sync::Arc;
@@ -144,7 +144,7 @@ fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, Strin
     };
     let started = match own.filter(|own| own.agent == agent) {
         Some(DefaultModel { model, options, .. }) => Selection { model: Some(model), options, ..Selection::default() },
-        None => daemon.remembered().get(&agent).map(Remembered::selection).unwrap_or_default(),
+        None => daemon.remembered().get(&agent).map(RememberedChoice::selection).unwrap_or_default(),
     };
     let selection = daemon.chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
     Ok(ScheduleRequest {

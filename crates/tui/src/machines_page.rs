@@ -5,21 +5,22 @@
 //! its own between two lifelines, so the drawing needs no routing and never crosses itself, whatever the number of
 //! machines.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use crate::link::{Answered, Disconnected};
+use crate::link::{Disconnected, MachinesReply};
 use crate::machines::{
     self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, THIS_MACHINE, can_reach, clock, is_pairing_link, lasting, not_known,
     pairing_link, read_pairing_link,
 };
 use crate::window::Window;
 use lithium_protocol::machines::{
-    AgentLink, Held, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    AgentLink, AgentLinksState, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice,
+    UnusedCode,
 };
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
@@ -29,7 +30,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chosen {
+pub enum MachinesPageChoice {
     Back,
     Ask(Vec<(u64, MachinesRequest)>),
 }
@@ -74,7 +75,7 @@ const CHOICES: [ReachableBy; 3] = [ReachableBy::Nobody, ReachableBy::Code, Reach
 const LABEL: usize = "Listens for other machines at".len();
 
 #[derive(Clone, Debug)]
-enum Asking {
+enum MachinesPrompt {
     Address,
     Code(SocketAddr),
     Name(SocketAddr, PairingCode),
@@ -99,24 +100,24 @@ enum Unshown {
 }
 
 #[derive(Default)]
-struct Heard {
+struct AgentLinksLookup {
     /// The one request yet to be answered, whose answer alone they take. A set takes the place of a read, and no read
     /// is made while a set is out, so no answer from before a set ever stands over the set's, whichever comes first.
-    out: Option<Out>,
+    out: Option<OutstandingRequest>,
     /// `None` until the daemon answers after the page opened or the member came to be listed.
-    held: Option<Result<Held, String>>,
+    held: Option<Result<AgentLinksState, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Out {
+enum OutstandingRequest {
     Read(u64),
     Set(u64),
 }
 
-impl Out {
+impl OutstandingRequest {
     fn number(self) -> u64 {
         match self {
-            Out::Read(number) | Out::Set(number) => number,
+            OutstandingRequest::Read(number) | OutstandingRequest::Set(number) => number,
         }
     }
 }
@@ -147,7 +148,7 @@ pub struct MachinesPage {
     listing: Option<u64>,
     /// `None` while the page is closed or since the daemon was lost. Each member's read waits apart from `waiting` and
     /// from every other, since a member may be slow to answer. This machine's own links come from `members` instead.
-    heard: Option<HashMap<String, Heard>>,
+    heard: Option<HashMap<String, AgentLinksLookup>>,
     cursor: Option<Row>,
     window: Window<Mark>,
     at_box: Option<String>,
@@ -155,7 +156,7 @@ pub struct MachinesPage {
     opened: Option<(String, Switch)>,
     choosing: Option<ReachableBy>,
     refused: Option<(ReachableBy, String)>,
-    asking: Option<(Asking, String)>,
+    asking: Option<(MachinesPrompt, String)>,
     code: Option<Code>,
     /// One request goes at a time.
     waiting: Option<(u64, MachinesRequest)>,
@@ -220,7 +221,7 @@ impl MachinesPage {
         }
     }
 
-    pub fn open(&mut self) -> Option<Chosen> {
+    pub fn open(&mut self) -> Option<MachinesPageChoice> {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
         (self.choosing, self.refused, self.heard, self.at_box, self.linking) = (None, None, None, None, None);
         self.cursor = self.rows_in_order().into_iter().next();
@@ -237,7 +238,7 @@ impl MachinesPage {
         members: Vec<Member>,
         dialed_at: Vec<SocketAddr>,
         codes: Vec<UnusedCode>,
-    ) -> Option<Chosen> {
+    ) -> Option<MachinesPageChoice> {
         self.code.take_if(|made| !codes.iter().any(|code| code.id == made.id));
         if let Some(Row::Device(ip)) = self.cursor
             && let Some(member) = members.iter().find(|member| member_at(member, ip))
@@ -245,7 +246,7 @@ impl MachinesPage {
             self.cursor = Some(Row::Member(member.name.clone()));
         }
         let listed = |name: &str| members.iter().find(|member| member.name == name);
-        if let (Some((Asking::TurnOff(..), _)), Some((name, _))) = (&self.asking, &self.opened) {
+        if let (Some((MachinesPrompt::TurnOff(..), _)), Some((name, _))) = (&self.asking, &self.opened) {
             let unchanged = |(now, before): (&Member, &Member)| {
                 SWITCHES.into_iter().all(|switch| is_on(now, switch) == is_on(before, switch))
             };
@@ -266,13 +267,13 @@ impl MachinesPage {
         self.still_asked();
         (self.listed_since_asked, self.settling) = (true, false);
         let asks = if changed { self.ask_agent_links() } else { Vec::new() };
-        (!asks.is_empty()).then_some(Chosen::Ask(asks))
+        (!asks.is_empty()).then_some(MachinesPageChoice::Ask(asks))
     }
 
     /// So that what is asked for is always the link as it shows.
     fn still_asked(&mut self) {
         let said = "That agent link changed meanwhile, so nothing was done: ask again of what shows now.";
-        if let Some((Asking::StopAgents(from, to), _)) = &self.asking
+        if let Some((MachinesPrompt::StopAgents(from, to), _)) = &self.asking
             && self.cell(from, to) != Some(true)
         {
             (self.asking, self.said) = (None, Some((said.to_owned(), true)));
@@ -294,7 +295,13 @@ impl MachinesPage {
         self.keeping_cursor(|page| (page.lost, page.heard) = (true, None));
         if matches!(
             self.asking,
-            Some((Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..), _))
+            Some((
+                MachinesPrompt::TurnOff(..)
+                    | MachinesPrompt::StopAgents(..)
+                    | MachinesPrompt::Nobody
+                    | MachinesPrompt::Revoke(..),
+                _
+            ))
         ) {
             self.asking = None;
         }
@@ -318,7 +325,7 @@ impl MachinesPage {
         }
     }
 
-    fn refresh(&mut self) -> Option<Chosen> {
+    fn refresh(&mut self) -> Option<MachinesPageChoice> {
         let mut asks = Vec::new();
         if self.listing.is_none() {
             self.asked += 1;
@@ -327,7 +334,7 @@ impl MachinesPage {
         }
         self.heard.get_or_insert_default();
         asks.extend(self.ask_agent_links());
-        (!asks.is_empty()).then_some(Chosen::Ask(asks))
+        (!asks.is_empty()).then_some(MachinesPageChoice::Ask(asks))
     }
 
     fn ask_agent_links(&mut self) -> Vec<(u64, MachinesRequest)> {
@@ -338,16 +345,16 @@ impl MachinesPage {
         let mut asks = Vec::new();
         for name in names {
             let row = heard.entry(name.clone()).or_default();
-            if !matches!(row.out, Some(Out::Set(_))) {
+            if !matches!(row.out, Some(OutstandingRequest::Set(_))) {
                 self.asked += 1;
-                row.out = Some(Out::Read(self.asked));
+                row.out = Some(OutstandingRequest::Read(self.asked));
                 asks.push((self.asked, MachinesRequest::AgentLinks { machine: Some(name) }));
             }
         }
         asks
     }
 
-    pub fn answered(&mut self, app: &App, Answered { request, answer }: Answered) {
+    pub fn answered(&mut self, app: &App, MachinesReply { request, answer }: MachinesReply) {
         if self.listing.take_if(|waits_on| *waits_on == request).is_some() {
             let listed = match answer {
                 Ok(MachinesAnswer::Tailnet { devices }) => Ok(Tailnet { devices }),
@@ -359,7 +366,7 @@ impl MachinesPage {
             self.keeping_cursor(|page| page.tailnet = Some(listed));
             return;
         }
-        let read = self.heard.iter().flatten().find(|(_, row)| row.out == Some(Out::Read(request)));
+        let read = self.heard.iter().flatten().find(|(_, row)| row.out == Some(OutstandingRequest::Read(request)));
         if let Some(name) = read.map(|(name, _)| name.clone()) {
             let held = match answer {
                 Ok(MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(&name) => Ok(row.held),
@@ -455,7 +462,7 @@ impl MachinesPage {
         let good = |id: u64| self.unused().any(|code| code.id == id);
         let (shown, asked) = (
             self.code.as_ref().is_some_and(|made| self.codes.iter().any(|code| code.id == made.id) && !good(made.id)),
-            matches!(&self.asking, Some((Asking::Revoke(id, _), _)) if !good(*id)),
+            matches!(&self.asking, Some((MachinesPrompt::Revoke(id, _), _)) if !good(*id)),
         );
         if shown {
             self.code = None;
@@ -474,7 +481,7 @@ impl MachinesPage {
     }
 
     /// A key held down, where the terminal says so, is pressed once, but for the arrows.
-    pub fn key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    pub fn key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -499,7 +506,7 @@ impl MachinesPage {
             () if key.matches("escape") => {
                 // Left, the page asks no member that comes to be listed until it opens again.
                 self.heard = None;
-                return Some(Chosen::Back);
+                return Some(MachinesPageChoice::Back);
             }
             () if key.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
@@ -513,8 +520,8 @@ impl MachinesPage {
             () if key.kind == KeyEventKind::Repeat => {}
             () if key.matches("r") => return self.refresh(),
             () if self.busy() => {}
-            () if key.matches("p") => self.asking = Some((Asking::Address, String::new())),
-            () if key.matches("a") => self.asking = Some((Asking::Allowed, String::new())),
+            () if key.matches("p") => self.asking = Some((MachinesPrompt::Address, String::new())),
+            () if key.matches("a") => self.asking = Some((MachinesPrompt::Allowed, String::new())),
             () if key.matches("b") => {
                 if let Some(Row::Arrow(from, to)) = self.cursor.clone()
                     && self.cell(&to, &from) == Some(false)
@@ -528,12 +535,12 @@ impl MachinesPage {
                 }
                 Some(Row::Code(id)) => {
                     let name = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
-                    self.asking = name.map(|name| (Asking::Revoke(id, name), String::new()));
+                    self.asking = name.map(|name| (MachinesPrompt::Revoke(id, name), String::new()));
                 }
                 Some(Row::Member(name)) if self.member(&name).is_some() => self.opened = Some((name, Switch::On)),
                 Some(Row::Machines) => self.link_from(self.boxed()),
                 Some(Row::Arrow(from, to)) if self.cell(&from, &to) == Some(true) => {
-                    self.asking = Some((Asking::StopAgents(from, to), String::new()));
+                    self.asking = Some((MachinesPrompt::StopAgents(from, to), String::new()));
                 }
                 Some(Row::Device(address)) => {
                     let device = address.to_string();
@@ -555,7 +562,7 @@ impl MachinesPage {
         }
     }
 
-    fn view_key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    fn view_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let (named, on) = self.opened.clone()?;
         let at = SWITCHES.iter().position(|switch| *switch == on).unwrap_or(0);
         let moved = |to: usize| SWITCHES[to.min(SWITCHES.len() - 1)];
@@ -571,7 +578,7 @@ impl MachinesPage {
             () if self.busy() => {}
             () if key.matches("p") || key.matches("a") => {
                 (self.opened, self.cursor) = (None, Some(Row::Member(named)));
-                let asking = if key.matches("p") { Asking::Address } else { Asking::Allowed };
+                let asking = if key.matches("p") { MachinesPrompt::Address } else { MachinesPrompt::Allowed };
                 self.asking = Some((asking, String::new()));
             }
             () if key.matches("enter") => return self.turn(on),
@@ -580,7 +587,7 @@ impl MachinesPage {
         None
     }
 
-    fn choice_key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    fn choice_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let on = self.choosing?;
         let at = CHOICES.iter().position(|by| *by == on).unwrap_or(0);
         match () {
@@ -594,18 +601,18 @@ impl MachinesPage {
         None
     }
 
-    fn reach_by(&mut self, by: ReachableBy) -> Option<Chosen> {
+    fn reach_by(&mut self, by: ReachableBy) -> Option<MachinesPageChoice> {
         if self.reachable.as_ref()?.0 == by {
             return None;
         }
         if by == ReachableBy::Nobody && self.members.as_ref().is_some_and(|members| !members.is_empty()) {
-            self.asking = Some((Asking::Nobody, String::new()));
+            self.asking = Some((MachinesPrompt::Nobody, String::new()));
             return None;
         }
         Some(self.ask(MachinesRequest::SetReachability { by }))
     }
 
-    fn turn(&mut self, switch: Switch) -> Option<Chosen> {
+    fn turn(&mut self, switch: Switch) -> Option<MachinesPageChoice> {
         let member = self.shown_member()?;
         let name = member.name.clone();
         let request = match switch {
@@ -613,7 +620,7 @@ impl MachinesPage {
             Switch::Remove => MachinesRequest::Forget { name },
         };
         if is_on(member, switch) {
-            self.asking = Some((Asking::TurnOff(switch, request), String::new()));
+            self.asking = Some((MachinesPrompt::TurnOff(switch, request), String::new()));
             return None;
         }
         Some(self.ask(request))
@@ -636,7 +643,7 @@ impl MachinesPage {
     }
 
     /// No other key acts, so that nothing else is asked for while the link being made shows.
-    fn link_key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    fn link_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let (from, to) = self.linking.clone()?;
         match () {
             () if key.matches("escape") => self.linking = None,
@@ -656,15 +663,15 @@ impl MachinesPage {
 
     /// Only ctrl+y, which is never text, confirms a question; any other key drops it, but a repeat of the held key that
     /// asked it.
-    fn typed(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    fn typed(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let (asking, typed) = self.asking.as_mut()?;
         let confirmed = match asking {
-            Asking::TurnOff(_, off) => Some(off.clone()),
-            Asking::StopAgents(from, to) => {
+            MachinesPrompt::TurnOff(_, off) => Some(off.clone()),
+            MachinesPrompt::StopAgents(from, to) => {
                 Some(MachinesRequest::SetAgentLink { from: from.clone(), to: to.clone(), on: false })
             }
-            Asking::Nobody => Some(MachinesRequest::SetReachability { by: ReachableBy::Nobody }),
-            Asking::Revoke(id, _) => Some(MachinesRequest::Revoke { code: *id }),
+            MachinesPrompt::Nobody => Some(MachinesRequest::SetReachability { by: ReachableBy::Nobody }),
+            MachinesPrompt::Revoke(id, _) => Some(MachinesRequest::Revoke { code: *id }),
             _ => None,
         };
         if let Some(confirmed) = confirmed {
@@ -683,18 +690,25 @@ impl MachinesPage {
                 let (asking, typed) = self.asking.take()?;
                 let typed = typed.trim();
                 let next = match asking.clone() {
-                    Asking::Address if is_pairing_link(typed) => {
-                        read_pairing_link(typed).map(|(address, code)| Asking::Name(address, code))
+                    MachinesPrompt::Address if is_pairing_link(typed) => {
+                        read_pairing_link(typed).map(|(address, code)| MachinesPrompt::Name(address, code))
                     }
-                    Asking::Address => typed.parse().map(Asking::Code).map_err(|_| ADDRESS_FAULT.to_owned()),
-                    Asking::Code(address) => {
-                        PairingCode::read(typed).map(|code| Asking::Name(address, code)).map_err(str::to_owned)
+                    MachinesPrompt::Address => {
+                        typed.parse().map(MachinesPrompt::Code).map_err(|_| ADDRESS_FAULT.to_owned())
                     }
-                    Asking::Name(address, code) => {
+                    MachinesPrompt::Code(address) => {
+                        PairingCode::read(typed).map(|code| MachinesPrompt::Name(address, code)).map_err(str::to_owned)
+                    }
+                    MachinesPrompt::Name(address, code) => {
                         return Some(self.ask(MachinesRequest::Pair { name: typed.to_owned(), address, code }));
                     }
-                    Asking::Allowed => return Some(self.ask(MachinesRequest::Allow { name: typed.to_owned() })),
-                    Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..) => {
+                    MachinesPrompt::Allowed => {
+                        return Some(self.ask(MachinesRequest::Allow { name: typed.to_owned() }));
+                    }
+                    MachinesPrompt::TurnOff(..)
+                    | MachinesPrompt::StopAgents(..)
+                    | MachinesPrompt::Nobody
+                    | MachinesPrompt::Revoke(..) => {
                         unreachable!("a question is confirmed before")
                     }
                 };
@@ -703,8 +717,11 @@ impl MachinesPage {
                     Err(why) => {
                         self.said = Some((format!("Cannot pair: {why}."), true));
                         // What was typed is not kept where it may hold a code, which it would show again.
-                        let kept =
-                            if matches!(asking, Asking::Address) && !is_pairing_link(typed) { typed } else { "" };
+                        let kept = if matches!(asking, MachinesPrompt::Address) && !is_pairing_link(typed) {
+                            typed
+                        } else {
+                            ""
+                        };
                         self.asking = Some((asking, kept.to_owned()));
                     }
                 }
@@ -715,23 +732,23 @@ impl MachinesPage {
     }
 
     /// A set of a member's agent link becomes the one request out of its links.
-    fn ask(&mut self, asked: MachinesRequest) -> Chosen {
+    fn ask(&mut self, asked: MachinesRequest) -> MachinesPageChoice {
         self.asked += 1;
         if let MachinesRequest::SetAgentLink { from: Some(name), .. } = &asked
             && let Some(row) = self.heard.as_mut().and_then(|heard| heard.get_mut(name))
         {
-            row.out = Some(Out::Set(self.asked));
+            row.out = Some(OutstandingRequest::Set(self.asked));
         }
         self.waiting = Some((self.asked, asked.clone()));
         (self.listed_since_asked, self.reached_since_asked, self.refused) = (false, false, None);
-        Chosen::Ask(vec![(self.asked, asked)])
+        MachinesPageChoice::Ask(vec![(self.asked, asked)])
     }
 
     /// Where `held` is `None`, as for a set that failed, the links keep what they showed.
-    fn answered_links(&mut self, request: u64, name: String, held: Option<Result<Held, String>>) {
+    fn answered_links(&mut self, request: u64, name: String, held: Option<Result<AgentLinksState, String>>) {
         self.keeping_cursor(|page| {
             let heard = page.heard.as_mut().and_then(|heard| heard.get_mut(&name));
-            if let Some(heard) = heard.filter(|heard| heard.out.map(Out::number) == Some(request)) {
+            if let Some(heard) = heard.filter(|heard| heard.out.map(OutstandingRequest::number) == Some(request)) {
                 heard.out = None;
                 if held.is_some() {
                     heard.held = held;
@@ -766,9 +783,11 @@ impl MachinesPage {
             return Err(Unshown::NotKnown(LETS_NO_MACHINE_IN.to_owned()));
         }
         let heard = self.heard.as_ref().and_then(|heard| heard.get(name));
-        match heard.map(|heard| (&heard.held, matches!(heard.out, Some(Out::Read(_))))) {
-            Some((Some(Ok(Held::Known { links })), _)) => Ok(links.clone()),
-            Some((Some(Ok(Held::NotKnown { why })), _)) => Err(Unshown::NotKnown(not_known(*why).to_owned())),
+        match heard.map(|heard| (&heard.held, matches!(heard.out, Some(OutstandingRequest::Read(_))))) {
+            Some((Some(Ok(AgentLinksState::Known { links })), _)) => Ok(links.clone()),
+            Some((Some(Ok(AgentLinksState::NotKnown { why })), _)) => {
+                Err(Unshown::NotKnown(not_known(*why).to_owned()))
+            }
             Some((Some(Err(reason)), _)) => Err(Unshown::NotKnown(reason.clone())),
             Some((None, true)) => Err(Unshown::Asking),
             Some((None, false)) | None => Err(Unshown::NotKnown("not asked, as r does".to_owned())),
@@ -836,26 +855,26 @@ impl MachinesPage {
 
     fn keys_now(&self) -> Vec<Hint> {
         match &self.asking {
-            Some((Asking::TurnOff(switch, _), _)) => {
+            Some((MachinesPrompt::TurnOff(switch, _), _)) => {
                 let turns = match switch {
                     Switch::Remove => "remove",
                     Switch::On => "switch off",
                 };
                 return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
             }
-            Some((Asking::StopAgents(..), _)) => {
+            Some((MachinesPrompt::StopAgents(..), _)) => {
                 return vec![Hint::own("ctrl+y", "turn off"), Hint::own("any other key", "keeps it")];
             }
-            Some((Asking::Nobody, _)) => {
+            Some((MachinesPrompt::Nobody, _)) => {
                 return vec![Hint::own("ctrl+y", "let nobody in"), Hint::own("any other key", "keeps it")];
             }
-            Some((Asking::Revoke(..), _)) => {
+            Some((MachinesPrompt::Revoke(..), _)) => {
                 return vec![Hint::own("ctrl+y", "revoke"), Hint::own("any other key", "keeps it")];
             }
             Some((asking, _)) => {
                 let enter = match asking {
-                    Asking::Name(..) => "pair",
-                    Asking::Allowed => "make the code",
+                    MachinesPrompt::Name(..) => "pair",
+                    MachinesPrompt::Allowed => "make the code",
                     _ => "next",
                 };
                 let keys = [Hint::own("enter", enter), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
@@ -915,22 +934,22 @@ impl MachinesPage {
     fn asked(&self, app: &App) -> Option<String> {
         let (asking, typed) = self.asking.as_ref()?;
         let question = match asking {
-            Asking::Address => "Address or pairing link: ".to_owned(),
-            Asking::Code(address) => format!("Pairing code from {address}: "),
-            Asking::Name(address, _) => format!("Name to know {address} by: "),
-            Asking::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
-            Asking::Nobody => {
+            MachinesPrompt::Address => "Address or pairing link: ".to_owned(),
+            MachinesPrompt::Code(address) => format!("Pairing code from {address}: "),
+            MachinesPrompt::Name(address, _) => format!("Name to know {address} by: "),
+            MachinesPrompt::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
+            MachinesPrompt::Nobody => {
                 return Some(
                     "Let nobody reach this machine? The other machines of its group lose their links to it, and can no \
                      longer dial it."
                         .to_owned(),
                 );
             }
-            Asking::Revoke(id, name) => {
+            MachinesPrompt::Revoke(id, name) => {
                 let name = one_line(app, name);
                 return Some(format!("Revoke code {id} for {name}? No machine can pair with it then."));
             }
-            Asking::StopAgents(from, to) => {
+            MachinesPrompt::StopAgents(from, to) => {
                 let agents = from
                     .as_deref()
                     .map_or_else(|| "agents here".to_owned(), |from| format!("agents on {}", one_line(app, from)));
@@ -939,7 +958,7 @@ impl MachinesPage {
                     "Stop {agents} starting work on {to}? A task delegated there already runs to its end."
                 ));
             }
-            Asking::TurnOff(switch, _) => {
+            MachinesPrompt::TurnOff(switch, _) => {
                 let shown = self.shown_member();
                 let name = one_line(app, shown.map_or("", |member| &member.name));
                 return Some(match switch {
@@ -966,7 +985,7 @@ impl MachinesPage {
     /// `now` is seconds since the Unix epoch.
     pub fn draw<'a>(&mut self, app: &App, now: u64, down: impl Fn(&str) -> Option<&'a Disconnected>) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.notice.fg(theme.muted);
         self.prompt.fg(theme.foreground);
         self.at(now);
@@ -974,7 +993,13 @@ impl MachinesPage {
         let inside = usize::from(width).saturating_sub(2);
         let confirming = matches!(
             self.asking,
-            Some((Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..), _))
+            Some((
+                MachinesPrompt::TurnOff(..)
+                    | MachinesPrompt::StopAgents(..)
+                    | MachinesPrompt::Nobody
+                    | MachinesPrompt::Revoke(..),
+                _
+            ))
         );
         // A question to confirm is broken into lines, so that all of it is read; what is typed stays on one.
         let asked = self.asked(app).map_or(Vec::new(), |asked| match confirming {
@@ -1161,7 +1186,7 @@ impl MachinesPage {
             .heard
             .iter()
             .flatten()
-            .any(|(_, heard)| matches!(heard.out, Some(Out::Read(_))) && heard.held.is_some());
+            .any(|(_, heard)| matches!(heard.out, Some(OutstandingRequest::Read(_))) && heard.held.is_some());
         let again = again.then(|| ("asking again".to_owned(), muted));
         let note = "an arrow lets a machine's agents start work where it points".to_owned();
         let heading = [("Agent links".to_owned(), None), (note, muted)].into_iter().chain(again);
@@ -1582,16 +1607,16 @@ fn pad(app: &App, text: &str, width: usize) -> String {
 
 impl MachinesPage {
     /// What the screen does once the page has asked something.
-    pub fn chose(&mut self, chosen: Option<Chosen>, around: &mut dyn Around) -> Done {
+    pub fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match chosen {
-            Some(Chosen::Back) => Done::Settings(None),
-            Some(Chosen::Ask(asks)) => {
+            Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
+            Some(MachinesPageChoice::Ask(asks)) => {
                 for (request, asked) in asks {
                     around.reach().ask(request, asked);
                 }
-                Done::Draw
+                DialogOutcome::Draw
             }
-            None => Done::Draw,
+            None => DialogOutcome::Draw,
         }
     }
 }
@@ -1605,7 +1630,7 @@ impl Dialog for MachinesPage {
         ("Here, among the machines", self.named.all())
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.view.visible(true);
         Dialog::draw(self, app, around);
     }
@@ -1614,13 +1639,13 @@ impl Dialog for MachinesPage {
         self.view.visible(false);
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let chosen = MachinesPage::key(self, key);
         self.chose(chosen, around)
     }
 
     /// Not while the page asks for something, which enter would answer.
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         let mark = self.window.pointed(row).filter(|_| self.asking.is_none())?;
         if let Some((from, _)) = self.linking.clone() {
             let Mark::Box(to) = mark else { return None };
@@ -1628,7 +1653,7 @@ impl Dialog for MachinesPage {
                 return None;
             }
             self.linking = Some((from, to));
-            return Some(Pointed::enter());
+            return Some(PointerAction::enter());
         }
         match mark {
             Mark::Row(row) => self.cursor = Some(row),
@@ -1636,31 +1661,38 @@ impl Dialog for MachinesPage {
             Mark::Switch(switch) => self.opened = Some((self.opened.take()?.0, switch)),
             Mark::Choice(by) => self.choosing = Some(by),
         }
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn paste(&mut self, _: &App, text: &str) -> Done {
+    fn paste(&mut self, _: &App, text: &str) -> DialogOutcome {
         if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..))
+            && !matches!(
+                asking,
+                MachinesPrompt::TurnOff(..)
+                    | MachinesPrompt::StopAgents(..)
+                    | MachinesPrompt::Nobody
+                    | MachinesPrompt::Revoke(..)
+            )
         {
             typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
         }
-        Done::Draw
+        DialogOutcome::Draw
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         MachinesPage::draw(self, app, around.now(), |name| around.disconnected(name));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::link::{Answered, Disconnected};
-    use crate::screen::Start;
+    use crate::link::{Disconnected, MachinesReply};
+    use crate::screen::StartPage;
     use crate::testing::{in_settings, machines_asked, settled, starting};
     use lithium_protocol::DaemonMessage;
     use lithium_protocol::machines::{
-        AgentLink, AgentLinksOf, Held, MachinesAnswer, MachinesRequest, Member, NotKnown, ReachableBy,
+        AgentLink, AgentLinksState, MachineAgentLinks, MachinesAnswer, MachinesRequest, Member, ReachableBy,
+        UnknownLinksReason,
     };
     use opentui::testing::TestApp;
 
@@ -1727,7 +1759,10 @@ mod tests {
 
     fn links_of(name: &str, links: &[(Option<&str>, bool)]) -> MachinesAnswer {
         let links = links.iter().map(|(to, on)| AgentLink { to: to.map(str::to_owned), on: *on }).collect();
-        MachinesAnswer::AgentLinks(AgentLinksOf { machine: Some(name.to_owned()), held: Held::Known { links } })
+        MachinesAnswer::AgentLinks(MachineAgentLinks {
+            machine: Some(name.to_owned()),
+            held: AgentLinksState::Known { links },
+        })
     }
 
     /// So that each request is answered by what it asks for, whatever order the page asks in.
@@ -1743,13 +1778,13 @@ mod tests {
             self.0.extend(machines_asked());
             let found = self.0.iter().rev().find(|(_, each)| each == asked);
             let (request, _) = found.unwrap_or_else(|| panic!("the page never asked {asked:?}"));
-            app.proxy().send(Answered { request: *request, answer: Ok(answer) }).unwrap();
+            app.proxy().send(MachinesReply { request: *request, answer: Ok(answer) }).unwrap();
         }
     }
 
     #[test]
     fn each_link_shows_as_its_machine_holds_it_and_a_machine_not_heard_from_shows_none() {
-        let (app, _) = starting(100, 40, Start::Home { agent: None });
+        let (app, _) = starting(100, 40, StartPage::Home { agent: None });
         let mut asked = Asked::new();
         in_settings(&app, &["Environments"]);
         asked.answer(&app, &MachinesRequest::Refresh, MachinesAnswer::Tailnet { devices: Vec::new() });
@@ -1757,8 +1792,10 @@ mod tests {
         app.proxy().send(listed(members.clone())).unwrap();
         settled(&app);
         asked.answer(&app, &read("framework"), links_of("framework", &[(None, true), (Some("mac-mini"), false)]));
-        let not_known =
-            AgentLinksOf { machine: Some("mac-mini".to_owned()), held: Held::NotKnown { why: NotKnown::SwitchedOff } };
+        let not_known = MachineAgentLinks {
+            machine: Some("mac-mini".to_owned()),
+            held: AgentLinksState::NotKnown { why: UnknownLinksReason::SwitchedOff },
+        };
         asked.answer(&app, &read("mac-mini"), MachinesAnswer::AgentLinks(not_known));
         settled(&app);
         for _ in 0..2 {
@@ -1791,7 +1828,7 @@ mod tests {
 
     #[test]
     fn a_link_shows_what_turning_it_confirmed_whichever_answer_comes_first() {
-        let (app, _) = starting(100, 40, Start::Home { agent: None });
+        let (app, _) = starting(100, 40, StartPage::Home { agent: None });
         let mut asked = Asked::new();
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("studio")])).unwrap();
@@ -1832,7 +1869,7 @@ mod tests {
 
     #[test]
     fn a_member_this_machine_cannot_reach_is_not_shown_as_connected() {
-        let (app, _) = starting(100, 40, Start::Home { agent: None });
+        let (app, _) = starting(100, 40, StartPage::Home { agent: None });
         in_settings(&app, &["Environments"]);
         let hs420 = Member { listens_nowhere: true, ..member("hs420") };
         let nas = Member { addresses: Vec::new(), agent_link: true, ..member("nas") };
@@ -1865,7 +1902,7 @@ mod tests {
 
     #[test]
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
-        let (app, _) = starting(100, 24, Start::Home { agent: None });
+        let (app, _) = starting(100, 24, StartPage::Home { agent: None });
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| DaemonMessage::Reachability { by, listening: Vec::new() };

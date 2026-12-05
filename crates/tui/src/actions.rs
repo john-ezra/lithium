@@ -1,8 +1,8 @@
 //! What the daemon sends is from outside, so each path and each reason is made one line before it shows.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -19,12 +19,12 @@ use opentui::prelude::*;
 use std::collections::HashSet;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Asked {
+pub enum ActionsRequest {
     Back,
     Act { request: u64, act: GitAct },
 }
 
-enum Read {
+enum GitStatusRead {
     Reading,
     Known(Box<GitStatus>),
     Unavailable(String),
@@ -47,7 +47,7 @@ struct Pending {
     includes_commit: bool,
 }
 
-struct Said {
+struct ActReport {
     title: String,
     description: Option<String>,
     failed: bool,
@@ -81,7 +81,7 @@ pub struct Actions {
     pub named: KeysLine,
     room: Room,
     thread: Option<ThreadAt>,
-    read: Read,
+    read: GitStatusRead,
     stage: Stage,
     /// The only request for where the folder stands whose answer is taken; `requests` counts every kind.
     asked: u64,
@@ -90,7 +90,7 @@ pub struct Actions {
     reading: bool,
     /// Its request, and the step it has begun, if it has said.
     running: Option<(u64, Option<String>)>,
-    said: Option<Said>,
+    said: Option<ActReport>,
 }
 
 impl Actions {
@@ -124,7 +124,7 @@ impl Actions {
             named,
             room: room.clone(),
             thread: None,
-            read: Read::Reading,
+            read: GitStatusRead::Reading,
             stage: Stage::Menu,
             asked: 0,
             requests: 0,
@@ -136,10 +136,10 @@ impl Actions {
     }
 
     /// Of the thread shown, whose folder's status the daemon is asked for.
-    pub fn show(&mut self, thread: ThreadAt, around: &mut dyn Around) {
+    pub fn show(&mut self, thread: ThreadAt, around: &mut dyn DialogSurroundings) {
         if self.thread != Some(thread) {
             (self.thread, self.running, self.said, self.stage) = (Some(thread), None, None, Stage::Menu);
-            self.read = Read::Reading;
+            self.read = GitStatusRead::Reading;
             self.message.set_text("");
         }
         self.view.visible(true);
@@ -150,7 +150,7 @@ impl Actions {
     }
 
     /// Once the daemon has said how Git went, where it says what was done is taken, the folder is read again.
-    pub fn told(&mut self, taken: bool, around: &mut dyn Around) -> Done {
+    pub fn act_finished(&mut self, taken: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if taken
             && around.reachable()
             && let Some(thread) = self.thread
@@ -160,7 +160,7 @@ impl Actions {
                 self.unanswered(DROPPED);
             }
         }
-        Done::Draw
+        DialogOutcome::Draw
     }
 
     fn reading(&mut self) -> u64 {
@@ -173,8 +173,8 @@ impl Actions {
         if request == self.asked {
             self.reading = false;
             self.read = match said {
-                Ok(status) => Read::Known(Box::new(status.clone())),
-                Err(reason) => Read::Unavailable(reason.to_owned()),
+                Ok(status) => GitStatusRead::Known(Box::new(status.clone())),
+                Err(reason) => GitStatusRead::Unavailable(reason.to_owned()),
             };
         }
     }
@@ -194,9 +194,9 @@ impl Actions {
         }
         self.running = None;
         self.said = Some(match came_to {
-            Ok(done) => Said { title: done.title.clone(), description: done.description.clone(), failed: false },
+            Ok(done) => ActReport { title: done.title.clone(), description: done.description.clone(), failed: false },
             Err((title, reason)) => {
-                Said { title: title.to_owned(), description: Some(reason.to_owned()), failed: true }
+                ActReport { title: title.to_owned(), description: Some(reason.to_owned()), failed: true }
             }
         });
         true
@@ -205,22 +205,22 @@ impl Actions {
     pub fn unanswered(&mut self, why: &str) {
         if self.running.take().is_some() {
             let description = Some(why.to_owned());
-            self.said = Some(Said { title: "Action failed".to_owned(), description, failed: true });
+            self.said = Some(ActReport { title: "Action failed".to_owned(), description, failed: true });
         }
         if std::mem::take(&mut self.reading) {
-            self.read = Read::Unavailable(why.to_owned());
+            self.read = GitStatusRead::Unavailable(why.to_owned());
         }
     }
 
     fn status(&self) -> Option<&GitStatus> {
         match &self.read {
-            Read::Known(status) => Some(status),
+            GitStatusRead::Known(status) => Some(status),
             _ => None,
         }
     }
 
     /// A key the view does not take goes on to the message being typed.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, reachable: bool, back: bool) -> (bool, Option<Asked>) {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, reachable: bool, back: bool) -> (bool, Option<ActionsRequest>) {
         let asked = match &mut self.stage {
             Stage::Menu => self.menu_key(key, reachable, back),
             Stage::Commit(_) => return self.form_key(app, key, reachable),
@@ -234,9 +234,9 @@ impl Actions {
         reachable && self.running.is_none() && !self.reading
     }
 
-    fn menu_key(&mut self, key: &KeyEvent, reachable: bool, back: bool) -> Option<Asked> {
+    fn menu_key(&mut self, key: &KeyEvent, reachable: bool, back: bool) -> Option<ActionsRequest> {
         if key.matches("escape") || back {
-            return Some(Asked::Back);
+            return Some(ActionsRequest::Back);
         }
         let idle = self.acts(reachable);
         let status = self.status()?.clone();
@@ -262,7 +262,7 @@ impl Actions {
         None
     }
 
-    fn run_checked(&mut self, status: &GitStatus, action: GitAction) -> Option<Asked> {
+    fn run_checked(&mut self, status: &GitStatus, action: GitAction) -> Option<ActionsRequest> {
         if status.default_branch
             && action != GitAction::Commit
             && let Some(branch) = &status.branch
@@ -274,14 +274,14 @@ impl Actions {
         self.run(GitAct::Run { action, message: None, feature_branch: false, files: None })
     }
 
-    fn run(&mut self, act: GitAct) -> Option<Asked> {
+    fn run(&mut self, act: GitAct) -> Option<ActionsRequest> {
         self.requests += 1;
         self.running = Some((self.requests, None));
         self.said = None;
-        Some(Asked::Act { request: self.requests, act })
+        Some(ActionsRequest::Act { request: self.requests, act })
     }
 
-    fn confirm_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<Asked> {
+    fn confirm_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<ActionsRequest> {
         let Stage::Confirm(pending) = &self.stage else { return None };
         let (action, unavailable) = (pending.action, feature_branch_unavailable(pending, self.status()));
         if key.matches("escape") {
@@ -300,7 +300,7 @@ impl Actions {
         self.run(GitAct::Run { action, message: None, feature_branch, files: None })
     }
 
-    fn form_key(&mut self, app: &App, key: &KeyEvent, reachable: bool) -> (bool, Option<Asked>) {
+    fn form_key(&mut self, app: &App, key: &KeyEvent, reachable: bool) -> (bool, Option<ActionsRequest>) {
         let files: Vec<String> =
             self.status().map(|status| status.files.iter().map(|file| file.path.clone()).collect()).unwrap_or_default();
         let (acts, on_files) = (self.acts(reachable), self.on_files());
@@ -363,7 +363,7 @@ impl Actions {
 
     pub fn draw(&mut self, app: &App, title: &str, folder: &str, down: Option<&str>, reachable: bool) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, Some(&self.status), &self.keys);
+        dialog::apply_theme(app, &self.title, Some(&self.status), &self.keys);
         self.message_box.border_color(theme.border);
         self.message.in_theme(&theme);
         let (width, height) = self.room.size();
@@ -405,12 +405,12 @@ impl Actions {
         let theme = app.theme();
         let mut lines = vec![Line::pair("Folder", cut_start(app, folder, inside.saturating_sub(9)), theme.foreground)];
         match &self.read {
-            Read::Reading => {}
-            Read::Unavailable(reason) => {
+            GitStatusRead::Reading => {}
+            GitStatusRead::Unavailable(reason) => {
                 let said = format!(" {UNAVAILABLE} {}", shown_reason(app, reason));
                 lines.push(Line::text(cut_end(app, &said, inside), theme.error));
             }
-            Read::Known(status) => {
+            GitStatusRead::Known(status) => {
                 let branch = status
                     .branch
                     .as_deref()
@@ -831,7 +831,7 @@ impl Dialog for Actions {
         true
     }
 
-    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         Dialog::draw(self, app, around);
     }
 
@@ -844,11 +844,11 @@ impl Dialog for Actions {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let (took, asked) = Actions::key(self, app, key, around.reachable(), back);
         match asked {
-            Some(Asked::Back) => return Done::Close,
-            Some(Asked::Act { request, act }) => {
+            Some(ActionsRequest::Back) => return DialogOutcome::Close,
+            Some(ActionsRequest::Act { request, act }) => {
                 if let Some(thread) = self.thread
                     && !around.send(thread.machine, ClientMessage::GitAct { thread: thread.id, request, act })
                 {
@@ -858,21 +858,21 @@ impl Dialog for Actions {
             None => {}
         }
         if took {
-            return Done::Draw;
+            return DialogOutcome::Draw;
         }
         Dialog::draw(self, app, around);
-        Done::Passed
+        DialogOutcome::Passed
     }
 
-    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
         let at = self.window.pointed(row)?;
         let Stage::Commit(form) = &mut self.stage else { return None };
         form.cursor = at;
         app.blur();
-        key_named("space").map(Pointed::Press)
+        key_named("space").map(PointerAction::Press)
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let Some(thread) = around.thread() else { return };
         let folder = one_line(app, &folder_as_shown(&thread.folder, around.home()));
         let (down, reachable) = (around.down(), around.reachable());

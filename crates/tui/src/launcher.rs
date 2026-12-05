@@ -1,7 +1,7 @@
 //! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
 
-use crate::click::{Clicked, Clicks, Pointed};
-use crate::companions::{self, Around, CompanionPane, Done, Drawing};
+use crate::click::{Clicks, PointerAction, RowClick};
+use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -38,7 +38,7 @@ impl Aside {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Launched {
+pub enum LauncherChoice {
     Chose(Companion),
     Back,
 }
@@ -91,17 +91,17 @@ impl Launcher {
         self.offered = offers.into_iter().map(|offer| (offer.companion, offer.aside)).collect();
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Option<Launched> {
+    pub fn key(&mut self, key: &KeyEvent) -> Option<LauncherChoice> {
         if key.matches("escape") {
-            return Some(Launched::Back);
+            return Some(LauncherChoice::Back);
         }
         if key.matches("enter") {
-            return self.offered.get(self.mark).map(|(chosen, _)| Launched::Chose(*chosen));
+            return self.offered.get(self.mark).map(|(chosen, _)| LauncherChoice::Chose(*chosen));
         }
         let lettered =
             self.offered.iter().find(|(_, aside)| matches!(aside, Aside::Letter(letter) if key.matches(*letter)));
         if let Some((companion, _)) = lettered {
-            return Some(Launched::Chose(*companion));
+            return Some(LauncherChoice::Chose(*companion));
         }
         let count = self.offered.len().max(1);
         if key.matches("down") || key.matches("tab") {
@@ -112,9 +112,9 @@ impl Launcher {
         None
     }
 
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
         self.mark = self.window.pointed(row)?;
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 }
 
@@ -135,16 +135,16 @@ impl CompanionPane for Launcher {
         companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal])
     }
 
-    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &Around) -> (bool, Done) {
+    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
         let launched = Launcher::key(self, key);
-        (!key.matches("ctrl+c"), Done::Launch(launched))
+        (!key.matches("ctrl+c"), PaneOutcome::Launch(launched))
     }
 
-    fn point(&mut self, _app: &App, row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
-        (Launcher::point(self, row), Done::Nothing)
+    fn point(&mut self, _app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+        (Launcher::point(self, row), PaneOutcome::Nothing)
     }
 
-    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         Launcher::draw(self, app, drawing.offers.clone(), around.has_keys(Companion::Launcher));
     }
 }

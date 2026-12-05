@@ -1,14 +1,14 @@
 //! A new thread's project picker, as T3 Code's headline drops one down from the project it names.
 
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::group::Key;
+use crate::group::GroupKey;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::list::Pickable;
+use crate::list::PickableProject;
 use crate::machine::ProjectAt;
 use crate::theme::Themed;
 use crate::window::Window;
@@ -19,11 +19,11 @@ use opentui::prelude::*;
 const ASKS: &str = "Search projects...";
 
 /// T3 Code's picker leaves out the folder of threads without a project.
-fn choosable(project: &Pickable) -> bool {
-    project.key != Key::NoProject
+fn choosable(project: &PickableProject) -> bool {
+    project.key != GroupKey::NoProject
 }
 
-pub fn any_to_choose(offered: &[Pickable]) -> bool {
+pub fn any_to_choose(offered: &[PickableProject]) -> bool {
     offered.iter().any(choosable)
 }
 
@@ -31,7 +31,7 @@ const KEYS: &[Hint] =
     &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chose {
+pub enum ProjectChoice {
     Back,
     Project(ProjectAt),
     Add,
@@ -86,11 +86,11 @@ impl ProjectPicker {
         self.window.to_first();
     }
 
-    pub fn key(&mut self, key: &KeyEvent, offered: &[Pickable], back: bool) -> Option<Option<Chose>> {
+    pub fn key(&mut self, key: &KeyEvent, offered: &[PickableProject], back: bool) -> Option<Option<ProjectChoice>> {
         let rows = self.rows_of(offered);
         let at = self.at(&rows);
         let chose = match () {
-            () if key.matches("escape") || back => Some(Chose::Back),
+            () if key.matches("escape") || back => Some(ProjectChoice::Back),
             () if key.matches("up") => {
                 self.cursor = at.map_or(rows.first(), |at| rows.get(at.saturating_sub(1))).copied();
                 None
@@ -100,8 +100,8 @@ impl ProjectPicker {
                 None
             }
             () if key.matches("enter") => at.map(|at| match rows[at] {
-                Row::Project(project) => Chose::Project(project),
-                Row::Add => Chose::Add,
+                Row::Project(project) => ProjectChoice::Project(project),
+                Row::Add => ProjectChoice::Add,
             }),
             () => return None,
         };
@@ -109,7 +109,7 @@ impl ProjectPicker {
     }
 
     /// T3 Code's picker offers adding a project only while nothing is typed.
-    fn rows_of(&self, offered: &[Pickable]) -> Vec<Row> {
+    fn rows_of(&self, offered: &[PickableProject]) -> Vec<Row> {
         let query = self.input.value().trim().to_lowercase();
         let found = offered.iter().filter(|project| choosable(project));
         let found = found.filter(|project| project.title.to_lowercase().contains(&query));
@@ -125,9 +125,9 @@ impl ProjectPicker {
         on.or((!rows.is_empty()).then_some(0))
     }
 
-    pub fn draw(&mut self, app: &App, offered: &[Pickable]) {
+    pub fn draw(&mut self, app: &App, offered: &[PickableProject]) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.input.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -196,23 +196,23 @@ impl Dialog for ProjectPicker {
         self.view.visible(false);
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let offered = around.list().pickable(around.on(), around.new_project());
-        let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return Done::Passed };
+        let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return DialogOutcome::Passed };
         match chose {
-            None => Done::Draw,
-            Some(Chose::Back) => Done::Close,
-            Some(Chose::Project(project)) => Done::MoveTo(project),
-            Some(Chose::Add) => Done::Run(Command::AddProject),
+            None => DialogOutcome::Draw,
+            Some(ProjectChoice::Back) => DialogOutcome::Close,
+            Some(ProjectChoice::Project(project)) => DialogOutcome::MoveTo(project),
+            Some(ProjectChoice::Add) => DialogOutcome::Run(Command::AddProject),
         }
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let offered = around.list().pickable(around.on(), around.new_project());
         ProjectPicker::draw(self, app, &offered);
     }

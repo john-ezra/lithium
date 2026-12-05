@@ -1,16 +1,16 @@
 use lithium_protocol::{
-    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckRerun, CheckStatus,
-    Choice, ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel,
-    Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, ForkedFrom, FoundMessage, FoundThread,
-    GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource,
-    Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, MergeMethod, Model, ModelList,
-    ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectAction, ProjectId,
-    PullRequestAccess, PullRequestAct, PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
-    Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Todo, TodoState, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode,
-    encode,
+    AcceptedAnswers, Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile,
+    CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
+    DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, ForkedFrom,
+    FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink,
+    IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan,
+    MergeMethod, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction, Project,
+    ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck,
+    PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
+    Remark, RememberedChoice, RemovableWorktree, Reply, Request, Reviewer, RuntimeMode, Selection, SendId, Setting,
+    Settings, SignIn, Since, Skill, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
+    Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, TurnEnd,
+    UncommittedCounts, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -62,8 +62,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         plan: true,
     };
     let window = |minutes, models| Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
-    let heard = |window, used: Option<u8>, resets| Heard {
-        limit: Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap(),
+    let heard = |window, used: Option<u8>, resets| LimitReading {
+        limit: Limit::new(window, used.map(|used| UsedPercent::try_from(used).unwrap()), resets).unwrap(),
         heard: 1_767_225_600,
     };
     let limits = Limits::Heard {
@@ -176,7 +176,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             request: (kind == ItemKind::PermissionRequest).then(|| Request {
                 call: Some(ItemId(3)),
                 answer: Some(Answer::DenyWith(text.clone())),
-                takes: Takes { session: true, words: true },
+                takes: AcceptedAnswers { session: true, words: true },
             }),
             questions: (kind == ItemKind::Question)
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
@@ -212,7 +212,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         terminals: vec![TerminalNumber(1), TerminalNumber(4)],
         settings: settings.clone(),
         limits: limits.clone(),
-        context: Some(Context { used: 45_000, size: Some(200_000) }),
+        context: Some(ContextUsage { used: 45_000, size: Some(200_000) }),
         starting: Some(text.clone()),
         commands: vec![
             BackgroundCommand { id: None, text: text.clone(), awaited: false },
@@ -255,7 +255,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         renamed: Some(text.clone()),
         titled: Some(text.clone()),
         titling: true,
-        place: Place { pinned: None, settled: Some(5), archived: Some(6) },
+        place: ThreadPlace { pinned: None, settled: Some(5), archived: Some(6) },
     };
 
     round_trip(&Hello::current());
@@ -334,7 +334,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
     round_trip(&DaemonMessage::Files { request: u64::MAX, entries, truncated: true });
     round_trip(&ClientMessage::Search { query: text.clone(), request: u64::MAX });
-    let marks = vec![Marked { start: 0, end: u32::MAX }];
+    let marks = vec![MarkedSpan { start: 0, end: u32::MAX }];
     let threads = [HintField::Branch, HintField::Project]
         .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
     let messages = vec![FoundMessage {
@@ -487,9 +487,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         CheckRerun { name: text.clone(), refused: Some(text.clone()) },
     ];
     for acted in [
-        PullRequestActed::Done,
-        PullRequestActed::Merged { state: PullRequestState::Merged },
-        PullRequestActed::Reran { checks: reran },
+        PullRequestActOutcome::Done,
+        PullRequestActOutcome::Merged { state: PullRequestState::Merged },
+        PullRequestActOutcome::Reran { checks: reran },
     ] {
         round_trip(&DaemonMessage::PullRequestActed { thread, request: 1, acted });
     }
@@ -593,7 +593,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let actions = vec![setup.clone()];
     let projects =
         vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), actions, ..project.clone() }];
-    let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
+    let remembered = RememberedChoice { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
     let threads = summaries.to_vec();
     let account = Account {
@@ -630,7 +630,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     ] {
         round_trip(&ClientMessage::ChangeAccount { change });
     }
-    let remembered = Remembered { options: BTreeMap::from([(text.clone(), Options::new())]), ..Remembered::default() };
+    let remembered =
+        RememberedChoice { options: BTreeMap::from([(text.clone(), Options::new())]), ..RememberedChoice::default() };
     round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
@@ -652,12 +653,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
     round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
     round_trip(&DaemonMessage::ProjectRemoved { project: project.id });
-    let organized = [Organize::Rename(text.clone()), Organize::Pin, Organize::Unpin, Organize::Settle];
-    for change in organized.into_iter().chain([Organize::Unsettle, Organize::Archive, Organize::Unarchive]) {
+    let organized =
+        [OrganizeAction::Rename(text.clone()), OrganizeAction::Pin, OrganizeAction::Unpin, OrganizeAction::Settle];
+    for change in
+        organized.into_iter().chain([OrganizeAction::Unsettle, OrganizeAction::Archive, OrganizeAction::Unarchive])
+    {
         round_trip(&ClientMessage::Organize { thread, change });
     }
     round_trip(&DaemonMessage::Organized { thread });
-    let place = Place { pinned: Some(1), settled: None, archived: Some(u64::MAX) };
+    let place = ThreadPlace { pinned: Some(1), settled: None, archived: Some(u64::MAX) };
     round_trip(&DaemonMessage::Listed { thread: ThreadSummary { place, ..summaries[0].clone() } });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
@@ -669,10 +673,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Deleted { thread, not_removed: Some(text.clone()) });
     round_trip(&ClientMessage::Worktree { thread });
     round_trip(&DaemonMessage::Worktree { thread, removable: None });
-    for uncommitted in [None, Some(Uncommitted::default()), Some(Uncommitted { changed: 2, untracked: 1 })] {
+    for uncommitted in [None, Some(UncommittedCounts::default()), Some(UncommittedCounts { changed: 2, untracked: 1 })]
+    {
         round_trip(&DaemonMessage::Worktree {
             thread,
-            removable: Some(Removable { folder: text.clone(), uncommitted }),
+            removable: Some(RemovableWorktree { folder: text.clone(), uncommitted }),
         });
     }
     round_trip(&DaemonMessage::Unlisted { thread });
@@ -737,10 +742,17 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             text: text.clone(),
             call: Some(ItemId(2)),
             input: Some(attachments[0].clone()),
-            takes: Takes { session: true, words: false },
+            takes: AcceptedAnswers { session: true, words: false },
             at: None,
         },
-        ThreadEvent::Asked { item, text: text.clone(), call: None, input: None, takes: Takes::default(), at: None },
+        ThreadEvent::Asked {
+            item,
+            text: text.clone(),
+            call: None,
+            input: None,
+            takes: AcceptedAnswers::default(),
+            at: None,
+        },
         ThreadEvent::Answered { item, answer: Answer::Allow, at: None },
         ThreadEvent::Questioned { item, questions: questions.clone(), at: None },
         ThreadEvent::Replied { item, reply: replies[1].clone(), at: None },
@@ -756,7 +768,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
         ThreadEvent::Selected { selection: selections[0].clone() },
-        ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
+        ThreadEvent::ContextChanged { context: ContextUsage { used: 999, size: None } },
         ThreadEvent::Starting { starting: Some(text.clone()) },
         ThreadEvent::Starting { starting: None },
         ThreadEvent::Commands { commands: vec![BackgroundCommand { id: None, text: text.clone(), awaited: false }] },
@@ -806,7 +818,7 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_li
         read(serde_json::json!({"window": "Acme workspace 5h", "used": 40})).ok(),
     ];
 
-    assert_eq!(said, [Some(Some(Used::try_from(40).unwrap())), Some(None), None, None, None, None, None]);
+    assert_eq!(said, [Some(Some(UsedPercent::try_from(40).unwrap())), Some(None), None, None, None, None, None]);
 }
 
 #[test]
@@ -827,7 +839,7 @@ fn a_blank_setting_is_read_as_one_not_said() {
 fn a_use_is_a_whole_percentage_that_is_all_of_the_window_only_once_it_is() {
     let said: Vec<Option<u8>> = [0.0, 0.4, 76.5, 99.4, 99.6, 100.0, 140.0, -1.0, f64::NAN, f64::INFINITY]
         .into_iter()
-        .map(|percent| Used::of_percent(percent).map(Used::percent))
+        .map(|percent| UsedPercent::of_percent(percent).map(UsedPercent::percent))
         .collect();
 
     assert_eq!(said, [Some(0), Some(0), Some(77), Some(99), Some(99), Some(100), Some(100), None, None, Some(100)]);
@@ -1067,7 +1079,7 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
         text: "Write notes.txt".to_owned(),
         call,
         input: None,
-        takes: Takes::default(),
+        takes: AcceptedAnswers::default(),
         at: None,
     };
     for event in [
@@ -1085,12 +1097,12 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
             (
                 ItemKind::PermissionRequest,
                 ItemState::Complete,
-                Some(Request { call: Some(ItemId(0)), answer: Some(Answer::Deny), takes: Takes::default() })
+                Some(Request { call: Some(ItemId(0)), answer: Some(Answer::Deny), takes: AcceptedAnswers::default() })
             ),
             (
                 ItemKind::PermissionRequest,
                 ItemState::Open,
-                Some(Request { call: None, answer: None, takes: Takes::default() })
+                Some(Request { call: None, answer: None, takes: AcceptedAnswers::default() })
             ),
         ]
     );

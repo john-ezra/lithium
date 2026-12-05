@@ -3,13 +3,13 @@
 //! terminal takes.
 
 use crate::click::Clicks;
-use crate::companions::{self, Around, CompanionPane, Done, Drawing};
+use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, key_named};
-use crate::keys_line::{self, Line, Named};
-use crate::list::Stands;
+use crate::keys_line::{self, Line, NamedKeys};
+use crate::list::ThreadStanding;
 use crate::machine::Machine;
 use crate::panes::Companion;
 use lithium_protocol::{
@@ -39,7 +39,7 @@ pub enum Scroll {
     Bottom,
 }
 
-pub struct Typed {
+pub struct TerminalInput {
     pub thread: ThreadId,
     pub number: TerminalNumber,
     pub bytes: Vec<u8>,
@@ -66,7 +66,7 @@ pub struct TerminalPage {
     bar: View,
     title: Text,
     status: Text,
-    named: Named,
+    named: NamedKeys,
     area: View,
     said: Text,
     /// Over the top of the terminal while the bar asks whether to close, as a pull request pane puts its question on a
@@ -75,12 +75,12 @@ pub struct TerminalPage {
     question: Text,
     room: Room,
     proxy: AppProxy,
-    shown: Option<Shown>,
+    shown: Option<TerminalSession>,
     /// The last following any terminal of the client was given, so that none is given one another had.
     followed: Rc<Cell<u64>>,
 }
 
-struct Shown {
+struct TerminalSession {
     thread: ThreadId,
     /// Every message the daemon sends of the terminal carries it, so what an earlier following sent is passed over.
     following: u64,
@@ -92,14 +92,14 @@ struct Shown {
     closing: Option<Confirm>,
 }
 
-impl Shown {
+impl TerminalSession {
     fn may_run(&self) -> bool {
         matches!(self.stage, Stage::Opening(_) | Stage::Running | Stage::Following)
     }
 }
 
 enum Stage {
-    Opening(Held),
+    Opening(PendingInput),
     Running,
     Following,
     /// `unseen` when the shell exited while the link was down.
@@ -110,7 +110,7 @@ enum Stage {
 }
 
 #[derive(Default)]
-struct Held {
+struct PendingInput {
     typed: Vec<Typing>,
     /// Past [`KEYS_WHILE_OPENING`] once something did not fit, so nothing more is kept.
     count: usize,
@@ -121,7 +121,7 @@ enum Typing {
     Paste(String),
 }
 
-impl Held {
+impl PendingInput {
     fn keep(&mut self, typing: Typing, count: usize) {
         match self.count.checked_add(count).filter(|&count| count <= KEYS_WHILE_OPENING) {
             Some(count) => {
@@ -137,7 +137,7 @@ impl TerminalPage {
     pub fn new(app: &App, number: TerminalNumber, followed: &Rc<Cell<u64>>, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
-        let named = Named::new(clicks);
+        let named = NamedKeys::new(clicks);
         named.clicked_in(&status);
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
@@ -193,8 +193,9 @@ impl TerminalPage {
     /// `None` while the pane has no room, as the shell would take the size it is opened at.
     pub fn open(&mut self, thread: ThreadId) -> Option<ClientMessage> {
         let room = self.terminal_room()?;
-        let (stage, following) = (Stage::Opening(Held::default()), self.following());
-        self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room, closing: None });
+        let (stage, following) = (Stage::Opening(PendingInput::default()), self.following());
+        self.shown =
+            Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
         Some(ClientMessage::OpenTerminal { thread, number: self.number, size: room, following })
@@ -217,7 +218,7 @@ impl TerminalPage {
     }
 
     pub fn may_run(&self) -> bool {
-        self.shown.as_ref().is_some_and(Shown::may_run)
+        self.shown.as_ref().is_some_and(TerminalSession::may_run)
     }
 
     pub fn ask_to_close(&mut self, app: &App) {
@@ -255,20 +256,20 @@ impl TerminalPage {
 
     /// Returns whether the terminal was opening.
     pub fn key(&mut self, key: &KeyEvent) -> bool {
-        let Some(Shown { stage: Stage::Opening(held), .. }) = &mut self.shown else { return false };
+        let Some(TerminalSession { stage: Stage::Opening(held), .. }) = &mut self.shown else { return false };
         held.keep(Typing::Key(*key), 1);
         true
     }
 
     /// Once the terminal runs, a paste goes to the emulator instead.
     pub fn paste(&mut self, text: &str) {
-        if let Some(Shown { stage: Stage::Opening(held), .. }) = &mut self.shown {
+        if let Some(TerminalSession { stage: Stage::Opening(held), .. }) = &mut self.shown {
             held.keep(Typing::Paste(text.to_owned()), text.chars().count());
         }
     }
 
-    pub fn takes(&self, typed: &Typed) -> bool {
-        let running = |shown: &Shown| matches!(shown.stage, Stage::Running | Stage::Following);
+    pub fn takes(&self, typed: &TerminalInput) -> bool {
+        let running = |shown: &TerminalSession| matches!(shown.stage, Stage::Running | Stage::Following);
         let own = typed.number == self.number;
         own && self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
     }
@@ -310,7 +311,7 @@ impl TerminalPage {
                             Typing::Key(key) => emulator.encode_key(&key),
                             Typing::Paste(text) => emulator.encode_paste(&text),
                         };
-                        let typed = Typed { thread: shown.thread, number: self.number, bytes, reply: false };
+                        let typed = TerminalInput { thread: shown.thread, number: self.number, bytes, reply: false };
                         // Fails only once the app has ended.
                         let _ = self.proxy.send(typed);
                     }
@@ -388,12 +389,12 @@ impl TerminalPage {
         emulator.write(osc(10, theme.foreground) + &osc(11, theme.background) + &osc(12, theme.cursor));
     }
 
-    pub fn draw(&self, app: &App, folder: &str, stands: Stands, down: Option<&str>, keys: &BarKeys, lit: bool) {
+    pub fn draw(&self, app: &App, folder: &str, stands: ThreadStanding, down: Option<&str>, keys: &BarKeys, lit: bool) {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
         let shown = self.shown.as_ref();
         let closing = shown.is_some_and(|shown| shown.closing.is_some());
-        let asking = matches!(stands, Stands::In(ThreadState::Asking)) && down.is_none();
+        let asking = matches!(stands, ThreadStanding::In(ThreadState::Asking)) && down.is_none();
         let word = match (shown.map(|shown| &shown.stage), down) {
             (_, Some(down)) => down.to_owned(),
             (_, None) if asking => "asking".to_owned(),
@@ -402,7 +403,7 @@ impl TerminalPage {
             }
             (_, None) => stands.word(&theme).0.to_owned(),
         };
-        let close = keys.close.as_ref().filter(|_| shown.is_some_and(Shown::may_run) && down.is_none());
+        let close = keys.close.as_ref().filter(|_| shown.is_some_and(TerminalSession::may_run) && down.is_none());
         let name = self.name();
         let named = |plain: bool| {
             let back = match (asking, plain, keys.several) {
@@ -493,7 +494,7 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, number: TerminalNumbe
         let reporting_focus = FOCUS_REPORTS.contains(&bytes) && changing();
         let reply = source == TerminalData::Response || reporting_focus;
         // Fails only once the app has ended.
-        let _ = proxy.send(Typed { thread, number, bytes: bytes.to_vec(), reply });
+        let _ = proxy.send(TerminalInput { thread, number, bytes: bytes.to_vec(), reply });
     })
 }
 
@@ -505,8 +506,8 @@ fn fit(emulator: &TerminalView, size: TerminalSize) {
     emulator.width(size.cols).height(size.rows);
 }
 
-impl From<&Typed> for ClientMessage {
-    fn from(typed: &Typed) -> Self {
+impl From<&TerminalInput> for ClientMessage {
+    fn from(typed: &TerminalInput) -> Self {
         let (thread, number, reply) = (typed.thread, typed.number, typed.reply);
         ClientMessage::TerminalInput { thread, number, bytes: Bytes(typed.bytes.clone()), reply }
     }
@@ -546,29 +547,35 @@ impl CompanionPane for TerminalPage {
         TerminalPage::focus(self);
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &Around) -> Option<Done> {
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &PaneSurroundings) -> Option<PaneOutcome> {
         let closes = TerminalPage::answer(self, key)?;
         let close = self.close().filter(|_| closes);
         Some(match close.is_some_and(|close| around.send(around.on, close)) {
-            true => Done::CloseTerminal(self.number),
-            false => Done::Draw,
+            true => PaneOutcome::CloseTerminal(self.number),
+            false => PaneOutcome::Draw,
         })
     }
 
     /// The terminal's escape is its shell's, and the key that showed the terminals hides them.
-    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &Around) -> (bool, Done) {
+    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
         match back {
-            true => (true, Done::HideTerminals),
-            false => (TerminalPage::key(self, key), Done::Nothing),
+            true => (true, PaneOutcome::HideTerminals),
+            false => (TerminalPage::key(self, key), PaneOutcome::Nothing),
         }
     }
 
-    fn paste(&mut self, _app: &App, text: &str) -> Done {
+    fn paste(&mut self, _app: &App, text: &str) -> PaneOutcome {
         TerminalPage::paste(self, text);
-        Done::Nothing
+        PaneOutcome::Nothing
     }
 
-    fn heard(&mut self, app: &App, machine: Machine, message: &DaemonMessage, around: &Around) -> Option<Done> {
+    fn receive(
+        &mut self,
+        app: &App,
+        machine: Machine,
+        message: &DaemonMessage,
+        around: &PaneSurroundings,
+    ) -> Option<PaneOutcome> {
         let DaemonMessage::Terminal { thread, following, event } = message else { return None };
         if machine != around.on || !self.follows(*thread, *following) {
             return None;
@@ -578,12 +585,12 @@ impl CompanionPane for TerminalPage {
         if around.has_keys(Companion::Terminal(self.number)) {
             TerminalPage::focus(self);
         }
-        Some(Done::DrawAll)
+        Some(PaneOutcome::DrawAll)
     }
 
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
     /// can be.
-    fn placed(&mut self, around: &Around) {
+    fn placed(&mut self, around: &PaneSurroundings) {
         let Some(shown) = around.shown_id().filter(|_| around.reachable()) else { return };
         let asked = match self.thread() == Some(shown.id) {
             true => self.resized(),
@@ -594,25 +601,25 @@ impl CompanionPane for TerminalPage {
         }
     }
 
-    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         self.draw_around(app, around, drawing);
     }
 
     /// It goes on in the daemon, which is told the interface no longer follows it.
-    fn released(&mut self, around: &Around) -> Done {
+    fn released(&mut self, around: &PaneSurroundings) -> PaneOutcome {
         if let Some(leave) = self.leave().filter(|_| around.up(around.on)) {
             around.send(around.on, leave);
         }
-        Done::Nothing
+        PaneOutcome::Nothing
     }
 
-    fn disconnected(&mut self, _app: &App, _around: &Around) {
+    fn disconnected(&mut self, _app: &App, _around: &PaneSurroundings) {
         TerminalPage::disconnected(self);
     }
 }
 
 impl TerminalPage {
-    pub fn draw_around(&self, app: &App, around: &Around, drawing: &Drawing) {
+    pub fn draw_around(&self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         let Some(thread) = around.thread() else { return };
         let folder = one_line(app, &folder_as_shown(&thread.folder, around.home));
         // Named as they act in the terminal, whether it has the keys or not.
@@ -627,7 +634,7 @@ impl TerminalPage {
             several: drawing.terminals > 1,
         };
         let (down, lit) = (around.down(around.on), around.has_keys(Companion::Terminal(self.number)));
-        self.draw(app, &folder, Stands::of(&thread), down, &keys, lit);
+        self.draw(app, &folder, ThreadStanding::of(&thread), down, &keys, lit);
     }
 }
 

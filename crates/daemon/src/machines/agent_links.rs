@@ -6,7 +6,7 @@ use super::exchange::{Answer, ExchangeFailure, KeptLink, Request};
 use super::noise::PublicKey;
 use super::roster::Roster;
 use super::{Machines, NOT_A_MEMBER};
-use lithium_protocol::machines::{AgentLink, AgentLinksOf, Held, MachinesAnswer, NotKnown};
+use lithium_protocol::machines::{AgentLink, AgentLinksState, MachineAgentLinks, MachinesAnswer, UnknownLinksReason};
 use std::net::SocketAddr;
 
 impl Machines {
@@ -53,15 +53,19 @@ impl Machines {
         self.row(from, links)
     }
 
-    fn row(&self, machine: Option<&str>, links: Result<Vec<KeptLink>, NotKnown>) -> Result<MachinesAnswer, String> {
+    fn row(
+        &self,
+        machine: Option<&str>,
+        links: Result<Vec<KeptLink>, UnknownLinksReason>,
+    ) -> Result<MachinesAnswer, String> {
         let held = match links {
-            Ok(links) => Held::Known { links: named(&self.roster()?, &self.key()?.public(), &links) },
-            Err(why) => Held::NotKnown { why },
+            Ok(links) => AgentLinksState::Known { links: named(&self.roster()?, &self.key()?.public(), &links) },
+            Err(why) => AgentLinksState::NotKnown { why },
         };
-        Ok(MachinesAnswer::AgentLinks(AgentLinksOf { machine: machine.map(str::to_owned), held }))
+        Ok(MachinesAnswer::AgentLinks(MachineAgentLinks { machine: machine.map(str::to_owned), held }))
     }
 
-    async fn asked(&self, name: &str, request: &Request) -> Result<Result<Vec<KeptLink>, NotKnown>, String> {
+    async fn asked(&self, name: &str, request: &Request) -> Result<Result<Vec<KeptLink>, UnknownLinksReason>, String> {
         let (key, off, addresses) = {
             let roster = self.roster()?;
             let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
@@ -102,18 +106,18 @@ impl Machines {
         off: bool,
         addresses: Vec<SocketAddr>,
         request: &Request,
-    ) -> Result<Vec<KeptLink>, NotKnown> {
+    ) -> Result<Vec<KeptLink>, UnknownLinksReason> {
         if off {
-            return Err(NotKnown::SwitchedOff);
+            return Err(UnknownLinksReason::SwitchedOff);
         }
         if addresses.is_empty() {
-            return Err(NotKnown::CannotBeDialed);
+            return Err(UnknownLinksReason::CannotBeDialed);
         }
         match self.ask(&key, addresses, request).await {
             Ok(Answer::AgentLinks { links }) => Ok(links),
-            Ok(Answer::Unknown) | Err(ExchangeFailure::NotTaken) => Err(NotKnown::Earlier),
+            Ok(Answer::Unknown) | Err(ExchangeFailure::NotTaken) => Err(UnknownLinksReason::Earlier),
             Ok(Answer::Roster { .. }) | Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => {
-                Err(NotKnown::NoAnswer)
+                Err(UnknownLinksReason::NoAnswer)
             }
         }
     }

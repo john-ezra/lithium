@@ -1,5 +1,5 @@
 use crate::fit::columns;
-use lithium_protocol::{Context, Heard, Limits, Models};
+use lithium_protocol::{ContextUsage, LimitReading, Limits, Models};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cmp::Reverse;
@@ -16,7 +16,7 @@ const NO_SOURCE: &str = "no source";
 const NOT_AVAILABLE: &str = "not available";
 
 /// Each list runs fullest first, each form saying no more than the one before it.
-pub struct Said {
+pub struct LimitsText {
     /// Give way before the model and the mode do.
     pub fuller: Vec<Form>,
     /// Kept after the model and the mode have given way. The age stays with the number while it matters, since a number
@@ -34,8 +34,8 @@ impl Form {
 }
 
 /// `now` is seconds since the Unix epoch.
-pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
-    let words = |text: &str| Said { fuller: vec![Form(vec![text.to_owned().fg(theme.muted)])], kept: Vec::new() };
+pub fn text(limits: &Limits, now: u64, theme: &Theme) -> LimitsText {
+    let words = |text: &str| LimitsText { fuller: vec![Form(vec![text.to_owned().fg(theme.muted)])], kept: Vec::new() };
     let windows = match limits {
         Limits::NoSource => return words(&format!("limits: {NO_SOURCE}")),
         Limits::NotYetKnown => return words(&format!("limits: {NOT_YET_KNOWN}")),
@@ -45,7 +45,7 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
     // `Reverse` puts a window whose use is unknown after every other.
     let Some(most) = windows.iter().min_by_key(|window| Reverse(window.used)) else {
-        return Said { fuller: Vec::new(), kept: Vec::new() };
+        return LimitsText { fuller: Vec::new(), kept: Vec::new() };
     };
     let all: Vec<&Window> = windows.iter().collect();
     let mut uses: Vec<&Window> = windows.iter().filter(|window| window.says_more_than_its_reset()).collect();
@@ -53,7 +53,7 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
         uses.push(most);
     }
     let least = form(&[most], theme, Window::used);
-    Said {
+    LimitsText {
         fuller: vec![
             aged(form(&all, theme, Window::whole), &all, now, theme),
             aged(form(&uses, theme, Window::used), &uses, now, theme),
@@ -69,17 +69,17 @@ pub struct Gauge {
     pub reset: Option<String>,
 }
 
-pub enum Gauged {
+pub enum LimitGauges {
     Unknown(&'static str),
     Heard { windows: Vec<Gauge>, age: Option<String> },
 }
 
 /// `now` is seconds since the Unix epoch.
-pub fn gauged(limits: &Limits, now: u64, theme: &Theme) -> Gauged {
+pub fn gauges(limits: &Limits, now: u64, theme: &Theme) -> LimitGauges {
     let windows = match limits {
-        Limits::NoSource => return Gauged::Unknown(NO_SOURCE),
-        Limits::NotYetKnown => return Gauged::Unknown(NOT_YET_KNOWN),
-        Limits::Unavailable => return Gauged::Unknown(NOT_AVAILABLE),
+        Limits::NoSource => return LimitGauges::Unknown(NO_SOURCE),
+        Limits::NotYetKnown => return LimitGauges::Unknown(NOT_YET_KNOWN),
+        Limits::Unavailable => return LimitGauges::Unknown(NOT_AVAILABLE),
         Limits::Heard { windows } => windows,
     };
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
@@ -89,7 +89,7 @@ pub fn gauged(limits: &Limits, now: u64, theme: &Theme) -> Gauged {
         reset: window.reset(),
         name: window.name,
     };
-    Gauged::Heard { windows: windows.into_iter().map(gauge).collect(), age }
+    LimitGauges::Heard { windows: windows.into_iter().map(gauge).collect(), age }
 }
 
 pub struct Fill {
@@ -98,7 +98,7 @@ pub struct Fill {
     pub of: Option<(String, u8, Color)>,
 }
 
-pub fn fill(Context { used, size }: Context, theme: &Theme) -> Fill {
+pub fn fill(ContextUsage { used, size }: ContextUsage, theme: &Theme) -> Fill {
     let of = size.filter(|size| *size > 0).map(|size| {
         let full = (used as f64 / size as f64 * 100.0).round().min(100.0) as u8;
         let color = match full {
@@ -112,7 +112,7 @@ pub fn fill(Context { used, size }: Context, theme: &Theme) -> Fill {
 }
 
 /// The context goes in front of the fullest form, so it gives way first.
-pub fn with_context(mut said: Said, context: Option<Context>, theme: &Theme) -> Said {
+pub fn with_context(mut said: LimitsText, context: Option<ContextUsage>, theme: &Theme) -> LimitsText {
     let Some(context) = context else { return said };
     let (words, color) = match fill(context, theme) {
         Fill { used, of: Some((size, _, color)) } => (format!("context {used} / {size}"), color),
@@ -185,7 +185,7 @@ enum Reset {
 }
 
 impl Window {
-    fn of(Heard { limit, heard }: &Heard, now: u64) -> Self {
+    fn of(LimitReading { limit, heard }: &LimitReading, now: u64) -> Self {
         let used = limit.used().map(|used| used.percent());
         let (used, resets) = match limit.resets() {
             None => (used, Reset::Unknown),
@@ -251,20 +251,20 @@ pub(crate) fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_protocol::{Limit, Used, Window as Named};
+    use lithium_protocol::{Limit, UsedPercent, Window as Named};
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
 
     const NOW: u64 = 1_767_225_600;
 
-    fn heard(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>, ago: u64) -> Heard {
+    fn heard(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>, ago: u64) -> LimitReading {
         let window = Named { minutes: NonZeroU32::new(minutes).unwrap(), models };
-        let used = used.map(|used| Used::try_from(used).unwrap());
-        Heard { limit: Limit::new(window, used, resets.map(|resets| NOW + resets)).unwrap(), heard: NOW - ago }
+        let used = used.map(|used| UsedPercent::try_from(used).unwrap());
+        LimitReading { limit: Limit::new(window, used, resets.map(|resets| NOW + resets)).unwrap(), heard: NOW - ago }
     }
 
-    fn shown(app: &App, windows: Vec<Heard>) -> Vec<(String, Vec<Option<Color>>)> {
-        let said = said(&Limits::Heard { windows }, NOW, &app.theme());
+    fn shown(app: &App, windows: Vec<LimitReading>) -> Vec<(String, Vec<Option<Color>>)> {
+        let said = text(&Limits::Heard { windows }, NOW, &app.theme());
         assert_eq!(said.kept.len(), 2, "limits heard gave way before the model and the mode");
         let shown = |Form(spans): &Form| {
             let text = spans.iter().map(|span| span.content.as_ref()).collect::<String>();
@@ -274,7 +274,7 @@ mod tests {
         said.fuller.iter().chain(&said.kept).map(shown).collect()
     }
 
-    fn texts(app: &App, windows: Vec<Heard>) -> Vec<String> {
+    fn texts(app: &App, windows: Vec<LimitReading>) -> Vec<String> {
         shown(app, windows).into_iter().map(|(text, _)| text).collect()
     }
 

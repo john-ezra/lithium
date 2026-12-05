@@ -18,7 +18,7 @@ const FILE_MOST: usize = 50 * MIB;
 
 const PASTE_ATTACHED: usize = 32 * 1024;
 
-pub enum Pasted {
+pub enum PasteOutcome {
     Files(Vec<Upload>),
     Long(Upload),
     Text,
@@ -26,29 +26,29 @@ pub enum Pasted {
 }
 
 /// `home` is the user's home directory, which `~` names.
-pub fn pasted(text: &str, attached: &[Upload], home: Option<&str>) -> Pasted {
+pub fn pasted(text: &str, attached: &[Upload], home: Option<&str>) -> PasteOutcome {
     if let Some(paths) = paths(text, home) {
         let mut files = Vec::new();
         for path in paths {
             match read(&path) {
                 Ok(file) => files.push(file),
-                Err(why) => return Pasted::Refused(why),
+                Err(why) => return PasteOutcome::Refused(why),
             }
         }
         return match room_for(attached, &files) {
-            Some(why) => Pasted::Refused(why),
-            None => Pasted::Files(files),
+            Some(why) => PasteOutcome::Refused(why),
+            None => PasteOutcome::Files(files),
         };
     }
     if text.len() < PASTE_ATTACHED && text.chars().count() < PASTE_ATTACHED {
-        return Pasted::Text;
+        return PasteOutcome::Text;
     }
     let name = pasted_name(attached);
     let file =
         Upload { name, media_type: "text/plain".to_owned(), bytes: Bytes(text.as_bytes().to_vec()), pasted: true };
     match room_for(attached, std::slice::from_ref(&file)) {
-        Some(why) => Pasted::Refused(why),
-        None => Pasted::Long(file),
+        Some(why) => PasteOutcome::Refused(why),
+        None => PasteOutcome::Long(file),
     }
 }
 

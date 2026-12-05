@@ -8,7 +8,7 @@ pub(crate) mod watch;
 use crate::child::group::CapturedOutput;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::{PullRequestAt, PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{PullRequestAddress, PullRequestSnapshot, PullRequestState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -351,7 +351,7 @@ pub(crate) struct Target {
 impl Target {
     /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub(crate) fn parse(url: &str) -> Option<Self> {
-        let PullRequestAt { host, owner, name, number } = PullRequestAt::parse(url)?;
+        let PullRequestAddress { host, owner, name, number } = PullRequestAddress::parse(url)?;
         Some(Self { host, owner, name, number, url: url.trim().to_owned() })
     }
 

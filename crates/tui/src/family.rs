@@ -2,7 +2,7 @@
 //! parent names it. A child the interface cannot find so is no one's, and keeps a row of its own, so that it is never
 //! hidden where the parent's view of its agents cannot open it.
 
-use crate::machine::{At, Machines, ThreadAt};
+use crate::machine::{MachineScoped, Machines, ThreadAt};
 use lithium_protocol::ThreadSummary;
 use std::collections::HashMap;
 
@@ -21,7 +21,7 @@ impl Family {
         let mut parents: HashMap<ThreadAt, ThreadAt> = threads
             .iter()
             .filter_map(|(at, thread)| {
-                let parent = At::new(at.machine, thread.parent?);
+                let parent = MachineScoped::new(at.machine, thread.parent?);
                 under(thread, threads.get(&parent)?).then_some((*at, parent))
             })
             .collect();
@@ -29,7 +29,7 @@ impl Family {
         for (at, thread) in threads.iter().filter(|(_, thread)| !thread.remote_children.is_empty()) {
             for child in &thread.remote_children {
                 let Some(machine) = machines.named(&child.machine) else { continue };
-                let child = At::new(machine, child.thread);
+                let child = MachineScoped::new(machine, child.thread);
                 if threads.get(&child).is_some_and(|held| under(held, thread)) {
                     parents.entry(child).or_insert(*at);
                 }

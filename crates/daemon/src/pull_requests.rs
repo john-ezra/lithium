@@ -8,7 +8,9 @@ use crate::github::watch::{PullRequestDetails, read};
 use crate::sync;
 use crate::thread::Thread;
 use crate::watch::{self, WatchRead};
-use lithium_protocol::{LinkSource, MergeMethod, PullRequestAct, PullRequestActed, PullRequestLink, PullRequestState};
+use lithium_protocol::{
+    LinkSource, MergeMethod, PullRequestAct, PullRequestActOutcome, PullRequestLink, PullRequestState,
+};
 use std::path::{Path, PathBuf};
 
 /// Refused once its head has moved from `expected`. Gives how it stands after, which is open still where GitHub holds
@@ -218,16 +220,16 @@ pub(crate) async fn act(
     thread: &Thread,
     target: &Target,
     act: PullRequestAct,
-) -> Result<PullRequestActed, String> {
-    fn done<T>(_: T) -> PullRequestActed {
-        PullRequestActed::Done
+) -> Result<PullRequestActOutcome, String> {
+    fn done<T>(_: T) -> PullRequestActOutcome {
+        PullRequestActOutcome::Done
     }
     let folder = PathBuf::from(thread.folder());
     let folder = folder.as_path();
     match act {
         PullRequestAct::Merge { method, head } => {
             let state = merge(daemon, folder, target, &head, method, false).await?;
-            Ok(PullRequestActed::Merged { state })
+            Ok(PullRequestActOutcome::Merged { state })
         }
         PullRequestAct::Comment { body } => respond(daemon, folder, target, None, Some(&body), None).await.map(done),
         PullRequestAct::Reply { discussion, body } => {
@@ -244,7 +246,7 @@ pub(crate) async fn act(
         }
         PullRequestAct::Rerun => {
             let reruns = rerun(daemon, folder, target, None).await?;
-            Ok(PullRequestActed::Reran { checks: reruns.into_iter().map(Rerun::shown).collect() })
+            Ok(PullRequestActOutcome::Reran { checks: reruns.into_iter().map(Rerun::shown).collect() })
         }
         PullRequestAct::Watch { watching: false } => unwatch(thread, target).map(done).map_err(str::to_owned),
         PullRequestAct::Watch { watching: true } => match watch(daemon, thread, target, None).await {
@@ -252,7 +254,7 @@ pub(crate) async fn act(
                 let state = if state == PullRequestState::Merged { "merged" } else { "closed" };
                 Err(format!("It has {state}, so there is nothing to watch."))
             }
-            Ok(_) => Ok(PullRequestActed::Done),
+            Ok(_) => Ok(PullRequestActOutcome::Done),
             Err(NotWatched::FromChild) => {
                 Err("A subagent's thread cannot watch pull requests; its parent's watches them.".to_owned())
             }

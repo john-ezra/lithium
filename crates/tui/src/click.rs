@@ -12,9 +12,9 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Click {
     Key(KeyEvent),
-    Row(Clicked),
+    Row(RowClick),
     /// Text, which the left button selects to copy, so that only the right button clicks it.
-    Text(Clicked),
+    Text(RowClick),
     /// The address a link drawn carries, which the left button follows.
     Link(Target),
 }
@@ -22,18 +22,18 @@ pub enum Click {
 /// `at` counts from the first row drawn; `among` names the window's set of rows, so a press on a row of one set and a
 /// release on a row of another is no click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Clicked {
+pub struct RowClick {
     pub among: u64,
     pub at: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pointed {
+pub enum PointerAction {
     Marked,
     Press(KeyEvent),
 }
 
-impl Pointed {
+impl PointerAction {
     pub fn enter() -> Self {
         Self::Press(KeyEvent::new(KeyCode::Enter, Modifiers::NONE))
     }

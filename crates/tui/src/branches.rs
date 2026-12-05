@@ -1,6 +1,6 @@
-use crate::click::{Clicked, Clicks, Pointed};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Around, Dialog, Done};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -18,7 +18,7 @@ const KEYS: &[Hint] =
     &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chose {
+pub enum BranchChoice {
     Back,
     Branch(Branch),
     Create(String),
@@ -76,11 +76,11 @@ impl BranchPicker {
         self.window.to_first();
     }
 
-    pub fn key(&mut self, key: &KeyEvent, listed: Option<&BranchList>, back: bool) -> Option<Option<Chose>> {
+    pub fn key(&mut self, key: &KeyEvent, listed: Option<&BranchList>, back: bool) -> Option<Option<BranchChoice>> {
         let rows = self.rows_of(listed);
         let at = self.at(&rows);
         let chose = match () {
-            () if key.matches("escape") || back => Some(Chose::Back),
+            () if key.matches("escape") || back => Some(BranchChoice::Back),
             () if key.matches("up") => {
                 self.cursor = at.map_or(rows.first(), |at| rows.get(at.saturating_sub(1))).cloned();
                 None
@@ -95,12 +95,12 @@ impl BranchPicker {
         Some(chose)
     }
 
-    fn take(&self, row: &Row, listed: Option<&BranchList>) -> Option<Chose> {
+    fn take(&self, row: &Row, listed: Option<&BranchList>) -> Option<BranchChoice> {
         match row {
             Row::Branch(name) => {
-                branches(listed).iter().find(|branch| branch.name == *name).cloned().map(Chose::Branch)
+                branches(listed).iter().find(|branch| branch.name == *name).cloned().map(BranchChoice::Branch)
             }
-            Row::Create => Some(Chose::Create(self.new_name())),
+            Row::Create => Some(BranchChoice::Create(self.new_name())),
         }
     }
 
@@ -130,7 +130,7 @@ impl BranchPicker {
 
     pub fn draw(&mut self, app: &App, listed: Option<&BranchList>) {
         let theme = app.theme();
-        dialog::dress(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, None, &self.keys);
         self.input.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -223,26 +223,28 @@ impl Dialog for BranchPicker {
         self.view.visible(false);
     }
 
-    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
-        let Some(chose) = BranchPicker::key(self, key, around.branches(), back) else { return Done::Passed };
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        let Some(chose) = BranchPicker::key(self, key, around.branches(), back) else { return DialogOutcome::Passed };
         match chose {
-            None => Done::Draw,
-            Some(Chose::Back) => Done::Close,
-            Some(Chose::Branch(branch)) if self.base => Done::Base(branch.name),
-            Some(Chose::Branch(branch)) => {
+            None => DialogOutcome::Draw,
+            Some(BranchChoice::Back) => DialogOutcome::Close,
+            Some(BranchChoice::Branch(branch)) if self.base => DialogOutcome::Base(branch.name),
+            Some(BranchChoice::Branch(branch)) => {
                 let shown = branch.local_name().to_owned();
-                Done::Switch { branch: branch.name, shown, create: false }
+                DialogOutcome::Switch { branch: branch.name, shown, create: false }
             }
-            Some(Chose::Create(name)) => Done::Switch { branch: name.clone(), shown: name, create: true },
+            Some(BranchChoice::Create(name)) => {
+                DialogOutcome::Switch { branch: name.clone(), shown: name, create: true }
+            }
         }
     }
 
-    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+    fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
         self.cursor = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
+        Some(PointerAction::enter())
     }
 
-    fn draw(&mut self, app: &App, around: &dyn Around) {
+    fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         BranchPicker::draw(self, app, around.branches());
     }
 }

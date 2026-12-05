@@ -6,7 +6,7 @@ use super::protocol::{
     ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
 use crate::agent::{CompactionOutcome, ItemInput};
-use lithium_protocol::{Context, ItemKind, Limit, Setting, Settings, Todo, TodoState, Used, Window};
+use lithium_protocol::{ContextUsage, ItemKind, Limit, Setting, Settings, Todo, TodoState, UsedPercent, Window};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -41,7 +41,7 @@ pub enum Step {
     Ended(Result<(), String>),
     /// Codex sends this when a turn started on another model or mode changes what the conversation runs on.
     Settled(Settings),
-    Context(Context),
+    Context(ContextUsage),
     /// Codex's plan, whole.
     Todos(Vec<Todo>),
 }
@@ -79,7 +79,7 @@ pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
     }
     let said = |window: RateLimitWindow| {
         let minutes = NonZeroU32::try_from(u32::try_from(window.window_duration_mins?).ok()?).ok()?;
-        let used = window.used_percent.and_then(|used| Used::of_percent(used as f64));
+        let used = window.used_percent.and_then(|used| UsedPercent::of_percent(used as f64));
         let resets = window.resets_at.and_then(|resets| u64::try_from(resets).ok());
         Limit::new(Window { minutes, models: None }, used, resets)
     };
@@ -196,7 +196,7 @@ impl Translator {
             }
             Notification::TokenUsageUpdated(TokenUsageNotification { token_usage: usage }) => {
                 let size = usage.model_context_window.filter(|size| *size > 0);
-                steps.push(Step::Context(Context { used: usage.last.total_tokens, size }));
+                steps.push(Step::Context(ContextUsage { used: usage.last.total_tokens, size }));
             }
             Notification::PlanUpdated(updated) => {
                 let todo = |step: PlanStep| {
@@ -478,7 +478,8 @@ mod tests {
         ]
         .into_iter()
         .map(|snapshot| {
-            let said = |limit: Limit| (limit.window().minutes.get(), limit.used().map(Used::percent), limit.resets());
+            let said =
+                |limit: Limit| (limit.window().minutes.get(), limit.used().map(UsedPercent::percent), limit.resets());
             limits(snapshot).into_iter().map(said).collect()
         })
         .collect();
@@ -580,8 +581,8 @@ mod tests {
         assert_eq!(
             steps,
             [
-                Step::Context(Context { used: 45_120, size: Some(258_400) }),
-                Step::Context(Context { used: 45_120, size: None })
+                Step::Context(ContextUsage { used: 45_120, size: Some(258_400) }),
+                Step::Context(ContextUsage { used: 45_120, size: None })
             ]
         );
     }
