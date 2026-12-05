@@ -1,12 +1,13 @@
 //! What a client knows of each machine's daemon, and what it owes it: whether the link is up, what the daemon offers,
 //! the models its agents list, the group's machines, the Git standing of the folders asked about, the one copy of each
 //! thread followed, what was asked and awaits its answer, and what was sent that the daemon has yet to show it took.
-//! Everything sent to a daemon goes through here. The app hands it each thing its [`crate::link::Listener`] heard, on
-//! the app's own thread, and reads what changed.
+//! Everything sent to a daemon goes through here. Whenever its [`crate::inbox::Waker`] wakes the app, the app takes
+//! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
 
 use crate::catch_up::same;
 use crate::comments::{self, MessageContext};
-use crate::link::{Disconnected, Transport};
+use crate::inbox::Inbox;
+use crate::link::{Disconnected, Heard, MachinesReply, Transport};
 use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
 use crate::models::Catalog;
 use lithium_protocol::machines::MachinesRequest;
@@ -22,6 +23,7 @@ use std::rc::Rc;
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
     transport: RefCell<Box<dyn Transport>>,
+    inbox: Inbox,
     each: HashMap<Machine, Daemon>,
     offers: Offers,
     models: Catalog,
@@ -242,15 +244,48 @@ pub enum ReceiveOutcome {
     Another(ThreadAt, Box<Thread>),
     /// A thread followed when the link dropped that the daemon would not open again, for this reason.
     NotReopened(ThreadAt, String),
-    /// The machines of the group, as this machine's daemon now lists them, changed so. Each that went is still known,
-    /// by its name too, until [`Daemons::forget`] forgets it.
-    Paired(MachinesChange),
+    /// This machine's daemon listed the group again. Machines that joined are linked to, and those that went are
+    /// these, each unlinked and still known, by its name too, until [`Daemons::forget`] forgets it.
+    Paired(Vec<Gone>),
+}
+
+impl Drop for Daemons {
+    fn drop(&mut self) {
+        self.inbox.close();
+    }
+}
+
+/// A machine that went from the group.
+pub struct Gone {
+    pub machine: Machine,
+    pub disconnected: Disconnected,
+    pub dropped: DroppedConnection,
+}
+
+/// What was heard, applied.
+pub enum Notice {
+    Said {
+        machine: Machine,
+        message: Box<DaemonMessage>,
+        outcome: ReceiveOutcome,
+    },
+    /// Whatever the connection was asked or sent and had yet to answer or take is in `dropped`.
+    Dropped {
+        machine: Machine,
+        disconnected: Disconnected,
+        dropped: DroppedConnection,
+    },
+    /// The new connection has been asked for the list, and for each thread followed.
+    Reconnected(Machine),
+    Machines(MachinesReply),
 }
 
 impl Daemons {
-    pub fn new(transport: Box<dyn Transport>, machines: Machines) -> Self {
+    /// `inbox` is the one `transport` tells what it hears.
+    pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines) -> Self {
         Self {
             transport: RefCell::new(transport),
+            inbox,
             each: HashMap::new(),
             offers: Offers::default(),
             models: Catalog::default(),
@@ -266,12 +301,32 @@ impl Daemons {
         self.transport.borrow_mut().send(machine, message)
     }
 
-    pub fn link(&mut self, machine: Machine, name: &str) {
-        self.transport.get_mut().link(machine, name);
-    }
-
-    pub fn unlink(&mut self, machine: Machine) {
-        self.transport.get_mut().unlink(machine);
+    /// The oldest thing heard that waits, applied, or `None` once nothing waits. `shown` is the thread on screen, which
+    /// a connection that came back is asked for first.
+    pub fn next(&mut self, shown: Option<ThreadAt>) -> Option<Notice> {
+        loop {
+            let (machine, heard) = self.inbox.take()?;
+            // Heard of a link that ended as its machine was forgotten.
+            if !self.machines.has(machine) {
+                continue;
+            }
+            return Some(match heard {
+                Heard::Said(message) => {
+                    let outcome = self.receive(machine, &message);
+                    Notice::Said { machine, message, outcome }
+                }
+                Heard::Dropped(disconnected) => {
+                    let dropped = self.disconnected(machine, disconnected.clone());
+                    Notice::Dropped { machine, disconnected, dropped }
+                }
+                Heard::Reconnected => {
+                    self.reconnected(machine);
+                    self.follow_again(machine, shown.filter(|shown| shown.machine == machine).map(|shown| shown.id));
+                    Notice::Reconnected(machine)
+                }
+                Heard::Machines(reply) => Notice::Machines(reply),
+            });
+        }
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.
@@ -284,7 +339,7 @@ impl Daemons {
         self.each.entry(machine).or_default()
     }
 
-    pub fn receive(&mut self, machine: Machine, message: &DaemonMessage) -> ReceiveOutcome {
+    fn receive(&mut self, machine: Machine, message: &DaemonMessage) -> ReceiveOutcome {
         match message {
             DaemonMessage::List { agents, choosing, accounts, remembered, .. } => {
                 self.offers.change(machine, |offered| {
@@ -382,6 +437,7 @@ impl Daemons {
                     }
                     held.replace(thread);
                     daemon.settle(thread.id, |send_id| thread.holds(send_id));
+                    self.resend(id);
                     return ReceiveOutcome::Reopened(id);
                 }
                 match daemon.followed.get(&thread.id) {
@@ -415,10 +471,29 @@ impl Daemons {
             }
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
-                ReceiveOutcome::Paired(self.machines.pair_with(machine::linked_to(members)))
+                let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
+                let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
+                // A link that gave up is tried again each time the group is listed.
+                let refused = self.machines.all().filter(|machine| {
+                    *machine != Machine::HERE
+                        && !gone.iter().any(|gone| gone.machine == *machine)
+                        && self.down(*machine).is_some_and(|down| !down.retrying)
+                });
+                let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
+                for (machine, name) in came.into_iter().chain(refused) {
+                    self.transport.get_mut().link(machine, &name);
+                }
+                ReceiveOutcome::Paired(gone)
             }
             _ => ReceiveOutcome::Nothing,
         }
+    }
+
+    fn went(&mut self, machine: Machine, name: &str) -> Gone {
+        self.transport.get_mut().unlink(machine);
+        let disconnected = Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false };
+        let dropped = self.disconnected(machine, disconnected.clone());
+        Gone { machine, disconnected, dropped }
     }
 
     fn asked_of(&mut self, machine: Machine) -> &mut VecDeque<Asked> {
@@ -427,7 +502,7 @@ impl Daemons {
 
     /// The connection that ended follows nothing and answers nothing it was asked. What the daemon had yet to show it
     /// took is sent again on the next connection or, if none is to come, given back.
-    pub fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> DroppedConnection {
+    fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> DroppedConnection {
         let daemon = self.daemon(machine);
         let retrying = disconnected.retrying;
         daemon.down = Some(disconnected);
@@ -443,7 +518,7 @@ impl Daemons {
     }
 
     /// The new connection is asked for the list.
-    pub fn reconnected(&mut self, machine: Machine) {
+    fn reconnected(&mut self, machine: Machine) {
         self.transport.get_mut().reconnected(machine);
         if let Some(daemon) = self.each.get_mut(&machine) {
             daemon.down = None;
@@ -452,7 +527,7 @@ impl Daemons {
     }
 
     /// Asks the new connection for each thread followed, `first` before the rest.
-    pub fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
+    fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
         let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
         for id in first.into_iter().chain(others.collect::<Vec<_>>()) {
             self.asked_of(machine).push_back(Asked { ticket: None, awaited: Awaited::Again(id) });
@@ -577,7 +652,7 @@ impl Daemons {
 
     /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it
     /// comes.
-    pub fn resend(&mut self, id: ThreadAt) {
+    fn resend(&mut self, id: ThreadAt) {
         let Some(daemon) = self.each.get_mut(&id.machine) else { return };
         let untaken = daemon.submitted.get_mut(&id.id).into_iter().flatten().filter(|sent| !sent.handed);
         for untaken in untaken {

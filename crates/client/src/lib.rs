@@ -3,12 +3,13 @@
 //! the client follows, with each event folded in once. An app holds views and input; it sends through
 //! [`daemons::Daemons`] and reads from it.
 //!
-//! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, a listener told
-//! of what was heard, and commands in.
+//! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, a waker that
+//! tells the app something was heard, and commands in.
 
 mod catch_up;
 pub mod comments;
 pub mod daemons;
+pub mod inbox;
 pub mod link;
 pub mod machine;
 pub mod models;

@@ -1,8 +1,9 @@
 //! Against the daemon itself, through the library's surface alone, as any client meets it: the faults these catch show
 //! nothing wrong until a person reads a thread that is not what the daemon holds.
 
-use lithium_client::daemons::{Daemons, ReceiveOutcome, Ticket};
-use lithium_client::link::{Heard, Hearing, Link, Links, Listener};
+use lithium_client::daemons::{Daemons, Notice, ReceiveOutcome, Ticket};
+use lithium_client::inbox::{Inbox, Waker};
+use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
 use lithium_testing::TestFolder;
@@ -73,82 +74,60 @@ impl Daemon {
     }
 }
 
-struct Heeding(Mutex<Sender<Heard>>);
+struct Woken(Mutex<Sender<()>>);
 
-impl Listener for Heeding {
-    fn hear(&self, _: Machine, heard: Heard) -> Hearing {
-        match self.0.lock().unwrap().send(heard) {
-            Ok(()) => Hearing::Taken,
-            Err(_) => Hearing::Ended,
-        }
+impl Waker for Woken {
+    fn wake(&self) {
+        _ = self.0.lock().unwrap().send(());
     }
 }
 
-/// Does with what it hears what every client does, and hands on what the daemon says with what it changed.
+/// Takes what was heard as every client does, on its own thread whenever it is woken.
 struct Client {
     daemons: Daemons,
-    heard: Receiver<Heard>,
+    woken: Receiver<()>,
     socket: PathBuf,
-    runtime: Runtime,
 }
 
 impl Client {
     fn new(places: &Places) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let _entered = runtime.enter();
         let link = runtime.block_on(Link::connect(&places.socket())).unwrap();
-        let (tell, heard) = channel();
-        let mut links = Links::new(places.socket(), Arc::new(Heeding(Mutex::new(tell))));
+        let (wake, woken) = channel();
+        let inbox = Inbox::new(Arc::new(Woken(Mutex::new(wake))));
+        let mut links = Links::new(runtime, places.socket(), Arc::new(inbox.clone()));
         links.carry(Machine::HERE, link);
-        let daemons = Daemons::new(Box::new(links), Machines::here_only());
-        Self { daemons, heard, socket: places.socket(), runtime }
+        let daemons = Daemons::new(Box::new(links), inbox, Machines::here_only());
+        Self { daemons, woken, socket: places.socket() }
     }
 
-    fn next(&mut self) -> (DaemonMessage, ReceiveOutcome) {
+    fn notice(&mut self) -> Notice {
         loop {
-            match self.heard.recv_timeout(WAIT).expect("the daemon went quiet") {
-                Heard::Said(message) => {
-                    let outcome = self.daemons.receive(Machine::HERE, &message);
-                    if let ReceiveOutcome::Reopened(id) = outcome {
-                        self.daemons.resend(id);
-                    }
-                    return (*message, outcome);
-                }
-                Heard::Dropped(disconnected) => _ = self.daemons.disconnected(Machine::HERE, disconnected),
-                Heard::Reconnected => {
-                    self.daemons.reconnected(Machine::HERE);
-                    self.daemons.follow_again(Machine::HERE, None);
-                }
-                Heard::Machines(_) => {}
+            if let Some(notice) = self.daemons.next(None) {
+                return notice;
             }
+            self.woken.recv_timeout(WAIT).expect("the daemon went quiet");
         }
     }
 
     fn until<T>(&mut self, mut found: impl FnMut(&Daemons, DaemonMessage, ReceiveOutcome) -> Option<T>) -> T {
         loop {
-            let (message, outcome) = self.next();
-            if let Some(found) = found(&self.daemons, message, outcome) {
+            if let Notice::Said { message, outcome, .. } = self.notice()
+                && let Some(found) = found(&self.daemons, *message, outcome)
+            {
                 return found;
             }
         }
     }
 
     fn wait_down(&mut self) {
-        loop {
-            match self.heard.recv_timeout(WAIT).expect("the link never dropped") {
-                Heard::Dropped(disconnected) => {
-                    _ = self.daemons.disconnected(Machine::HERE, disconnected);
-                    return;
-                }
-                Heard::Said(message) => _ = self.daemons.receive(Machine::HERE, &message),
-                _ => {}
-            }
-        }
+        while !matches!(self.notice(), Notice::Dropped { .. }) {}
     }
 
     /// As the daemon holds it, asked on a connection of its own.
     fn daemons_copy(&self, id: ThreadAt) -> Thread {
-        self.runtime.block_on(async { Link::connect(&self.socket).await?.open(id.id).await }).unwrap()
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async { Link::connect(&self.socket).await?.open(id.id).await }).unwrap()
     }
 
     fn start(&mut self, places: &Places, work: &str) -> Option<Ticket> {
