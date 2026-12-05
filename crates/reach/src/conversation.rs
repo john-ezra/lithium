@@ -248,14 +248,13 @@ fn converse_with_the_test_agent(
     send(&mut terminal, MESSAGE)?;
     terminal.wait_for(reply_ends, WAIT)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
-    // Read from the screen, as the interface redraws only what changed.
     let heard = format!("{HEARD}{TYPED}");
     terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_until_shown(PROMPT.trim_end(), WAIT)?;
+    terminal.wait_for(PROMPT.trim_end(), WAIT)?;
     send(&mut terminal, TYPED)?;
-    terminal.wait_until_shown(&heard, WAIT)?;
+    terminal.wait_for(&heard, WAIT)?;
     terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_until_shown("terminal open", WAIT)?;
+    terminal.wait_for("terminal open", WAIT)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     let (thread, kept) = file.found()?;
@@ -263,11 +262,11 @@ fn converse_with_the_test_agent(
     let (coming_back, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let coming_back =
         Running::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
-    terminal.wait_until_shown("terminal open", WAIT)?;
+    terminal.wait_for("terminal open", WAIT)?;
     terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_until_shown(&heard, WAIT)?;
+    terminal.wait_for(&heard, WAIT)?;
     send(&mut terminal, EXIT)?;
-    terminal.wait_until_shown("shell exited", WAIT)?;
+    terminal.wait_for("shell exited", WAIT)?;
     // The shell has exited, so the terminal takes no more keys, and the interface quits on this one.
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     coming_back.finish(connects())?;
@@ -295,8 +294,6 @@ fn converse_with_the_test_agent(
     for word in drawn_words(lithiumd::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
-    // Each is drawn where the view, as it says the changes are being read, left the screen empty, so it is drawn whole;
-    // text drawn over other text is drawn only where it differs.
     terminal.type_keys(ALT_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;

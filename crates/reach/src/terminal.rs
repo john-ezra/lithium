@@ -13,13 +13,12 @@ pub struct Terminal {
 }
 
 struct Drawn {
-    /// Without the escape sequences that placed and styled it.
+    /// Without the escape sequences that placed and styled it. A program that draws only what changed leaves a cell as
+    /// it was between the words it draws, so this tells one drawing from the next but cannot say what is shown.
     text: Vec<u8>,
-    /// How much of `text` earlier waits have matched.
+    /// How much of `text` earlier takes have matched.
     seen: usize,
     escape: Escape,
-    /// A program that draws only what changed can leave a cell as it was between the words it draws, so a line it shows
-    /// need not be drawn as one run of `text`.
     screen: vt100::Parser,
 }
 
@@ -84,13 +83,12 @@ impl Terminal {
         self.keyboard.write_all(keys)
     }
 
-    /// Looks only after whatever an earlier wait matched, and matches `text` if found.
+    /// Whether `text` was drawn after whatever an earlier take matched, which it then matches.
     pub fn take(&self, text: &str) -> bool {
         self.screen.0.lock().expect("the screen is consistent").take(text)
     }
 
-    /// Looks at the whole screen, whatever an earlier wait matched.
-    pub fn wait_until_shown(&self, text: &str, within: Duration) -> Result<(), String> {
+    pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         let (drawn, drawing) = &*self.screen;
         let mut drawn = drawn.lock().expect("the screen is consistent");
@@ -102,24 +100,6 @@ impl Terminal {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(format!("\"{text}\" was not shown within {within:?}; the screen shows:\n{shown}"));
-            }
-            drawn = drawing.wait_timeout(drawn, left).expect("the screen is consistent").0;
-        }
-    }
-
-    pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + within;
-        let (drawn, drawing) = &*self.screen;
-        let mut drawn = drawn.lock().expect("the screen is consistent");
-        loop {
-            if drawn.take(text) {
-                return Ok(());
-            }
-            let unseen = &drawn.text[drawn.seen..];
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let tail = String::from_utf8_lossy(&unseen[unseen.len().saturating_sub(400)..]);
-                return Err(format!("\"{text}\" was not drawn within {within:?}; the last text drawn was {tail:?}"));
             }
             drawn = drawing.wait_timeout(drawn, left).expect("the screen is consistent").0;
         }

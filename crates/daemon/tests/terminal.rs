@@ -525,6 +525,8 @@ impl Spawned {
             .env("HOME", &home)
             .env("ENV", "")
             .env("HISTFILE", "/dev/null")
+            // No prompt, for the reason `lithium_testing::shell` gives.
+            .env("PS1", "")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
