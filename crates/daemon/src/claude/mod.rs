@@ -751,6 +751,8 @@ impl Kept {
                             }
                             continue;
                         }
+                        // Claude is in no turn to take the message into, so it waits for a turn of its own.
+                        FromUser::Steer(_) if reading.over => continue,
                         FromUser::Steer(message) => return Next::Steer(message),
                         FromUser::Answer { request, answer } => {
                             let Some(Asked { request: id, input, for_session, .. }) = reading.asked.remove(&request)

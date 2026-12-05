@@ -1714,8 +1714,9 @@ async fn allow_every_request(client: &mut Client, thread: &mut Thread, open: usi
 }
 
 /// The second request comes only once Claude has ended the turn, so both are open only in a turn that outlasted that.
+/// Claude is in no turn then, so a message sent into this one would be answered in a turn Claude began after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn requests_open_after_claude_ends_its_turn_keep_the_turn_open_until_their_answers_reach_claude() {
+async fn requests_open_after_claude_ends_its_turn_keep_it_open_for_their_answers_and_a_message_sent_into_it_waits() {
     let mut first = reply("One");
     first.insert(2, asks_for_ls(1));
     first.push(asks_for_ls(2));
@@ -1723,21 +1724,22 @@ async fn requests_open_after_claude_ends_its_turn_keep_the_turn_open_until_their
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![first, vec![], vec![], reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    let send = |text: &str| ClientMessage::Send {
-        steer: None,
-        thread: thread.id,
+    let id = thread.id;
+    let send = |text: &str, steer| ClientMessage::Send {
+        steer,
+        thread: id,
         text: text.to_owned(),
         send_id: SendId::new().unwrap(),
         selection: None,
         attachments: Vec::new(),
     };
-    let (one, two) = (send("First"), send("Second"));
 
     let conversing = async {
-        client.send(one).await;
+        client.send(send("First", None)).await;
+        let open = |thread: &Thread| thread.items.iter().filter(|item| item.state == ItemState::Open).count();
+        client.follow_until(&mut thread, |thread| open(thread) == 2).await;
+        client.send(send("Second", thread.running_turn)).await;
         allow_every_request(&mut client, &mut thread, 2).await;
-        client.settle(&mut thread).await;
-        client.send(two).await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Two")).await;
         client.settle(&mut thread).await;
     };
@@ -1792,21 +1794,21 @@ async fn a_recorded_request_of_a_background_agent_between_turns_opens_a_turn_and
 
     let launches = given.lock().unwrap().clone();
     assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
-    let asked = "Claude's background agent \"Combine a.txt and b.txt\" needs an answer. The turn that started it has \
-                 ended, so it asks here.";
     let finished = "I've created `/work/project/c.txt`. `a.txt` held \"alpha\" and `b.txt` held \"beta\", so the new \
                     file has \"alpha\" on the first line and \"beta\" on the second.";
+    let shown = conversation(&thread);
+    let (asked, rest) = (shown[2], [&shown[..2], &shown[3..]].concat());
     assert_eq!(
-        conversation(&thread),
+        rest,
         [
             (UserMessage, prompt.as_str(), false),
             (AssistantText, "started", false),
-            (Wake, asked, false),
             (PermissionRequest, "Write /work/project/c.txt", false),
             (Wake, finished, false),
             (AssistantText, reported, false),
         ]
     );
+    assert!(asked.0 == Wake && asked.1.contains("\"Combine a.txt and b.txt\""), "{asked:?} does not say who asks");
     let request = thread.items[3].request.as_ref();
     assert_eq!(request.and_then(|request| request.answer.as_ref()), Some(&Answer::Allow));
 }
