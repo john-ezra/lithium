@@ -5,20 +5,24 @@
 
 use crate::actions::Line as Row;
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::companions::{self, CompanionPane, Done, Drawing};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::limits::duration;
+use crate::link::{DROPPED, UNREACHED};
 use crate::list::standing_word;
+use crate::machine::Machine;
+use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_protocol::{
-    CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct, PullRequestActed,
-    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
-    Remark, Reviewer, Thread, Verdict, checks_standing,
+    CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
+    PullRequestAct, PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -27,6 +31,7 @@ use opentui::style::Span;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// As T3 Code reads an open pull request's checks again: sooner while any runs, or before any has shown.
 const RUNNING_EVERY: u64 = 45;
@@ -122,6 +127,9 @@ impl<'de> Deserialize<'de> for PullRequestId {
 
 pub struct PullRequestPane {
     pub view: View,
+    id: PullRequestId,
+    /// The last request any pull request's pane asked, which numbers the next.
+    requests: Rc<Cell<u64>>,
     bar: View,
     title: Text,
     status: Text,
@@ -217,7 +225,7 @@ struct Built {
 }
 
 impl PullRequestPane {
-    pub fn new(app: &App, named: KeysLine, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, id: PullRequestId, named: KeysLine, clicks: &Clicks, requests: &Rc<Cell<u64>>) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -254,6 +262,8 @@ impl PullRequestPane {
         let face = Face::Summary;
         Self {
             view,
+            id,
+            requests: requests.clone(),
             bar,
             title,
             status,
@@ -285,10 +295,6 @@ impl PullRequestPane {
             changes_asked,
             more: None,
         }
-    }
-
-    pub fn room(&self) -> &Room {
-        &self.room
     }
 
     pub fn ask(&mut self, request: u64, now: u64) {
@@ -862,7 +868,7 @@ impl PullRequestPane {
     }
 }
 
-/// What the screen tells the pane of what is around it as it draws.
+/// What the pane draws with, of what is around it.
 pub struct Around<'a> {
     pub title: &'a str,
     pub status: &'a str,
@@ -1206,6 +1212,287 @@ fn plural(count: usize, noun: &str) -> String {
 fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+impl CompanionPane for PullRequestPane {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn room(&self) -> &Room {
+        &self.room
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the pull request", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::PullRequest)
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        companions::commands(self.opened_by(), &[Command::Threads, Command::Changes, Command::Terminal])
+    }
+
+    fn engaged(&mut self, app: &App, around: &companions::Around) {
+        self.read_again(app, around);
+    }
+
+    fn focus(&self, app: &App) {
+        PullRequestPane::focus(self, app);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &companions::Around) -> (bool, Done) {
+        if back {
+            return (true, Done::Close);
+        }
+        let watch = self.watch(around);
+        let (took, asked) = PullRequestPane::key(self, app, key, watch);
+        match asked {
+            Some(Asked::Read) => self.read_again(app, around),
+            Some(Asked::Changes) => self.read_changes(app, None, around),
+            Some(Asked::Close) => return (true, Done::Close),
+            Some(Asked::Act(act)) => self.act(app, act, around),
+            None => self.read_more(app, around),
+        }
+        (took, Done::Draw)
+    }
+
+    fn point(&mut self, app: &App, row: Clicked, around: &companions::Around) -> (Option<Pointed>, Done) {
+        let pointed = PullRequestPane::point(self, row);
+        self.read_more(app, around);
+        (pointed, Done::Nothing)
+    }
+
+    fn heard(
+        &mut self,
+        app: &App,
+        _machine: Machine,
+        message: &DaemonMessage,
+        around: &companions::Around,
+    ) -> Option<Done> {
+        match message {
+            DaemonMessage::PullRequest { request, pull_request, .. } => {
+                self.read_answered(app, *request, Ok(pull_request), around)
+            }
+            DaemonMessage::NoPullRequest { request, reason, .. } => {
+                self.read_answered(app, *request, Err(reason), around)
+            }
+            DaemonMessage::PullRequestDiff { request, diff, more, .. } => {
+                self.changes_read(app, *request, Ok((diff, *more)), around)
+            }
+            DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
+                self.changes_read(app, *request, Err(reason), around)
+            }
+            DaemonMessage::PullRequestActed { request, acted, .. } => self.acted_open(app, *request, Ok(acted), around),
+            DaemonMessage::PullRequestNotActed { request, reason, .. } => {
+                self.acted_open(app, *request, Err(reason), around)
+            }
+            _ => None,
+        }
+    }
+
+    /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
+    /// or stop the watch by how the thread holds it.
+    fn event(&mut self, app: &App, event: &ThreadEvent, around: &companions::Around) -> Done {
+        match event {
+            ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
+                if PullRequestId::named(host, repository, *number) == self.id =>
+            {
+                self.synced(app, snapshot, around);
+                Done::Nothing
+            }
+            ThreadEvent::PullRequestFound { found: Some(found) }
+                if let Some(snapshot) = &found.snapshot
+                    && PullRequestId::of(found) == self.id =>
+            {
+                self.synced(app, snapshot, around);
+                Done::Nothing
+            }
+            ThreadEvent::PullRequestWatched { host, repository, number, .. }
+                if PullRequestId::named(host, repository, *number) == self.id =>
+            {
+                Done::Draw
+            }
+            _ => Done::Nothing,
+        }
+    }
+
+    /// Its bar names it as the details do, and says how it stands as last read.
+    fn draw(&mut self, app: &App, around: &companions::Around, drawing: &Drawing) {
+        let theme = app.theme();
+        let lit = around.has_keys(Companion::PullRequest(self.id));
+        let others = [drawing.key(Command::Threads), drawing.key(Command::NextPane)];
+        // Until it is read, what the daemon last synced of it stands in.
+        let thread = around.thread();
+        let linked = thread.as_ref().and_then(|thread| self.id.in_thread(thread));
+        let synced = linked.and_then(|link| link.snapshot.as_ref()).map(|snapshot| snapshot.title.as_str());
+        let number = self.id.number();
+        let title = match self.title().or(synced) {
+            Some(title) => format!("#{number} {}", one_line(app, title)),
+            None => format!("Pull request #{number}"),
+        };
+        let standing = self.standing().or(linked.and_then(PullRequestLink::standing));
+        drop(thread);
+        let status = match (around.down(around.on), self.changes_status(), standing) {
+            (Some(down), ..) => down.to_owned(),
+            (None, Some(changes), _) => changes,
+            (None, None, Some(standing)) => standing_word(standing, &theme).0.to_owned(),
+            (None, None, None) => "reading".to_owned(),
+        };
+        let (now, watch) = (around.now(), self.watch(around));
+        PullRequestPane::draw(self, app, Around { title: &title, status: &status, lit, others, now, watch });
+    }
+
+    fn disconnected(&mut self, app: &App, around: &companions::Around) {
+        self.changes_unanswered(app, DROPPED);
+        self.act_unanswered(app, DROPPED);
+        self.refocus(app, around);
+    }
+
+    fn reconnected(&mut self, app: &App, around: &companions::Around) {
+        self.read_again(app, around);
+    }
+}
+
+impl PullRequestPane {
+    fn request(&self) -> u64 {
+        self.requests.set(self.requests.get() + 1);
+        self.requests.get()
+    }
+
+    pub fn read(&mut self, app: &App, around: &companions::Around) {
+        let Some(thread) = around.shown_id().filter(|thread| around.up(thread.machine)) else { return };
+        let request = self.request();
+        let ((host, repository), number) = (self.id.place(), self.id.number());
+        self.ask(request, around.now());
+        let message = ClientMessage::PullRequest { thread: thread.id, request, host, repository, number };
+        if !around.send(thread.machine, message) {
+            self.unanswered(app, DROPPED);
+        }
+    }
+
+    /// As T3 Code's refresh reads its code tab again once it has shown.
+    fn read_again(&mut self, app: &App, around: &companions::Around) {
+        let changes = self.reads_changes();
+        self.read(app, around);
+        if changes {
+            self.read_changes(app, None, around);
+        }
+    }
+
+    /// Where its changes come a page at a time and the user has come near the last file read.
+    fn read_more(&mut self, app: &App, around: &companions::Around) {
+        if let Some(page) = self.wants_more() {
+            self.read_changes(app, Some(page), around);
+        }
+    }
+
+    fn read_changes(&mut self, app: &App, page: Option<u32>, around: &companions::Around) {
+        let Some(thread) = around.shown_id() else { return };
+        let up = around.up(thread.machine);
+        let request = self.request();
+        let ((host, repository), number) = (self.id.place(), self.id.number());
+        match page {
+            Some(_) => self.ask_more(request),
+            None => self.ask_changes(request),
+        }
+        let message = ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number, page };
+        if !up {
+            self.changes_unanswered(app, UNREACHED);
+        } else if !around.send(thread.machine, message) {
+            self.changes_unanswered(app, DROPPED);
+        }
+    }
+
+    fn read_answered(
+        &mut self,
+        app: &App,
+        request: u64,
+        said: Result<&PullRequestDetail, &String>,
+        around: &companions::Around,
+    ) -> Option<Done> {
+        let moved = self.answered(app, request, said.map_err(String::as_str))?;
+        if moved {
+            self.read_changes(app, None, around);
+        }
+        Some(Done::Draw)
+    }
+
+    fn changes_read(
+        &mut self,
+        app: &App,
+        request: u64,
+        said: Result<(&Diff, Option<u32>), &String>,
+        around: &companions::Around,
+    ) -> Option<Done> {
+        if !self.changes_answered(app, request, said.map_err(String::as_str)) {
+            return None;
+        }
+        self.read_more(app, around);
+        Some(Done::Draw)
+    }
+
+    fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, around: &companions::Around) {
+        if self.differs(snapshot) {
+            self.read(app, around);
+        }
+    }
+
+    /// Whether the thread's agent watches it, where the thread can watch it or does, as T3 Code offers its toggle only
+    /// to a thread that is not a subagent's, settled, or archived.
+    fn watch(&self, around: &companions::Around) -> Option<bool> {
+        let thread = around.thread()?;
+        let watching = self.id.in_thread(&thread).is_some_and(|link| link.watching().is_some());
+        let starts =
+            thread.delegated_from.is_none() && thread.place.settled.is_none() && thread.place.archived.is_none();
+        (watching || starts).then_some(watching)
+    }
+
+    fn act(&mut self, app: &App, act: PullRequestAct, around: &companions::Around) {
+        let Some(thread) = around.shown_id() else { return };
+        let up = around.up(thread.machine);
+        let request = self.request();
+        let ((host, repository), number) = (self.id.place(), self.id.number());
+        self.acting(request, act.clone());
+        let message = ClientMessage::PullRequestAct { thread: thread.id, request, host, repository, number, act };
+        if !up || !around.send(thread.machine, message) {
+            self.not_acted(app, UNREACHED);
+            self.refocus(app, around);
+        }
+    }
+
+    fn acted_open(
+        &mut self,
+        app: &App,
+        request: u64,
+        said: Result<&PullRequestActed, &String>,
+        around: &companions::Around,
+    ) -> Option<Done> {
+        if !self.acted(app, request, said.map_err(String::as_str)) {
+            return None;
+        }
+        self.read_again(app, around);
+        self.refocus(app, around);
+        Some(Done::Draw)
+    }
+
+    /// Closed, it takes the answer to its act, and shows it when it opens again.
+    pub fn heard_closed(&mut self, app: &App, message: &DaemonMessage) -> bool {
+        match message {
+            DaemonMessage::PullRequestActed { request, acted, .. } => self.acted(app, *request, Ok(acted)),
+            DaemonMessage::PullRequestNotActed { request, reason, .. } => self.acted(app, *request, Err(reason)),
+            _ => false,
+        }
+    }
+
+    /// A box whose post failed takes the keyboard back, where its pane has the keys.
+    fn refocus(&self, app: &App, around: &companions::Around) {
+        if around.has_keys(Companion::PullRequest(self.id)) {
+            PullRequestPane::focus(self, app);
+        }
+    }
 }
 
 #[cfg(test)]

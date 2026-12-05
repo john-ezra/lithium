@@ -2,15 +2,18 @@
 //! thread's next message.
 
 use crate::click::{Clicked, Clicks, Pointed};
-use crate::comments::Comment;
+use crate::comments::{self, Comment};
+use crate::companions::{self, Around, CompanionPane, Done, Drawing};
 use crate::diff_view::{DiffView, Marked};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::machine::ThreadAt;
+use crate::link::DROPPED;
+use crate::machine::{Machine, ThreadAt};
+use crate::panes::Companion;
 use crate::theme::Themed;
-use lithium_protocol::{Diff, ItemId, Since};
+use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -292,6 +295,96 @@ impl Changes {
             Some(at) if at + 1 == self.turns.len() => "the latest turn".to_owned(),
             Some(at) => format!("turn {}", at + 1),
             None => "a turn".to_owned(),
+        }
+    }
+}
+
+impl CompanionPane for Changes {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn room(&self) -> &Room {
+        &self.room
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the changes", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Changes)
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        companions::commands(self.opened_by(), &[Command::Threads, Command::Terminal])
+    }
+
+    fn engaged(&mut self, app: &App, around: &Around) {
+        if let Some(thread) = around.shown_id() {
+            self.read(app, thread, around);
+        }
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &Around) -> (bool, Done) {
+        let (took, asked) = Changes::key(self, app, key, back);
+        let done = match asked {
+            Some(Asked::Back) => Done::Close,
+            Some(Asked::Read) => {
+                if let Some(thread) = around.shown_id().filter(|_| around.reachable()) {
+                    self.read(app, thread, around);
+                }
+                Done::DrawAll
+            }
+            // The thread shown is the one whose changes show.
+            Some(Asked::Comment(comment)) => Done::Comment(comment),
+            Some(Asked::Uncomment(comment)) => Done::Uncomment(comment),
+            None => Done::DrawAll,
+        };
+        (took && !key.matches("ctrl+c"), done)
+    }
+
+    fn point(&mut self, _app: &App, row: Clicked, _around: &Around) -> (Option<Pointed>, Done) {
+        (Changes::point(self, row), Done::Nothing)
+    }
+
+    fn heard(&mut self, app: &App, _machine: Machine, message: &DaemonMessage, around: &Around) -> Option<Done> {
+        let (request, said) = match message {
+            DaemonMessage::Diff { request, diff, .. } => (*request, Ok(diff)),
+            DaemonMessage::NoDiff { request, reason, .. } => (*request, Err(reason.as_str())),
+            _ => return None,
+        };
+        let open = around.panes.shows(Companion::Changes);
+        Some(if self.answered(app, request, said) && open { Done::DrawAll } else { Done::Nothing })
+    }
+
+    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+        let down = around.down(around.on);
+        let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
+        let lit = around.has_keys(Companion::Changes);
+        Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(around.contexts));
+    }
+
+    /// As closing it with its own key does.
+    fn released(&mut self, _around: &Around) -> Done {
+        self.stop_writing();
+        Done::Nothing
+    }
+
+    fn disconnected(&mut self, app: &App, _around: &Around) {
+        self.unanswered(app, DROPPED);
+    }
+}
+
+impl Changes {
+    fn read(&mut self, app: &App, thread: ThreadAt, around: &Around) {
+        let turns = match around.thread() {
+            Some(shown) => shown.turns.iter().copied().filter(|turn| Some(*turn) != shown.running_turn).collect(),
+            None => Vec::new(),
+        };
+        let (request, turn) = self.reading(thread, turns);
+        if !around.send(thread.machine, ClientMessage::Diff { thread: thread.id, request, turn }) {
+            self.unanswered(app, DROPPED);
         }
     }
 }

@@ -3,15 +3,19 @@
 //! terminal takes.
 
 use crate::click::Clicks;
+use crate::companions::{self, Around, CompanionPane, Done, Drawing};
 use crate::confirm::Confirm;
-use crate::fit::{columns, cut_end, cut_start, one_line};
+use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::key_named;
+use crate::keys::{Command, Hint, key_named};
 use crate::keys_line::{self, Line, Named};
 use crate::list::Stands;
+use crate::machine::Machine;
+use crate::panes::Companion;
 use lithium_protocol::{
-    Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
+    Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
 };
+use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
@@ -160,10 +164,6 @@ impl TerminalPage {
             followed: followed.clone(),
             room: Room::new(0, 0),
         }
-    }
-
-    pub fn room(&self) -> &Room {
-        &self.room
     }
 
     /// As T3 Code labels them, though the first is named as it was while a thread had one.
@@ -509,6 +509,125 @@ impl From<&Typed> for ClientMessage {
     fn from(typed: &Typed) -> Self {
         let (thread, number, reply) = (typed.thread, typed.number, typed.reply);
         ClientMessage::TerminalInput { thread, number, bytes: Bytes(typed.bytes.clone()), reply }
+    }
+}
+
+impl CompanionPane for TerminalPage {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn room(&self) -> &Room {
+        &self.room
+    }
+
+    /// Its keys are its shell's.
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here", Vec::new())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Terminal)
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        let others = [
+            Command::TerminalNew,
+            Command::TerminalClose,
+            Command::TerminalScroll(Scroll::PageUp),
+            Command::TerminalScroll(Scroll::PageDown),
+            Command::TerminalScroll(Scroll::Top),
+            Command::TerminalScroll(Scroll::Bottom),
+        ];
+        companions::commands(self.opened_by(), &others)
+    }
+
+    fn focus(&self, _app: &App) {
+        TerminalPage::focus(self);
+    }
+
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &Around) -> Option<Done> {
+        let closes = TerminalPage::answer(self, key)?;
+        let close = self.close().filter(|_| closes);
+        Some(match close.is_some_and(|close| around.send(around.on, close)) {
+            true => Done::CloseTerminal(self.number),
+            false => Done::Draw,
+        })
+    }
+
+    /// The terminal's escape is its shell's, and the key that showed the terminals hides them.
+    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &Around) -> (bool, Done) {
+        match back {
+            true => (true, Done::HideTerminals),
+            false => (TerminalPage::key(self, key), Done::Nothing),
+        }
+    }
+
+    fn paste(&mut self, _app: &App, text: &str) -> Done {
+        TerminalPage::paste(self, text);
+        Done::Nothing
+    }
+
+    fn heard(&mut self, app: &App, machine: Machine, message: &DaemonMessage, around: &Around) -> Option<Done> {
+        let DaemonMessage::Terminal { thread, following, event } = message else { return None };
+        if machine != around.on || !self.follows(*thread, *following) {
+            return None;
+        }
+        self.take(app, event);
+        // The terminal can take the keys only once the daemon has sent it something.
+        if around.has_keys(Companion::Terminal(self.number)) {
+            TerminalPage::focus(self);
+        }
+        Some(Done::DrawAll)
+    }
+
+    /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
+    /// can be.
+    fn placed(&mut self, around: &Around) {
+        let Some(shown) = around.shown_id().filter(|_| around.reachable()) else { return };
+        let asked = match self.thread() == Some(shown.id) {
+            true => self.resized(),
+            false => self.open(shown.id),
+        };
+        if let Some(asked) = asked {
+            around.send(around.on, asked);
+        }
+    }
+
+    fn draw(&mut self, app: &App, around: &Around, drawing: &Drawing) {
+        self.draw_around(app, around, drawing);
+    }
+
+    /// It goes on in the daemon, which is told the interface no longer follows it.
+    fn released(&mut self, around: &Around) -> Done {
+        if let Some(leave) = self.leave().filter(|_| around.up(around.on)) {
+            around.send(around.on, leave);
+        }
+        Done::Nothing
+    }
+
+    fn disconnected(&mut self, _app: &App, _around: &Around) {
+        TerminalPage::disconnected(self);
+    }
+}
+
+impl TerminalPage {
+    pub fn draw_around(&self, app: &App, around: &Around, drawing: &Drawing) {
+        let Some(thread) = around.thread() else { return };
+        let folder = one_line(app, &folder_as_shown(&thread.folder, around.home));
+        // Named as they act in the terminal, whether it has the keys or not.
+        let works = |command| match command {
+            Command::TerminalClose => true,
+            command => drawing.works(command),
+        };
+        let bindings = drawing.keys.borrow();
+        let keys = BarKeys {
+            back: bindings.key_of(Command::Terminal, works),
+            close: bindings.key_of(Command::TerminalClose, works),
+            several: drawing.terminals > 1,
+        };
+        let (down, lit) = (around.down(around.on), around.has_keys(Companion::Terminal(self.number)));
+        self.draw(app, &folder, Stands::of(&thread), down, &keys, lit);
     }
 }
 
