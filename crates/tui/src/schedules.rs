@@ -1,17 +1,21 @@
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
+use crate::machine::Machine;
 use crate::theme::Themed;
 use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use lithium_protocol::{NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask};
+use lithium_protocol::{
+    ClientMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
+};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -101,6 +105,10 @@ pub struct Schedules {
     asked: HashMap<u64, &'static str>,
     next_request: u64,
     room: Room,
+    /// Whose daemon's tasks show.
+    on: Machine,
+    /// Followed once the view has first shown there; `None` until its daemon has told the tasks and its time zone.
+    machines: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,18 +231,28 @@ impl Schedules {
             asked: HashMap::new(),
             next_request: 0,
             room: room.clone(),
+            on: Machine::HERE,
+            machines: HashMap::new(),
         }
     }
 
-    pub fn show(&mut self) {
-        self.view.visible(true);
+    /// Of the daemon on `machine`, which the view follows once it has shown there.
+    pub fn told(&mut self, machine: Machine, tasks: Vec<ScheduledTask>, zone: String) -> Done {
+        self.machines.insert(machine, Some((tasks.clone(), zone.clone())));
+        if machine != self.on {
+            return Done::Took;
+        }
+        self.listed(tasks, &zone);
+        Done::Draw
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-        self.adding = None;
-        self.confirming = None;
-        self.form.visible(false);
+    /// Whether its daemon is asked for the tasks, as the view has shown there.
+    pub fn follows(&self, machine: Machine) -> bool {
+        self.machines.contains_key(&machine)
+    }
+
+    pub fn forget_machine(&mut self, machine: Machine) {
+        self.machines.remove(&machine);
     }
 
     pub fn forget(&mut self) {
@@ -341,35 +359,6 @@ impl Schedules {
             () => {}
         }
         None
-    }
-
-    /// A task takes the mark and no more, since each of the keys named does something else with it.
-    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        let Some(pointed) = self.form_rows.pointed(row) else {
-            let idle = self.adding.is_none() && self.confirming.is_none();
-            self.cursor = self.window.pointed(row).filter(|_| idle)?;
-            return Some(Pointed::Marked);
-        };
-        let form = self.adding.as_mut().filter(|form| form.sent.is_none())?;
-        let press = match pointed {
-            FormRow::Field(field) => {
-                form.field = field;
-                matches!(field, Field::Project | Field::Workspace | Field::Repeats).then_some("right")
-            }
-            FormRow::Day(day) => {
-                (form.field, form.day) = (Field::Days, day);
-                Some("space")
-            }
-        };
-        self.focus(app);
-        Some(press.and_then(key_named).map_or(Pointed::Marked, Pointed::Press))
-    }
-
-    /// So that a deletion is confirmed only once the view has shown for [`ARM_AFTER`] again.
-    pub fn shown_again(&mut self, app: &App) {
-        if let Some(confirming) = &mut self.confirming {
-            confirming.armed = armed_after(app);
-        }
     }
 
     fn act(&mut self, act: ScheduleAct, what: &'static str, reachable: bool) -> Option<Chosen> {
@@ -796,6 +785,99 @@ fn next_label(task: &ScheduledTask, now: u64) -> String {
         () if minutes < 60 => format!("Next run in {minutes}m"),
         () if hours < 24 => format!("Next run in {hours}h"),
         () => format!("Next run in {}d", (hours + 12) / 24),
+    }
+}
+
+impl Dialog for Schedules {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the scheduled tasks", self.named.all())
+    }
+
+    /// The tasks are asked for the first time the view shows on a machine, and followed from then on.
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        let on = around.on();
+        if !self.machines.contains_key(&on) && around.reachable() && around.send(on, ClientMessage::Schedules) {
+            self.machines.insert(on, None);
+        }
+        if self.on != on {
+            self.on = on;
+            match self.machines.get(&on).cloned().flatten() {
+                Some((tasks, zone)) => self.listed(tasks, &zone),
+                None => self.forget(),
+            }
+        }
+        self.view.visible(true);
+        Dialog::draw(self, app, around);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+        self.adding = None;
+        self.confirming = None;
+        self.form.visible(false);
+    }
+
+    /// So that a deletion is confirmed only once the view has shown for [`ARM_AFTER`] again.
+    fn shown_again(&mut self, app: &App) {
+        if let Some(confirming) = &mut self.confirming {
+            confirming.armed = armed_after(app);
+        }
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+        if self.passes(key) {
+            return Done::Passed;
+        }
+        let on = self.on;
+        let (projects, here) = (around.list().on(on).projects(), around.here().2.map(|project| project.id));
+        let now = around.now().saturating_mul(1_000);
+        match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
+            Some(Chosen::Back) => return Done::Settings(None),
+            Some(Chosen::Act(act)) => {
+                let request = self.request(Schedules::not_done(&act));
+                let adding = matches!(act, ScheduleAct::Add { .. });
+                if !around.send(on, ClientMessage::Schedule { request, act }) {
+                    self.unsent(request);
+                } else if adding {
+                    self.adding_as(request);
+                }
+            }
+            None => {}
+        }
+        Done::Draw
+    }
+
+    /// A task takes the mark and no more, since each of the keys named does something else with it.
+    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let Some(pointed) = self.form_rows.pointed(row) else {
+            let idle = self.adding.is_none() && self.confirming.is_none();
+            self.cursor = self.window.pointed(row).filter(|_| idle)?;
+            return Some(Pointed::Marked);
+        };
+        let form = self.adding.as_mut().filter(|form| form.sent.is_none())?;
+        let press = match pointed {
+            FormRow::Field(field) => {
+                form.field = field;
+                matches!(field, Field::Project | Field::Workspace | Field::Repeats).then_some("right")
+            }
+            FormRow::Day(day) => {
+                (form.field, form.day) = (Field::Days, day);
+                Some("space")
+            }
+        };
+        self.focus(app);
+        Some(press.and_then(key_named).map_or(Pointed::Marked, Pointed::Press))
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        let projects = around.list().on(self.on).projects();
+        let machine = around.machine_named(app, self.on);
+        let now = around.now().saturating_mul(1_000);
+        Schedules::draw(self, app, &projects, machine.as_deref(), now, around.down());
     }
 }
 

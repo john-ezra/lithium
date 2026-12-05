@@ -16,6 +16,7 @@ mod confirm;
 mod conversation;
 mod details;
 mod dialog;
+mod dialogs;
 mod diff_view;
 mod drafts;
 mod family;

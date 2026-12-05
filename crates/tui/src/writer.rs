@@ -1,12 +1,14 @@
 use crate::chooser::{Drawn, draw_choices};
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
+use crate::machine::Machine;
 use crate::window::Window;
-use lithium_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
+use lithium_protocol::{Account, ClientMessage, Model, ModelList, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -42,6 +44,8 @@ pub struct WriterPage {
     cursor: Option<Choice>,
     window: Window<usize>,
     room: Room,
+    /// Whose daemon's writer shows.
+    on: Machine,
 }
 
 /// `haiku` is the name Claude's own model list gives Haiku, an alias of its default.
@@ -78,14 +82,19 @@ impl WriterPage {
             cursor,
             window,
             room: room.clone(),
+            on: Machine::HERE,
         }
     }
 
-    pub fn agent(&self) -> Option<String> {
+    pub fn on(&self) -> Machine {
+        self.on
+    }
+
+    fn agent(&self) -> Option<String> {
         self.writer.as_ref().map(|writer| writer.agent.clone())
     }
 
-    pub fn show(
+    fn show(
         &mut self,
         app: &App,
         told: Option<(Writer, Vec<String>)>,
@@ -100,10 +109,6 @@ impl WriterPage {
         self.window.to_first();
         self.view.visible(true);
         self.draw(app);
-    }
-
-    pub fn hide(&mut self) {
-        self.view.visible(false);
     }
 
     pub fn told(&mut self, writer: Writer, writers: Vec<String>) {
@@ -148,12 +153,6 @@ impl WriterPage {
         }
         self.draw(app);
         None
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        let choice = self.window.pointed(row).and_then(|at| self.choices().into_iter().nth(at))?;
-        self.cursor = Some(choice);
-        Some(Pointed::enter())
     }
 
     fn taking(&self, choice: &Choice) -> Option<Writer> {
@@ -246,6 +245,57 @@ impl WriterPage {
         }
         let room = usize::from(height).saturating_sub(1 + self.named.rows());
         draw_choices(app, &self.rows, &lines, &self.window, room, inside, &theme);
+    }
+}
+
+impl Dialog for WriterPage {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the writer", self.named.all())
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        self.on = around.on();
+        let (told, accounts) = (around.writer(self.on), around.accounts(self.on));
+        if let Some((writer, _)) = &told
+            && around.up(self.on)
+        {
+            around.send(self.on, ClientMessage::Models { agent: writer.agent.clone() });
+        }
+        let machine = around.machine_named(app, self.on);
+        self.show(app, told, accounts, machine);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+        let (agent, on) = (self.agent(), self.on);
+        match WriterPage::key(self, app, key) {
+            Some(Wrote::Chose(writer)) if around.up(on) => {
+                if agent.as_ref() != Some(&writer.agent) {
+                    around.send(on, ClientMessage::Models { agent: writer.agent.clone() });
+                }
+                around.send(on, ClientMessage::SetWriter { writer });
+            }
+            Some(Wrote::Chose(_)) | None => {}
+            Some(Wrote::Back) => return Done::Settings(None),
+        }
+        Done::Took
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        let choice = self.window.pointed(row).and_then(|at| self.choices().into_iter().nth(at))?;
+        self.cursor = Some(choice);
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, _: &dyn Around) {
+        WriterPage::draw(self, app);
     }
 }
 

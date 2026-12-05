@@ -4,9 +4,10 @@
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::window::Window;
 use lithium_protocol::{ItemId, ItemKind, Thread, ThreadId};
@@ -104,11 +105,6 @@ impl Rewind {
         self.draw(app);
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-        (self.armed, self.showing) = (Rc::default(), None);
-    }
-
     /// A key held down, where the terminal says so, is pressed once.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
         let last = self.messages.len().saturating_sub(1);
@@ -132,12 +128,6 @@ impl Rewind {
             self.draw(app);
         }
         None
-    }
-
-    /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.cursor = self.window.pointed(row)?;
-        Some(Pointed::Marked)
     }
 
     /// While the terminal is too short to draw the chosen message, or the wheel has moved it out of view, the keys do
@@ -178,11 +168,6 @@ impl Rewind {
         }
     }
 
-    /// So that its keys act only once it has shown for [`ARM_AFTER`] again.
-    pub fn shown_again(&mut self) {
-        (self.armed, self.showing) = (Rc::default(), None);
-    }
-
     fn keys_named(&self, acting: bool) -> Vec<Hint> {
         let rewinding = [Some(KEEP), self.worktree.then_some(REVERT)];
         let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
@@ -204,6 +189,58 @@ impl Rewind {
                 keys.set_text(line.asked(cx.app(), &named, usize::from(room.width())));
             }
         });
+    }
+}
+
+impl Dialog for Rewind {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in Edit from here", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Rewind)
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        if let Some(thread) = around.thread() {
+            self.show(app, &thread);
+        }
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+        (self.armed, self.showing) = (Rc::default(), None);
+    }
+
+    /// So that its keys act only once it has shown for [`ARM_AFTER`] again.
+    fn shown_again(&mut self, _: &App) {
+        (self.armed, self.showing) = (Rc::default(), None);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, _: &mut dyn Around) -> Done {
+        match Rewind::key(self, app, key, back) {
+            Some(Chosen::Rewind { thread, message, files, prompt }) => Done::Rewind { thread, message, files, prompt },
+            Some(Chosen::Back) => Done::Close,
+            None => Done::Took,
+        }
+    }
+
+    /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row)?;
+        Some(Pointed::Marked)
+    }
+
+    fn draw(&mut self, app: &App, _: &dyn Around) {
+        Rewind::draw(self, app);
     }
 }
 

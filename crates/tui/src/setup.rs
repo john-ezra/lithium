@@ -3,13 +3,15 @@
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Awaited, Dialog, Done};
 use crate::fit::{cut_end, wrapped};
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
 use crate::keys_line::KeysLine;
+use crate::machine::ProjectAt;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_protocol::{Project, ProjectAction};
+use lithium_protocol::{ClientMessage, Project, ProjectAction};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -57,6 +59,8 @@ pub struct SetupPage {
     /// As the project held them when the page opened.
     actions: Vec<ProjectAction>,
     room: Room,
+    /// Whose setup command shows.
+    project: Option<ProjectAt>,
 }
 
 impl SetupPage {
@@ -89,11 +93,13 @@ impl SetupPage {
             waits: false,
             actions: Vec::new(),
             room: room.clone(),
+            project: None,
         }
     }
 
     /// `name` is the project's as the list shows it.
-    pub fn show(&mut self, app: &App, project: &Project, name: &str) {
+    pub fn show(&mut self, app: &App, id: ProjectAt, project: &Project, name: &str) {
+        self.project = Some(id);
         let setup = project.setup();
         self.command.set_value(setup.map_or("", |setup| setup.command.as_str()));
         self.waits = setup.is_some_and(|setup| setup.agent_waits);
@@ -103,10 +109,6 @@ impl SetupPage {
         self.view.visible(true);
         self.command.focus();
         self.draw(app);
-    }
-
-    pub fn hide(&mut self) {
-        self.view.visible(false);
     }
 
     /// What is typed goes to the command.
@@ -131,21 +133,6 @@ impl SetupPage {
         }
         self.draw(app);
         None
-    }
-
-    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        let field = self.rows.pointed(row)?;
-        self.field = field;
-        if field == Field::Command {
-            self.command.focus()
-        } else {
-            app.blur()
-        }
-        Some(if field == Field::Waits {
-            key_named("space").map_or(Pointed::Marked, Pointed::Press)
-        } else {
-            Pointed::Marked
-        })
     }
 
     /// The setup command keeps its id and whatever else the project's record says of it; a new one is named as T3
@@ -186,5 +173,56 @@ impl SetupPage {
         self.waits_text.set_text(waits).fg(color);
         let keys = if self.field == Field::Command { COMMAND_KEYS } else { WAITS_KEYS };
         self.keys.set_text(self.named.row(app, keys.to_vec(), width));
+    }
+}
+
+impl Dialog for SetupPage {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the setup command", self.named.all())
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn Around) -> Done {
+        if self.passes(key) {
+            return Done::Passed;
+        }
+        match SetupPage::key(self, app, key) {
+            Some(Set::Back) => Done::Settings(None),
+            Some(Set::Actions(actions)) => {
+                let project = self.project.expect("the setup command shows only of a project");
+                let set = ClientMessage::SetProjectActions { project: project.id, actions };
+                match around.ask(project.machine, set, Awaited::SetActions) {
+                    true => Done::Settings(None),
+                    false => Done::Settings(Some("Not saved, as the daemon could not be reached.")),
+                }
+            }
+            None => Done::Took,
+        }
+    }
+
+    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let field = self.rows.pointed(row)?;
+        self.field = field;
+        if field == Field::Command {
+            self.command.focus()
+        } else {
+            app.blur()
+        }
+        Some(if field == Field::Waits {
+            key_named("space").map_or(Pointed::Marked, Pointed::Press)
+        } else {
+            Pointed::Marked
+        })
+    }
+
+    fn draw(&mut self, app: &App, _: &dyn Around) {
+        SetupPage::draw(self, app);
     }
 }

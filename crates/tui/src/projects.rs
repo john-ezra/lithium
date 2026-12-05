@@ -2,10 +2,11 @@
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::group::Key;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::Pickable;
 use crate::machine::ProjectAt;
@@ -76,10 +77,6 @@ impl ProjectPicker {
         self.input.focus();
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
         self.input.on_change(move |cx, _| typed(cx));
     }
@@ -109,11 +106,6 @@ impl ProjectPicker {
             () => return None,
         };
         Some(chose)
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.cursor = Some(self.window.pointed(row)?);
-        Some(Pointed::enter())
     }
 
     /// T3 Code's picker offers adding a project only while nothing is typed.
@@ -180,5 +172,48 @@ impl ProjectPicker {
             self.window.row(&view, *row);
             self.rows.add(&view);
         }
+    }
+}
+
+impl Dialog for ProjectPicker {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, among the projects", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Project)
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        let offered = around.list().pickable(around.on(), around.new_project());
+        let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return Done::Passed };
+        match chose {
+            None => Done::Draw,
+            Some(Chose::Back) => Done::Close,
+            Some(Chose::Project(project)) => Done::MoveTo(project),
+            Some(Chose::Add) => Done::Run(Command::AddProject),
+        }
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.cursor = Some(self.window.pointed(row)?);
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        let offered = around.list().pickable(around.on(), around.new_project());
+        ProjectPicker::draw(self, app, &offered);
     }
 }
