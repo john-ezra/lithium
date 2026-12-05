@@ -5,8 +5,10 @@ use crate::chooser::ChooserLine;
 use crate::fit::one_line;
 use crate::keys::Hint;
 use crate::menu::matching;
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::Machine;
-use lithium_protocol::{ClientMessage, Folder, FolderListing};
+use lithium_client::request::Request;
+use lithium_protocol::{Folder, FolderListing};
 use opentui::input::KeyEvent;
 use opentui::prelude::App;
 use unicode_normalization::UnicodeNormalization;
@@ -27,8 +29,7 @@ pub struct Browser {
     machine: Machine,
     /// The folder a path from `.` starts from: the project open on the machine, if one is.
     from: Option<String>,
-    /// The request's number, and the folder.
-    asked: Option<(u64, String)>,
+    asked: Option<(Ticket, String)>,
     listed: Option<FolderListing>,
     /// Counts `..` where it shows.
     highlighted: Option<usize>,
@@ -65,17 +66,17 @@ impl Browser {
         ["up", "down", "tab", "alt+enter"].into_iter().any(|named| key.matches(named))
     }
 
-    pub fn asks(&mut self, value: &str, request: impl FnOnce() -> u64) -> Option<ClientMessage> {
-        let typed = typed(value).filter(|_| self.can_list(value))?;
+    /// `request` answers `None` where the daemon could not be asked.
+    pub fn ask(&mut self, value: &str, request: impl FnOnce(Machine, Request) -> Option<Ticket>) {
+        let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return };
         if self.asked.as_ref().is_some_and(|(_, folder)| folder == typed.folder) {
-            return None;
+            return;
         }
-        let request = request();
         let from = relative(value).then(|| self.from.clone()).flatten();
-        self.asked = Some((request, typed.folder.to_owned()));
+        let ticket = request(self.machine, Request::Browse { path: typed.folder.to_owned(), from });
+        self.asked = ticket.map(|ticket| (ticket, typed.folder.to_owned()));
         self.listed = None;
         self.highlighted = None;
-        Some(ClientMessage::Browse { path: typed.folder.to_owned(), from, request })
     }
 
     pub fn unasked(&mut self) {
@@ -84,8 +85,8 @@ impl Browser {
         self.highlighted = None;
     }
 
-    pub fn listed(&mut self, machine: Machine, request: u64, listed: FolderListing) -> bool {
-        if machine != self.machine || self.asked.as_ref().is_none_or(|(asked, _)| *asked != request) {
+    pub fn listed(&mut self, machine: Machine, ticket: Ticket, listed: FolderListing) -> bool {
+        if machine != self.machine || self.asked.as_ref().is_none_or(|(asked, _)| *asked != ticket) {
             return false;
         }
         self.listed = Some(listed);
