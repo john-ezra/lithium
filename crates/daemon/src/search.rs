@@ -1,15 +1,18 @@
 //! Where T3 Code lifts a thread the user has used lately or opened often, Lithium takes the newer thread: it records no
 //! opens, and has the times of a thread's messages only since it began to keep them.
 
+use crate::thread::Thread;
 use lithium_protocol::matching::{
     Field, MID_WORD, ThreadMatch, alphanumeric, cjk, find, fold_search_query, is_exact, marked, match_class, merged,
     own_boundary, places, score_thread, symbol, unwrap_query, word_start,
 };
 use lithium_protocol::{
-    FoundMessage, FoundThread, Head, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadId, folded,
+    FoundMessage, FoundThread, Head, ItemId, ItemKind, ItemState, Project, ProjectId, Thread as Snapshot, ThreadId,
+    folded,
 };
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const THREAD_LIMIT: usize = 20;
 
@@ -71,6 +74,32 @@ struct Hit {
     offset: usize,
     text: Vec<char>,
     count: usize,
+}
+
+/// Off the runtime's threads, newest thread first. A conversation set aside is read back only for a thread whose
+/// messages are searched.
+pub(crate) fn search(
+    mut threads: Vec<Arc<Thread>>,
+    projects: Vec<Project>,
+    query: String,
+) -> impl Future<Output = SearchResults> + Send + 'static {
+    threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.id().0));
+    let titles: HashMap<ProjectId, String> = projects.into_iter().map(|project| (project.id, project.title)).collect();
+    async move {
+        let searched = tokio::task::spawn_blocking(move || {
+            let mut searching = ThreadSearch::new(&query);
+            for thread in &threads {
+                let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
+                let read = |held: &Snapshot| searching.read(held, titles.get(&held.project).map(String::as_str));
+                match whole {
+                    true => thread.read(read),
+                    false => thread.glance(read),
+                };
+            }
+            searching.found()
+        });
+        searched.await.unwrap_or_default()
+    }
 }
 
 impl ThreadSearch {

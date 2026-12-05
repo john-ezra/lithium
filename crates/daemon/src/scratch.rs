@@ -3,9 +3,11 @@
 //! that repository, and show its branch and its changes as its own.
 
 use crate::git::{Git, WorkTree};
-use lithium_protocol::{Home, SendId};
+use crate::projects::{Projects, resolve_folder};
+use lithium_protocol::{Home, Project, SendId};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 pub(crate) const TITLE: &str = "No project";
@@ -46,6 +48,19 @@ impl Scratch {
             ));
         }
         resolved(&self.home.scratch()).into_os_string().into_string().map_err(|_| unavailable())
+    }
+
+    /// The project of the threads without one, its folder made where it is not there.
+    pub(crate) async fn project(&self, git: &Git, projects: &Arc<Projects>) -> Result<Project, String> {
+        let folder = self.folder(git).await?;
+        let projects = projects.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&folder)
+                .map_err(|error| format!("cannot make the folder for threads without a project: {error}"))?;
+            let found = projects.of_folder_titled(&resolve_folder(&folder)?, TITLE);
+            found.map_err(|error| format!("the daemon cannot keep the project: {error}"))
+        });
+        found.await.unwrap_or_else(|_| Err("the daemon failed in making the project".to_owned()))
     }
 }
 
