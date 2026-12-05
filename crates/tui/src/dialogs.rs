@@ -26,6 +26,7 @@ use crate::writer::WriterPage;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::request::Request;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
 use opentui::input::KeyEvent;
@@ -138,8 +139,10 @@ pub trait DialogSurroundings {
     fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
     /// As [`DialogSurroundings::ask`], with the answer going to the feature `by`, under the ticket given.
     fn ask_for(&mut self, machine: Machine, message: ClientMessage, by: Owner) -> Option<Ticket>;
+    /// The ticket its answers come back under, once sent.
+    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket>;
     /// Asks this machine's daemon about the group, on a connection of its own.
-    fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
+    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket;
 }
 
 /// What the daemon answers in turn to what a dialog asked of it.

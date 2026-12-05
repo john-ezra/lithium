@@ -11,9 +11,10 @@ mod usage;
 mod write;
 
 use crate::accounts::{LaunchSetup, Setup};
+use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, OpenItem, Turn, TurnFailed, TurnFuture,
-    TurnStart, WakeFuture,
+    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, Turn, TurnFailed, TurnFuture, TurnStart,
+    WakeFuture,
 };
 use crate::child::group::{Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
@@ -44,7 +45,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use translate::{Configurable, Key, Levels, Step, Translator};
+use translate::{Configurable, Levels, Step, Translator};
 use write::WriteFailure;
 
 /// Holds what it is handed for as long as it runs.
@@ -790,7 +791,7 @@ impl AntigravityAgent {
     async fn follow(&mut self, mut connection: Connection, mut prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
         let mut translator = Translator::new(&connection.session);
         let mut natives = subagents::Natives::new(turn.subagents());
-        let mut items = HashMap::new();
+        let mut items = item::Open::default();
         let mut asked: HashMap<ItemId, OpenRequest> = HashMap::new();
         // The prompts a message sent into the turn took the place of, whose answers end nothing.
         let mut superseded = Vec::new();
@@ -972,7 +973,7 @@ impl AntigravityAgent {
 async fn apply(
     steps: Vec<Step>,
     turn: &mut Turn,
-    items: &mut HashMap<Key, OpenItem>,
+    items: &mut item::Open<Key>,
     natives: &mut subagents::Natives,
     taken: &mut bool,
 ) {
@@ -982,37 +983,7 @@ async fn apply(
             turn.taken_up();
         }
         match step {
-            Step::Start { key, kind, text } => {
-                items.insert(key, turn.start_item(kind, &text));
-            }
-            Step::Append { key, text } => {
-                if let Some(item) = items.get(&key) {
-                    turn.append(item, &text);
-                }
-            }
-            Step::Input { key, given } => {
-                if let Some(item) = items.get(&key) {
-                    turn.give_input(item, given).await;
-                }
-            }
-            Step::Complete { key } => {
-                if let Some(item) = items.remove(&key) {
-                    turn.complete(item);
-                }
-            }
-            Step::Fail { key } => {
-                if let Some(item) = items.remove(&key) {
-                    turn.fail(item);
-                }
-            }
-            Step::Attach { key, media_type, content } => {
-                if let Some(item) = items.get(&key)
-                    && let Err(error) = turn.attach(item, &media_type, content).await
-                {
-                    let missing = format!("The daemon could not keep this {media_type}: {error}");
-                    let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
-                }
-            }
+            Step::Item(step) => items.apply(turn, step).await,
             Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Antigravity"),
             Step::Context(context) => turn.context(context),
             Step::Launched { call, launch } => natives.start(call, launch),

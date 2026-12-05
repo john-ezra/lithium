@@ -10,11 +10,12 @@ use crate::keys::key_named;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+use lithium_client::request::Request;
 use lithium_protocol::{
-    ClientMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
-    ThreadId,
+    IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
@@ -23,8 +24,16 @@ use opentui::prelude::*;
 #[derive(Debug, PartialEq, Eq)]
 pub enum IssuesRequest {
     Back,
-    Ask { request: u64, ask: LinearAsk },
+    Ask(Awaited, LinearAsk),
     Start { project: ProjectId, text: String },
+}
+
+/// Which of the asks whose answers are taken an ask is the latest of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awaited {
+    Status,
+    Issues,
+    Link,
 }
 
 pub struct IssuesContext<'a> {
@@ -60,12 +69,11 @@ pub struct Issues {
     window: Window<usize>,
     /// Nothing draws it but as dots, and it goes once it is sent.
     typed: String,
-    requests: u64,
     /// The latest ask whose answer says how the connection stands, the latest for the issues, and the latest link; an
     /// answer to any other is ignored.
-    asked: u64,
-    listing: u64,
-    linking: u64,
+    asked: Option<Ticket>,
+    listing: Option<Ticket>,
+    linking: Option<Ticket>,
     waiting: bool,
     /// Until the next ask.
     failed: Option<String>,
@@ -96,10 +104,9 @@ impl Issues {
             cursor: 0,
             window,
             typed: String::new(),
-            requests: 0,
-            asked: 0,
-            listing: 0,
-            linking: 0,
+            asked: None,
+            listing: None,
+            linking: None,
             waiting: false,
             failed: None,
             on: Machine::HERE,
@@ -135,38 +142,46 @@ impl Issues {
     /// Every ask yet to be answered is forgotten too, for another daemon's connection, yet to be told.
     fn forget(&mut self) {
         (self.said, self.listed, self.cursor) = (None, None, 0);
-        (self.asked, self.listing, self.linking, self.waiting) = (0, 0, 0, false);
+        (self.asked, self.listing, self.linking, self.waiting) = (None, None, None, false);
     }
 
-    fn ask(&mut self, ask: LinearAsk) -> IssuesRequest {
-        self.requests += 1;
+    fn ask(&mut self, awaited: Awaited, ask: LinearAsk) -> IssuesRequest {
         self.waiting = true;
-        IssuesRequest::Ask { request: self.requests, ask }
+        IssuesRequest::Ask(awaited, ask)
     }
 
     fn status_ask(&mut self, ask: LinearAsk) -> IssuesRequest {
-        let asked = self.ask(ask);
-        self.asked = self.requests;
-        asked
+        self.ask(Awaited::Status, ask)
     }
 
-    pub fn answered(&mut self, request: u64, answer: &LinearAnswer) -> Option<IssuesRequest> {
-        if ![self.asked, self.listing, self.linking].contains(&request) {
+    /// `None` for an ask the daemon could not be sent.
+    fn sent(&mut self, awaited: Awaited, ticket: Option<Ticket>) {
+        let latest = match awaited {
+            Awaited::Status => &mut self.asked,
+            Awaited::Issues => &mut self.listing,
+            Awaited::Link => &mut self.linking,
+        };
+        *latest = ticket;
+        if ticket.is_none() {
+            self.unanswered(DROPPED);
+        }
+    }
+
+    pub fn answered(&mut self, ticket: Ticket, answer: &LinearAnswer) -> Option<IssuesRequest> {
+        if ![self.asked, self.listing, self.linking].contains(&Some(ticket)) {
             return None;
         }
         self.waiting = false;
         match answer {
-            LinearAnswer::Status { status } if request == self.asked => {
+            LinearAnswer::Status { status } if Some(ticket) == self.asked => {
                 self.said = Some(status.clone());
                 self.failed = None;
                 if status.account.is_some() && !status.bindings.is_empty() {
-                    let asked = self.ask(LinearAsk::Issues { state: IssueListState::Open });
-                    self.listing = self.requests;
-                    return Some(asked);
+                    return Some(self.ask(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }));
                 }
                 self.listed = Some(Vec::new());
             }
-            LinearAnswer::Issues { teams } if request == self.listing => {
+            LinearAnswer::Issues { teams } if Some(ticket) == self.listing => {
                 self.listed = Some(teams.clone());
                 self.cursor = self.cursor.min(self.rows_listed().len().saturating_sub(1));
             }
@@ -315,9 +330,7 @@ impl Issues {
             Some(link) => LinearAsk::Unlink { thread, team: link.team.clone(), key: link.key.clone() },
             None => LinearAsk::Link { thread, project: team.project, team: team.team, issue },
         };
-        let asked = self.ask(ask);
-        self.linking = self.requests;
-        Some(asked)
+        Some(self.ask(Awaited::Link, ask))
     }
 
     pub fn draw(
@@ -548,10 +561,9 @@ impl Issues {
         match asked {
             Some(IssuesRequest::Back) if self.shows_key() => DialogOutcome::Settings(None),
             Some(IssuesRequest::Back) => DialogOutcome::Close,
-            Some(IssuesRequest::Ask { request, ask }) => {
-                if !around.send(self.on, ClientMessage::Linear { request, ask }) {
-                    self.unanswered(DROPPED);
-                }
+            Some(IssuesRequest::Ask(awaited, ask)) => {
+                let ticket = around.request(self.on, Request::Linear { ask });
+                self.sent(awaited, ticket);
                 DialogOutcome::Draw
             }
             Some(IssuesRequest::Start { project, text }) => {

@@ -56,10 +56,11 @@ use lithium_client::daemons::{
     DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, SubmittedMessage, ThreadCopy, Ticket,
 };
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{DROPPED, Disconnected, MachinesReply, Transport, UNREACHED, down_word};
+use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::request::Request;
 use lithium_protocol::machines::MachinesRequest;
-use lithium_protocol::machines::{Member, UnusedCode};
+use lithium_protocol::machines::{MachinesAnswer, Member, UnusedCode};
 use lithium_protocol::{
     Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head, ItemId,
     ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice, Reply,
@@ -1007,7 +1008,7 @@ impl Screen {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
                 Notice::Reconnected(machine) => self.reconnect(app, machine),
-                Notice::Machines(answered) => self.machines_answered(app, answered),
+                Notice::Machines { ticket, answer } => self.machines_answered(app, ticket, answer),
             }
         }
     }
@@ -1046,6 +1047,7 @@ impl Screen {
                     asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
                 }
             }
+            ReceiveOutcome::Requested(ticket) => self.requested(app, machine, ticket, message),
             ReceiveOutcome::Replaced(id) => self.install(app, id),
             ReceiveOutcome::Reopened(id) => self.reopened(app, id),
             ReceiveOutcome::Another(id, thread) => self.another(app, id, *thread),
@@ -1120,6 +1122,70 @@ impl Screen {
         }
     }
 
+    /// Answers to what was sent under a ticket, in whatever order they come.
+    fn requested(&mut self, app: &App, machine: Machine, ticket: Ticket, message: &DaemonMessage) {
+        match message {
+            // The panes' own.
+            DaemonMessage::File { .. }
+            | DaemonMessage::NoFile { .. }
+            | DaemonMessage::Diff { .. }
+            | DaemonMessage::NoDiff { .. }
+            | DaemonMessage::PullRequest { .. }
+            | DaemonMessage::NoPullRequest { .. }
+            | DaemonMessage::PullRequestDiff { .. }
+            | DaemonMessage::NoPullRequestDiff { .. }
+            | DaemonMessage::PullRequestActed { .. }
+            | DaemonMessage::PullRequestNotActed { .. }
+            | DaemonMessage::Terminal { .. } => {
+                let (companions, around) = self.lend_panes();
+                if let Some((companion, done)) = companions.receive(app, machine, ticket, message, &around) {
+                    self.companion_done(app, companion, done);
+                }
+            }
+            DaemonMessage::GitStatus { status, .. } => self.git_said(app, |actions| {
+                actions.status_read(ticket, Ok(status));
+                false
+            }),
+            DaemonMessage::NoGitStatus { reason, .. } => self.git_said(app, |actions| {
+                actions.status_read(ticket, Err(reason));
+                false
+            }),
+            DaemonMessage::GitProgress { step, .. } => self.git_said(app, |actions| {
+                actions.progressed(ticket, step);
+                false
+            }),
+            DaemonMessage::GitActed { done, .. } => self.git_said(app, |actions| actions.ended(ticket, Ok(done))),
+            DaemonMessage::GitFailed { title, reason, .. } => {
+                self.git_said(app, |actions| actions.ended(ticket, Err((title, reason))));
+            }
+            DaemonMessage::Browsed { listed, .. } => {
+                if self.list.browsed(machine, ticket, listed.clone()) {
+                    self.list_changed(app);
+                }
+            }
+            DaemonMessage::Files { entries, .. } => {
+                self.message_box.menu.found(ticket, entries.clone());
+                self.refresh(app);
+            }
+            DaemonMessage::Linear { answer, .. } => self.linear_said(app, ticket, answer),
+            DaemonMessage::Found { threads, messages, .. } => {
+                let found = self.dialogs.borrow_mut().search.found(ticket, threads, messages);
+                if found {
+                    self.draw_if(app, DialogKind::Search);
+                }
+            }
+            DaemonMessage::ScheduleActed { refused, .. } => {
+                self.dialogs.borrow_mut().schedules.acted(ticket, refused.as_deref());
+                self.draw_if(app, DialogKind::Schedules);
+            }
+            DaemonMessage::Repositories { projects, .. } => {
+                self.list.repositories(machine, ticket, projects.clone());
+                self.list_changed(app);
+            }
+            _ => {}
+        }
+    }
+
     /// What only the views hold of what a daemon says.
     fn pass_to_views(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
         match message {
@@ -1131,7 +1197,29 @@ impl Screen {
             | DaemonMessage::ProjectRemoved { .. }
             | DaemonMessage::Organized { .. }
             | DaemonMessage::AccountChanged { .. }
-            | DaemonMessage::Deleted { .. } => {}
+            | DaemonMessage::Deleted { .. }
+            | DaemonMessage::File { .. }
+            | DaemonMessage::NoFile { .. }
+            | DaemonMessage::Diff { .. }
+            | DaemonMessage::NoDiff { .. }
+            | DaemonMessage::PullRequest { .. }
+            | DaemonMessage::NoPullRequest { .. }
+            | DaemonMessage::PullRequestDiff { .. }
+            | DaemonMessage::NoPullRequestDiff { .. }
+            | DaemonMessage::PullRequestActed { .. }
+            | DaemonMessage::PullRequestNotActed { .. }
+            | DaemonMessage::Terminal { .. }
+            | DaemonMessage::GitStatus { .. }
+            | DaemonMessage::NoGitStatus { .. }
+            | DaemonMessage::GitProgress { .. }
+            | DaemonMessage::GitActed { .. }
+            | DaemonMessage::GitFailed { .. }
+            | DaemonMessage::Browsed { .. }
+            | DaemonMessage::Files { .. }
+            | DaemonMessage::Linear { .. }
+            | DaemonMessage::Found { .. }
+            | DaemonMessage::ScheduleActed { .. }
+            | DaemonMessage::Repositories { .. } => {}
             DaemonMessage::Event { thread, event }
                 if let Some(conversation) = self.conversation_of(ThreadAt::new(machine, *thread)) =>
             {
@@ -1169,7 +1257,7 @@ impl Screen {
                 self.accounts_listed(app, machine);
                 let shown = self.shown_id();
                 self.list.replace(machine, projects.clone(), threads.clone(), shown);
-                self.daemons.send(machine, self.list.ask_repositories(machine));
+                self.ask_repositories(machine);
                 self.list_changed(app);
             }
             DaemonMessage::NotLoaded { threads } => {
@@ -1182,7 +1270,7 @@ impl Screen {
             }
             DaemonMessage::ProjectListed { project } => {
                 self.list.update_project(machine, project.clone());
-                self.daemons.send(machine, self.list.ask_repositories(machine));
+                self.ask_repositories(machine);
                 self.list_changed(app);
             }
             DaemonMessage::ProjectUnlisted { project } => {
@@ -1209,41 +1297,6 @@ impl Screen {
             DaemonMessage::Listed { thread } => {
                 self.list.update(machine, thread.clone());
                 self.list_changed(app);
-            }
-            // The panes' own.
-            DaemonMessage::File { .. }
-            | DaemonMessage::NoFile { .. }
-            | DaemonMessage::Diff { .. }
-            | DaemonMessage::NoDiff { .. }
-            | DaemonMessage::PullRequest { .. }
-            | DaemonMessage::NoPullRequest { .. }
-            | DaemonMessage::PullRequestDiff { .. }
-            | DaemonMessage::NoPullRequestDiff { .. }
-            | DaemonMessage::PullRequestActed { .. }
-            | DaemonMessage::PullRequestNotActed { .. }
-            | DaemonMessage::Terminal { .. } => {
-                let (companions, around) = self.lend_panes();
-                if let Some((companion, done)) = companions.receive(app, machine, message, &around) {
-                    self.companion_done(app, companion, done);
-                }
-            }
-            DaemonMessage::GitStatus { request, status, .. } => self.git_said(app, |actions| {
-                actions.status_read(*request, Ok(status));
-                false
-            }),
-            DaemonMessage::NoGitStatus { request, reason, .. } => self.git_said(app, |actions| {
-                actions.status_read(*request, Err(reason));
-                false
-            }),
-            DaemonMessage::GitProgress { request, step, .. } => self.git_said(app, |actions| {
-                actions.progressed(*request, step);
-                false
-            }),
-            DaemonMessage::GitActed { request, done, .. } => {
-                self.git_said(app, |actions| actions.ended(*request, Ok(done)));
-            }
-            DaemonMessage::GitFailed { request, title, reason, .. } => {
-                self.git_said(app, |actions| actions.ended(*request, Err((title, reason))));
             }
             DaemonMessage::Content { sha256, text } => self.took_content(app, *sha256, Ok(text)),
             DaemonMessage::NoContent { sha256, reason } => self.took_content(app, *sha256, Err(reason)),
@@ -1305,31 +1358,11 @@ impl Screen {
                     }
                 }
             }
-            DaemonMessage::Browsed { request, listed } => {
-                if self.list.browsed(machine, *request, listed.clone()) {
-                    self.list_changed(app);
-                }
-            }
-            DaemonMessage::Files { request, entries, .. } => {
-                self.message_box.menu.found(*request, entries.clone());
-                self.refresh(app);
-            }
-            DaemonMessage::Linear { request, answer } => self.linear_said(app, *request, answer),
-            DaemonMessage::Found { request, threads, messages } => {
-                let found = self.dialogs.borrow_mut().search.found(*request, threads, messages);
-                if found {
-                    self.draw_if(app, DialogKind::Search);
-                }
-            }
             DaemonMessage::Schedules { tasks, time_zone } => {
                 let (tasks, zone) = (tasks.clone(), time_zone.clone());
                 self.drive(app, DialogKind::Schedules, |dialogs, _| {
                     dialogs.schedules.receive_tasks(machine, tasks, zone)
                 });
-            }
-            DaemonMessage::ScheduleActed { request, refused } => {
-                self.dialogs.borrow_mut().schedules.acted(*request, refused.as_deref());
-                self.draw_if(app, DialogKind::Schedules);
             }
             DaemonMessage::Reachability { by, listening } if machine == Machine::HERE => {
                 self.dialogs.borrow_mut().machines.reached(*by, listening.clone());
@@ -1337,10 +1370,6 @@ impl Screen {
             }
             // Of another machine's daemon, which this one has no say in.
             DaemonMessage::Reachability { .. } => {}
-            DaemonMessage::Repositories { request, projects } => {
-                self.list.repositories(machine, *request, projects.clone());
-                self.list_changed(app);
-            }
             // This machine's daemon's are the library's to pair with, and another's this one has no say in.
             DaemonMessage::Machines { .. } => {}
         }
@@ -2443,7 +2472,7 @@ impl Screen {
     fn follow_menu(&mut self, edited: bool) {
         let context = self.menu_context();
         let (daemons, on) = (&self.daemons, self.on);
-        self.message_box.follow_menu(edited, context, |ask| daemons.send(on, ask));
+        self.message_box.follow_menu(edited, context, |ask| daemons.send(on, ask), |ask| daemons.request(on, ask));
     }
 
     fn menu_context(&self) -> Option<menu::MenuContext> {
@@ -3825,8 +3854,8 @@ impl Screen {
         self.drive(app, DialogKind::Issues, |dialogs, around| dialogs.issues.asked(Some(asked), around));
     }
 
-    fn machines_answered(&mut self, app: &App, answered: MachinesReply) {
-        self.dialogs.borrow_mut().machines.answered(app, answered);
+    fn machines_answered(&mut self, app: &App, ticket: Ticket, answer: Result<MachinesAnswer, String>) {
+        self.dialogs.borrow_mut().machines.answered(app, ticket, answer);
         self.draw_if(app, DialogKind::Machines);
     }
 
@@ -3849,8 +3878,9 @@ impl Screen {
         }
         let listed = self.dialogs.borrow_mut().machines.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
         if let Some(machines_page::MachinesPageChoice::Ask(asks)) = listed {
-            for (request, asked) in asks {
-                self.daemons.ask_machines(request, asked);
+            for asked in asks {
+                let ticket = self.daemons.ask_machines(asked.clone());
+                self.dialogs.borrow_mut().machines.sent(asked, ticket);
             }
         }
         self.redraw(app);
@@ -4267,9 +4297,9 @@ impl Screen {
         UnstartedThread::carried(agent, carried, folder)
     }
 
-    fn linear_said(&mut self, app: &App, request: u64, answer: &lithium_protocol::LinearAnswer) {
+    fn linear_said(&mut self, app: &App, ticket: Ticket, answer: &lithium_protocol::LinearAnswer) {
         self.drive(app, DialogKind::Issues, |dialogs, around| {
-            let asked = dialogs.issues.answered(request, answer);
+            let asked = dialogs.issues.answered(ticket, answer);
             dialogs.issues.asked(asked, around)
         });
     }
@@ -5374,9 +5404,7 @@ impl Screen {
         if let Some(conversation) = self.conversation_of(id) {
             conversation.borrow_mut().set_reachable(app, true);
             for page in self.companions.terminals_mut() {
-                if let Some(follow) = page.follow_again(id.id) {
-                    self.daemons.send(machine, follow);
-                }
+                page.follow_again(id.id, |asked| self.daemons.request(machine, asked));
             }
         }
         // A terminal pane kept while the link was down that never opened is gone with its shell, as one
@@ -6198,10 +6226,9 @@ impl Screen {
 
     fn search_due(&mut self, app: &App, typed: u64) {
         let ask = self.dialogs.borrow_mut().search.due(typed);
-        if let Some(ask) = ask
-            && !(self.up(self.on) && self.daemons.send(self.on, ask))
-        {
-            self.dialogs.borrow_mut().search.unanswered("the daemon cannot be reached");
+        if let Some(ask) = ask {
+            let ticket = self.up(self.on).then(|| self.daemons.request(self.on, ask)).flatten();
+            self.dialogs.borrow_mut().search.asking(ticket);
         }
         if matches!(self.over.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
             self.draw_over(app);
@@ -6299,10 +6326,13 @@ impl Screen {
     }
 
     fn browse(&mut self) {
-        let Some((machine, asks)) = self.list.browse() else { return };
-        if !(self.up(machine) && self.daemons.send(machine, asks)) {
-            self.list.not_browsed();
-        }
+        let daemons = &self.daemons;
+        self.list.browse(|machine, request| daemons.up(machine).then(|| daemons.request(machine, request)).flatten());
+    }
+
+    fn ask_repositories(&mut self, machine: Machine) {
+        let ticket = self.daemons.request(machine, Request::Repositories);
+        self.list.asking_repositories(machine, ticket);
     }
 
     fn list_typed(&mut self, app: &App) {
@@ -6469,8 +6499,12 @@ impl DialogSurroundings for Screen {
         self.ask_daemon(machine, message, asked)
     }
 
-    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
-        self.daemons.ask_machines(request, asked);
+    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket> {
+        self.daemons.request(machine, request)
+    }
+
+    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
+        self.daemons.ask_machines(asked)
     }
 
     fn ask_for(&mut self, machine: Machine, message: ClientMessage, by: Owner) -> Option<Ticket> {
@@ -6762,15 +6796,25 @@ mod tests {
         assert!(!keys.contains("alt+c"), "the default key is still named:\n{keys}");
     }
 
-    fn palette_open(app: &TestApp, title: &str, thread: u64, request: u64) {
+    fn palette_open(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, title: &str, thread: u64) {
         use lithium_protocol::FoundThread;
         app.press("alt+k");
         app.type_text(title);
         app.advance(search::PAUSE);
+        let request = searched(sent).pop().expect("nothing was searched for");
         let threads = vec![FoundThread { thread: ThreadId(thread), hint: None }];
         app.proxy().send(DaemonMessage::Found { request, threads, messages: Vec::new() }).unwrap();
         settled(app);
         app.press("enter");
+    }
+
+    /// The number each search sent carries, in the order sent.
+    fn searched(sent: &RefCell<Vec<ClientMessage>>) -> Vec<u64> {
+        let numbered = |sent: &ClientMessage| match sent {
+            ClientMessage::Search { request, .. } => Some(*request),
+            _ => None,
+        };
+        sent.borrow().iter().filter_map(numbered).collect()
     }
 
     fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
@@ -7958,7 +8002,7 @@ mod tests {
         app.paste(&pasted);
         app.type_text("Hello");
         app.press("enter");
-        palette_open(&app, "Earlier question", 1, 1);
+        palette_open(&app, &sent, "Earlier question", 1);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(9), "test", PROJECT) }).unwrap();
         settled(&app);
 
@@ -8003,16 +8047,14 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
-        let requests = std::cell::Cell::new(0);
         let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
-            requests.set(requests.get() + 2);
-            palette_open(app, "Fix the flaky test", 2, requests.get() - 1);
+            palette_open(app, &sent, "Fix the flaky test", 2);
             app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(2), "test", PROJECT) }).unwrap();
             if let Some(meanwhile) = meanwhile {
                 app.proxy().send(event(meanwhile)).unwrap();
             }
             settled(app);
-            palette_open(app, "Earlier question", 1, requests.get());
+            palette_open(app, &sent, "Earlier question", 1);
             settled(app)
         };
         app.type_text("draft");
@@ -8567,10 +8609,16 @@ mod tests {
         app.advance(search::PAUSE);
         app.type_text(" notes");
         app.advance(search::PAUSE);
-        let asked: Vec<ClientMessage> =
-            unnamed(&sent.borrow()).into_iter().filter(|sent| matches!(sent, ClientMessage::Search { .. })).collect();
-        app.proxy().send(DaemonMessage::Found { request: 2, threads: found(4), messages: vec![message] }).unwrap();
-        app.proxy().send(DaemonMessage::Found { request: 1, threads: found(2), messages: vec![stale] }).unwrap();
+        let asked: Vec<String> = unnamed(&sent.borrow())
+            .into_iter()
+            .filter_map(|sent| match sent {
+                ClientMessage::Search { query, .. } => Some(query),
+                _ => None,
+            })
+            .collect();
+        let [first, last] = searched(&sent)[..] else { panic!("not searched twice: {asked:?}") };
+        app.proxy().send(DaemonMessage::Found { request: last, threads: found(4), messages: vec![message] }).unwrap();
+        app.proxy().send(DaemonMessage::Found { request: first, threads: found(2), messages: vec![stale] }).unwrap();
         let shown = settled(&app);
         app.press("down");
         app.press("enter");
@@ -8581,8 +8629,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: site }).unwrap();
         let opened = settled(&app);
 
-        let search = |query: &str, request| ClientMessage::Search { query: query.to_owned(), request };
-        assert_eq!(asked, [search("the", 1), search("the notes", 2)]);
+        assert_eq!(asked, ["the", "the notes"]);
         assert!(
             in_order(&shown, &["Threads", "Write the notes", "In messages", "Deploy the site", snippet]),
             "{shown}"

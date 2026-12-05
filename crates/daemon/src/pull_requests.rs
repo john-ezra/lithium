@@ -2,6 +2,7 @@
 //! interface: each through the user's own `gh` in the thread's folder.
 
 use crate::daemon::Daemon;
+use crate::git::Git;
 use crate::github::Target;
 use crate::github::pulls::{self, Rerun};
 use crate::github::watch::{PullRequestDetails, read};
@@ -9,9 +10,42 @@ use crate::sync;
 use crate::thread::Thread;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    LinkSource, MergeMethod, PullRequestAct, PullRequestActOutcome, PullRequestLink, PullRequestState,
+    Diff, LinkSource, MergeMethod, PullRequestAct, PullRequestActOutcome, PullRequestDetail, PullRequestLink,
+    PullRequestState,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// What it reads of the pull request's state goes to every thread that links it, as the agent's own reads do.
+pub(crate) async fn detail(
+    daemon: Arc<Daemon>,
+    folder: String,
+    host: String,
+    repository: String,
+    number: u64,
+) -> Result<PullRequestDetail, String> {
+    let target = Target::of(&host, &repository, number).ok_or_else(|| unnamed(&repository))?;
+    let detail = pulls::detail(daemon.git(), Path::new(&folder), &target).await?;
+    sync::record(&daemon, &target, &detail.snapshot());
+    Ok(detail.shown())
+}
+
+/// A page of its diff, and the next page where there is more.
+pub(crate) async fn changes(
+    git: Git,
+    folder: String,
+    host: String,
+    repository: String,
+    number: u64,
+    page: Option<u32>,
+) -> Result<(Diff, Option<u32>), String> {
+    let target = Target::of(&host, &repository, number).ok_or_else(|| unnamed(&repository))?;
+    pulls::changes(&git, Path::new(&folder), &target, page).await
+}
+
+pub(crate) fn unnamed(repository: &str) -> String {
+    format!("{repository} names no repository on GitHub.")
+}
 
 /// Refused once its head has moved from `expected`. Gives how it stands after, which is open still where GitHub holds
 /// the merge, as a merge queue does.

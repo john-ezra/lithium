@@ -10,7 +10,11 @@ const LISTING_READ: usize = 4 * 1024 * 1024;
 
 const MOST_FOUND: usize = 80;
 
+/// Nothing for a relative path, which names no folder for the user.
 pub(crate) async fn find(git: &Git, folder: &Path, query: &str) -> (Vec<FileEntry>, bool) {
+    if !folder.is_absolute() {
+        return (Vec::new(), false);
+    }
     let files = match git.unignored(folder, LISTING_READ).await {
         Some(files) => files,
         None => {

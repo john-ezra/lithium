@@ -20,13 +20,14 @@ use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
 use lithium_client::comments::{Comment, MessageContext};
-use lithium_client::daemons::Daemons;
+use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::request::Request;
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -98,11 +99,12 @@ pub trait CompanionPane {
         PaneOutcome::Nothing
     }
 
-    /// What the daemon of the page says, where it is this pane's.
+    /// What the daemon of the page answers under `ticket`, where it is this pane's.
     fn receive(
         &mut self,
         _app: &App,
         _machine: Machine,
+        _ticket: Ticket,
         _message: &DaemonMessage,
         _around: &PaneSurroundings,
     ) -> Option<PaneOutcome> {
@@ -228,6 +230,11 @@ impl PaneSurroundings<'_> {
         self.daemons.send(machine, message)
     }
 
+    /// The ticket its answers come back under, once sent.
+    pub fn request(&self, machine: Machine, request: Request) -> Option<Ticket> {
+        self.daemons.request(machine, request)
+    }
+
     /// Seconds since the Unix epoch.
     pub fn now(&self) -> u64 {
         (self.now)()
@@ -268,7 +275,6 @@ pub struct Companions {
     launcher: Launcher,
     /// One for each terminal's pane open.
     terminals: BTreeMap<TerminalNumber, TerminalPage>,
-    terminals_followed: Rc<Cell<u64>>,
     /// One for each child's pane open.
     children: HashMap<ThreadAt, ChildPane>,
     /// One for each pull request's pane open.
@@ -276,9 +282,7 @@ pub struct Companions {
     /// Those closed, which open again as they were, so that what was being written and the answer to an act outlive
     /// closing them, as T3 Code keeps its forms mounted.
     pull_requests_closed: HashMap<PullRequestId, PullRequestPane>,
-    pull_requests_asked: Rc<Cell<u64>>,
     files: HashMap<FileId, FilePane>,
-    files_asked: Rc<Cell<u64>>,
     keys: Rc<RefCell<Keys>>,
     clicks: Clicks,
     /// Where each pane's view is added as it opens.
@@ -293,13 +297,10 @@ impl Companions {
             changes,
             launcher,
             terminals: BTreeMap::new(),
-            terminals_followed: Rc::default(),
             children: HashMap::new(),
             pull_requests: HashMap::new(),
             pull_requests_closed: HashMap::new(),
-            pull_requests_asked: Rc::default(),
             files: HashMap::new(),
-            files_asked: Rc::default(),
             keys: keys.clone(),
             clicks: clicks.clone(),
             main: None,
@@ -363,19 +364,19 @@ impl Companions {
                 let pane = self
                     .pull_requests_closed
                     .remove(&id)
-                    .unwrap_or_else(|| PullRequestPane::new(app, id, named(), &self.clicks, &self.pull_requests_asked));
+                    .unwrap_or_else(|| PullRequestPane::new(app, id, named(), &self.clicks));
                 let view = pane.view.clone();
                 self.pull_requests.insert(id, pane);
                 Some(view)
             }
             Companion::Terminal(number) => {
-                let page = TerminalPage::new(app, number, &self.terminals_followed, &self.clicks);
+                let page = TerminalPage::new(app, number, &self.clicks);
                 let view = page.view.clone();
                 self.terminals.insert(number, page);
                 Some(view)
             }
             Companion::File(id) => {
-                let pane = FilePane::new(app, id, named(), &self.clicks, &self.files_asked);
+                let pane = FilePane::new(app, id, named(), &self.clicks);
                 let view = pane.view.clone();
                 self.files.insert(id, pane);
                 Some(view)
@@ -413,22 +414,23 @@ impl Companions {
         }
     }
 
-    /// The pane the daemon's message is for, and what then. A pull request's pane that is closed takes the answer to an
+    /// The pane the daemon's answer is for, and what then. A pull request's pane that is closed takes the answer to an
     /// act too, and shows it when it opens again.
     pub fn receive(
         &mut self,
         app: &App,
         machine: Machine,
+        ticket: Ticket,
         message: &DaemonMessage,
         around: &PaneSurroundings,
     ) -> Option<(Companion, PaneOutcome)> {
         let heard = self.every().into_iter().find_map(|companion| {
-            let done = self.get_mut(companion)?.receive(app, machine, message, around)?;
+            let done = self.get_mut(companion)?.receive(app, machine, ticket, message, around)?;
             Some((companion, done))
         });
         if heard.is_none() {
             for pane in self.pull_requests_closed.values_mut() {
-                if pane.heard_closed(app, message) {
+                if pane.heard_closed(app, ticket, message) {
                     break;
                 }
             }

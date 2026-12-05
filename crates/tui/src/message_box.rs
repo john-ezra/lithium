@@ -15,7 +15,9 @@ use crate::page;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
 use lithium_client::comments::{self, Comment, MessageContext, ThreadReference};
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::request::Request;
 use lithium_protocol::{ClientMessage, ItemId, SendId, ThreadId, Upload};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -313,12 +315,13 @@ impl MessageBox {
         edited: bool,
         context: Option<menu::MenuContext>,
         mut send: impl FnMut(ClientMessage) -> bool,
+        request: impl FnOnce(Request) -> Option<Ticket>,
     ) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
         let asks = match context {
-            Some(context) => self.menu.follow(&text, cursor, edited, context),
-            None => self.menu.follow("", 0, edited, menu::MenuContext::default()),
+            Some(context) => self.menu.follow(&text, cursor, edited, context, request),
+            None => self.menu.follow("", 0, edited, menu::MenuContext::default(), request),
         };
         for ask in asks {
             if !send(ask) {

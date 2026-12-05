@@ -1,6 +1,6 @@
 use super::Connection;
-use crate::daemon::{Daemon, TerminalOpening, no_such_thread};
-use crate::terminal::Feed;
+use crate::daemon::{Daemon, no_such_thread};
+use crate::terminal::{Feed, TerminalOpening};
 use crate::thread::ListChange;
 use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{DaemonMessage, TerminalEvent, TerminalNumber, ThreadId};
@@ -33,7 +33,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         self.writer.send(&list).await?;
         self.writer.send(&daemon.new_threads()).await?;
         self.writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
-        self.writer.send(&DaemonMessage::Scratch { folder: daemon.scratch_folder().await }).await?;
+        self.writer.send(&DaemonMessage::Scratch { folder: daemon.scratch().folder(daemon.git()).await.ok() }).await?;
         self.writer.send(&DaemonMessage::NotLoaded { threads: daemon.not_loaded() }).await?;
         // Another machine's client has no say in this machine's group.
         if !self.linked {

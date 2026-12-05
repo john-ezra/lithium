@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use tokio::sync::{mpsc, oneshot};
 
+pub mod item;
+pub mod reading;
+
 /// The thread runs one turn at a time and never asks which agent it holds.
 pub trait Agent: Send + 'static {
     /// The turn completes when the returned future does, and completes any item still open. A turn that fails or panics
@@ -97,6 +100,26 @@ pub type CommandsFuture = Pin<Box<dyn Future<Output = CommandList> + Send>>;
 pub(crate) fn compact() -> Command {
     let description = "Summarize the conversation and reduce context usage".to_owned();
     Command { name: "compact".to_owned(), description: Some(description), hint: None }
+}
+
+/// In words for the user, for the reasoning effort a provider names.
+pub(crate) fn effort_label(effort: &str) -> &str {
+    match effort {
+        "none" => "None",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra High",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        other => other,
+    }
+}
+
+/// The first line that is more than whitespace, trimmed.
+pub(crate) fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -508,6 +531,12 @@ impl Turn {
             ItemKind::Failure | ItemKind::Notice | ItemKind::Compaction => self.account.hidden(text),
             _ => text.to_owned(),
         }
+    }
+
+    /// For an item that is whole as it starts.
+    pub fn say(&mut self, kind: ItemKind, text: &str) {
+        let item = self.start_item(kind, text);
+        self.complete(item);
     }
 
     /// The agent's list of its own work, whole, as it now stands. The first the turn is told starts its

@@ -1,6 +1,7 @@
 //! [`Grouping`] holds the whole of the rule. A project's repository is what its daemon last said of it; until it says,
 //! the project is a group of its own.
 
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_protocol::{Project, ProjectRepository};
 use std::cmp::Ordering;
@@ -29,7 +30,7 @@ pub struct Grouping {
     /// Only grows, so that a number names one repository for as long as the interface runs.
     named: HashMap<String, Repository>,
     /// The request last asked of each machine, since an answer to an earlier one may come after it.
-    asked: HashMap<Machine, u64>,
+    asked: HashMap<Machine, Ticket>,
 }
 
 impl Grouping {
@@ -47,13 +48,17 @@ impl Grouping {
         };
     }
 
-    pub fn asking(&mut self, machine: Machine, request: u64) {
-        self.asked.insert(machine, request);
+    /// `None` where the daemon could not be asked.
+    pub fn asking(&mut self, machine: Machine, ticket: Option<Ticket>) {
+        match ticket {
+            Some(ticket) => self.asked.insert(machine, ticket),
+            None => self.asked.remove(&machine),
+        };
     }
 
     /// Taken only if they answer the request last asked of it. Says whether they did.
-    pub fn answered(&mut self, machine: Machine, request: u64, projects: Vec<ProjectRepository>) -> bool {
-        if self.asked.get(&machine) != Some(&request) {
+    pub fn answered(&mut self, machine: Machine, ticket: Ticket, projects: Vec<ProjectRepository>) -> bool {
+        if self.asked.get(&machine) != Some(&ticket) {
             return false;
         }
         self.asked.remove(&machine);
