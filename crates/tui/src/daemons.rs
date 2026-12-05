@@ -1,0 +1,258 @@
+//! What the interface knows of each machine's daemon, and what it owes it, apart from anything that draws it: whether
+//! the link is up, what the daemon offers, the models its agents list, and the Git standing of the folders a new
+//! thread's page asks about. Everything sent to a daemon goes through here. The screen tells it what each daemon says
+//! and what the user asks for, asks it for facts, and draws what it says changed.
+
+use crate::link::Disconnected;
+use crate::machine::Machine;
+use crate::models::Catalog;
+use lithium_protocol::{
+    Account, BranchList, ClientMessage, DaemonMessage, GitStanding, Remembered, RuntimeMode, Writer,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub struct Daemons {
+    send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
+    each: HashMap<Machine, Daemon>,
+    models: Catalog,
+    /// Until answered. The page asks again only once its last asking is answered.
+    head_asked: Option<(Machine, String)>,
+    /// The folder moving to another branch, with the name the branch shows by until the daemon answers.
+    switching: Option<(Machine, String, String)>,
+}
+
+#[derive(Default)]
+struct Daemon {
+    down: Option<Disconnected>,
+    offered: Offered,
+    heads: HashMap<String, GitStanding>,
+    branches: HashMap<String, BranchList>,
+    /// On the connection that lists them; one that ends answers none of them.
+    branches_asked: HashSet<String>,
+}
+
+#[derive(Default)]
+pub struct Offered {
+    /// The first is the one a new thread starts on where nothing else says which.
+    pub agent_names: Vec<String>,
+    pub choosing: Vec<String>,
+    pub remembered: BTreeMap<String, Remembered>,
+    pub last_agent: Option<String>,
+    pub default_mode: RuntimeMode,
+    pub accounts: Vec<Account>,
+    pub writer: Option<(Writer, Vec<String>)>,
+    /// Threads without a project are known by starting in it.
+    pub scratch: Option<String>,
+}
+
+impl Offered {
+    pub fn name_of<'a>(&'a self, agent: &'a str) -> &'a str {
+        self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
+    }
+
+    /// The accounts of the agent's provider, the agent's own among them.
+    pub fn provider_accounts(&self, agent: &str) -> Vec<&Account> {
+        let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
+        self.accounts.iter().filter(|account| Some(&account.provider) == provider).collect()
+    }
+
+    /// `own` is included so that the built-in test agent is offered only where it was asked for.
+    pub fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
+        let offered =
+            |agent: &&String| Some(agent.as_str()) == own || self.accounts.iter().any(|account| account.id == **agent);
+        self.choosing.iter().filter(offered).cloned().collect()
+    }
+
+    pub fn names(&self) -> BTreeMap<String, String> {
+        self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
+    }
+}
+
+/// What a daemon's message changed of what is held here.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Heard {
+    Nothing,
+    /// What the page draws from: what a machine offers, the models an agent lists, a folder's Git standing.
+    Facts,
+    /// As [`Heard::Facts`], and the switch of a folder's branch asked from here is over. `branch` is the name it
+    /// showed by meanwhile.
+    Switched(String),
+}
+
+impl Daemons {
+    /// `models` is shared with whatever names a model.
+    pub fn new(send: impl FnMut(Machine, ClientMessage) -> bool + 'static, models: Catalog) -> Self {
+        Self { send: Box::new(send), each: HashMap::new(), models, head_asked: None, switching: None }
+    }
+
+    /// Whether the message was handed to the link, which it is not while the link is down.
+    pub fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
+        (self.send)(machine, message)
+    }
+
+    pub fn heard(&mut self, machine: Machine, message: &DaemonMessage) -> Heard {
+        match message {
+            DaemonMessage::List { agents, choosing, accounts, remembered, .. } => {
+                let daemon = self.each.entry(machine).or_default();
+                let offered = &mut daemon.offered;
+                offered.agent_names.clone_from(agents);
+                offered.choosing.clone_from(choosing);
+                offered.remembered.clone_from(remembered);
+                offered.accounts.clone_from(accounts);
+                // What was asked on a connection that ended is not answered on this one.
+                daemon.branches_asked.clear();
+                self.switching.take_if(|(switching, ..)| *switching == machine);
+                Heard::Facts
+            }
+            DaemonMessage::Accounts { agents, choosing, accounts } => {
+                let offered = self.offered_mut(machine);
+                offered.agent_names.clone_from(agents);
+                offered.choosing.clone_from(choosing);
+                offered.accounts.clone_from(accounts);
+                Heard::Facts
+            }
+            DaemonMessage::Scratch { folder } => {
+                self.offered_mut(machine).scratch.clone_from(folder);
+                Heard::Facts
+            }
+            DaemonMessage::Writer { writer, writers } => {
+                self.offered_mut(machine).writer = Some((writer.clone(), writers.clone()));
+                Heard::Facts
+            }
+            DaemonMessage::Remembered { agent, remembered } => {
+                let offered = self.offered_mut(machine);
+                offered.remembered.insert(agent.clone(), remembered.clone());
+                offered.last_agent = Some(agent.clone());
+                Heard::Facts
+            }
+            DaemonMessage::NewThreads { mode, agent } => {
+                let offered = self.offered_mut(machine);
+                (offered.default_mode, offered.last_agent) = (*mode, agent.clone());
+                Heard::Facts
+            }
+            DaemonMessage::Models { agent, models } => {
+                self.models.listed(machine, agent.clone(), models.clone());
+                Heard::Facts
+            }
+            DaemonMessage::Head { folder, standing } => {
+                self.head_asked.take_if(|asked| *asked == (machine, folder.clone()));
+                let heads = &mut self.each.entry(machine).or_default().heads;
+                match heads.insert(folder.clone(), standing.clone()).as_ref() == Some(standing) {
+                    true => Heard::Nothing,
+                    false => Heard::Facts,
+                }
+            }
+            DaemonMessage::Branches { folder, listed } => {
+                let daemon = self.each.entry(machine).or_default();
+                daemon.branches_asked.remove(folder);
+                daemon.branches.insert(folder.clone(), listed.clone());
+                Heard::Facts
+            }
+            DaemonMessage::Switched { folder, .. } => {
+                match self.switching.take_if(|(switching, held, _)| (*switching, &*held) == (machine, folder)) {
+                    Some((_, _, branch)) => Heard::Switched(branch),
+                    None => Heard::Facts,
+                }
+            }
+            _ => Heard::Nothing,
+        }
+    }
+
+    /// The connection that ended answers nothing it was asked.
+    pub fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) {
+        self.each.entry(machine).or_default().down = Some(disconnected);
+    }
+
+    pub fn reconnected(&mut self, machine: Machine) {
+        if let Some(daemon) = self.each.get_mut(&machine) {
+            daemon.down = None;
+        }
+    }
+
+    /// Of a machine removed, whose number is never used again.
+    pub fn forget(&mut self, machine: Machine) {
+        self.each.remove(&machine);
+        self.models.forget(machine);
+    }
+
+    pub fn up(&self, machine: Machine) -> bool {
+        self.down(machine).is_none()
+    }
+
+    pub fn down(&self, machine: Machine) -> Option<&Disconnected> {
+        self.each.get(&machine)?.down.as_ref()
+    }
+
+    /// `None` until the daemon has said something of what it offers.
+    pub fn offered(&self, machine: Machine) -> Option<&Offered> {
+        self.each.get(&machine).map(|daemon| &daemon.offered)
+    }
+
+    fn offered_mut(&mut self, machine: Machine) -> &mut Offered {
+        &mut self.each.entry(machine).or_default().offered
+    }
+
+    pub fn models(&self) -> &Catalog {
+        &self.models
+    }
+
+    /// Only an agent that takes the user's choice lists its models, and each is asked once.
+    pub fn ask_models(&mut self, machine: Machine, agent: String) {
+        let chooses = self.offered(machine).is_some_and(|offered| offered.choosing.contains(&agent));
+        if chooses
+            && !self.models.asked(machine, &agent)
+            && (self.send)(machine, ClientMessage::Models { agent: agent.clone() })
+        {
+            self.models.ask(machine, agent);
+        }
+    }
+
+    /// Whether the daemon was told.
+    pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
+        let told = self.up(machine) && (self.send)(machine, ClientMessage::SetDefaultMode { mode });
+        if told {
+            self.offered_mut(machine).default_mode = mode;
+        }
+        told
+    }
+
+    pub fn head(&self, machine: Machine, folder: &str) -> Option<&GitStanding> {
+        self.each.get(&machine)?.heads.get(folder)
+    }
+
+    pub fn head_unasked(&self) -> bool {
+        self.head_asked.is_none()
+    }
+
+    pub fn ask_head(&mut self, machine: Machine, folder: String) {
+        if self.up(machine) && (self.send)(machine, ClientMessage::Head { folder: folder.clone() }) {
+            self.head_asked = Some((machine, folder));
+        }
+    }
+
+    pub fn branches(&self, machine: Machine, folder: &str) -> Option<&BranchList> {
+        self.each.get(&machine)?.branches.get(folder)
+    }
+
+    pub fn ask_branches(&mut self, machine: Machine, folder: String) {
+        if !self.up(machine) || self.each.get(&machine).is_some_and(|daemon| daemon.branches_asked.contains(&folder)) {
+            return;
+        }
+        if (self.send)(machine, ClientMessage::Branches { folder: folder.clone() }) {
+            self.each.entry(machine).or_default().branches_asked.insert(folder);
+        }
+    }
+
+    /// The branch the folder is moving to, by the name it shows by until the daemon answers.
+    pub fn switching(&self, machine: Machine, folder: &str) -> Option<&str> {
+        let (switching, held, branch) = self.switching.as_ref()?;
+        (*switching == machine && held == folder).then_some(branch.as_str())
+    }
+
+    /// `shown` is the name the branch shows by until the daemon answers.
+    pub fn switch(&mut self, machine: Machine, folder: String, branch: String, shown: String, create: bool) {
+        if (self.send)(machine, ClientMessage::Switch { folder: folder.clone(), branch, create }) {
+            self.switching = Some((machine, folder, shown));
+        }
+    }
+}
