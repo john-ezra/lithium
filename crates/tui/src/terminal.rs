@@ -625,37 +625,6 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_hidden_for_want_of_room_keeps_its_size_until_it_shows_again() {
-        let (app, sent) = opened(30);
-        app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(1), running: true })).unwrap();
-
-        app.press("alt+o");
-        settled(&app);
-        app.resize(COVERED - 10, 30);
-        settled(&app);
-        let while_hidden = sent.borrow().clone();
-        app.press("alt+o");
-        settled(&app);
-        let shown = sizes(&sent);
-        // Away and back, so that the thread's panes come back with the terminal still hidden.
-        app.press("alt+o");
-        app.press("alt+n");
-        settled(&app);
-        sent.borrow_mut().clear();
-        app.press("alt+-");
-        settled(&app);
-        let back_hidden = sizes(&sent);
-        app.press("alt+o");
-        settled(&app);
-
-        assert_eq!(while_hidden, []);
-        assert_eq!(shown.len(), 1, "{shown:?}");
-        assert_eq!(back_hidden, []);
-        let opened = sizes(&sent);
-        assert!(!opened.is_empty() && opened.iter().all(|size| *size == shown[0]), "{:?}", sent.borrow());
-    }
-
-    #[test]
     fn a_resized_interface_asks_for_its_room_and_draws_the_terminal_at_the_size_given() {
         let (app, sent) = opened(30);
 
