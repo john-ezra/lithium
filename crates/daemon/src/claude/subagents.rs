@@ -28,6 +28,8 @@ pub(super) struct Natives {
     launches: HashMap<String, Launch>,
     /// By Claude Code's id for each.
     started: HashMap<String, Native>,
+    /// What Claude called each as it started it, by Claude Code's id for each.
+    titles: HashMap<String, String>,
     /// Claude Code's id for each subagent, by the id of the call that started it.
     calls: HashMap<String, String>,
     /// Messages can come before Claude Code says their subagent started. By the call each names, oldest first.
@@ -64,7 +66,11 @@ struct Native {
 impl Natives {
     pub(super) fn new(told: Option<Subagents>, stops: Stops) -> Self {
         let (launches, started, calls) = (HashMap::new(), HashMap::new(), HashMap::new());
-        Self { told, stops, launches, started, calls, early: Vec::new(), forks: Vec::new() }
+        Self { told, stops, launches, started, titles: HashMap::new(), calls, early: Vec::new(), forks: Vec::new() }
+    }
+
+    pub(super) fn title(&self, native: &str) -> Option<&str> {
+        self.titles.get(native).map(|title| title.trim()).filter(|title| !title.is_empty())
     }
 
     pub(super) fn hear(&mut self, line: &str) {
@@ -189,6 +195,7 @@ impl Natives {
         }
         let prompt = heard.prompt.unwrap_or_default();
         let title = heard.description.unwrap_or_default();
+        self.titles.insert(task.clone(), title.clone());
         let request = call.clone().unwrap_or_else(|| task.clone());
         let stops = Some(self.stops.clone());
         let started = Started { call: request, native: task.clone(), title, prompt, model: model.clone(), stops };
