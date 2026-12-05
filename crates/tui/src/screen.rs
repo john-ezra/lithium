@@ -1953,7 +1953,6 @@ impl Screen {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && !subagent
             }
-            Command::Find => thread.is_some(),
             Command::SettleCurrent => self.shown_summary().is_some_and(|thread| thread.place.archived.is_none()),
             Command::ThreadActionsCurrent => {
                 !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
@@ -2165,15 +2164,6 @@ impl Screen {
             Command::Model => self.show_models(app, false),
             Command::Effort => self.show_models(app, true),
             Command::Mode => self.show_modes(app),
-            Command::Find => match self.keys_in() {
-                Some(Companion::File(id)) => {
-                    if let Some(pane) = self.companions.file_mut(id) {
-                        pane.find(app);
-                    }
-                    self.draw_companion(app, Companion::File(id));
-                }
-                _ => self.open_find(app, None, None),
-            },
             Command::SettleCurrent => {
                 let chosen = self.shown_id().and_then(|id| self.list.settle(id));
                 self.list_chose(app, chosen);
@@ -2358,6 +2348,7 @@ impl Screen {
                     }
                 }
                 Ask::Follow { target, elsewhere } => self.follow(app, target, elsewhere),
+                Ask::Find => self.open_find(app, None, None),
                 Ask::Refer { thread, title } => {
                     self.message_box.add_thread(thread.id, title);
                     self.keys_to(app, Pane::Thread);

@@ -142,6 +142,8 @@ pub enum Ask {
         target: Target,
         elsewhere: bool,
     },
+    /// Find opens under the page's conversation.
+    Find,
     /// The thread goes on the page's message box as a reference to read, and the page takes the keys.
     Refer {
         thread: ThreadAt,

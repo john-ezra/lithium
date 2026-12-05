@@ -2316,6 +2316,7 @@ impl Feature for Conversation {
         match command {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
+            Command::Find => self.on_page(model),
             // Its choosing takes the page's keys.
             Command::Links => self.on_page(model) && model.has_keys(),
             _ => false,
@@ -2341,6 +2342,7 @@ impl Feature for Conversation {
                 }
             }
             Command::Steps => self.choose_steps(app),
+            Command::Find => cx.queue(Ask::Find),
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(app));
                 if !was && !began {
