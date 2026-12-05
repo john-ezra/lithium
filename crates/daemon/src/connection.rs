@@ -3,11 +3,11 @@ use crate::delegation::remote;
 use crate::github::Target;
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
-use crate::thread::{ForkAt, ListChange, Sent, Thread};
+use crate::thread::{Changes, ForkAt, ListChange, Sent, Thread};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening, ReachableBy};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, TerminalNumber,
-    ThreadEvent, ThreadId, decode, encode,
+    ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -905,7 +905,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 /// Returns the thread once it is deleted, as the connection then no longer follows it.
 async fn follow(
     thread: Arc<Thread>,
-    mut events: broadcast::Receiver<ThreadEvent>,
+    mut events: Changes,
     mut asked_again: mpsc::UnboundedReceiver<Unanswered>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) -> Option<ThreadId> {

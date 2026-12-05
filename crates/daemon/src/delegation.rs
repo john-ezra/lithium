@@ -12,15 +12,15 @@ use crate::child;
 use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
-use crate::thread::{Begun, Thread};
+use crate::thread::{Begun, Changes, Thread};
 use lithium_protocol::{
     Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
+    Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::error::RecvError;
 
 /// Past this, a wake points to `task_status`. A result no longer than this is kept whole in the parent's file, so that
 /// the wake never reads it from elsewhere.
@@ -190,7 +190,7 @@ pub(crate) fn resume(
 ) {
     for parent in threads {
         crate::subagents::cut_short(parent);
-        let Some((snapshot, _)) = parent.subscribe() else { continue };
+        let Some(snapshot) = parent.snapshot() else { continue };
         for task in snapshot.tasks.iter().filter(|task| task.ended.is_none()) {
             if task.machine.is_some() {
                 tokio::spawn(remote::follow(machines.clone(), store.clone(), parent.clone(), task.id, None));
@@ -371,7 +371,7 @@ pub(crate) async fn wait(parent: &Thread, child: Option<&Arc<Thread>>, task: u32
 }
 
 /// Never returns if there are none.
-async fn changed(events: &mut Option<broadcast::Receiver<ThreadEvent>>) -> Result<(), RecvError> {
+async fn changed(events: &mut Option<Changes>) -> Result<(), RecvError> {
     match events {
         Some(events) => events.recv().await.map(|_| ()),
         None => std::future::pending().await,

@@ -608,7 +608,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::store::Origin;
     use crate::store::tests::TestDirectory;
-    use crate::thread::{Sent, Thread};
+    use crate::thread::{Changes, Sent, Thread};
     use lithium_protocol::SendId;
     use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
@@ -643,7 +643,7 @@ pub(crate) mod tests {
         pub(crate) _directory: TestDirectory,
         pub(crate) store: Store,
         pub(crate) thread: Thread,
-        pub(crate) events: broadcast::Receiver<ThreadEvent>,
+        pub(crate) events: Changes,
     }
 
     pub(crate) fn started(agent: Box<dyn Agent>) -> Started {
@@ -656,7 +656,7 @@ pub(crate) mod tests {
         Started { _directory: directory, store, thread, events }
     }
 
-    pub(crate) async fn ended(events: &mut broadcast::Receiver<ThreadEvent>) {
+    pub(crate) async fn ended(events: &mut Changes) {
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
     }
 
