@@ -8,6 +8,7 @@ use lithium_protocol::{
     Question, Reply, Selection, Settings, Takes, ThreadEvent, ThreadId, Todo, WaitingMessage,
 };
 use std::any::Any;
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -233,14 +234,41 @@ pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Re
 async fn caught<'a, T>(
     start: impl FnOnce() -> Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 ) -> Result<T, Box<dyn Any + Send>> {
-    let mut future = std::panic::catch_unwind(AssertUnwindSafe(start))?;
+    let mut future = contained(start)?;
     // The future is dropped unpolled after a panic, and only the turn, which fails, sees what it left behind.
-    std::future::poll_fn(|context| match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context))) {
+    std::future::poll_fn(|context| match contained(|| future.as_mut().poll(context)) {
         Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
         Ok(Poll::Pending) => Poll::Pending,
         Err(panic) => Poll::Ready(Err(panic)),
     })
     .await
+}
+
+thread_local! {
+    static IN_AN_AGENT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn contained<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let outer = IN_AN_AGENT.replace(true);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(run));
+    IN_AN_AGENT.set(outer);
+    result
+}
+
+/// Chained after the hook already set, which logs the panic. Only an agent's panic is contained, failing its turn. Any
+/// other may have poisoned a lock that every later request needs, or ended a task the daemon cannot do without, and
+/// the runtime would carry on regardless, so the process ends at once, as a kill would end it, and its service starts
+/// it again.
+pub fn end_on_panics_outside_agents() {
+    let logging = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        logging(panic);
+        if !IN_AN_AGENT.get() {
+            // SAFETY: _exit ends the process without touching its memory. It is used rather than abort, whose core
+            // dump would hold the conversations the daemon had in hand.
+            unsafe { libc::_exit(101) }
+        }
+    }));
 }
 
 fn panicked(panic: Box<dyn Any + Send>) -> TurnFailed {
