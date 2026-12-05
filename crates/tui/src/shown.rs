@@ -1,8 +1,8 @@
 //! What the page shows, and the one way it is replaced. A new thread whose start the daemon has been sent holds its
 //! first message, so it keeps the page until that start is over: answered, refused, or given up.
 
-use crate::comments::{self, MessageContext};
 use crate::conversation::Conversation;
+use lithium_client::comments::{self, MessageContext};
 use lithium_protocol::{ClientMessage, NewWorktree, RuntimeMode, Selection, SendId, Upload};
 use std::cell::RefCell;
 use std::io;

@@ -1,6 +1,6 @@
 //! Scripts read what these commands print, so it is printed exactly; only failures are cut to a printable line.
 
-use crate::link::Link;
+use lithium_client::link::Link;
 use lithium_protocol::runs::{Run, RunStatus, is_message};
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, SendId, Thread, ThreadId};
 use serde_json::{Value, json};

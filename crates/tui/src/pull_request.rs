@@ -13,12 +13,12 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::limits::duration;
-use crate::link::{DROPPED, UNREACHED};
 use crate::list::standing_word;
-use crate::machine::Machine;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use crate::window::Window;
+use lithium_client::link::{DROPPED, UNREACHED};
+use lithium_client::machine::Machine;
 use lithium_protocol::{
     CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
     PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,

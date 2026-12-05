@@ -1,21 +1,19 @@
 mod accounts;
 mod actions;
 mod agents;
+mod asked;
 mod attach;
 mod blocks;
 mod branches;
 mod browse;
-mod catch_up;
 mod changes;
 mod child;
 mod chooser;
 mod click;
-mod comments;
 mod companions;
 mod composer;
 mod confirm;
 mod conversation;
-mod daemons;
 mod details;
 mod dialog;
 mod dialogs;
@@ -35,15 +33,13 @@ mod keys;
 mod keys_line;
 mod launcher;
 mod limits;
-mod link;
 mod links;
 mod list;
-mod machine;
+mod listener;
 mod machines;
 mod machines_page;
 mod menu;
 mod message_box;
-mod models;
 mod not_loaded;
 mod notify;
 mod opener;
@@ -77,12 +73,13 @@ mod writer;
 
 use drafts::Drafts;
 use interface::Interface;
-use link::{Link, Links, Reach};
+use listener::AppListener;
+use lithium_client::link::{Link, Links, Transport};
+use lithium_client::machine::{self, Machine, Machines};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
 };
-use machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
 use screen::StartPage;
@@ -90,6 +87,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use update::Update;
 
@@ -400,12 +398,12 @@ fn show(
     start: StartPage,
     UserPlaces { home, state, interface }: UserPlaces,
 ) {
-    let mut links = Links::new(path, app.proxy());
+    let mut links = Links::new(path, Arc::new(AppListener(app.proxy())));
     for machine in machines.all() {
         match made.iter().position(|(linked, _)| *linked == machine) {
             Some(at) => links.carry(machine, made.swap_remove(at).1),
             // In the background, so that a machine slow to answer holds up nothing.
-            None => links.link(machine, machines.name(machine)),
+            None => links.link(machine, &machines.name(machine)),
         }
     }
     let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
@@ -422,7 +420,6 @@ fn show(
         Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
         None => theme::Look::kept_nowhere(),
     };
-    let send = links.sender();
     screen::build(
         app,
         on,
@@ -437,7 +434,6 @@ fn show(
         interface,
         unix_now,
         App::copy_to_clipboard,
-        send,
         Box::new(links),
     );
 }

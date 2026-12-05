@@ -4,17 +4,17 @@
 
 use crate::attach::{self, PasteOutcome};
 use crate::click::Clicks;
-use crate::comments::{self, Comment, MessageContext, ThreadReference};
 use crate::conversation::{ActiveEdit, Conversation};
 use crate::drafts::{Drafts, SavedDraft};
 use crate::fit::cut_end;
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::machine::{Machine, ThreadAt};
 use crate::menu::{self, Menu, MenuKeyOutcome};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
+use lithium_client::comments::{self, Comment, MessageContext, ThreadReference};
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ClientMessage, ItemId, SendId, ThreadId, Upload};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -264,7 +264,8 @@ impl MessageBox {
         if conversation.questions_ask() || (position.is_none() && !current.is_empty()) || !self.at_edge(direction) {
             return false;
         }
-        let Some(step) = recall::step(direction, &recall::entries(thread), position, &current) else { return false };
+        let Some(step) = recall::step(direction, &recall::entries(&thread), position, &current) else { return false };
+        drop(thread);
         drop(conversation);
         self.recalled = step.position.map(|position| (id, position));
         self.message.set_text(step.prompt);

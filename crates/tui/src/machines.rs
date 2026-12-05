@@ -2,7 +2,7 @@
 //! links here are shared with the machines page.
 
 use crate::fit::printable_line;
-use crate::link::Link;
+use lithium_client::link::Link;
 use lithium_protocol::machines::{
     AgentLinksState, MachineAgentLinks, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy,
     TailnetDevice, UnknownLinksReason, UnusedCode,

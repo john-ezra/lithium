@@ -10,8 +10,8 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
-use crate::machine::Machine;
 use crate::panes::Companion;
+use lithium_client::machine::Machine;
 use lithium_protocol::{
     Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
 };
@@ -773,7 +773,7 @@ mod tests {
 
     fn back_with(app: &TestApp, answer: DaemonMessage) {
         app.proxy().send(dropped()).unwrap();
-        app.proxy().send(crate::link::Reconnected).unwrap();
+        app.proxy().send(lithium_client::link::Reconnected).unwrap();
         app.proxy().send(answer).unwrap();
     }
 
@@ -791,7 +791,7 @@ mod tests {
 
         app.proxy().send(dropped()).unwrap();
         let down = settled(&app);
-        app.proxy().send(crate::link::Reconnected).unwrap();
+        app.proxy().send(lithium_client::link::Reconnected).unwrap();
         settled(&app);
         let before = opens(&sent);
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();

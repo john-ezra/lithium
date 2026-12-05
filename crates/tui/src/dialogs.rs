@@ -13,9 +13,7 @@ use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
 use crate::keys_line::KeysLine;
-use crate::link::{Disconnected, Reach};
 use crate::list::List;
-use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::machines_page::MachinesPage;
 use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
@@ -24,7 +22,11 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
-use lithium_protocol::{Account, BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
+use lithium_client::daemons::Daemons;
+use lithium_client::link::Disconnected;
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_protocol::machines::MachinesRequest;
+use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
@@ -115,7 +117,6 @@ pub trait DialogSurroundings {
     fn branches(&self) -> Option<&BranchList>;
     /// The title of the thread shown, and the agents related to it.
     fn agents(&self) -> Option<(String, Lineage)>;
-    fn accounts(&self, machine: Machine) -> Vec<Account>;
     /// The writer the daemon uses, and those it offers.
     fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)>;
     fn held(&self, app: &App) -> SettingsValues;
@@ -125,7 +126,8 @@ pub trait DialogSurroundings {
     fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers in turn, and waits for that answer once sent.
     fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
-    fn reach(&mut self) -> &mut dyn Reach;
+    /// Asks this machine's daemon about the group, on a connection of its own.
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
 }
 
 /// What the daemon answers in turn to what a dialog asked of it.
@@ -229,14 +231,15 @@ impl Dialogs {
         clicks: &Clicks,
         now: Rc<dyn Fn() -> u64>,
         home: Option<String>,
+        daemons: &Daemons,
     ) -> Self {
-        let room = layer.room();
+        let (room, offers, models) = (layer.room(), daemons.offers(), daemons.models());
         fn mounted<D: Dialog>(layer: &Layer, dialog: D) -> D {
             layer.add(dialog.view());
             dialog
         }
         // Mounted in this order, each as it is made, so that none can be made and left out of the layer.
-        let chooser = mounted(layer, Chooser::new(app, room, named(), clicks));
+        let chooser = mounted(layer, Chooser::new(app, room, named(), clicks, models.clone()));
         let branches = mounted(layer, BranchPicker::new(app, room, named(), clicks));
         let projects = mounted(layer, ProjectPicker::new(app, room, named(), clicks));
         let agents = mounted(layer, Agents::new(app, room, named(), clicks));
@@ -245,9 +248,10 @@ impl Dialogs {
         let fork = mounted(layer, Fork::new(app, room, named(), clicks));
         let search = mounted(layer, Search::new(app, room, named(), clicks, home));
         let issues = mounted(layer, Issues::new(app, room, named(), clicks));
-        let accounts = mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now())));
+        let accounts =
+            mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now()), offers.clone()));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
-        let writer = mounted(layer, WriterPage::new(app, room, named(), clicks));
+        let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));

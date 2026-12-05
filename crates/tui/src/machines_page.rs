@@ -12,12 +12,12 @@ use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapp
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use crate::link::{Disconnected, MachinesReply};
 use crate::machines::{
     self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, THIS_MACHINE, can_reach, clock, is_pairing_link, lasting, not_known,
     pairing_link, read_pairing_link,
 };
 use crate::window::Window;
+use lithium_client::link::{Disconnected, MachinesReply};
 use lithium_protocol::machines::{
     AgentLink, AgentLinksState, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice,
     UnusedCode,
@@ -1612,7 +1612,7 @@ impl MachinesPage {
             Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
             Some(MachinesPageChoice::Ask(asks)) => {
                 for (request, asked) in asks {
-                    around.reach().ask(request, asked);
+                    around.ask_machines(request, asked);
                 }
                 DialogOutcome::Draw
             }
@@ -1686,9 +1686,9 @@ impl Dialog for MachinesPage {
 
 #[cfg(test)]
 mod tests {
-    use crate::link::{Disconnected, MachinesReply};
     use crate::screen::StartPage;
     use crate::testing::{in_settings, machines_asked, settled, starting};
+    use lithium_client::link::{Disconnected, MachinesReply};
     use lithium_protocol::DaemonMessage;
     use lithium_protocol::machines::{
         AgentLink, AgentLinksState, MachineAgentLinks, MachinesAnswer, MachinesRequest, Member, ReachableBy,

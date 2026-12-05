@@ -2,17 +2,17 @@
 //! thread's next message.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::comments::{self, Comment};
 use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::link::DROPPED;
-use crate::machine::{Machine, ThreadAt};
 use crate::panes::Companion;
 use crate::theme::Themed;
+use lithium_client::comments::{self, Comment};
+use lithium_client::link::DROPPED;
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -571,11 +571,11 @@ mod tests {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.press("alt+c");
         settled(&app);
-        app.proxy().send(crate::link::Disconnected { retrying: true, ..dropped() }).unwrap();
+        app.proxy().send(lithium_client::link::Disconnected { retrying: true, ..dropped() }).unwrap();
         let lost = settled(&app);
         app.press("r");
         let sent_while_down = sent.borrow().len();
-        app.proxy().send(crate::link::Reconnected).unwrap();
+        app.proxy().send(lithium_client::link::Reconnected).unwrap();
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         settled(&app);
         app.press("r");

@@ -1,5 +1,6 @@
-//! A link to another machine's daemon runs through this machine's daemon. Only a daemon of this user's own account is
-//! used, since whoever serves the socket reads every message. Errors are in words for the user.
+//! The link to each machine's daemon, kept up in the background and brought back after a drop. A link to another
+//! machine's daemon runs through this machine's daemon. Only a daemon of this user's own account is used, since whoever
+//! serves the socket reads every message. Errors are in words for the user.
 
 use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
@@ -7,12 +8,9 @@ use lithium_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project, Thread, ThreadId,
     ThreadSummary, decode, encode,
 };
-use opentui::app::{AppProxy, ProxyError};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -57,24 +55,9 @@ pub fn down_word(disconnected: &Disconnected) -> &'static str {
     if disconnected.retrying { "reconnecting" } else { "disconnected" }
 }
 
-/// The new connection follows no thread and not the list. What the app hands the outbox after this goes over it.
+/// The new connection follows no thread and not the list. What the app sends after it hears this goes over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnected;
-
-/// For this machine's daemon the app is told `said` bare.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FromMachine<M> {
-    pub machine: Machine,
-    pub said: M,
-}
-
-pub trait Reach {
-    fn link(&mut self, machine: Machine, name: &str);
-    /// The app is told nothing more of it.
-    fn unlink(&mut self, machine: Machine);
-    /// Asks on a connection of its own. The answer reaches the app as [`MachinesReply`], numbered `request`.
-    fn ask(&mut self, request: u64, asked: MachinesRequest);
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachinesReply {
@@ -82,11 +65,47 @@ pub struct MachinesReply {
     pub answer: Result<MachinesAnswer, String>,
 }
 
-#[derive(Clone)]
+/// What is heard of a machine's daemon, in the order it happened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard {
+    Said(Box<DaemonMessage>),
+    Dropped(Disconnected),
+    Reconnected,
+    /// The answer to [`Transport::ask_machines`], always of this machine's daemon.
+    Machines(MachinesReply),
+}
+
+pub enum Hearing {
+    Taken,
+    /// Taken by nothing: the app is behind, and may take it once it catches up.
+    Full,
+    /// The app has ended, and is told nothing more.
+    Ended,
+}
+
+/// Called on the links' own tasks. Hands each thing heard to the thread the app keeps its [`crate::daemons::Daemons`]
+/// on, which is given it there, in the order heard.
+pub trait Listener: Send + Sync {
+    fn hear(&self, machine: Machine, heard: Heard) -> Hearing;
+}
+
+/// How [`crate::daemons::Daemons`] reaches the daemons: [`Links`], or a test's stand-in for them.
+pub trait Transport {
+    /// Whether a connection took the message; none takes one for a machine not linked to, or while its link is down.
+    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
+    fn link(&mut self, machine: Machine, name: &str);
+    /// Nothing more is heard of it.
+    fn unlink(&mut self, machine: Machine);
+    /// The app has heard that the machine's link is back, so what it sends from now goes over the new connection.
+    fn reconnected(&mut self, machine: Machine);
+    /// Asks on a connection of its own. The answer is heard as [`Heard::Machines`], numbered `request`.
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
+}
+
 pub struct Links {
     path: PathBuf,
-    proxy: AppProxy,
-    carried: Rc<RefCell<HashMap<Machine, LinkTask>>>,
+    listener: Arc<dyn Listener>,
+    carried: HashMap<Machine, LinkTask>,
 }
 
 /// Aborting `task` ends the link.
@@ -96,62 +115,91 @@ struct LinkTask {
 }
 
 impl Links {
-    pub fn new(path: PathBuf, proxy: AppProxy) -> Self {
-        Self { path, proxy, carried: Rc::default() }
+    /// Its links run on the Tokio runtime current when each is made.
+    pub fn new(path: PathBuf, listener: Arc<dyn Listener>) -> Self {
+        Self { path, listener, carried: HashMap::new() }
     }
 
-    pub fn carry(&self, machine: Machine, link: Link) {
+    /// Of a link made before the app began.
+    pub fn carry(&mut self, machine: Machine, link: Link) {
         let listed = link.listed();
-        let carried = link.carry(machine, self.path.clone(), self.proxy.clone());
+        let carried = link.carry(machine, self.path.clone(), self.listener.clone());
         if !listed {
             carried.outbox.send(ClientMessage::List);
         }
-        self.carried.borrow_mut().insert(machine, carried);
-    }
-
-    /// The sender returns whether a connection took the message; none takes one for a machine not linked to.
-    pub fn sender(&self) -> impl FnMut(Machine, ClientMessage) -> bool + 'static {
-        let carried = self.carried.clone();
-        move |machine, message| carried.borrow().get(&machine).is_some_and(|carried| carried.outbox.send(message))
+        self.carried.insert(machine, carried);
     }
 }
 
-impl Reach for Links {
+impl Transport for Links {
+    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
+        self.carried.get(&machine).is_some_and(|carried| carried.outbox.send(message))
+    }
+
     fn link(&mut self, machine: Machine, name: &str) {
-        let carried = Link::later(machine, name.to_owned(), self.path.clone(), self.proxy.clone());
-        if let Some(before) = self.carried.borrow_mut().insert(machine, carried) {
+        let carried = Link::later(machine, name.to_owned(), self.path.clone(), self.listener.clone());
+        if let Some(before) = self.carried.insert(machine, carried) {
             before.task.abort();
         }
     }
 
     fn unlink(&mut self, machine: Machine) {
-        if let Some(carried) = self.carried.borrow_mut().remove(&machine) {
+        if let Some(carried) = self.carried.remove(&machine) {
             carried.task.abort();
         }
     }
 
-    fn ask(&mut self, request: u64, asked: MachinesRequest) {
-        let (path, proxy) = (self.path.clone(), self.proxy.clone());
+    fn reconnected(&mut self, machine: Machine) {
+        if let Some(carried) = self.carried.get(&machine) {
+            carried.outbox.take_parked();
+        }
+    }
+
+    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
+        let (path, listener) = (self.path.clone(), self.listener.clone());
         tokio::spawn(async move {
             let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
             let answer = answering.await.map_err(|error| error.to_string());
-            deliver(|| proxy.send(MachinesReply { request, answer: answer.clone() })).await;
+            let told = Told { machine: Machine::HERE, listener };
+            told.tell(Heard::Machines(MachinesReply { request, answer })).await;
         });
     }
 }
 
 /// Always the connection the app was last told of. A message is never carried over to the next connection, which
-/// follows nothing yet; the app sends again what the daemon has yet to answer.
+/// follows nothing yet; the app sends again what the daemon has yet to answer. A new connection waits, parked, until
+/// the app has heard of it.
 #[derive(Clone)]
-pub struct Outbox(Arc<Mutex<mpsc::UnboundedSender<ClientMessage>>>);
+struct Outbox(Arc<Mutex<Connections>>);
+
+struct Connections {
+    current: mpsc::UnboundedSender<ClientMessage>,
+    /// In the order made, each taken as the app hears of it.
+    parked: VecDeque<mpsc::UnboundedSender<ClientMessage>>,
+}
 
 impl Outbox {
-    pub fn send(&self, message: ClientMessage) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).send(message).is_ok()
+    fn new(current: mpsc::UnboundedSender<ClientMessage>) -> Self {
+        Self(Arc::new(Mutex::new(Connections { current, parked: VecDeque::new() })))
     }
 
-    fn switch_to(&self, connection: mpsc::UnboundedSender<ClientMessage>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = connection;
+    fn connections(&self) -> std::sync::MutexGuard<'_, Connections> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, message: ClientMessage) -> bool {
+        self.connections().current.send(message).is_ok()
+    }
+
+    fn park(&self, connection: mpsc::UnboundedSender<ClientMessage>) {
+        self.connections().parked.push_back(connection);
+    }
+
+    fn take_parked(&self) {
+        let mut connections = self.connections();
+        if let Some(next) = connections.parked.pop_front() {
+            connections.current = next;
+        }
     }
 }
 
@@ -411,32 +459,32 @@ impl Link {
     }
 
     /// No timer runs while the link is up.
-    fn carry(mut self, machine: Machine, path: PathBuf, proxy: AppProxy) -> LinkTask {
-        let told = AppSender { machine, proxy };
+    fn carry(mut self, machine: Machine, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
+        let told = Told { machine, listener };
         for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
-            let _ = told.send(held);
+            told.listener.hear(machine, Heard::Said(Box::new(held)));
         }
         let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox(Arc::new(Mutex::new(connection)));
+        let outbox = Outbox::new(connection);
         let on = self.on.clone();
         let task = tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told)).abort_handle();
         LinkTask { outbox, task }
     }
 
     /// Holds nothing up for a link not yet up: the app is told at once it is [`Disconnected`], as when a link drops.
-    fn later(machine: Machine, on: String, path: PathBuf, proxy: AppProxy) -> LinkTask {
-        let told = AppSender { machine, proxy };
+    fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
+        let told = Told { machine, listener };
         let (connection, _) = mpsc::unbounded_channel();
-        let outbox = Outbox(Arc::new(Mutex::new(connection)));
+        let outbox = Outbox::new(connection);
         let reason = format!("lithium has yet to reach {on}");
-        let _ = told.send(Disconnected { reason, retrying: true });
+        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true }));
         let task = tokio::spawn(keep(None, path, Some(on), outbox.clone(), told)).abort_handle();
         LinkTask { outbox, task }
     }
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
-    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, told: &AppSender) -> Option<String> {
+    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, told: &Told) -> Option<String> {
         let Self { mut lines, received, mut writer, .. } = self;
         let transmit = async {
             while let Some(message) = queue.recv().await {
@@ -483,7 +531,7 @@ async fn keep(
     path: PathBuf,
     on: Option<String>,
     outbox: Outbox,
-    told: AppSender,
+    told: Told,
 ) {
     let mut waits = Backoff::new();
     loop {
@@ -491,7 +539,7 @@ async fn keep(
             let since = Instant::now();
             let Some(reason) = up.serve(queue, &told).await else { return };
             waits.dropped_after(since.elapsed());
-            if !told.tell(Disconnected { reason, retrying: true }).await {
+            if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true })).await {
                 return;
             }
         }
@@ -499,54 +547,41 @@ async fn keep(
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
             Err(ConnectFailure::Unanswered(error)) => {
-                if !told.tell(Disconnected { reason: error.to_string(), retrying: true }).await {
+                if !told.tell(Heard::Dropped(Disconnected { reason: error.to_string(), retrying: true })).await {
                     return;
                 }
                 continue;
             }
             Err(ConnectFailure::Refused(error)) => {
-                told.tell(Disconnected { reason: error.to_string(), retrying: false }).await;
+                told.tell(Heard::Dropped(Disconnected { reason: error.to_string(), retrying: false })).await;
                 return;
             }
         };
         let (connection, queue) = mpsc::unbounded_channel();
-        // On the app's thread, in order with what the app is told, so that what it hands the outbox before it learns of
-        // the new connection never goes over it.
-        let switched = deliver(|| {
-            let (outbox, connection) = (outbox.clone(), connection.clone());
-            told.proxy.post(move |_| outbox.switch_to(connection))
-        });
-        if !switched.await || !told.tell(Reconnected).await {
+        // Taken as the app hears of it, in order with what it hears, so that what it sent before it learned of the new
+        // connection never goes over it.
+        outbox.park(connection);
+        if !told.tell(Heard::Reconnected).await {
             return;
         }
         link = Some((up, queue));
     }
 }
 
-struct AppSender {
+struct Told {
     machine: Machine,
-    proxy: AppProxy,
+    listener: Arc<dyn Listener>,
 }
 
-impl AppSender {
-    fn send<M: Send + 'static>(&self, message: M) -> Result<(), ProxyError> {
-        match self.machine {
-            Machine::HERE => self.proxy.send(message),
-            machine => self.proxy.send(FromMachine { machine, said: message }),
-        }
-    }
-
-    async fn tell<M: Clone + Send + 'static>(&self, message: M) -> bool {
-        deliver(|| self.send(message.clone())).await
-    }
-}
-
-async fn deliver(mut push: impl FnMut() -> Result<(), ProxyError>) -> bool {
-    loop {
-        match push() {
-            Ok(()) => return true,
-            Err(ProxyError::Closed) => return false,
-            Err(ProxyError::Full) => tokio::time::sleep(Duration::from_millis(10)).await,
+impl Told {
+    /// Whether the app took it, waiting while it is behind; `false` once it has ended.
+    async fn tell(&self, heard: Heard) -> bool {
+        loop {
+            match self.listener.hear(self.machine, heard.clone()) {
+                Hearing::Taken => return true,
+                Hearing::Ended => return false,
+                Hearing::Full => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
         }
     }
 }
@@ -563,7 +598,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &AppSender) -> Option<String> {
+async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &Told) -> Option<String> {
     loop {
         let message = match lines.next_line().await {
             Ok(Some(line)) => {
@@ -576,11 +611,11 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
             Ok(None) => return Some("the daemon closed the connection".to_owned()),
             Err(error) => return Some(format!("the connection to the daemon failed: {error}")),
         };
-        match told.send(message) {
-            Ok(()) => {}
-            Err(ProxyError::Closed) => return None,
+        match told.listener.hear(told.machine, Heard::Said(Box::new(message))) {
+            Hearing::Taken => {}
+            Hearing::Ended => return None,
             // Dropping one message would leave the conversation silently wrong; a new connection catches up instead.
-            Err(ProxyError::Full) => return Some("the interface fell behind the daemon".to_owned()),
+            Hearing::Full => return Some("the interface fell behind the daemon".to_owned()),
         }
     }
 }
@@ -588,9 +623,17 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestDirectory;
-
+    use lithium_testing::TestFolder;
     use std::io::Read;
+
+    /// Takes everything, as an app keeping up does.
+    struct Taking;
+
+    impl Listener for Taking {
+        fn hear(&self, _: Machine, _: Heard) -> Hearing {
+            Hearing::Taken
+        }
+    }
 
     #[test]
     fn the_waits_between_tries_grow_to_a_few_seconds_and_start_over_once_the_link_has_stayed_up() {
@@ -653,10 +696,10 @@ mod tests {
         assert!(error.to_string().contains("did not say hello within 0.2 seconds"), "{error}");
     }
 
-    fn socket_place(name: &str) -> (TestDirectory, PathBuf) {
-        let directory = TestDirectory::new(name);
-        let path = directory.socket("lithiumd.sock");
-        (directory, path)
+    fn socket_place(name: &str) -> (TestFolder, PathBuf) {
+        let folder = TestFolder::new(&format!("lithium-{name}"), "/lithiumd.sock".len());
+        let path = folder.socket("lithiumd.sock");
+        (folder, path)
     }
 
     fn met_saying(path: &Path, first: &'static [u8]) -> Result<Link, ConnectFailure> {
@@ -712,9 +755,8 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
         let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox(Arc::new(Mutex::new(connection)));
-        let app = opentui::testing::TestApp::new(20, 5);
-        let told = AppSender { machine: Machine::HERE, proxy: app.proxy() };
+        let outbox = Outbox::new(connection);
+        let told = Told { machine: Machine::HERE, listener: Arc::new(Taking) };
 
         let kept = runtime.block_on(async {
             tokio::time::timeout(LONGEST_WAIT * 2, keep(Some((link, queue)), path.clone(), None, outbox, told)).await
