@@ -9,8 +9,8 @@ use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Hello, ModelList, Options, OrganizeAction, Project, ProjectId, ProjectRepository,
-    Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
+    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, ModelList, Options, OrganizeAction, Project, ProjectId, ProjectRepository,
+    RequestId, Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
 };
 use std::io;
 use std::sync::Arc;
@@ -32,6 +32,7 @@ const MODELS_WITHIN: Duration = Duration::from_secs(10);
 pub(crate) struct RemoteDaemon {
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
+    asked: u64,
 }
 
 /// `lasting` where trying again cannot help: the machine left the group, or its daemon speaks another protocol.
@@ -72,7 +73,7 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     // Ends once the connection is dropped, or the link fails, which ends the connection.
     tokio::spawn(async move { carry(channel, reader, writer).await });
     let (reader, writer) = tokio::io::split(far);
-    let mut far = RemoteDaemon { lines: Lines::new(reader), writer: Writer::new(writer) };
+    let mut far = RemoteDaemon { lines: Lines::new(reader), writer: Writer::new(writer), asked: 0 };
     let dropped = || ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
     let hello = far.lines.next_line().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
     if !decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible()) {
@@ -83,40 +84,60 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
 }
 
 impl RemoteDaemon {
-    pub(crate) async fn send(&mut self, message: &ClientMessage) -> io::Result<()> {
-        self.writer.send(message).await
+    /// The id its answers carry.
+    pub(crate) async fn send(&mut self, message: ClientMessage) -> io::Result<RequestId> {
+        self.asked += 1;
+        let id = RequestId(self.asked);
+        self.writer.send(&ClientLine { id, message }).await?;
+        Ok(id)
     }
 
-    async fn next(&mut self) -> io::Result<Option<DaemonMessage>> {
+    async fn next(&mut self) -> io::Result<Option<DaemonLine>> {
         let Some(line) = self.lines.next_line().await? else { return Ok(None) };
         let unreadable = |error| io::Error::new(io::ErrorKind::InvalidData, format!("the far daemon sent {error}"));
         decode(&line).map(Some).map_err(unreadable)
     }
 
+    /// Of the answers to `request`, the first `answers` takes.
     async fn answer<T>(
         &mut self,
-        mut following: Option<&mut Snapshot>,
+        request: RequestId,
+        following: Option<&mut Snapshot>,
         mut answers: impl FnMut(DaemonMessage) -> Option<T>,
     ) -> io::Result<T> {
+        self.until(following, |line| match line.request == Some(request) {
+            true => answers(line.message),
+            false => None,
+        })
+        .await
+    }
+
+    /// Of all that comes, the first `takes` takes, the thread followed kept as it stands meanwhile.
+    async fn until<T>(
+        &mut self,
+        mut following: Option<&mut Snapshot>,
+        mut takes: impl FnMut(DaemonLine) -> Option<T>,
+    ) -> io::Result<T> {
         loop {
-            let Some(message) = self.next().await? else {
+            let Some(line) = self.next().await? else {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the link dropped"));
             };
-            if let (Some(thread), DaemonMessage::Event { thread: id, event }) = (following.as_deref_mut(), &message)
+            if let (Some(thread), DaemonMessage::Event { thread: id, event }) =
+                (following.as_deref_mut(), &line.message)
                 && *id == thread.id
             {
                 thread.apply(event);
             }
-            if let Some(answer) = answers(message) {
-                return Ok(answer);
+            if let Some(taken) = takes(line) {
+                return Ok(taken);
             }
         }
     }
 
     /// The connection then follows the thread.
     pub(crate) async fn open(&mut self, thread: ThreadId) -> io::Result<Option<Snapshot>> {
-        self.send(&ClientMessage::Open { thread }).await?;
-        self.answer(None, |message| match message {
+        let request = self.send(ClientMessage::Open { thread }).await?;
+        self.answer(request, None, |message| match message {
             DaemonMessage::Opened { thread: opened } if opened.id == thread => Some(Some(opened)),
             DaemonMessage::Refused { .. } => Some(None),
             _ => None,
@@ -125,8 +146,8 @@ impl RemoteDaemon {
     }
 
     pub(crate) async fn list(&mut self) -> io::Result<(Vec<String>, Vec<String>, Vec<Project>)> {
-        self.send(&ClientMessage::List).await?;
-        self.answer(None, |message| match message {
+        let request = self.send(ClientMessage::List).await?;
+        self.answer(request, None, |message| match message {
             DaemonMessage::List { agents, choosing, projects, .. } => Some((agents, choosing, projects)),
             _ => None,
         })
@@ -134,8 +155,8 @@ impl RemoteDaemon {
     }
 
     pub(crate) async fn models(&mut self, agent: &str) -> io::Result<Option<ModelList>> {
-        self.send(&ClientMessage::Models { agent: agent.to_owned() }).await?;
-        let answered = self.answer(None, |message| match message {
+        let request = self.send(ClientMessage::Models { agent: agent.to_owned() }).await?;
+        let answered = self.answer(request, None, |message| match message {
             DaemonMessage::Models { agent: of, models } if of == agent => Some(models),
             _ => None,
         });
@@ -226,10 +247,9 @@ pub(crate) async fn delegate(
     let (start, message) = (SendId::new().map_err(|error| unsent(error.to_string()))?, SendId::new());
     let message = message.map_err(|error| unsent(error.to_string()))?;
     let first = Some(prompt.clone());
-    far.send(&ClientMessage::Start { agent: Some(agent.clone()), folder, worktree: None, first, send_id: start })
-        .await
-        .map_err(dropped)?;
-    let started = far.answer(None, |answer| match answer {
+    let starting = ClientMessage::Start { agent: Some(agent.clone()), folder, worktree: None, first, send_id: start };
+    let request = far.send(starting).await.map_err(dropped)?;
+    let started = far.answer(request, None, |answer| match answer {
         DaemonMessage::Opened { thread } => Some(Ok(thread)),
         DaemonMessage::Refused { reason } => Some(Err(reason)),
         _ => None,
@@ -238,13 +258,12 @@ pub(crate) async fn delegate(
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
     })?;
     // Named as the task is, so that the thread shows there by what it is for.
-    far.send(&ClientMessage::Organize { thread: child.id, change: OrganizeAction::Rename(title.clone()) })
-        .await
-        .map_err(dropped)?;
+    let renaming = ClientMessage::Organize { thread: child.id, change: OrganizeAction::Rename(title.clone()) };
+    let request = far.send(renaming).await.map_err(dropped)?;
     let renamed = |answer: DaemonMessage| {
         matches!(answer, DaemonMessage::Organized { .. } | DaemonMessage::Refused { .. }).then_some(())
     };
-    far.answer(Some(&mut child), renamed).await.map_err(dropped)?;
+    far.answer(request, Some(&mut child), renamed).await.map_err(dropped)?;
     let send = ClientMessage::Send {
         thread: child.id,
         text: prompt,
@@ -253,18 +272,19 @@ pub(crate) async fn delegate(
         attachments: Vec::new(),
         steer: None,
     };
-    far.send(&send).await.map_err(dropped)?;
-    let taken = |answer: DaemonMessage| match answer {
+    let request = far.send(send).await.map_err(dropped)?;
+    // Taken as the thread tells, or not kept as the answer says.
+    let taken = |line: DaemonLine| match line.message {
         DaemonMessage::Event { event: ThreadEvent::MessageWaiting { send_id: Some(sent), .. }, .. }
             if sent == message =>
         {
             Some(Ok(()))
         }
-        DaemonMessage::NotKept { send_id, reason, .. } if send_id == message => Some(Err(reason)),
+        DaemonMessage::NotKept { reason, .. } if line.request == Some(request) => Some(Err(reason)),
         _ => None,
     };
     let id = child.id;
-    far.answer(Some(&mut child), taken).await.map_err(dropped)?.map_err(|reason| {
+    far.until(Some(&mut child), taken).await.map_err(dropped)?.map_err(|reason| {
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;
 
@@ -288,7 +308,7 @@ pub(crate) async fn delegate(
         Ok(TaskStart::Again(task)) => return Ok(task),
         Err(why) => {
             // Nothing here follows a thread no task was recorded for, so it is stopped there.
-            let _ = far.send(&ClientMessage::Stop { thread: id }).await;
+            let _ = far.send(ClientMessage::Stop { thread: id }).await;
             return Err(Refusal::new("internal_error", format!("Lithium could not keep the task: {why}")));
         }
     };
@@ -312,8 +332,8 @@ async fn matching(
         return Err(Refusal::new("target_required", message));
     };
     let dropped = |_| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
-    far.send(&ClientMessage::Repositories { request: 0 }).await.map_err(dropped)?;
-    let listed = far.answer(None, |answer| match answer {
+    let request = far.send(ClientMessage::Repositories).await.map_err(dropped)?;
+    let listed = far.answer(request, None, |answer| match answer {
         DaemonMessage::Repositories { projects, .. } => Some(projects),
         _ => None,
     });
@@ -412,7 +432,7 @@ fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
 /// Stops the thread there first if the task was cancelled here while no link carried the stop.
 async fn watch(mut far: RemoteDaemon, mut thread: Snapshot, parent: &Thread, task: u32) -> Followed {
     let Some(mut events) = parent.events() else { return Followed::EndedHere };
-    if parent.tasks().disposed(task) && far.send(&ClientMessage::Stop { thread: thread.id }).await.is_err() {
+    if parent.tasks().disposed(task) && far.send(ClientMessage::Stop { thread: thread.id }).await.is_err() {
         return Followed::Dropped;
     }
     loop {
@@ -420,7 +440,7 @@ async fn watch(mut far: RemoteDaemon, mut thread: Snapshot, parent: &Thread, tas
             return Followed::Settled(Box::new((far, thread)));
         }
         tokio::select! {
-            message = far.next() => match message {
+            line = far.next() => match line.map(|line| line.map(|line| line.message)) {
                 Ok(Some(DaemonMessage::Event { thread: id, event })) if id == thread.id => thread.apply(&event),
                 Ok(Some(DaemonMessage::Snapshot { thread: whole })) if whole.id == thread.id => thread = whole,
                 Ok(Some(DaemonMessage::Gone { thread: id })) if id == thread.id => return Followed::Gone,
@@ -456,7 +476,7 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
 
 async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<(), String> {
     let mut far = connect(machines, machine).await.map_err(|unreached| unreached.reason)?;
-    far.send(&ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
+    far.send(ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
     // Answered after the stop, which the far daemon carries out as it reads it.
     far.open(thread).await.map(|_| ()).map_err(|error| error.to_string())
 }

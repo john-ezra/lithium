@@ -309,8 +309,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::DenyWith(text.clone()) });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
-    round_trip(&ClientMessage::Diff { thread, request: u64::MAX, turn: None });
-    round_trip(&ClientMessage::Diff { thread, request: u64::MAX, turn: Some(item) });
+    round_trip(&ClientMessage::Diff { thread, turn: None });
+    round_trip(&ClientMessage::Diff { thread, turn: Some(item) });
     round_trip(&ClientMessage::Models { agent: text.clone() });
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
     let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
@@ -330,10 +330,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for commands in [listed, CommandList::Unavailable { reason: text.clone() }] {
         round_trip(&DaemonMessage::Commands { agent: text.clone(), folder: text.clone(), commands });
     }
-    round_trip(&ClientMessage::Files { folder: text.clone(), query: text.clone(), request: u64::MAX });
+    round_trip(&ClientMessage::Files { folder: text.clone(), query: text.clone() });
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
-    round_trip(&DaemonMessage::Files { request: u64::MAX, entries, truncated: true });
-    round_trip(&ClientMessage::Search { query: text.clone(), request: u64::MAX });
+    round_trip(&DaemonMessage::Files { entries, truncated: true });
+    round_trip(&ClientMessage::Search { query: text.clone() });
     let marks = vec![MarkedSpan { start: 0, end: u32::MAX }];
     let threads = [HintField::Branch, HintField::Project]
         .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
@@ -345,7 +345,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         marks: marks.clone(),
         find: text.clone(),
     }];
-    round_trip(&DaemonMessage::Found { request: u64::MAX, threads: threads.to_vec(), messages });
+    round_trip(&DaemonMessage::Found { threads: threads.to_vec(), messages });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
@@ -387,31 +387,29 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let sinces = [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned()), Since::Turn(item)];
     for since in sinces.into_iter().chain([Since::PullRequest]) {
         let diff = Diff { since, files: Vec::new(), cut: cuts.clone() };
-        round_trip(&DaemonMessage::Diff { thread, request: 0, diff });
+        round_trip(&DaemonMessage::Diff { thread, diff });
     }
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
-    round_trip(&DaemonMessage::Diff { thread, request: 1, diff: diff.clone() });
-    round_trip(&DaemonMessage::PullRequestDiff { thread, request: 1, diff: diff.clone(), more: None });
-    round_trip(&DaemonMessage::PullRequestDiff { thread, request: 1, diff, more: Some(2) });
-    round_trip(&DaemonMessage::NoPullRequestDiff { thread, request: u64::MAX, reason: text.clone() });
-    round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
+    round_trip(&DaemonMessage::Diff { thread, diff: diff.clone() });
+    round_trip(&DaemonMessage::PullRequestDiff { thread, diff: diff.clone(), more: None });
+    round_trip(&DaemonMessage::PullRequestDiff { thread, diff, more: Some(2) });
+    round_trip(&DaemonMessage::NoPullRequestDiff { thread, reason: text.clone() });
+    round_trip(&DaemonMessage::NoDiff { thread, reason: text.clone() });
     let (host, repository) = (text.clone(), text.clone());
     round_trip(&ClientMessage::PullRequest {
         thread,
-        request: u64::MAX,
         host: host.clone(),
         repository: repository.clone(),
         number: u64::MAX,
     });
     round_trip(&ClientMessage::PullRequestDiff {
         thread,
-        request: 0,
         host: host.clone(),
         repository: repository.clone(),
         number: 1,
         page: None,
     });
-    round_trip(&ClientMessage::PullRequestDiff { thread, request: 0, host, repository, number: 1, page: Some(2) });
+    round_trip(&ClientMessage::PullRequestDiff { thread, host, repository, number: 1, page: Some(2) });
     let remark = |review: Option<String>| Remark {
         author: Some(text.clone()),
         bot: true,
@@ -466,8 +464,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         discussions_cut: true,
     };
-    round_trip(&DaemonMessage::PullRequest { thread, request: 0, pull_request: Box::new(pull_request) });
-    round_trip(&DaemonMessage::NoPullRequest { thread, request: u64::MAX, reason: text.clone() });
+    round_trip(&DaemonMessage::PullRequest { thread, pull_request: Box::new(pull_request) });
+    round_trip(&DaemonMessage::NoPullRequest { thread, reason: text.clone() });
     let (body, discussion) = (text.clone(), text.clone());
     for act in [
         PullRequestAct::Merge { method: MergeMethod::Squash, head: text.clone() },
@@ -480,7 +478,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         PullRequestAct::Watch { watching: true },
     ] {
         let (host, repository) = (text.clone(), text.clone());
-        round_trip(&ClientMessage::PullRequestAct { thread, request: 1, host, repository, number: 1, act });
+        round_trip(&ClientMessage::PullRequestAct { thread, host, repository, number: 1, act });
     }
     let reran = vec![
         CheckRerun { name: text.clone(), refused: None },
@@ -491,9 +489,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         PullRequestActOutcome::Merged { state: PullRequestState::Merged },
         PullRequestActOutcome::Reran { checks: reran },
     ] {
-        round_trip(&DaemonMessage::PullRequestActed { thread, request: 1, acted });
+        round_trip(&DaemonMessage::PullRequestActed { thread, acted });
     }
-    round_trip(&DaemonMessage::PullRequestNotActed { thread, request: 1, reason: text.clone() });
+    round_trip(&DaemonMessage::PullRequestNotActed { thread, reason: text.clone() });
     let status = GitStatus {
         branch: Some(text.clone()),
         default_branch: true,
@@ -505,43 +503,43 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
         pull_request: Some(PullRequestState::Merged),
     };
-    round_trip(&ClientMessage::GitStatus { thread, request: 2 });
-    round_trip(&DaemonMessage::GitStatus { thread, request: 2, status });
-    round_trip(&DaemonMessage::GitStatus { thread, request: 3, status: GitStatus::default() });
-    round_trip(&DaemonMessage::NoGitStatus { thread, request: 3, reason: text.clone() });
+    round_trip(&ClientMessage::GitStatus { thread });
+    round_trip(&DaemonMessage::GitStatus { thread, status });
+    round_trip(&DaemonMessage::GitStatus { thread, status: GitStatus::default() });
+    round_trip(&DaemonMessage::NoGitStatus { thread, reason: text.clone() });
     for action in
         [GitAction::Commit, GitAction::Push, GitAction::CreatePr, GitAction::CommitPush, GitAction::CommitPushPr]
     {
         let files = Some(vec![text.clone()]);
         let act = GitAct::Run { action, message: Some(text.clone()), feature_branch: true, files };
-        round_trip(&ClientMessage::GitAct { thread, request: 4, act });
+        round_trip(&ClientMessage::GitAct { thread, act });
         let act = GitAct::Run { action, message: None, feature_branch: false, files: None };
-        round_trip(&ClientMessage::GitAct { thread, request: 4, act });
+        round_trip(&ClientMessage::GitAct { thread, act });
     }
-    round_trip(&ClientMessage::GitAct { thread, request: 5, act: GitAct::Pull });
-    round_trip(&DaemonMessage::GitProgress { thread, request: 5, step: text.clone() });
+    round_trip(&ClientMessage::GitAct { thread, act: GitAct::Pull });
+    round_trip(&DaemonMessage::GitProgress { thread, step: text.clone() });
     let done = GitDone {
         title: text.clone(),
         description: Some(text.clone()),
         branch: Some(text.clone()),
         pull_request: Some(text.clone()),
     };
-    round_trip(&DaemonMessage::GitActed { thread, request: 5, done });
-    round_trip(&DaemonMessage::GitActed { thread, request: 5, done: GitDone::default() });
-    round_trip(&DaemonMessage::GitFailed { thread, request: 5, title: text.clone(), reason: text.clone() });
+    round_trip(&DaemonMessage::GitActed { thread, done });
+    round_trip(&DaemonMessage::GitActed { thread, done: GitDone::default() });
+    round_trip(&DaemonMessage::GitFailed { thread, title: text.clone(), reason: text.clone() });
     let sha256 = ContentHash([0xcd; 32]);
     round_trip(&ClientMessage::Content { sha256 });
     round_trip(&DaemonMessage::Content { sha256, text: text.clone() });
-    round_trip(&ClientMessage::File { thread, request: u64::MAX, path: text.clone() });
-    round_trip(&DaemonMessage::File { thread, request: 0, text: text.clone() });
-    round_trip(&DaemonMessage::NoFile { thread, request: 1, reason: text.clone() });
+    round_trip(&ClientMessage::File { thread, path: text.clone() });
+    round_trip(&DaemonMessage::File { thread, text: text.clone() });
+    round_trip(&DaemonMessage::NoFile { thread, reason: text.clone() });
     round_trip(&DaemonMessage::NoContent { sha256, reason: text.clone() });
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
     let number = TerminalNumber(2);
-    round_trip(&ClientMessage::OpenTerminal { thread, number, size, following: 3 });
-    round_trip(&ClientMessage::FollowTerminal { thread, number, terminal: TerminalId(u64::MAX), size, following: 4 });
+    round_trip(&ClientMessage::OpenTerminal { thread, number, size });
+    round_trip(&ClientMessage::FollowTerminal { thread, number, terminal: TerminalId(u64::MAX), size });
     round_trip(&ClientMessage::LeaveTerminal { thread, number });
     round_trip(&ClientMessage::CloseTerminal { thread, number });
     round_trip(&ClientMessage::TerminalInput { thread, number, bytes: bytes.clone(), reply: false });
@@ -555,7 +553,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         TerminalEvent::Ended,
         TerminalEvent::Failed { reason: text.clone() },
     ] {
-        round_trip(&DaemonMessage::Terminal { thread, following: 3, event });
+        round_trip(&DaemonMessage::Terminal { thread, event });
     }
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });

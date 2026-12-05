@@ -48,17 +48,17 @@ async fn project(client: &mut Client, path: &SocketPath) -> ProjectId {
 
 async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Schedule) -> Vec<ScheduledTask> {
     let task = NewSchedule { title: None, prompt: prompt.to_owned(), schedule, project, worktree: false, agent: None };
-    client.send(ClientMessage::Schedule { request: 1, act: ScheduleAct::Add { task } }).await;
+    let request = client.send(ClientMessage::Schedule { act: ScheduleAct::Add { task } }).await;
     let mut acted = false;
     loop {
-        match client.message().await {
-            Some(DaemonMessage::ScheduleActed { request: 1, refused }) => {
+        let line = client.said().await.expect("the daemon closed the connection");
+        match line.message {
+            DaemonMessage::ScheduleActed { refused } if line.request == Some(request) => {
                 assert_eq!(refused, None);
                 acted = true;
             }
-            Some(DaemonMessage::Schedules { tasks, .. }) if acted || !tasks.is_empty() => return tasks,
-            Some(_) => {}
-            None => panic!("the daemon closed the connection"),
+            DaemonMessage::Schedules { tasks, .. } if acted || !tasks.is_empty() => return tasks,
+            _ => {}
         }
     }
 }

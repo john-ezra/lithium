@@ -1,5 +1,5 @@
-//! A client's connection to the daemon. A threads client's messages are each of a kind that decides when its answer
-//! comes, and `dispatch` says which kind each is.
+//! A client's connection to the daemon. Each request a threads client sends carries an id that every answer to it
+//! carries back, so answers come as each is ready; `dispatch` says, for each kind of request, how it is carried out.
 
 mod dispatch;
 mod follows;
@@ -11,15 +11,17 @@ use crate::machines::{MachinesReply, carry};
 use crate::terminal::TerminalFollower;
 use crate::thread::Thread;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
-use lithium_protocol::{DaemonMessage, DecodeError, Hello, TerminalNumber, ThreadId, decode, encode};
+use lithium_protocol::{
+    ClientLine, DaemonLine, DaemonMessage, DecodeError, Hello, RequestId, TerminalNumber, ThreadId, decode, encode,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use threads::{Answer, Follower, Start, StartTask, ThreadRequest, answers_again};
+use threads::{Answer, Follower, Start, ThreadRequest};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use tokio::task::{self, AbortHandle, JoinError, JoinHandle, JoinSet};
+use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 
 /// Beyond this a slow client falls behind in the thread's or the list's own feed, and is later sent a fresh snapshot or
 /// the whole list.
@@ -61,14 +63,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     let mut connection = Connection::new(daemon, linked, writer);
     loop {
         tokio::select! {
-            line = lines.next_line(), if connection.hold.is_none() => {
+            line = lines.next_line(), if connection.leaving.is_none() => {
                 let Some(line) = line? else {
                     return Ok(());
                 };
-                connection.take(decode(&line).map_err(|error| unreadable(lines.number, error))?).await?;
+                let ClientLine { id, message } = decode(&line).map_err(|error| unreadable(lines.number, error))?;
+                connection.take(id, message).await?;
             }
-            carried = Hold::carried_out(&mut connection.hold) => connection.carried_out(carried).await?,
-            Some(start) = connection.returned.recv() => connection.start(start),
+            Some((id, start, opened)) = connection.started.recv() => connection.opened(id, start, opened).await?,
+            Some((id, start)) = connection.returned.recv() => connection.start(id, start),
             Some(message) = connection.queue.recv() => connection.pass_on(message).await?,
             Some(ended) = connection.followed.join_next_with_id(), if !connection.followed.is_empty() => {
                 connection.stopped_following(ended).await?;
@@ -85,13 +88,18 @@ struct Connection<'d, W> {
     linked: bool,
     writer: Writer<W>,
     /// What the connection's tasks have to write, in the order they have it.
-    outbox: mpsc::Sender<DaemonMessage>,
-    queue: mpsc::Receiver<DaemonMessage>,
-    /// While one is set, the client's next lines wait, so that answers come in the order asked.
-    hold: Option<Hold>,
+    outbox: mpsc::Sender<DaemonLine>,
+    queue: mpsc::Receiver<DaemonLine>,
+    /// The follower of a thread the client left, until it has ended and what it had sent is written, so that none of it
+    /// comes after the answer to opening the thread again, since a thread's events name no request. Meanwhile the
+    /// client's next lines wait.
+    leaving: Option<task::Id>,
+    /// Each start carried out on its own comes back to be answered here, where the threads followed are.
+    starts: mpsc::UnboundedSender<(RequestId, Start, Result<Arc<Thread>, String>)>,
+    started: mpsc::UnboundedReceiver<(RequestId, Start, Result<Arc<Thread>, String>)>,
     /// Brings back each start that went unanswered because its thread was gone.
-    back: mpsc::UnboundedSender<Start>,
-    returned: mpsc::UnboundedReceiver<Start>,
+    back: mpsc::UnboundedSender<(RequestId, Start)>,
+    returned: mpsc::UnboundedReceiver<(RequestId, Start)>,
     followed: JoinSet<Option<ThreadId>>,
     following: HashMap<ThreadId, Follower>,
     terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, AbortHandle)>,
@@ -103,47 +111,12 @@ struct Connection<'d, W> {
     diffing: Option<AbortHandle>,
 }
 
-enum Hold {
-    /// A start or a fork.
-    Starting(StartTask),
-    Acting(JoinHandle<DaemonMessage>),
-    /// Until the handed answer is written or its start comes back.
-    Answering(ThreadId),
-    /// The follower of a thread the client left, until it has ended and what it had sent is written, so that none of
-    /// it comes after the answer to opening the thread again.
-    Leaving(task::Id),
-}
-
-/// What a start or an action carried out on its own came to.
-enum CarriedOut {
-    Started(Result<Arc<Thread>, String>),
-    Acted(Box<DaemonMessage>),
-}
-
-impl Hold {
-    /// Pending while nothing is carried out on its own.
-    async fn carried_out(hold: &mut Option<Hold>) -> CarriedOut {
-        match hold {
-            Some(Hold::Starting(starting)) => {
-                let started = (&mut starting.task).await;
-                CarriedOut::Started(
-                    started.unwrap_or_else(|_| Err("the daemon failed in starting the thread".to_owned())),
-                )
-            }
-            Some(Hold::Acting(acting)) => {
-                let failed = || DaemonMessage::Refused { reason: "the daemon failed in carrying it out".to_owned() };
-                CarriedOut::Acted(Box::new(acting.await.unwrap_or_else(|_| failed())))
-            }
-            _ => std::future::pending().await,
-        }
-    }
-}
-
-/// The kinds a client's message is handed to, by when its answer comes. One answered in turn has none: its handler
-/// writes the answer before the next line is read.
+/// The ways a request is carried out, each answered under the request's id. One answered at once is answered by
+/// [`Connection::answer`] before the next line is read.
 impl<'d, W> Connection<'d, W> {
     fn new(daemon: &'d Arc<Daemon>, linked: bool, writer: Writer<W>) -> Self {
         let (outbox, queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
+        let (starts, started) = mpsc::unbounded_channel();
         let (back, returned) = mpsc::unbounded_channel();
         Self {
             daemon,
@@ -151,7 +124,9 @@ impl<'d, W> Connection<'d, W> {
             writer,
             outbox,
             queue,
-            hold: None,
+            leaving: None,
+            starts,
+            started,
             back,
             returned,
             followed: JoinSet::new(),
@@ -164,40 +139,41 @@ impl<'d, W> Connection<'d, W> {
         }
     }
 
-    /// A start or a fork, held and answered as an action is.
-    fn start(&mut self, start: Start) {
-        self.hold = Some(Hold::Starting(StartTask::carried_out(self.daemon, start)));
+    /// A start or a fork, carried out on its own whether or not the client stays, as an action is, and answered once
+    /// it comes back.
+    fn start(&mut self, id: RequestId, start: Start) {
+        let (daemon, starts) = (self.daemon.clone(), self.starts.clone());
+        tokio::spawn(async move {
+            let carried = tokio::spawn(start.clone().carried_out(daemon)).await;
+            let opened = carried.unwrap_or_else(|_| Err("the daemon failed in starting the thread".to_owned()));
+            // Fails only once the connection has ended, when no one waits for the answer.
+            let _ = starts.send((id, start, opened));
+        });
     }
 
-    /// Runs on its own, so that a client that leaves cuts nothing short. While it runs, the client's next lines wait,
-    /// so that answers come in the order asked.
-    fn act(&mut self, acting: impl Future<Output = DaemonMessage> + Send + 'static) {
-        self.hold = Some(Hold::Acting(tokio::spawn(acting)));
-    }
-
-    /// Answered as it finishes, out of turn, so its answer names what it answers. Ends with the connection.
-    fn read<A>(&mut self, reading: impl Future<Output = A> + Send + 'static) -> AbortHandle
+    /// Answered as it finishes. Ends with the connection.
+    fn read<A>(&mut self, id: RequestId, reading: impl Future<Output = A> + Send + 'static) -> AbortHandle
     where
         A: Into<Option<DaemonMessage>>,
     {
         let outbox = self.outbox.clone();
         self.reading.spawn(async move {
             if let Some(answer) = reading.await.into() {
-                let _ = outbox.send(answer).await;
+                let _ = outbox.send(DaemonLine::answer(id, answer)).await;
             }
         })
     }
 
     /// Answered as what is read is, but runs to its end whether or not the client stays, since one cut off part way
     /// would leave things as no one asked.
-    fn detach<A>(&self, running: impl Future<Output = A> + Send + 'static)
+    fn detach<A>(&self, id: RequestId, running: impl Future<Output = A> + Send + 'static)
     where
         A: Into<Option<DaemonMessage>>,
     {
         let outbox = self.outbox.clone();
         tokio::spawn(async move {
             if let Some(answer) = running.await.into() {
-                let _ = outbox.send(answer).await;
+                let _ = outbox.send(DaemonLine::answer(id, answer)).await;
             }
         });
     }
@@ -209,33 +185,19 @@ impl<'d, W> Connection<'d, W> {
 }
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
-    async fn carried_out(&mut self, carried: CarriedOut) -> io::Result<()> {
-        match carried {
-            CarriedOut::Started(opened) => {
-                let Some(Hold::Starting(StartTask { start, .. })) = self.hold.take() else {
-                    unreachable!("carried out only while a start is under way")
-                };
-                match self.opened_answer(ThreadRequest::Start(start), opened) {
-                    Answer::Now(answer) => self.writer.send(&*answer).await?,
-                    Answer::Handed(thread) => self.hold = Some(Hold::Answering(thread)),
-                }
-            }
-            CarriedOut::Acted(answer) => {
-                self.hold = None;
-                self.writer.send(&*answer).await?;
-            }
-        }
-        Ok(())
+    async fn answer(&mut self, id: RequestId, answer: DaemonMessage) -> io::Result<()> {
+        self.writer.send(&DaemonLine::answer(id, answer)).await
     }
 
-    async fn pass_on(&mut self, message: DaemonMessage) -> io::Result<()> {
-        self.writer.send(&message).await?;
-        if let Some(Hold::Answering(thread)) = self.hold
-            && answers_again(&message, thread)
-        {
-            self.hold = None;
+    async fn opened(&mut self, id: RequestId, start: Start, opened: Result<Arc<Thread>, String>) -> io::Result<()> {
+        match self.opened_answer(id, ThreadRequest::Start(start), opened) {
+            Answer::Now(answer) => self.answer(id, *answer).await,
+            Answer::Handed => Ok(()),
         }
-        Ok(())
+    }
+
+    async fn pass_on(&mut self, line: DaemonLine) -> io::Result<()> {
+        self.writer.send(&line).await
     }
 
     async fn stopped_following(&mut self, done: Result<(task::Id, Option<ThreadId>), JoinError>) -> io::Result<()> {
@@ -246,12 +208,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         if let Some(gone) = gone {
             self.following.remove(&gone);
         }
-        if let Some(Hold::Leaving(leaving)) = self.hold
-            && leaving == ended
-        {
-            self.hold = None;
-            while let Ok(message) = self.queue.try_recv() {
-                self.writer.send(&message).await?;
+        if self.leaving == Some(ended) {
+            self.leaving = None;
+            while let Ok(line) = self.queue.try_recv() {
+                self.writer.send(&line).await?;
             }
         }
         Ok(())
@@ -357,7 +317,7 @@ mod tests {
         thread.delete(store).await.unwrap();
         // Full, so that the follower holds the thread's end until the test takes what is ahead of it.
         let (outbox, mut queue) = mpsc::channel(1);
-        outbox.send(DaemonMessage::Unlisted { thread: thread.id() }).await.unwrap();
+        outbox.send(DaemonLine::told(DaemonMessage::Unlisted { thread: thread.id() })).await.unwrap();
         let (again, asked_again) = mpsc::unbounded_channel();
         let (back, mut returned) = mpsc::unbounded_channel();
         let following = tokio::spawn(follow(thread.clone(), events, asked_again, outbox));
@@ -366,17 +326,17 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let making = StartKind::Thread { agent: None, folder: "/".to_owned(), worktree: None, first: None };
         let start = Start { send_id, making };
-        again.send(UnansweredStart { start: Some(start), back }).unwrap();
+        again.send(UnansweredStart { id: RequestId(1), start: Some(start), back }).unwrap();
         queue.recv().await.unwrap();
         following.await.unwrap();
         let mut handed = Vec::new();
-        while let Ok(message) = queue.try_recv() {
-            handed.push(message);
+        while let Ok(line) = queue.try_recv() {
+            handed.push(line.message);
         }
 
         assert_eq!(handed, [DaemonMessage::Gone { thread: thread.id() }]);
-        let came_back = returned.try_recv().map(|start| start.send_id);
-        assert_eq!(came_back, Ok(send_id), "the start sent again was neither answered nor given back");
+        let came_back = returned.try_recv().map(|(id, start)| (id, start.send_id));
+        assert_eq!(came_back, Ok((RequestId(1), send_id)), "the start sent again was neither answered nor given back");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -397,12 +357,15 @@ mod tests {
             let mut lines = BufReader::new(reader).lines();
             // Polled only here, so that nothing of the connection runs but where the test says.
             let mut serving = std::pin::pin!(serve(served, &daemon));
+            let line = |id, message| encode(&ClientLine { id: RequestId(id), message });
             writer.write_all(&encode(&Hello::current())).await.unwrap();
             assert!(next(serving.as_mut(), &mut lines).await.is_err(), "the daemon's hello is not a message");
             let found = match follows {
                 true => {
-                    writer.write_all(&encode(&start)).await.unwrap();
-                    let Ok(DaemonMessage::Opened { thread }) = next(serving.as_mut(), &mut lines).await else {
+                    writer.write_all(&line(1, start.clone())).await.unwrap();
+                    let Ok(DaemonLine { message: DaemonMessage::Opened { thread }, .. }) =
+                        next(serving.as_mut(), &mut lines).await
+                    else {
                         panic!("not started")
                     };
                     thread.id
@@ -411,7 +374,7 @@ mod tests {
                 false => daemon.start(send_id, None, &folder, None, None).await.unwrap().id(),
             };
 
-            writer.write_all(&encode(&start)).await.unwrap();
+            writer.write_all(&line(2, start)).await.unwrap();
             step(serving.as_mut()).await;
             // The start, carried out on its own, finds the thread.
             for _ in 0..3 {
@@ -422,29 +385,28 @@ mod tests {
                 step(serving.as_mut()).await;
             }
             delete_now(&daemon, &store, found);
-            writer.write_all(&encode(&ClientMessage::List)).await.unwrap();
-            let mut answers = Vec::new();
-            while !matches!(answers.last(), Some(DaemonMessage::List { .. })) {
-                answers.push(next(serving.as_mut(), &mut lines).await.unwrap());
+            let (mut answer, mut gone) = (None, false);
+            while answer.is_none() || gone != follows {
+                let said = next(serving.as_mut(), &mut lines).await.unwrap();
+                match said.message {
+                    DaemonMessage::Gone { thread } if thread == found => gone = true,
+                    message if said.request == Some(RequestId(2)) => answer = Some(message),
+                    _ => {}
+                }
             }
 
-            let at = format!("follows: {follows}: {answers:?}");
-            let fresh = answers.iter().find_map(|answer| match answer {
-                DaemonMessage::Opened { thread } => Some((thread.id != found, thread.started_by == Some(send_id))),
-                _ => None,
-            });
-            assert_eq!(fresh, Some((true, true)), "{at}");
-            assert!(!answers.iter().any(|answer| matches!(answer, DaemonMessage::Refused { .. })), "{at}");
-            let gone =
-                answers.iter().any(|answer| matches!(answer, DaemonMessage::Gone { thread } if *thread == found));
-            assert_eq!(gone, follows, "{at}");
+            let fresh = match answer {
+                Some(DaemonMessage::Opened { thread }) => (thread.id != found, thread.started_by == Some(send_id)),
+                other => panic!("follows: {follows}: the start was answered with {other:?}"),
+            };
+            assert_eq!(fresh, (true, true), "follows: {follows}");
         }
     }
 
     async fn next(
         serving: std::pin::Pin<&mut impl Future<Output = io::Result<()>>>,
         lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
-    ) -> Result<DaemonMessage, DecodeError> {
+    ) -> Result<DaemonLine, DecodeError> {
         tokio::select! {
             _ = serving => panic!("the connection ended"),
             line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()) => {
@@ -489,19 +451,30 @@ mod tests {
                 first: None,
                 send_id: SendId::new().unwrap(),
             };
-            let mut written = [encode(&Hello::current()), encode(&start)].concat();
+            let mut written = [encode(&Hello::current()), encode(&ClientLine { id: RequestId(1), message: start })].concat();
             if !ended {
                 assert_eq!(written.pop(), Some(b'\n'));
             }
             let (client, served) = tokio::io::duplex(1 << 16);
-            let (mut reader, mut writer) = tokio::io::split(client);
-            writer.write_all(&written).await.unwrap();
-            writer.shutdown().await.unwrap();
-            let mut read = Vec::new();
-            let (served, copied) = tokio::join!(serve(served, &daemon), tokio::io::copy(&mut reader, &mut read));
-            copied.unwrap();
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut lines = BufReader::new(reader).lines();
+            let client = async {
+                writer.write_all(&written).await.unwrap();
+                lines.next_line().await.unwrap().expect("the daemon's hello");
+                // A start runs on its own, so the client waits for its answer before it goes.
+                let mut answers = 0;
+                if ended {
+                    lines.next_line().await.unwrap().expect("the start was not answered");
+                    answers += 1;
+                }
+                writer.shutdown().await.unwrap();
+                while lines.next_line().await.unwrap().is_some() {
+                    answers += 1;
+                }
+                answers
+            };
+            let (served, answers) = tokio::join!(serve(served, &daemon), client);
 
-            let answers = String::from_utf8(read).unwrap().lines().count() - 1;
             assert_eq!((daemon.list().0.len(), answers), (usize::from(ended), usize::from(ended)), "ended: {ended}");
             let cut = served.map_err(|error| error.to_string());
             let said = if ended { Ok(()) } else { Err("the client went away part way through its line 2".to_owned()) };
