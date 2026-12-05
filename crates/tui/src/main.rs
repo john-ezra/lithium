@@ -70,8 +70,8 @@ mod window;
 mod worktree;
 mod writer;
 
-use lithium_client::drafts::Drafts;
 use interface::Interface;
+use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
 use lithium_client::machine::{self, Machine, Machines};

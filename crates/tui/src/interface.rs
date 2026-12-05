@@ -8,9 +8,9 @@
 //! write changes one key, or one thread's panes, and keeps every other as it was, one the interface does not know among
 //! them, so that of two interfaces each writes what it last changed.
 
-use lithium_client::files::write_whole;
 use crate::frame::Column;
 use crate::panes::{Panes, StoredChild};
+use lithium_client::files::write_whole;
 use lithium_protocol::SendId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};

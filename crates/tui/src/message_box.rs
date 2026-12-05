@@ -5,7 +5,6 @@
 use crate::attach::{self, PasteOutcome};
 use crate::click::Clicks;
 use crate::conversation::{ActiveEdit, Conversation};
-use lithium_client::drafts::{Drafts, SavedDraft};
 use crate::fit::cut_end;
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -15,6 +14,7 @@ use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
 use lithium_client::comments::{self, Comment, MessageContext, ThreadReference};
 use lithium_client::daemons::Ticket;
+use lithium_client::drafts::{Drafts, SavedDraft};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::request::Request;
 use lithium_protocol::{ClientMessage, ItemId, SendId, ThreadId, Upload};
