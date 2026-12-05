@@ -17,6 +17,7 @@ use crate::links::{self, Found, Linking, Target};
 use crate::machine::{Children, ThreadAt};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
+use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
 use lithium_protocol::{
@@ -94,6 +95,11 @@ pub struct Conversation {
     /// For each task's card a fold hides while closed, the message that fold shows under.
     folded_cards: HashMap<u32, ItemId>,
     delegations: steps::Delegations,
+    visibility: Visibility,
+    /// What the mode in force leaves out.
+    left_out: HashSet<ItemId>,
+    /// Whether it leaves out every task's card, as Zen does.
+    cards_out: bool,
     /// By the message each shows under.
     opened_folds: HashSet<ItemId>,
     /// By the task's number.
@@ -119,6 +125,8 @@ pub struct Conversation {
     steps: Window<Mark>,
     contents: HashMap<ContentHash, Fetched>,
     starting: Text,
+    /// Under Zen, while a turn runs: that the agent works, and a line of what it last thought or said.
+    answering: Text,
     waiting: View,
     /// Oldest first.
     waiting_messages: Vec<WaitingRow>,
@@ -148,14 +156,16 @@ impl Conversation {
         clicks: &Clicks,
         now: Rc<dyn Fn() -> u64>,
         clipboard: Clipboard,
+        visibility: Visibility,
     ) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let band = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
         let starting = Text::new(app, "").padding_edge(Edge::Left, INDENT).visible(false);
+        let answering = Text::new(app, "").padding_edge(Edge::Left, INDENT).wrap(WrapMode::None).visible(false);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
         let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
-        scroll.add(&column).add(&starting).add(&waiting);
+        scroll.add(&column).add(&starting).add(&answering).add(&waiting);
         let panel = Panel::new(app, clicks);
         let around = View::new(app).child(&scroll);
         let view = View::new(app).column().child(&around).child(&panel.view);
@@ -186,6 +196,9 @@ impl Conversation {
                 folded: HashMap::new(),
                 folded_cards: HashMap::new(),
                 delegations: HashMap::new(),
+                visibility,
+                left_out: HashSet::new(),
+                cards_out: false,
                 opened_folds: HashSet::new(),
                 cards: HashMap::new(),
                 groups: Vec::new(),
@@ -202,6 +215,7 @@ impl Conversation {
                 steps: Window::new(clicks),
                 contents: HashMap::new(),
                 starting,
+                answering,
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
@@ -393,6 +407,7 @@ impl Conversation {
         for group in 0..self.groups.len() {
             self.draw_group(app, group);
         }
+        self.draw_answering(app);
         self.once_laid_out(app, Self::place_band);
     }
 
@@ -411,6 +426,7 @@ impl Conversation {
         self.folded.clear();
         self.folded_cards.clear();
         self.delegations.clear();
+        self.left_out.clear();
         self.cards.clear();
         self.groups.clear();
         self.drawn = 0;
@@ -635,7 +651,36 @@ impl Conversation {
     }
 
     fn card_folded(&self, id: u32) -> bool {
-        self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
+        self.cards_out || self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
+    }
+
+    /// While find is on, Zen gives way to Hide all, so that a match in a reply Zen leaves out can show.
+    fn in_force(&self) -> Visibility {
+        match self.visibility {
+            Visibility::Zen if self.finding.is_some() => Visibility::HideAll,
+            visibility => visibility,
+        }
+    }
+
+    pub fn set_visibility(&mut self, app: &App, visibility: Visibility) {
+        self.visibility = visibility;
+        self.lay_out(app);
+    }
+
+    fn draw_answering(&self, app: &App) {
+        let thread = &self.thread;
+        let live = self.in_force() == Visibility::Zen && thread.running_turn.is_some() && thread.starting.is_none();
+        self.answering.visible(live);
+        if !live {
+            return;
+        }
+        let theme = app.theme();
+        let room = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
+        let said = steps::live_answer(thread).map(|said| one_line(app, &said));
+        let rows = said.map(|said| wrapped_within(app, &said, room, THOUGHT_ROWS)).unwrap_or_default();
+        let indent = " ".repeat(GLANCE_INDENT.into());
+        let under: String = rows.iter().map(|row| format!("\n{indent}{row}")).collect();
+        self.answering.set_text(vec![call_mark(ItemState::Open, &theme), " Working".into(), under.fg(theme.muted)]);
     }
 
     fn draw_group(&self, app: &App, at: usize) {
@@ -874,7 +919,7 @@ impl Conversation {
     }
 
     fn hidden(&self, id: ItemId) -> bool {
-        self.folded.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
+        self.left_out.contains(&id) || self.folded.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
     }
 
     fn place_fold(&self, app: &App, fold: &Fold) {
@@ -890,7 +935,9 @@ impl Conversation {
     /// which an event or a key changes only a few, so only the folds and runs that changed are drawn again, and only
     /// the items whose place changed.
     fn lay_out(&mut self, app: &App) {
-        let steps::Layout { folds, runs, delegations } = steps::layout(&self.thread, &self.opened_folds);
+        let visibility = self.in_force();
+        let steps::Layout { folds, runs, delegations, left_out } =
+            steps::layout(&self.thread, &self.opened_folds, visibility);
         let held = self.place_held(&folds);
         let came_or_went: Vec<ItemId> = (self.delegations.keys())
             .filter(|id| !delegations.contains_key(id))
@@ -898,14 +945,24 @@ impl Conversation {
             .copied()
             .collect();
         self.delegations = delegations;
+        let left_or_back: Vec<ItemId> = self.left_out.symmetric_difference(&left_out).copied().collect();
+        self.left_out = left_out;
+        let cards_out = visibility == Visibility::Zen;
+        let cards_changed = std::mem::replace(&mut self.cards_out, cards_out) != cards_out;
         let refolded = self.refold(app, folds);
         self.regather(app, runs);
         if !came_or_went.is_empty() {
             self.regroup(app);
         }
-        for id in came_or_went {
+        for id in came_or_went.into_iter().chain(left_or_back) {
             self.place(id);
         }
+        if cards_changed {
+            for task in self.cards.keys().copied().collect::<Vec<_>>() {
+                self.draw_card(app, task);
+            }
+        }
+        self.draw_answering(app);
         for fold in &refolded {
             self.place_fold(app, fold);
         }
@@ -1957,9 +2014,10 @@ impl Conversation {
     /// hold.
     pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
         let theme = app.theme();
-        self.end_find();
+        self.stop_find();
         let sought = find::sought(query);
         if sought.is_empty() {
+            self.lay_out_for_find(app);
             return None;
         }
         let look = Look::new(&theme);
@@ -2008,6 +2066,7 @@ impl Conversation {
         let plain: Vec<ItemId> =
             finding.matches.iter().map(|found| found.item).filter(|id| !finding.hooked.contains(id)).collect();
         self.finding = Some(finding);
+        self.lay_out_for_find(app);
         for id in dedup(plain) {
             self.mark_found(id);
         }
@@ -2032,7 +2091,19 @@ impl Conversation {
         self.finding.as_ref().map(|finding| (finding.at.unwrap_or(0), finding.matches.len()))
     }
 
-    pub fn end_find(&mut self) {
+    pub fn end_find(&mut self, app: &App) {
+        self.stop_find();
+        self.lay_out_for_find(app);
+    }
+
+    /// Find coming or going changes what shows only under Zen.
+    fn lay_out_for_find(&mut self, app: &App) {
+        if self.visibility == Visibility::Zen {
+            self.lay_out(app);
+        }
+    }
+
+    fn stop_find(&mut self) {
         let Some(finding) = self.finding.take() else { return };
         for id in &finding.hooked {
             if let Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(id) {
@@ -4523,5 +4594,39 @@ mod tests {
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Look:", "image/png · 999 B"]), "the attachment is missing:\n{frame}");
+    }
+
+    #[test]
+    fn each_way_to_show_tool_calls_leaves_out_what_it_says_and_no_more() {
+        let (app, _) = screen_of_height(30);
+        for message in [
+            waiting(2, "Ship it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            started(3, ItemKind::ToolCall, "Bash cargo test"),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
+            started(4, ItemKind::AssistantText, "Tests pass."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
+            started(5, ItemKind::ToolCall, "Bash git push"),
+            event(ThreadEvent::ItemFailed { item: ItemId(5), at: None }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let choose = |mode: &str| {
+            in_settings(&app, &["General", mode]);
+            app.press("escape");
+            app.press("escape");
+            settled(&app)
+        };
+        let successful = choose("Hide successful");
+        let all = choose("Hide all");
+        let zen = choose("Zen");
+        app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
+        let ended = settled(&app);
+
+        assert!(!successful.contains("cargo test"), "a call that succeeded still shows:\n{successful}");
+        assert!(successful.contains("✗ Bash git push"), "the call that failed is hidden:\n{successful}");
+        assert!(!all.contains("Bash") && all.contains("Tests pass."), "{all}");
+        assert!(!zen.contains("Bash") && zen.contains("○ Working"), "{zen}");
+        assert!(ended.contains("Tests pass.") && !ended.contains("Working"), "the turn's answer is hidden:\n{ended}");
     }
 }

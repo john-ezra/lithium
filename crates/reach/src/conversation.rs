@@ -351,7 +351,7 @@ fn converse_with_claude(
     send(&mut terminal, WAIT_TO_BE_INTERRUPTED)?;
     let began = |thread: &Thread| thread.items.iter().any(|item| item.text == WAITING);
     file.wait_until("the stand-in's reply begun", |thread| turns_ended(thread) == 2 && began(thread))?;
-    file.press_until(&mut terminal, ESCAPE, "the end of its turn, interrupted", |thread| turns_ended(thread) == 3)?;
+    file.press_until(&mut terminal, STOP, "the end of its turn, interrupted", |thread| turns_ended(thread) == 3)?;
     send(&mut terminal, ASK_WHAT_TO_DELEGATE_TO)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
     send(&mut terminal, DELEGATE)?;
@@ -412,7 +412,8 @@ const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, co
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
-const ESCAPE: &[u8] = b"\x1b";
+/// Ctrl+Alt+X, the key that stops a thread.
+const STOP: &[u8] = b"\x1b\x18";
 const ALT_C: &[u8] = b"\x1bc";
 const ALT_J: &[u8] = b"\x1bj";
 const ALT_L: &[u8] = b"\x1bl";

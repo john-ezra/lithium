@@ -430,11 +430,11 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
                 "Use your shell tool to run exactly this command, and nothing else: touch allowed.txt",
                 false
             ),
-            (ToolCall, "touch allowed.txt", false),
+            (ToolCall, "Run touch allowed.txt", false),
             (PermissionRequest, "touch allowed.txt", false),
             (AssistantText, "Ran `touch allowed.txt` (exited with code 0).", false),
             (UserMessage, "Use your shell tool to run exactly this command, and nothing else: touch denied.txt", false),
-            (ToolCall, "touch denied.txt", true),
+            (ToolCall, "Run touch denied.txt", true),
             (PermissionRequest, "touch denied.txt", false),
         ]
     );
@@ -450,6 +450,44 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
     };
     assert!(returned(1).contains("Command exited with code 0."), "{}", returned(1));
     assert!(returned(5).contains("user denied permission"), "{}", returned(5));
+}
+
+/// Recorded with `agy acp` 1.5.24 through a daemon that offered it the daemon's own tools, in full access. It calls a
+/// command completed however the command exited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_call_shows_what_it_returned_and_a_command_that_exited_badly_shows_as_failed() {
+    let process = recorded("daemon_tools_and_commands.jsonl").remove(0);
+    let (prompts, expected) = (prompts(&process), expected(&process));
+    let (antigravity, given) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+
+    let thread = converse(&path.0, &prompts).await;
+
+    let calls: Vec<_> = thread.items.iter().filter(|item| item.kind == ToolCall).collect();
+    let returned: Vec<(bool, &str)> = (calls.iter())
+        .map(|call| match &call.attachments[..] {
+            [Attachment::Inline { text, .. }] => (call.state == ItemState::Failed, text.as_str()),
+            other => panic!("{other:#?}"),
+        })
+        .collect();
+    let links = "{\"links\":[],\"notListed\":\"Not listed: not linked for agents here yet. The user adds a machine to the \
+                 group with `lithium pair`, and turns on its agent link under Agent links on the machines page.\"}";
+    let no_thread = "{\"code\":\"thread_not_found\",\"message\":\"Lithium has no thread 999.\"}";
+    assert_eq!(returned, [(false, "hello\r\n"), (true, "oops\r\n"), (false, links), (true, no_thread)]);
+    // The recording's session was offered the daemon's tools by a daemon of its own, at paths that were its alone.
+    let but_the_tools = |lines: Vec<Value>| -> Vec<Value> {
+        let without = |mut line: Value| {
+            line.pointer_mut("/params").and_then(Value::as_object_mut).map(|params| params.remove("mcpServers"));
+            line
+        };
+        lines.into_iter().map(without).collect()
+    };
+    assert_eq!(
+        but_the_tools(sent(&given, 0)),
+        but_the_tools(expected),
+        "the daemon's lines differ from the recording's"
+    );
 }
 
 /// Words in reply to a question with choices go to the field `agy` keeps beside it for them.

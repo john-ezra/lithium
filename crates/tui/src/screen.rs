@@ -30,7 +30,7 @@ use crate::launcher::{Aside, Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::links::{self, Target};
-use crate::list::{Chosen, Here, List, SPIN_EVERY, branch_shown, organizing, running_badge, standing_word, state_word};
+use crate::list::{Chosen, Here, List, SPIN_EVERY, Stands, branch_shown, organizing, running_badge, standing_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
@@ -49,6 +49,7 @@ use crate::setup::{Set, SetupPage};
 use crate::terminal::{BarKeys, Scroll, TerminalFocused, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
 use crate::viewer::{self, FileId, FilePane};
+use crate::visibility;
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -96,6 +97,7 @@ pub fn build(
     machines: Machines,
     kept: Drafts,
     notifications: Notifications,
+    visibility: visibility::Kept,
     mut look: Look,
     keys: Keys,
     interface: Interface,
@@ -266,6 +268,7 @@ pub fn build(
                 &clicks,
                 now.clone(),
                 clipboard.clone(),
+                visibility.chosen(),
             ))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
@@ -423,6 +426,7 @@ pub fn build(
             clicks: clicks.clone(),
             pressed: None,
             notifications,
+            visibility,
             keys,
             named: page_keys,
             send: Box::new(send),
@@ -1216,6 +1220,7 @@ struct Screen {
     clicks: Clicks,
     pressed: Option<(MouseButton, Option<Click>, (u16, u16))>,
     notifications: Notifications,
+    visibility: visibility::Kept,
     keys: Rc<RefCell<Keys>>,
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
@@ -1677,8 +1682,8 @@ impl Screen {
                 self.pull_request_read(app, *request, Ok(pull_request));
             }
             DaemonMessage::NoPullRequest { request, reason, .. } => self.pull_request_read(app, *request, Err(reason)),
-            DaemonMessage::PullRequestDiff { request, diff, .. } => {
-                self.pull_request_changes_read(app, *request, Ok(diff));
+            DaemonMessage::PullRequestDiff { request, diff, more, .. } => {
+                self.pull_request_changes_read(app, *request, Ok((diff, *more)));
             }
             DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
                 self.pull_request_changes_read(app, *request, Err(reason));
@@ -2177,7 +2182,11 @@ impl Screen {
                     self.draw_companions(app);
                     Some(Pointed::Marked)
                 }
-                Some(Companion::PullRequest(id)) => self.pull_request_panes.get_mut(&id)?.point(row),
+                Some(Companion::PullRequest(id)) => {
+                    let pointed = self.pull_request_panes.get_mut(&id)?.point(row);
+                    self.read_more_pull_request_changes(app, id);
+                    pointed
+                }
                 Some(Companion::Terminal(_) | Companion::File(_)) => None,
             },
             Some(Over::List | Over::Details) => None,
@@ -2372,7 +2381,7 @@ impl Screen {
             }
             Some(Key::Passed) | None if key.matches("escape") => {
                 match finding {
-                    Some(finding) => finding.borrow_mut().end_find(),
+                    Some(finding) => finding.borrow_mut().end_find(app),
                     None => self.close_companion(app, Companion::Child(id)),
                 }
                 true
@@ -3012,7 +3021,12 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &theme).0 };
+                let state = match Stands::of(thread) {
+                    _ if self.rewinding_shown() => REWINDING,
+                    // The count of commands beside it says so in full.
+                    Stands::Running => "",
+                    stands => stands.word(&theme).0,
+                };
                 let state = state.to_owned();
                 let project = self.list.on(self.on).project(thread.project);
                 let (project, agent) = (project.map(|project| project.title.clone()), thread.agent.clone());
@@ -3059,7 +3073,7 @@ impl Screen {
         let status_color = match (&self.shown, self.disconnected.contains_key(&self.on)) {
             (_, true) => theme.warning,
             (Shown::Thread(conversation), false) if !self.rewinding_shown() => {
-                state_word(conversation.borrow().thread().state(), &theme).1
+                Stands::of(conversation.borrow().thread()).word(&theme).1
             }
             _ => theme.muted,
         };
@@ -3072,7 +3086,8 @@ impl Screen {
                     1 => Some("terminal open".to_owned()),
                     terminals => Some(format!("{terminals} terminals open")),
                 };
-                [Some(state), running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                let state = Some(state).filter(|state| !state.is_empty());
+                [state, running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
         };
         let status = match self.machines.several() {
@@ -3916,6 +3931,7 @@ impl Screen {
             &self.clicks,
             self.now.clone(),
             self.clipboard.clone(),
+            self.visibility.chosen(),
         );
         self.show_page(app, machine, Shown::Thread(conversation));
     }
@@ -4350,6 +4366,17 @@ impl Screen {
                 self.look.choose(app, choice);
                 self.retheme(app);
             }
+            Act::Visibility(visibility) => {
+                self.visibility.choose(visibility);
+                let children = self.children_shown().map(|(_, conversation)| conversation);
+                let shown = match &self.shown {
+                    Shown::Thread(conversation) => Some(conversation),
+                    Shown::New(_) => None,
+                };
+                for conversation in shown.into_iter().chain(children) {
+                    conversation.borrow_mut().set_visibility(app, visibility);
+                }
+            }
             Act::Accounts => self.cover(app, Over::Accounts),
             Act::Writer => self.cover(app, Over::Writer),
             Act::Project(project) => self.show_defaults(app, project),
@@ -4379,6 +4406,7 @@ impl Screen {
             theme: self.look.choice(),
             themes: self.look.offered(),
             notify: self.notifications.mode(),
+            visibility: self.visibility.chosen(),
             accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
             writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
             mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
@@ -5498,28 +5526,49 @@ impl Screen {
     }
 
     fn read_pull_request_changes(&mut self, app: &App, id: PullRequestId) {
+        self.ask_pull_request_changes(app, id, None);
+    }
+
+    /// Where its changes come a page at a time and the user has come near the last file read.
+    fn read_more_pull_request_changes(&mut self, app: &App, id: PullRequestId) {
+        let page = self.pull_request_panes.get(&id).and_then(PullRequestPane::wants_more);
+        if page.is_some() {
+            self.ask_pull_request_changes(app, id, page);
+        }
+    }
+
+    fn ask_pull_request_changes(&mut self, app: &App, id: PullRequestId, page: Option<u32>) {
         let Some(thread) = self.shown_id() else { return };
         let up = self.up(thread.machine);
         let Some(pane) = self.pull_request_panes.get_mut(&id) else { return };
         self.pull_requests_asked += 1;
         let request = self.pull_requests_asked;
         let ((host, repository), number) = (id.place(), id.number());
-        pane.ask_changes(request);
+        match page {
+            Some(_) => pane.ask_more(request),
+            None => pane.ask_changes(request),
+        }
         if !up {
             pane.changes_unanswered(app, UNREACHED);
         } else if !(self.send)(
             thread.machine,
-            ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number },
+            ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number, page },
         ) {
             pane.changes_unanswered(app, DROPPED);
         }
     }
 
-    fn pull_request_changes_read(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
+    fn pull_request_changes_read(
+        &mut self,
+        app: &App,
+        request: u64,
+        said: Result<(&lithium_protocol::Diff, Option<u32>), &String>,
+    ) {
         let said = said.map_err(String::as_str);
         let mut panes = self.pull_request_panes.iter_mut();
         let answered = panes.find_map(|(id, pane)| pane.changes_answered(app, request, said).then_some(*id));
         if let Some(id) = answered {
+            self.read_more_pull_request_changes(app, id);
             self.draw_pull_request(app, id);
         }
     }
@@ -5582,7 +5631,7 @@ impl Screen {
                 return true;
             }
             Some(pull_request::Asked::Act(act)) => self.act_on_pull_request(app, id, act),
-            None => {}
+            None => self.read_more_pull_request_changes(app, id),
         }
         self.draw_pull_request(app, id);
         took
@@ -5920,6 +5969,7 @@ impl Screen {
                     &self.clicks,
                     now,
                     clipboard,
+                    self.visibility.chosen(),
                 );
                 pane.show(shown);
             }
@@ -6270,7 +6320,7 @@ impl Screen {
         let named = named.collect::<Vec<_>>().join(" · ");
         let status = match (self.disconnected.get(&id.machine), thread) {
             (Some(disconnected), _) => down_word(disconnected),
-            (None, Some(thread)) => state_word(thread.state(), &theme).0,
+            (None, Some(thread)) => Stands::of(thread).word(&theme).0,
             (None, None) => "",
         };
         let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
@@ -6390,7 +6440,7 @@ impl Screen {
             };
             let down = self.disconnected.get(&self.on).map(down_word);
             let lit = self.keys_in() == Some(Companion::Terminal(number));
-            page.draw(app, &folder, thread.state(), down, &keys, lit);
+            page.draw(app, &folder, Stands::of(thread), down, &keys, lit);
         }
     }
 
@@ -6692,6 +6742,7 @@ impl Screen {
                     &self.clicks,
                     self.now.clone(),
                     self.clipboard.clone(),
+                    self.visibility.chosen(),
                 );
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, contexts, first_id, selection, then_new, .. }, folder) =
@@ -7924,7 +7975,7 @@ impl Screen {
         let forward = match () {
             () if key.matches("escape") => {
                 self.find.close();
-                conversation.borrow_mut().end_find();
+                conversation.borrow_mut().end_find(app);
                 self.message.focus();
                 self.refresh(app);
                 return true;

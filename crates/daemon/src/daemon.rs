@@ -35,6 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 
 const LIST_BACKLOG: usize = 1024;
 
@@ -401,6 +402,26 @@ fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
         let apart = !theirs.starts_with(&folder) && !folder.starts_with(&theirs);
         apart || (other.thread.settled() && (descends(&other.thread) || only_answered(&other.thread)))
     })
+}
+
+/// The threads inside `id`, as T3 Code finds them by lineage: its side chats and the threads of its subagents, a
+/// provider's own included, and theirs in turn. Parents come before their children.
+fn within(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> Vec<ThreadId> {
+    let parent = |thread: &lithium_protocol::Thread| {
+        thread.delegated_from.as_ref().map(|from| from.thread).or(thread.side_chat_of())
+    };
+    let mut inside: Vec<(ThreadId, ThreadId)> =
+        threads.iter().filter_map(|(child, served)| Some((*child, served.thread.read(parent)??))).collect();
+    inside.sort_unstable_by_key(|(child, _)| child.0);
+    let mut found = vec![id];
+    let mut next = 0;
+    while let Some(&at) = found.get(next) {
+        let children = inside.iter().filter(|(child, parent)| *parent == at && !found.contains(child));
+        let children: Vec<ThreadId> = children.map(|(child, _)| *child).collect();
+        found.extend(children);
+        next += 1;
+    }
+    found.split_off(1)
 }
 
 /// Its terminals end as it is dropped.
@@ -1165,11 +1186,12 @@ impl Daemon {
         host: &str,
         repository: &str,
         number: u64,
-    ) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+        page: Option<u32>,
+    ) -> Option<impl Future<Output = Result<(Diff, Option<u32>), String>> + Send + 'static> {
         let folder = self.lock().get(&id)?.thread.folder();
         let (git, target) = (self.git.clone(), Target::of(host, repository, number));
         let unnamed = format!("{repository} names no repository on GitHub.");
-        Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?).await })
+        Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?, page).await })
     }
 
     pub(crate) fn file(
@@ -1457,11 +1479,11 @@ impl Daemon {
     fn unshared_worktree(&self, id: ThreadId) -> Option<Worktree> {
         let threads = self.lock();
         let worktree = threads.get(&id)?.origin.worktree.clone()?;
+        // Those within it work in it too, and are deleted with it.
+        let deleted: HashSet<ThreadId> = within(&threads, id).into_iter().chain([id]).collect();
         // Every folder is named with its links resolved, as the daemon made the worktree's.
         let works_in = |served: &Served| Path::new(&served.thread.folder()).starts_with(&worktree.path);
-        // Its own side chats work in it too, and are deleted with it.
-        let beside = |served: &Served| served.thread.read(|thread| thread.side_chat_of() == Some(id)) == Some(true);
-        let shared = threads.iter().any(|(other, served)| *other != id && works_in(served) && !beside(served));
+        let shared = threads.iter().any(|(other, served)| !deleted.contains(other) && works_in(served));
         (!shared).then_some(worktree)
     }
 
@@ -1473,26 +1495,36 @@ impl Daemon {
     }
 
     /// Returns once the thread is gone from disk or, with `remove_worktree`, once its worktree is removed, which Git
-    /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Its side chats go with
-    /// it, as T3 Code's do.
+    /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Those within it go
+    /// with it, as T3 Code's do: a child deleted after its parent ends a task of a thread already gone, and wakes
+    /// nothing.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
-        self.thread(id).ok_or_else(|| no_such_thread(id))?;
-        // First, as they work in its folder: where its worktree is to go, they have ended before it does.
-        for chat in self.side_chats_of(id) {
-            if let Err(why) = self.delete_one(chat.id(), false, remove_worktree).await {
-                eprintln!("lithiumd: side chat {} of deleted thread {} not deleted: {why}", chat.id().0, id.0);
+        let (worktree, inside) = {
+            let threads = self.lock();
+            let served = threads.get(&id).ok_or_else(|| no_such_thread(id))?;
+            (served.origin.worktree.clone().filter(|_| remove_worktree), within(&threads, id))
+        };
+        let mut ending = vec![self.delete_one(id).await?];
+        for inside in inside {
+            match self.delete_one(inside).await {
+                Ok(ended) => ending.push(ended),
+                Err(why) => eprintln!("lithiumd: thread {} of deleted thread {} not deleted: {why}", inside.0, id.0),
             }
         }
-        self.delete_one(id, remove_worktree, false).await
+        let Some(worktree) = worktree else { return Ok(None) };
+        // Those within it may work in its folder: nothing any of them started still writes there.
+        for ended in ending {
+            let _ = ended.await;
+        }
+        Ok(self.git.remove_worktree(&worktree).await.err())
     }
 
-    /// With `ended`, returns only once what the thread started has ended, as it does anyway before removing a worktree.
-    async fn delete_one(&self, id: ThreadId, remove_worktree: bool, ended: bool) -> Result<Option<String>, String> {
+    /// Returns once the thread is gone from disk. What it returns ends once nothing the thread started still runs.
+    async fn delete_one(&self, id: ThreadId) -> Result<JoinHandle<()>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         self.schedules.forget_thread(id);
-        let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
         let forgetting = served.as_ref().map(|served| {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
             (served.checkpoints.clone(), [Some(thread.folder()), repository])
@@ -1502,23 +1534,13 @@ impl Daemon {
         drop(served);
         self.histories().remove_thread(id);
         let (terminals, git) = (self.terminals.clone(), self.git.clone());
-        // Before its worktree is removed, so that nothing the thread started still writes there.
-        let ending = async move {
+        Ok(tokio::spawn(async move {
             tokio::join!(thread.stop(), terminals.end_all_of(id), git.end_all_of(id));
             if let Some((checkpoints, places)) = forgetting {
                 let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
                 checkpoints.forget_all(&places).await;
             }
-        };
-        let Some(worktree) = worktree else {
-            match ended {
-                true => ending.await,
-                false => drop(tokio::spawn(ending)),
-            }
-            return Ok(None);
-        };
-        ending.await;
-        Ok(self.git.remove_worktree(&worktree).await.err())
+        }))
     }
 
     pub(crate) fn agents(&self) -> Vec<String> {
