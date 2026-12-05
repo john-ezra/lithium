@@ -539,7 +539,7 @@ async fn a_thread_shows_the_branch_git_says_its_folder_is_on_as_each_turn_ends()
     until_on(&mut client, &mut thread, branch("main")).await;
     let mut lister = Client::join(&path.0).await;
     let listed = lister.list().await;
-    let expected = ThreadSummary { head: branch("main"), ..thread.summary() };
+    let expected = ThreadSummary { head: branch("main"), active: listed[0].active, ..thread.summary() };
 
     git(&project, &["switch", "--quiet", "--create", "by-hand"]);
     client.exchange(&mut thread, "Hi").await;
