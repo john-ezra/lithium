@@ -1,24 +1,24 @@
 //! The limits are the account's, not a thread's, so the daemon holds one copy for each agent. They are held in memory
 //! alone: after a restart they are not yet known until heard again.
 
-use crate::accounts::Launching;
-use crate::thread::{ListChange, Listing, Record};
+use crate::accounts::LaunchSetup;
+use crate::thread::{ListChange, ListSender, Record};
 use lithium_protocol::{Heard, Limit, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
-pub(crate) struct Account(Arc<Mutex<Held>>);
+pub(crate) struct Account(Arc<Mutex<AccountState>>);
 
-struct Held {
+struct AccountState {
     limits: Limits,
-    list: Option<Listing>,
+    list: Option<ListSender>,
     threads: Vec<(u64, Arc<Record>)>,
     next: u64,
-    launching: Launching,
+    launching: LaunchSetup,
 }
 
-impl Held {
+impl AccountState {
     fn tell(&self) {
         for (_, record) in &self.threads {
             record.show_limits(&self.limits);
@@ -30,12 +30,12 @@ impl Held {
     }
 }
 
-pub(crate) struct Following {
+pub(crate) struct LimitsFollower {
     account: Account,
     key: u64,
 }
 
-impl Drop for Following {
+impl Drop for LimitsFollower {
     fn drop(&mut self) {
         self.account.lock().threads.retain(|(key, _)| *key != self.key);
     }
@@ -45,17 +45,17 @@ impl Account {
     /// `told` when the agent's provider tells of its limits; otherwise there is no source for them.
     pub(crate) fn new(told: bool) -> Self {
         let limits = if told { Limits::NotYetKnown } else { Limits::NoSource };
-        let launching = Launching::default();
-        Self(Arc::new(Mutex::new(Held { limits, list: None, threads: Vec::new(), next: 0, launching })))
+        let launching = LaunchSetup::default();
+        Self(Arc::new(Mutex::new(AccountState { limits, list: None, threads: Vec::new(), next: 0, launching })))
     }
 
-    pub(crate) fn telling(told: bool, list: Listing) -> Self {
+    pub(crate) fn telling(told: bool, list: ListSender) -> Self {
         let account = Self::new(told);
         account.lock().list = Some(list);
         account
     }
 
-    pub(crate) fn launched(&self, launching: Launching) {
+    pub(crate) fn launched(&self, launching: LaunchSetup) {
         self.lock().launching = launching;
     }
 
@@ -69,14 +69,14 @@ impl Account {
         self.lock().limits.clone()
     }
 
-    /// The thread shows the limits until the returned [`Following`] is dropped.
-    pub(crate) fn follow(&self, record: &Arc<Record>) -> Following {
+    /// The thread shows the limits until the returned [`LimitsFollower`] is dropped.
+    pub(crate) fn follow(&self, record: &Arc<Record>) -> LimitsFollower {
         let mut held = self.lock();
         record.show_limits(&held.limits);
         let key = held.next;
         held.next += 1;
         held.threads.push((key, record.clone()));
-        Following { account: self.clone(), key }
+        LimitsFollower { account: self.clone(), key }
     }
 
     /// A provider reports a window as it stands now, so a window heard replaces all that was heard of it before. Of two
@@ -132,7 +132,7 @@ impl Account {
         self.lock().threads.len()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Held> {
+    fn lock(&self) -> MutexGuard<'_, AccountState> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.0.lock().expect("the account's limits are consistent")
     }

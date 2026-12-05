@@ -28,21 +28,21 @@ pub(crate) struct Channel {
     /// For a link this daemon made: ends it, whoever carries it, as the machine it is to is switched off.
     cut: Option<oneshot::Receiver<()>>,
     /// For a link this daemon made: counts it as standing for as long as it is carried.
-    standing: Option<Standing>,
+    standing: Option<StandingLink>,
 }
 
-pub(super) struct Seen {
+pub(super) struct LinkCount {
     key: PublicKey,
     links: usize,
 }
 
 /// Counted among the links that stand for as long as this lasts.
-pub(super) struct Standing {
+pub(super) struct StandingLink {
     machines: Arc<Machines>,
     key: PublicKey,
 }
 
-impl Standing {
+impl StandingLink {
     /// The link stands whether or not the time could be kept.
     fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
         let first = {
@@ -53,7 +53,7 @@ impl Standing {
                     false
                 }
                 None => {
-                    seen.push(Seen { key, links: 1 });
+                    seen.push(LinkCount { key, links: 1 });
                     true
                 }
             }
@@ -69,7 +69,7 @@ impl Standing {
     }
 }
 
-impl Drop for Standing {
+impl Drop for StandingLink {
     fn drop(&mut self) {
         let last = {
             let mut seen = lock(&self.machines.seen);
@@ -231,7 +231,7 @@ impl Machines {
             match dialed {
                 Ok((stream, transport)) => {
                     self.dialed.through(name, || format!("linked to {name} again"));
-                    let standing = Some(Standing::begin(self.clone(), key));
+                    let standing = Some(StandingLink::begin(self.clone(), key));
                     return Ok(Channel { stream, transport, cut: Some(cut), standing });
                 }
                 Err(Fault::NotAllowed) => {
@@ -307,7 +307,7 @@ impl Machines {
             return;
         }
         let (reader, writer) = tokio::io::split(here);
-        let standing = Standing::begin(self.clone(), caller);
+        let standing = StandingLink::begin(self.clone(), caller);
         let carrying = tokio::spawn(async move {
             // Dropped as the carrying ends, however it does.
             let _standing = standing;

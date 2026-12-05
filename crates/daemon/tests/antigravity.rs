@@ -39,11 +39,11 @@ struct Launched {
     sent: Vec<Value>,
 }
 
-type Given = Arc<Mutex<Vec<Launched>>>;
+type Launches = Arc<Mutex<Vec<Launched>>>;
 
-fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
+fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Launches) {
     let processes = Mutex::new(VecDeque::from(processes));
-    let given = Given::default();
+    let given = Launches::default();
     let launch = {
         let given = given.clone();
         move |folder: &Path| {
@@ -64,7 +64,7 @@ fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
     (Antigravity::new(launch), given)
 }
 
-async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, given: Given, launch: usize) {
+async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, given: Launches, launch: usize) {
     let mut lines = BufReader::new(input).lines();
     let read = async |lines: &mut tokio::io::Lines<BufReader<DuplexStream>>| {
         let Ok(Some(line)) = lines.next_line().await else {
@@ -113,7 +113,7 @@ fn normal(line: &Value) -> Value {
     line
 }
 
-fn sent(given: &Given, launch: usize) -> Vec<Value> {
+fn sent(given: &Launches, launch: usize) -> Vec<Value> {
     given.lock().unwrap()[launch].sent.iter().map(normal).collect()
 }
 
@@ -634,7 +634,7 @@ fn turn(id: i64, text: &str) -> Vec<Step> {
     vec![Step::Take, Step::Write(chunk(SESSION, text)), Step::Write(ended(id, "end_turn"))]
 }
 
-fn methods(given: &Given, launch: usize) -> Vec<String> {
+fn methods(given: &Launches, launch: usize) -> Vec<String> {
     let lines = given.lock().unwrap()[launch].sent.clone();
     lines
         .iter()
@@ -1128,7 +1128,7 @@ fn cancelled(id: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})
 }
 
-async fn received(given: &Given, launch: usize, count: usize) -> Vec<Value> {
+async fn received(given: &Launches, launch: usize, count: usize) -> Vec<Value> {
     for _ in 0..50 {
         if given.lock().unwrap()[launch].sent.len() >= count {
             break;
@@ -1491,19 +1491,19 @@ fn stand_in(mode: &str, out: &Path) -> Antigravity {
 }
 
 /// Killed once the test is over, so that a test that fails leaves nothing behind.
-struct Started {
+struct SpawnedGroup {
     group: libc::pid_t,
     child: libc::pid_t,
     folder: String,
 }
 
-fn started(out: &Path) -> Started {
+fn started(out: &Path) -> SpawnedGroup {
     let noted = std::fs::read_to_string(out).unwrap();
     let [group, child, folder] = noted.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{noted:?}") };
-    Started { group: group.parse().unwrap(), child: child.parse().unwrap(), folder: folder.to_owned() }
+    SpawnedGroup { group: group.parse().unwrap(), child: child.parse().unwrap(), folder: folder.to_owned() }
 }
 
-impl Drop for Started {
+impl Drop for SpawnedGroup {
     fn drop(&mut self) {
         // SAFETY: getpgid and kill take integers and touch no memory.
         unsafe {

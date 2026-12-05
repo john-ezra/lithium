@@ -2,7 +2,7 @@
 //! member, and only when a client asks. A member is asked only once it has been given this daemon's present roster on
 //! the same connection, so that it holds every member this daemon names in what it asks.
 
-use super::exchange::{Answer, KeptLink, Request, Unasked};
+use super::exchange::{Answer, ExchangeFailure, KeptLink, Request};
 use super::noise::PublicKey;
 use super::roster::Roster;
 use super::{Machines, NOT_A_MEMBER};
@@ -111,8 +111,10 @@ impl Machines {
         }
         match self.ask(&key, addresses, request).await {
             Ok(Answer::AgentLinks { links }) => Ok(links),
-            Ok(Answer::Unknown) | Err(Unasked::NotTaken) => Err(NotKnown::Earlier),
-            Ok(Answer::Roster { .. }) | Err(Unasked::Unanswered | Unasked::Failed(_)) => Err(NotKnown::NoAnswer),
+            Ok(Answer::Unknown) | Err(ExchangeFailure::NotTaken) => Err(NotKnown::Earlier),
+            Ok(Answer::Roster { .. }) | Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => {
+                Err(NotKnown::NoAnswer)
+            }
         }
     }
 }

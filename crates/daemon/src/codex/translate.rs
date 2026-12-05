@@ -5,7 +5,7 @@ use super::protocol::{
     PlanStepStatus, RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification,
     ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
-use crate::agent::{Compacted, Given};
+use crate::agent::{CompactionOutcome, ItemInput};
 use lithium_protocol::{Context, ItemKind, Limit, Setting, Settings, Todo, TodoState, Used, Window};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -23,7 +23,7 @@ pub enum Step {
     },
     Input {
         key: String,
-        given: Given,
+        given: ItemInput,
     },
     Attach {
         key: String,
@@ -91,7 +91,7 @@ pub struct Translator {
     texts: HashMap<String, Text>,
     /// Each with the title it started with, the whole of what it does as [`whole`] gives it, and the input it was last
     /// given.
-    calls: HashMap<String, (String, Vec<String>, Option<Given>)>,
+    calls: HashMap<String, (String, Vec<String>, Option<ItemInput>)>,
     /// The last failure Codex is not retrying: the turn's reason for failing when its end gives none.
     error: Option<String>,
     compacting: HashSet<String>,
@@ -181,8 +181,8 @@ impl Translator {
             Notification::TurnCompleted(completed) => {
                 // A compaction that fails can end the turn without Codex saying the compaction ended.
                 let ended = match completed.turn.status {
-                    TurnStatus::Interrupted => Compacted::Stopped,
-                    _ => Compacted::Failed(None),
+                    TurnStatus::Interrupted => CompactionOutcome::Stopped,
+                    _ => CompactionOutcome::Failed(None),
                 };
                 for id in std::mem::take(&mut self.compacting) {
                     compacted(id, &ended, &mut steps);
@@ -259,7 +259,7 @@ impl Translator {
             ThreadItem::Reasoning { id, summary, .. } => (id, summary.join(PARTS)),
             ThreadItem::ContextCompaction { id } => {
                 self.compacting.remove(id);
-                return compacted(id.clone(), &Compacted::Done(None), steps);
+                return compacted(id.clone(), &CompactionOutcome::Done(None), steps);
             }
             item => {
                 if let Some(ended) = command_id(item) {
@@ -307,7 +307,7 @@ impl Translator {
     }
 }
 
-fn compacted(key: String, ended: &Compacted, steps: &mut Vec<Step>) {
+fn compacted(key: String, ended: &CompactionOutcome, steps: &mut Vec<Step>) {
     steps.push(Step::Start { key: key.clone(), kind: ItemKind::Compaction, text: ended.words() });
     steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
 }
@@ -372,17 +372,17 @@ fn whole(item: &ThreadItem) -> Vec<String> {
     }
 }
 
-fn given(item: &ThreadItem) -> Option<Given> {
+fn given(item: &ThreadItem) -> Option<ItemInput> {
     Some(match item {
-        ThreadItem::CommandExecution { command, .. } => Given::Command(command.clone()),
+        ThreadItem::CommandExecution { command, .. } => ItemInput::Command(command.clone()),
         ThreadItem::FileChange { changes, .. } => {
-            Given::Edit(changes.iter().map(|change| change.path.clone()).collect())
+            ItemInput::Edit(changes.iter().map(|change| change.path.clone()).collect())
         }
-        ThreadItem::McpToolCall { arguments, .. } => Given::Tool(arguments.as_ref()?.to_string()),
+        ThreadItem::McpToolCall { arguments, .. } => ItemInput::Tool(arguments.as_ref()?.to_string()),
         ThreadItem::WebSearch { query, .. } if !query.is_empty() => {
-            Given::Tool(serde_json::json!({ "query": query }).to_string())
+            ItemInput::Tool(serde_json::json!({ "query": query }).to_string())
         }
-        ThreadItem::ImageView { path, .. } => Given::Tool(serde_json::json!({ "path": path }).to_string()),
+        ThreadItem::ImageView { path, .. } => ItemInput::Tool(serde_json::json!({ "path": path }).to_string()),
         _ => return None,
     })
 }
@@ -521,7 +521,7 @@ mod tests {
         Step::Append { key: key.to_owned(), text: text.to_owned() }
     }
 
-    fn given(key: &str, given: Given) -> Step {
+    fn given(key: &str, given: ItemInput) -> Step {
         Step::Input { key: key.to_owned(), given }
     }
 
@@ -650,7 +650,7 @@ mod tests {
             steps,
             [
                 start("c", ItemKind::ToolCall, "Run ls -a"),
-                given("c", Given::Command("/bin/bash -lc \"ls -a\"".to_owned())),
+                given("c", ItemInput::Command("/bin/bash -lc \"ls -a\"".to_owned())),
                 Step::Attach { key: "c".to_owned(), content: ".\n..\n".to_owned() },
                 complete("c")
             ]
@@ -684,7 +684,7 @@ mod tests {
             steps,
             [
                 start("e", ItemKind::ToolCall, "Edit /work/a.txt and 1 more"),
-                given("e", Given::Edit(vec!["/work/a.txt".to_owned(), "/work/b.txt".to_owned()])),
+                given("e", ItemInput::Edit(vec!["/work/a.txt".to_owned(), "/work/b.txt".to_owned()])),
                 Step::Attach { key: "e".to_owned(), content: "/work/a.txt\nnew\n".to_owned() },
                 Step::Attach { key: "e".to_owned(), content: "/work/b.txt\nold\n".to_owned() },
                 complete("e")
@@ -713,7 +713,7 @@ mod tests {
             steps,
             [
                 start("m", ItemKind::ToolCall, "docs/search"),
-                given("m", Given::Tool(r#"{"q":"rust"}"#.to_owned())),
+                given("m", ItemInput::Tool(r#"{"q":"rust"}"#.to_owned())),
                 Step::Attach { key: "m".to_owned(), content: "Found".to_owned() },
                 complete("m")
             ]
@@ -725,7 +725,7 @@ mod tests {
             steps,
             [
                 start("m", ItemKind::ToolCall, "docs/search"),
-                given("m", Given::Tool(r#"{"q":"rust"}"#.to_owned())),
+                given("m", ItemInput::Tool(r#"{"q":"rust"}"#.to_owned())),
                 Step::Attach { key: "m".to_owned(), content: "No such page.".to_owned() },
                 Step::Fail { key: "m".to_owned() }
             ]
@@ -748,10 +748,10 @@ mod tests {
             steps,
             [
                 start("w", ItemKind::ToolCall, "Search"),
-                given("w", Given::Tool(r#"{"query":"rust edition"}"#.to_owned())),
+                given("w", ItemInput::Tool(r#"{"query":"rust edition"}"#.to_owned())),
                 complete("w"),
                 start("i", ItemKind::ToolCall, "View /work/a.png"),
-                given("i", Given::Tool(r#"{"path":"/work/a.png"}"#.to_owned())),
+                given("i", ItemInput::Tool(r#"{"path":"/work/a.png"}"#.to_owned())),
                 complete("i")
             ]
         );

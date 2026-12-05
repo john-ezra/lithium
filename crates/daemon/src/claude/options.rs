@@ -29,17 +29,17 @@ const LARGER: &str = "1m";
 
 const FAST: &str = "on";
 
-pub(super) struct Compiled {
+pub(super) struct ResolvedOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fast: Option<bool>,
 }
 
-pub(super) fn compile(model: Option<&str>, options: &Options) -> Compiled {
+pub(super) fn compile(model: Option<&str>, options: &Options) -> ResolvedOptions {
     let chosen = |option: &str| options.get(option).map(|value| value.id.as_str());
     let window = if chosen(CONTEXT_WINDOW) == Some(LARGER) { LARGER_WINDOW } else { "" };
     let named = model.filter(|model| !(*model == DEFAULT_MODEL && window.is_empty()));
-    Compiled {
+    ResolvedOptions {
         model: named.map(|model| format!("{model}{window}")),
         effort: chosen(EFFORT).filter(|effort| *effort != DEFAULT_EFFORT).map(str::to_owned),
         fast: chosen(FAST_MODE).map(|fast| fast == FAST),

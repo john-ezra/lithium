@@ -1,7 +1,7 @@
 use lithium_protocol::{Home, RESTART_PENDING, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
-    Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provided, Provider, SERVICE_COMMAND, Store,
-    TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
+    Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
+    Store, TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
     service, take_login_environment,
 };
 use std::io::Write;
@@ -107,10 +107,10 @@ async fn daemon() -> ExitCode {
         terminals.kill_now();
     };
     match end_agents(saved, stopping, kill_now, STOPPED_WITHIN, &mut std::io::stderr()).await {
-        Ending::Stopped => ExitCode::SUCCESS,
-        Ending::Failed => ExitCode::FAILURE,
+        ShutdownOutcome::Stopped => ExitCode::SUCCESS,
+        ShutdownOutcome::Failed => ExitCode::FAILURE,
         // Returning would wait for the runtime's tasks, which are what has not ended.
-        Ending::Now => std::process::exit(1),
+        ShutdownOutcome::Now => std::process::exit(1),
     }
 }
 
@@ -144,7 +144,7 @@ fn newer(version: &str, than: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Ending {
+enum ShutdownOutcome {
     Stopped,
     Failed,
     Now,
@@ -157,7 +157,7 @@ async fn end_agents(
     kill_now: impl FnOnce(),
     within: Duration,
     log: &mut impl Write,
-) -> Ending {
+) -> ShutdownOutcome {
     let killed = tokio::time::timeout(within, stopping).await.is_err();
     // There is no one to tell of a log that cannot be written.
     if killed {
@@ -172,9 +172,9 @@ async fn end_agents(
         let _ = writeln!(log, "lithiumd: stopped");
     }
     match (killed, saved) {
-        (true, _) => Ending::Now,
-        (false, true) => Ending::Stopped,
-        (false, false) => Ending::Failed,
+        (true, _) => ShutdownOutcome::Now,
+        (false, true) => ShutdownOutcome::Stopped,
+        (false, false) => ShutdownOutcome::Failed,
     }
 }
 
@@ -192,7 +192,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let claude = claude.on(launching);
             let (lister, commander, asker) = (claude.lister(), claude.commander(), Some(claude.asker()));
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
-            Provided { constructor, lister, commander, asker, changed: None, live: false, writer }
+            ProviderParts { constructor, lister, commander, asker, changed: None, live: false, writer }
         }),
     };
     let codex = Provider {
@@ -206,7 +206,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let (lister, commander, asker) = (codex.lister(), codex.commander(), Some(codex.asker()));
             let constructor =
                 Arc::new(move |folder: &Path, conversation| Box::new(codex.agent(folder, conversation)) as _);
-            Provided { constructor, lister, commander, asker, changed: None, live: false, writer }
+            ProviderParts { constructor, lister, commander, asker, changed: None, live: false, writer }
         }),
     };
     let antigravity = Provider {
@@ -220,7 +220,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let (changed, writer) = (Some(antigravity.changed_commands()), Some(antigravity.writer()));
             let asker = antigravity.asker();
             let constructor = Arc::new(move |folder: &Path, session| Box::new(antigravity.agent(folder, session)) as _);
-            Provided { constructor, lister, commander, asker, changed, live: true, writer }
+            ProviderParts { constructor, lister, commander, asker, changed, live: true, writer }
         }),
     };
     agents.provide("claude", claude).provide("codex", codex).provide("antigravity", antigravity).register_choosing(
@@ -232,17 +232,17 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
 
 #[cfg(test)]
 mod tests {
-    use super::{Ending, STOPPED_WITHIN, end_agents};
+    use super::{STOPPED_WITHIN, ShutdownOutcome, end_agents};
 
     #[tokio::test(start_paused = true)]
     async fn the_last_line_of_a_stop_says_whether_every_change_is_on_disk_though_the_agents_would_not_stop() {
         let waited = "lithiumd: stopped without waiting any longer for its agents to end what they started";
         let unsaved = "lithiumd: stopped before every change it made was on disk";
         let cases = [
-            (true, false, Ending::Stopped, vec!["lithiumd: stopped"]),
-            (false, false, Ending::Failed, vec![unsaved]),
-            (true, true, Ending::Now, vec![waited]),
-            (false, true, Ending::Now, vec![waited, unsaved]),
+            (true, false, ShutdownOutcome::Stopped, vec!["lithiumd: stopped"]),
+            (false, false, ShutdownOutcome::Failed, vec![unsaved]),
+            (true, true, ShutdownOutcome::Now, vec![waited]),
+            (false, true, ShutdownOutcome::Now, vec![waited, unsaved]),
         ];
         for (saved, ignoring, ending, lines) in cases {
             let (mut log, mut killed) = (Vec::new(), false);

@@ -1,9 +1,9 @@
 //! An issue read through a project that is not bound to its team may be read, but not changed.
 
 use super::Caller;
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::linear::issues::{self, HOST, TRACKER};
-use crate::linear::{Connected, Linear, Reason, Refusal};
+use crate::linear::{Linear, LinearConnection, Reason, Refusal};
 use lithium_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -227,7 +227,7 @@ fn number(arguments: &Map<String, Value>, name: &str) -> Result<Option<u64>, Fai
 }
 
 struct Context {
-    connected: Option<Connected>,
+    connected: Option<LinearConnection>,
     project: Option<ProjectId>,
 }
 
@@ -247,7 +247,7 @@ impl Context {
         Ok(Self { connected, project })
     }
 
-    fn connected(&self) -> Result<&Connected, Failure> {
+    fn connected(&self) -> Result<&LinearConnection, Failure> {
         self.connected.as_ref().ok_or_else(|| no_tracker(self.project.unwrap_or_default()))
     }
 
@@ -357,7 +357,7 @@ fn calling(
     caller: Caller,
     arguments: Map<String, Value>,
     call: impl FnOnce(&Linear, &Context, &Map<String, Value>) -> Result<Value, Failure> + Send + 'static,
-) -> Calling {
+) -> CallFuture {
     Box::pin(async move {
         let context = Context::of(&caller, &arguments)?;
         let linear = caller.daemon.linear();
@@ -366,7 +366,7 @@ fn calling(
     })
 }
 
-fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
         let state = match arguments.get("state") {
             None | Some(Value::Null) => "open",
@@ -428,7 +428,7 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
         let target = resolve(linear, context, arguments)?;
         let issue = match &target.issue {
@@ -449,7 +449,7 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn create(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn create(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
         let title = trimmed(arguments, "title", TITLE_LIMIT)?.ok_or_else(|| invalid("`title` must say something."))?;
         let body = body(arguments, "body", BODY_LIMIT)?.unwrap_or_default();
@@ -472,7 +472,7 @@ fn create(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn comment(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn comment(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
         let text = match arguments.get("body") {
             Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= BODY_LIMIT => text.clone(),
@@ -491,7 +491,7 @@ fn comment(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn set_state(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn set_state(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
         let state = trimmed(arguments, "state", usize::MAX)?.ok_or_else(|| invalid("`state` must name a state."))?;
         let target = resolve(linear, context, arguments)?;
@@ -526,7 +526,7 @@ fn link_failed() -> Failure {
     Failure { code: "issue_link_failed", message: "Could not change the issue link.".to_owned() }
 }
 
-fn link(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let thread = thread_of(&caller, &arguments)?;
         let arguments = with_project(arguments, &thread);
@@ -564,7 +564,7 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn unlink(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn unlink(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let thread = thread_of(&caller, &arguments)?;
         let arguments = with_project(arguments, &thread);
@@ -583,7 +583,7 @@ fn unlink(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn list_thread(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn list_thread(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let thread = thread_of(&caller, &arguments)?;
         let issues: Vec<Value> = thread

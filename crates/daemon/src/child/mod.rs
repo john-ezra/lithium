@@ -27,13 +27,13 @@ const STDERR_KEPT: usize = 2048;
 /// Codex gives it before the user's MCP servers are ready.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
-pub(crate) struct Owed {
+pub(crate) struct OwedAnswer {
     due: Instant,
     /// In bytes from the start of the input, once the request is written.
     whole: u64,
 }
 
-impl Owed {
+impl OwedAnswer {
     /// `None` if the answer falls due first.
     async fn by_due<T>(&self, waiting: impl Future<Output = T>) -> Option<T> {
         // A read is ready at once for as long as the adapter writes faster than it is read, so the time is not left
@@ -45,13 +45,13 @@ impl Owed {
     }
 }
 
-pub(crate) enum Ungiven {
+pub(crate) enum DeliveryFailure {
     /// The adapter stopped reading, closed its output, or exited first.
     Ended,
     Late,
 }
 
-pub(crate) enum Awaited {
+pub(crate) enum LineWait {
     Line(String),
     /// Or can no longer be read.
     Ended,
@@ -160,7 +160,7 @@ struct Process {
     reaped: JoinHandle<io::Result<ExitStatus>>,
     by_itself: bool,
     stderr: Arc<Mutex<Tail>>,
-    reading: Reading,
+    reading: StderrReader,
     ended: Option<Ended>,
 }
 
@@ -172,9 +172,9 @@ struct Ended {
 }
 
 /// Aborted with the adapter, since a process that left the group could hold stderr open for ever.
-struct Reading(JoinHandle<()>);
+struct StderrReader(JoinHandle<()>);
 
-impl Drop for Reading {
+impl Drop for StderrReader {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -269,7 +269,7 @@ impl Adapter {
             ending.await
         });
         let tail = Arc::default();
-        let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
+        let reading = StderrReader(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {
             named,
             input: Input::new(input),
@@ -307,12 +307,12 @@ impl Adapter {
         self.written_until(|input| input.unsent.is_empty()).await
     }
 
-    pub(crate) async fn give(&mut self, owed: &Owed) -> Result<(), Ungiven> {
+    pub(crate) async fn give(&mut self, owed: &OwedAnswer) -> Result<(), DeliveryFailure> {
         let whole = owed.whole;
         match owed.by_due(self.written_until(|input| input.written >= whole)).await {
             Some(Ok(())) => Ok(()),
-            Some(Err(_)) => Err(Ungiven::Ended),
-            None => Err(Ungiven::Late),
+            Some(Err(_)) => Err(DeliveryFailure::Ended),
+            None => Err(DeliveryFailure::Late),
         }
     }
 
@@ -360,22 +360,22 @@ impl Adapter {
         }
     }
 
-    pub(crate) fn ask(&mut self, request: &Value) -> Owed {
+    pub(crate) fn ask(&mut self, request: &Value) -> OwedAnswer {
         self.send(request);
         let whole = self.input.written + self.input.unsent.len() as u64;
-        Owed { due: Instant::now() + ANSWER_WITHIN, whole }
+        OwedAnswer { due: Instant::now() + ANSWER_WITHIN, whole }
     }
 
-    /// [`Awaited::Late`] only while `owed` is given. Dropped before it returns, it has lost nothing.
-    pub(crate) async fn awaiting(&mut self, owed: Option<&Owed>) -> Awaited {
+    /// [`LineWait::Late`] only while `owed` is given. Dropped before it returns, it has lost nothing.
+    pub(crate) async fn awaiting(&mut self, owed: Option<&OwedAnswer>) -> LineWait {
         let reading = async {
             match self.line().await {
-                Ok(Some(line)) => Awaited::Line(line),
-                Ok(None) | Err(_) => Awaited::Ended,
+                Ok(Some(line)) => LineWait::Line(line),
+                Ok(None) | Err(_) => LineWait::Ended,
             }
         };
         match owed {
-            Some(owed) => owed.by_due(reading).await.unwrap_or(Awaited::Late),
+            Some(owed) => owed.by_due(reading).await.unwrap_or(LineWait::Late),
             None => reading.await,
         }
     }

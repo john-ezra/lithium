@@ -2,8 +2,8 @@
 
 use super::Caller;
 use super::arguments::{flag, interaction_mode, invalid, number, object, one_of, runtime_mode, text};
-use super::mcp::{Access, Calling, Failure, Tool};
-use crate::daemon::{Launch, Unlaunched};
+use super::mcp::{Access, CallFuture, Failure, Tool};
+use crate::daemon::{Launch, LaunchFailure};
 use crate::delegation::{self, mode_name};
 use crate::setup::AskedBy;
 use lithium_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
@@ -65,7 +65,7 @@ fn input() -> Value {
     })
 }
 
-fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
         let model = object(&arguments, "modelSelection")?;
@@ -127,10 +127,10 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             asked_by,
         };
         let thread = caller.daemon.launch(launch).await.map_err(|unlaunched| match unlaunched {
-            Unlaunched::Unstarted(why) => {
+            LaunchFailure::Unstarted(why) => {
                 Failure { code: "orchestration_error", message: format!("No thread was started: {why}") }
             }
-            Unlaunched::Unkept(thread, why) => Failure {
+            LaunchFailure::Unkept(thread, why) => Failure {
                 code: "internal_error",
                 message: format!("Lithium started thread {} but could not keep its message: {why}", thread.id().0),
             },

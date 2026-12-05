@@ -12,7 +12,7 @@ use crate::child;
 use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
-use crate::thread::{Begun, Changes, Thread};
+use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
     Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadId, ThreadState,
@@ -29,7 +29,7 @@ const WAKE_BUDGET: usize = 16_000;
 /// In characters.
 const TITLE_LIMIT: usize = 72;
 
-pub(crate) struct Asked {
+pub(crate) struct DelegationRequest {
     pub task: String,
     pub title: Option<String>,
     pub worktree: bool,
@@ -58,7 +58,11 @@ impl Refusal {
 }
 
 /// A call made again with the same `request` is answered with the task it started, as it stands.
-pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Asked) -> Result<Task, Refusal> {
+pub(crate) async fn delegate(
+    daemon: &Arc<Daemon>,
+    parent: ThreadId,
+    asked: DelegationRequest,
+) -> Result<Task, Refusal> {
     let gone = || Refusal::new("parent_not_active", "The thread this call comes from is gone.");
     let parent = daemon.thread(parent).ok_or_else(gone)?;
     let (parent_agent, _) = parent.runs_on();
@@ -100,8 +104,8 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
         })
         .map_err(not_kept)?;
     let task = match begun {
-        Begun::Again(task) => return Ok(task),
-        Begun::New(task) => task,
+        TaskStart::Again(task) => return Ok(task),
+        TaskStart::New(task) => task,
     };
     let prompt = match asked.role.as_deref() {
         None | Some("general") => asked.task,

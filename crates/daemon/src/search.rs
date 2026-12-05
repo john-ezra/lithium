@@ -49,12 +49,12 @@ impl Subject {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Found {
+pub(crate) struct SearchResults {
     pub threads: Vec<FoundThread>,
     pub messages: Vec<FoundMessage>,
 }
 
-pub(crate) struct Searching {
+pub(crate) struct ThreadSearch {
     titles: String,
     /// `None` where the query has no word long enough to search messages for.
     matcher: Option<Matcher>,
@@ -73,7 +73,7 @@ struct Hit {
     count: usize,
 }
 
-impl Searching {
+impl ThreadSearch {
     pub(crate) fn new(query: &str) -> Self {
         let query: String = query.trim().chars().take(QUERY_MOST).collect();
         let query = query.trim().to_owned();
@@ -144,9 +144,9 @@ impl Searching {
         }
     }
 
-    pub(crate) fn found(mut self) -> Found {
+    pub(crate) fn found(mut self) -> SearchResults {
         if self.titles.is_empty() {
-            return Found::default();
+            return SearchResults::default();
         }
         self.subjects.sort_by_key(|subject| std::cmp::Reverse(subject.id.0));
         let subjects = &self.subjects;
@@ -171,7 +171,7 @@ impl Searching {
             .take(THREAD_LIMIT)
             .map(|(subject, matched)| FoundThread { thread: subject.id, hint: matched.hint })
             .collect();
-        let Some(matcher) = &self.matcher else { return Found { threads, messages: Vec::new() } };
+        let Some(matcher) = &self.matcher else { return SearchResults { threads, messages: Vec::new() } };
         // A thread found by its title is listed there, however far down.
         let by_title = |id: ThreadId| {
             subjects
@@ -199,7 +199,7 @@ impl Searching {
                 FoundMessage { thread, item: hit.item, user: hit.user, snippet, marks: marked(&marks), find }
             })
             .collect();
-        Found { threads, messages }
+        SearchResults { threads, messages }
     }
 }
 
@@ -527,7 +527,7 @@ mod tests {
             thread(4, None, &[(UserMessage, "Why does it scroll?"), (AssistantText, "The **sidebar** wraps.")]),
             child,
         ];
-        let mut searching = Searching::new("sidebar");
+        let mut searching = ThreadSearch::new("sidebar");
         for thread in threads.iter().rev() {
             searching.read(thread, Some("lithium"));
         }

@@ -34,19 +34,19 @@ pub(crate) struct Linear {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Kept {
+struct LinearFile {
     format: String,
     version: u32,
     key: String,
     projects: Vec<Binding>,
 }
 
-pub(crate) struct Connected {
+pub(crate) struct LinearConnection {
     pub key: String,
     pub bindings: Vec<Binding>,
 }
 
-impl Connected {
+impl LinearConnection {
     /// The first is where a new issue is filed.
     pub(crate) fn teams_of(&self, project: ProjectId) -> &[String] {
         self.bindings.iter().find(|binding| binding.project == project).map_or(&[], |binding| &binding.teams)
@@ -61,18 +61,18 @@ impl Linear {
         Self { file, endpoint, agent: ureq::Agent::new_with_config(config), writing: Mutex::new(()) }
     }
 
-    fn read(&self) -> Result<Option<Kept>, String> {
+    fn read(&self) -> Result<Option<LinearFile>, String> {
         let unreadable = || "The stored credential could not be read.".to_owned();
         let bytes = match std::fs::read(&self.file) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(unreadable()),
             Ok(bytes) => bytes,
         };
-        let kept: Kept = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
+        let kept: LinearFile = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
         (kept.format == FORMAT && kept.version == VERSION).then_some(Some(kept)).ok_or_else(unreadable)
     }
 
-    fn write(&self, kept: Option<&Kept>) -> Result<(), String> {
+    fn write(&self, kept: Option<&LinearFile>) -> Result<(), String> {
         let written = match kept {
             Some(kept) => crate::store::replace(&self.file, &lithium_protocol::encode(kept)),
             None => match std::fs::remove_file(&self.file) {
@@ -83,9 +83,9 @@ impl Linear {
         written.map_err(|_| "The credential could not be stored.".to_owned())
     }
 
-    pub(crate) fn connected(&self) -> Result<Connected, Refusal> {
+    pub(crate) fn connected(&self) -> Result<LinearConnection, Refusal> {
         match self.read() {
-            Ok(Some(kept)) => Ok(Connected { key: kept.key, bindings: kept.projects }),
+            Ok(Some(kept)) => Ok(LinearConnection { key: kept.key, bindings: kept.projects }),
             Ok(None) => Err(Refusal { reason: Reason::Unauthenticated, detail: "Linear is not connected.".to_owned() }),
             Err(detail) => Err(Refusal::failed(detail)),
         }
@@ -130,7 +130,7 @@ impl Linear {
         let mut status = probed(&self.api(key).viewer().map_err(|refusal| refusal.detail)?);
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         let projects = self.read().ok().flatten().map(|kept| kept.projects).unwrap_or_default();
-        let kept = Kept { format: FORMAT.to_owned(), version: VERSION, key: key.to_owned(), projects };
+        let kept = LinearFile { format: FORMAT.to_owned(), version: VERSION, key: key.to_owned(), projects };
         self.write(Some(&kept))?;
         status.bindings = kept.projects;
         Ok(status)

@@ -65,11 +65,11 @@ impl AskedBy {
 pub(crate) fn run(git: Git, store: Store, thread: Arc<Thread>, action: &ProjectAction, root: String) {
     let command = Attachment::Inline { media_type: "text/plain".to_owned(), text: action.command.clone() };
     let Some((item, stop)) = thread.begin_setup(&action.name, command, action.agent_waits) else { return };
-    let running = Running { git, store, thread, item, command: action.command.clone(), root };
+    let running = SetupRun { git, store, thread, item, command: action.command.clone(), root };
     tokio::spawn(running.run(stop));
 }
 
-struct Running {
+struct SetupRun {
     git: Git,
     store: Store,
     thread: Arc<Thread>,
@@ -78,23 +78,23 @@ struct Running {
     root: String,
 }
 
-enum Asked {
+enum StopRequest {
     Not,
     Stopped,
     Gone,
 }
 
-impl Running {
+impl SetupRun {
     async fn run(self, stop: oneshot::Receiver<()>) {
         let folder = self.thread.folder();
-        let mut asked = Asked::Not;
+        let mut asked = StopRequest::Not;
         let ran = self.ran(&folder, stop, &mut asked).await;
-        if let Asked::Gone = asked {
+        if let StopRequest::Gone = asked {
             return;
         }
         let (printed, failed) = match ran {
             Ok((status, printed)) => (printed, failure(status, &asked)),
-            Err(error) => (Printed::default(), Some(format!("could not be started: {error}"))),
+            Err(error) => (OutputTail::default(), Some(format!("could not be started: {error}"))),
         };
         let (last, printed) = (printed.lines(), printed.whole());
         let mut attachments = Vec::new();
@@ -112,7 +112,7 @@ impl Running {
             let last = if apart { last.into_iter().map(|line| line + "\n").collect() } else { String::new() };
             attachments.push(said(format!("{last}The setup command {why}.")));
         }
-        let stopped = matches!(asked, Asked::Stopped);
+        let stopped = matches!(asked, StopRequest::Stopped);
         self.thread.end_setup(self.item, attachments, failed.as_deref(), stopped);
     }
 
@@ -122,8 +122,8 @@ impl Running {
         &self,
         folder: &str,
         stop: oneshot::Receiver<()>,
-        asked: &mut Asked,
-    ) -> io::Result<(ExitStatus, Printed)> {
+        asked: &mut StopRequest,
+    ) -> io::Result<(ExitStatus, OutputTail)> {
         let (writer, mut reader) = tokio::net::unix::pipe::pipe()?;
         let writer = writer.into_blocking_fd()?;
         let shell = login_shell();
@@ -140,12 +140,12 @@ impl Running {
         let started = started?;
         let asking = async {
             *asked = match stop.await {
-                Ok(()) => Asked::Stopped,
-                Err(_) => Asked::Gone,
+                Ok(()) => StopRequest::Stopped,
+                Err(_) => StopRequest::Gone,
             };
         };
         let mut ending = pin!(started.end_when(asking));
-        let (mut printed, mut chunk) = (Printed::default(), vec![0_u8; 64 * 1024]);
+        let (mut printed, mut chunk) = (OutputTail::default(), vec![0_u8; 64 * 1024]);
         let (mut reading, mut said_at) = (true, Instant::now());
         let status = loop {
             let due = said_at + PRINTED_EVERY;
@@ -173,8 +173,8 @@ impl Running {
     }
 }
 
-fn failure(status: ExitStatus, asked: &Asked) -> Option<String> {
-    if let Asked::Stopped = asked {
+fn failure(status: ExitStatus, asked: &StopRequest) -> Option<String> {
+    if let StopRequest::Stopped = asked {
         return Some("was stopped".to_owned());
     }
     match (status.code(), status.signal()) {
@@ -191,13 +191,13 @@ fn said(text: String) -> Attachment {
 
 /// The last [`KEPT`] bytes of what the command printed, and how much came before them.
 #[derive(Default)]
-struct Printed {
+struct OutputTail {
     kept: Vec<u8>,
     dropped: usize,
     unsaid: bool,
 }
 
-impl Printed {
+impl OutputTail {
     fn take(&mut self, bytes: &[u8]) {
         self.kept.extend_from_slice(bytes);
         if self.kept.len() > KEPT {
@@ -277,14 +277,14 @@ fn cut(line: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use crate::daemon::{Agents, Daemon};
-    use crate::delegation::{self, Asked};
+    use crate::delegation::{self, DelegationRequest};
     use crate::git::Git;
     use crate::git::tests::git;
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use crate::thread::{Sent, Thread};
+    use crate::thread::{SentMessage, Thread};
     use lithium_protocol::{ItemKind, ItemState, NewWorktree, ProjectAction, SendId, TaskStatus};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -338,10 +338,10 @@ mod tests {
         let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, Some(&worktree), None));
         let thread = thread.unwrap();
         until("the setup's end", || ended(&thread, ItemKind::Setup));
-        thread.send(Sent::typed("Build it")).unwrap();
+        thread.send(SentMessage::typed("Build it")).unwrap();
         until("the first turn's end", || ended(&thread, ItemKind::Failure));
         let refused = thread.read(|thread| thread.items.iter().any(|item| item.kind == ItemKind::AssistantText));
-        thread.send(Sent::typed("Build it")).unwrap();
+        thread.send(SentMessage::typed("Build it")).unwrap();
 
         assert_eq!(refused, Some(false), "the agent was given the message the setup kept from it");
         until("the agent's reply", || ended(&thread, ItemKind::AssistantText));
@@ -354,7 +354,7 @@ mod tests {
         let directory = TestDirectory::new();
         let (daemon, folder) = setting_up(&runtime, &directory, "sleep 30");
         let parent = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
-        let asked = Asked {
+        let asked = DelegationRequest {
             task: "Check the dates".to_owned(),
             title: None,
             worktree: true,

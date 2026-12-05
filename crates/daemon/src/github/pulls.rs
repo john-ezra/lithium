@@ -1,4 +1,4 @@
-use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
+use super::{GhOutput, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{
     Change, CheckRerun, CheckStatus, Contents, Diff, Discussion, FileDiff, Lines, MergeMethod, PullRequestAccess,
@@ -17,7 +17,7 @@ const LOG_TAIL_CHARS: usize = 32_000;
 /// Unless one is named, so that many fill no agent's context.
 const LOGS_READ: usize = 5;
 
-pub(crate) enum Unlocated {
+pub(crate) enum LocateFailure {
     /// The thread's branch has none, or the folder is on no branch.
     BranchHasNone,
     Failed(String),
@@ -29,23 +29,24 @@ pub(crate) async fn locate(
     number: Option<u64>,
     repository: Option<&str>,
     branch: Option<&str>,
-) -> Result<Target, Unlocated> {
-    let found =
-        |url: &str| Target::parse(url).ok_or_else(|| Unlocated::Failed("GitHub CLI named no pull request.".to_owned()));
+) -> Result<Target, LocateFailure> {
+    let found = |url: &str| {
+        Target::parse(url).ok_or_else(|| LocateFailure::Failed("GitHub CLI named no pull request.".to_owned()))
+    };
     if let Some(number) = number {
         let number = number.to_string();
         let mut asked = vec!["view", number.as_str(), "--json", "url"];
         if let Some(repository) = repository {
             asked.extend(["--repo", repository]);
         }
-        let said: Value =
-            json_of(&pr(git, folder, &asked, None).await.map_err(Unlocated::Failed)?).map_err(Unlocated::Failed)?;
+        let said: Value = json_of(&pr(git, folder, &asked, None).await.map_err(LocateFailure::Failed)?)
+            .map_err(LocateFailure::Failed)?;
         return found(said["url"].as_str().unwrap_or_default());
     }
-    let Some(branch) = branch else { return Err(Unlocated::BranchHasNone) };
-    match super::branch_pull_request(git, folder, branch).await.map_err(Unlocated::Failed)? {
+    let Some(branch) = branch else { return Err(LocateFailure::BranchHasNone) };
+    match super::branch_pull_request(git, folder, branch).await.map_err(LocateFailure::Failed)? {
         Some(chosen) => found(&chosen.url),
-        None => Err(Unlocated::BranchHasNone),
+        None => Err(LocateFailure::BranchHasNone),
     }
 }
 
@@ -586,7 +587,7 @@ pub(crate) fn checks_state(checks: &[Check]) -> Option<&'static str> {
 
 /// The `bool` says whether that is all of it.
 pub(crate) async fn diff(git: &Git, folder: &Path, target: &Target) -> Result<(String, bool), String> {
-    let Printed { text, cut } = patch(git, folder, target, super::PRINTED).await?;
+    let GhOutput { text, cut } = patch(git, folder, target, super::PRINTED).await?;
     Ok((text, cut))
 }
 
@@ -604,7 +605,7 @@ pub(crate) async fn changes(
 ) -> Result<(Diff, Option<u32>), String> {
     let Some(page) = page else {
         return match patch(git, folder, target, crate::git::diff::LONGEST).await {
-            Ok(Printed { text, cut }) => Ok((crate::git::diff::pull_request_diff(text.as_bytes(), cut), None)),
+            Ok(GhOutput { text, cut }) => Ok((crate::git::diff::pull_request_diff(text.as_bytes(), cut), None)),
             Err(refused) => files(git, folder, target, 1).await.map_err(|_| refused),
         };
     };
@@ -614,7 +615,7 @@ pub(crate) async fn changes(
 async fn files(git: &Git, folder: &Path, target: &Target, page: u32) -> Result<(Diff, Option<u32>), String> {
     let Target { owner, name, number, .. } = target;
     let path = format!("repos/{owner}/{name}/pulls/{number}/files?per_page={FILES_A_PAGE}&page={page}");
-    let Printed { text, cut } = rest(git, folder, &target.host, "GET", &path, None, crate::git::diff::LONGEST).await?;
+    let GhOutput { text, cut } = rest(git, folder, &target.host, "GET", &path, None, crate::git::diff::LONGEST).await?;
     if cut {
         return Err(format!("Page {page} of the pull request's files is longer than the daemon reads."));
     }
@@ -666,14 +667,14 @@ impl ListedFile {
     }
 }
 
-async fn patch(git: &Git, folder: &Path, target: &Target, kept: usize) -> Result<Printed, String> {
+async fn patch(git: &Git, folder: &Path, target: &Target, kept: usize) -> Result<GhOutput, String> {
     let asked = ["pr", "diff", &target.url, "--color", "never"];
     super::gh_given(git, folder, &asked, None, kept).await
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Listed {
+pub(crate) struct PullRequestSummary {
     pub(crate) number: u64,
     pub(crate) title: String,
     pub(crate) url: String,
@@ -687,14 +688,18 @@ pub(crate) struct Listed {
     pub(crate) updated_at: String,
 }
 
-pub(crate) struct Listing<'a> {
+pub(crate) struct PullRequestQuery<'a> {
     pub(crate) state: &'a str,
     pub(crate) involvement: &'a str,
     pub(crate) query: Option<&'a str>,
     pub(crate) most: usize,
 }
 
-pub(crate) async fn list(git: &Git, folder: &Path, listing: &Listing<'_>) -> Result<Vec<Listed>, String> {
+pub(crate) async fn list(
+    git: &Git,
+    folder: &Path,
+    listing: &PullRequestQuery<'_>,
+) -> Result<Vec<PullRequestSummary>, String> {
     let mut search: Vec<String> = match listing.state {
         "open" => vec!["is:open".to_owned()],
         "closed" => vec!["is:closed".to_owned(), "is:unmerged".to_owned()],
@@ -718,7 +723,7 @@ pub(crate) async fn list(git: &Git, folder: &Path, listing: &Listing<'_>) -> Res
         .as_array()
         .into_iter()
         .flatten()
-        .map(|pull| Listed {
+        .map(|pull| PullRequestSummary {
             number: pull["number"].as_u64().unwrap_or_default(),
             title: text(&pull["title"]),
             url: text(&pull["url"]),
@@ -951,7 +956,7 @@ pub(crate) async fn logs(
         };
         let path = format!("repos/{}/{}/actions/jobs/{job}/logs", target.owner, target.name);
         match super::log(git, folder, &target.host, &path, LOG_PRINTED).await {
-            Ok(Printed { text, cut }) => {
+            Ok(GhOutput { text, cut }) => {
                 let (tail, cut_tail) = tail(&text, lines);
                 let detail = cut.then(|| "The log is too large; this is from its start.".to_owned());
                 logs.push(log(Some(tail), cut_tail || cut, detail));

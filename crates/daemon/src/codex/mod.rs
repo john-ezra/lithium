@@ -7,19 +7,19 @@ mod protocol;
 mod subagents;
 mod translate;
 
-use crate::accounts::{Launching, Setup};
+use crate::accounts::{LaunchSetup, Setup};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
     RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
-use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
+use crate::child::{ANSWER_WITHIN, Adapter, DeliveryFailure, LineWait, OwedAnswer};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::subagents::Subagents;
-use crate::tools::{self, Bridge, Issued};
-use ask::{Allowed, Asked, Put, Question};
+use crate::tools::{self, Bridge, ToolToken};
+use ask::{Question, RequestKind, SessionAllowance, UserPrompt};
 use commands::GoalCommand;
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
@@ -28,11 +28,11 @@ use lithium_protocol::{
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
-    AskForApproval, Asking, ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, Granular,
-    INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, ItemNotification,
-    METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place,
-    RateLimitsReadParams, RateLimitsResponse, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams,
-    SkillsListResponse, Telling, ThreadForkParams, ThreadResponse, ThreadResumeParams, ThreadRevertParams,
+    AskForApproval, ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS,
+    Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, ItemNotification, METHOD_NOT_FOUND,
+    ModeKind, ModelListParams, ModelListResponse, Notification, NotificationMethod, PROTOCOL_ERRORS, Place,
+    RateLimitsReadParams, RateLimitsResponse, RequestId, RequestMethod, RpcError, SCHEMA_OF, SandboxPolicy,
+    SkillsListParams, SkillsListResponse, ThreadForkParams, ThreadResponse, ThreadResumeParams, ThreadRevertParams,
     ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
@@ -86,11 +86,11 @@ const UNREADABLE: &str = "Lithium cannot read this request.";
 /// Never called from code Codex runs, which would call one that waits as a nested call and poll it.
 const DIRECT_ONLY: &[&str] = &["delegate_task"];
 
-type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<ToolToken>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
-enum Unbegun {
+enum StartFailure {
     Unstarted,
     Refused,
 }
@@ -100,7 +100,7 @@ pub struct Codex {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
-    launching: Launching,
+    launching: LaunchSetup,
 }
 
 impl Codex {
@@ -110,7 +110,7 @@ impl Codex {
             let server = launch();
             Box::pin(async { server })
         };
-        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None, launching: Launching::default() }
+        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None, launching: LaunchSetup::default() }
     }
 
     pub fn spawning(
@@ -130,7 +130,7 @@ impl Codex {
                 )
             }
         };
-        Self { launch: Arc::new(launch), groups, bridge: None, launching: Launching::default() }
+        Self { launch: Arc::new(launch), groups, bridge: None, launching: LaunchSetup::default() }
     }
 
     /// Each token lives until its app-server's process group has ended.
@@ -138,7 +138,7 @@ impl Codex {
         Self { bridge: Some(bridge), ..self }
     }
 
-    pub fn on(&self, launching: Launching) -> Self {
+    pub fn on(&self, launching: LaunchSetup) -> Self {
         Self { launching, ..self.clone() }
     }
 
@@ -190,12 +190,12 @@ impl Codex {
     }
 
     /// Its session begun, so the next request it is sent is numbered 1.
-    async fn asking(&self) -> Result<Adapter, Unbegun> {
-        let here = std::env::current_dir().map_err(|_| Unbegun::Unstarted)?;
+    async fn asking(&self) -> Result<Adapter, StartFailure> {
+        let here = std::env::current_dir().map_err(|_| StartFailure::Unstarted)?;
         let setup = self.launching.now();
-        let mut adapter = (self.launch)(None, here, None, setup).await.map_err(|_| Unbegun::Unstarted)?;
+        let mut adapter = (self.launch)(None, here, None, setup).await.map_err(|_| StartFailure::Unstarted)?;
         if call::<InitializeResponse>(&mut adapter, 0, initialize(), STARTING).await.is_err() {
-            return Err(Unbegun::Refused);
+            return Err(StartFailure::Refused);
         }
         adapter.send(&protocol::initialized());
         Ok(adapter)
@@ -205,10 +205,12 @@ impl Codex {
         let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
         let mut adapter = match self.asking().await {
             Ok(adapter) => adapter,
-            Err(Unbegun::Unstarted) => {
+            Err(StartFailure::Unstarted) => {
                 return unlisted("Codex's app-server would not start to say which models Codex offers.");
             }
-            Err(Unbegun::Refused) => return unlisted("Codex would not begin a session to say which models it offers."),
+            Err(StartFailure::Refused) => {
+                return unlisted("Codex would not begin a session to say which models it offers.");
+            }
         };
         let (mut models, mut options, mut cursor, mut default) = (Vec::new(), BTreeMap::new(), None, None);
         for id in 1.. {
@@ -267,7 +269,7 @@ impl Codex {
             forking,
             history,
             server: None,
-            allowed: Allowed::default(),
+            allowed: SessionAllowance::default(),
             thread: None,
             turns: Vec::new(),
             subagents: None,
@@ -286,7 +288,7 @@ pub struct CodexAgent {
     history: Option<String>,
     /// Kept only while it is known to be well.
     server: Option<Server>,
-    allowed: Allowed,
+    allowed: SessionAllowance,
     thread: Option<ThreadId>,
     /// Each by the item that opened it, oldest first, with Codex's id for the first turn of its own it started, if
     /// Codex took the message up.
@@ -348,7 +350,7 @@ impl Commands {
 }
 
 #[derive(Clone, Copy)]
-enum Opening<'a> {
+enum ConversationStart<'a> {
     New,
     Resume(&'a str),
     /// Through the turn named, or to the end.
@@ -356,7 +358,7 @@ enum Opening<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Begin<'a> {
+enum TurnInput<'a> {
     Message(&'a str),
     /// `turn/start` with no input resumes a goal.
     Resume,
@@ -372,11 +374,11 @@ impl Server {
         self.next - 1
     }
 
-    async fn start(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<(RequestId, Owed), TurnFailed> {
+    async fn start(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<(RequestId, OwedAnswer), TurnFailed> {
         let input = match begin {
-            Begin::Message(text) => input(text, turn.attachments()).await?,
-            Begin::Resume => Vec::new(),
-            Begin::Compact => {
+            TurnInput::Message(text) => input(text, turn.attachments()).await?,
+            TurnInput::Resume => Vec::new(),
+            TurnInput::Compact => {
                 turn.handing_over()?;
                 let id = self.next_id();
                 let params = ThreadParams { thread_id: self.conversation.clone() };
@@ -422,7 +424,7 @@ impl Server {
         RequestId::Number(id)
     }
 
-    async fn call<T: DeserializeOwned>(&mut self, request: ClientRequest) -> Result<T, Unanswered> {
+    async fn call<T: DeserializeOwned>(&mut self, request: ClientRequest) -> Result<T, CallFailure> {
         let id = self.next_id();
         call(&mut self.adapter, id, request, STARTING).await
     }
@@ -485,7 +487,7 @@ fn versions(met: Option<&str>) -> String {
     }
 }
 
-fn turn_away(adapter: &mut Adapter, id: &RequestId, kind: Option<Asking>) {
+fn turn_away(adapter: &mut Adapter, id: &RequestId, kind: Option<RequestMethod>) {
     match kind {
         Some(kind) => adapter.send(&protocol::answer(id, &ask::denial(kind))),
         None => {
@@ -500,7 +502,7 @@ fn refuse_unreadable(adapter: &mut Adapter, id: &RequestId, error: &DecodeError)
     adapter.send(&protocol::refusal(id, INVALID_PARAMS, UNREADABLE));
 }
 
-enum Unanswered {
+enum CallFailure {
     Refused(RpcError),
     Unreadable,
     /// Words for the user, ending with what the app-server wrote to its stderr if it stopped by itself.
@@ -513,27 +515,27 @@ async fn call<T: DeserializeOwned>(
     id: i64,
     request: ClientRequest,
     doing: &str,
-) -> Result<T, Unanswered> {
+) -> Result<T, CallFailure> {
     let owed = adapter.ask(&protocol::request(id, request));
     loop {
         let line = match adapter.awaiting(Some(&owed)).await {
-            Awaited::Line(line) => line,
-            Awaited::Late => {
+            LineWait::Line(line) => line,
+            LineWait::Late => {
                 let secs = ANSWER_WITHIN.as_secs();
-                return Err(Unanswered::Stopped(format!(
+                return Err(CallFailure::Stopped(format!(
                     "Codex did not answer for {secs} seconds {doing}, so Lithium stopped it."
                 )));
             }
-            Awaited::Ended => {
+            LineWait::Ended => {
                 let why = adapter.stopped(Some(format!("Codex stopped {doing}."))).await;
-                return Err(Unanswered::Stopped(why));
+                return Err(CallFailure::Stopped(why));
             }
         };
         match Incoming::read(&line) {
             Ok(Incoming::Response { id: RequestId::Number(answered), outcome }) if answered == id => {
                 return match outcome {
-                    Ok(result) => serde_json::from_str(result.get()).map_err(|_| Unanswered::Unreadable),
-                    Err(error) => Err(Unanswered::Refused(error)),
+                    Ok(result) => serde_json::from_str(result.get()).map_err(|_| CallFailure::Unreadable),
+                    Err(error) => Err(CallFailure::Refused(error)),
                 };
             }
             Ok(Incoming::Request { id, kind, .. }) => turn_away(adapter, &id, Some(kind)),
@@ -566,7 +568,7 @@ impl Codex {
         &self,
         thread: ThreadId,
         folder: &Path,
-        opening: Opening<'_>,
+        opening: ConversationStart<'_>,
         subagents: Option<Subagents>,
     ) -> Result<(Server, Settings), String> {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
@@ -584,13 +586,13 @@ impl Codex {
             })?;
         let initialized: InitializeResponse =
             call(&mut adapter, 0, initialize(), STARTING).await.map_err(|unanswered| match unanswered {
-                Unanswered::Refused(error) => {
+                CallFailure::Refused(error) => {
                     format!("Codex would not begin a session with Lithium: {} {}", error.message, versions(None))
                 }
-                Unanswered::Unreadable => {
+                CallFailure::Unreadable => {
                     format!("Codex began a session in a way Lithium cannot follow. {}", versions(None))
                 }
-                Unanswered::Stopped(why) => why,
+                CallFailure::Stopped(why) => why,
             })?;
         let version = initialized.version().map(str::to_owned);
         adapter.send(&protocol::initialized());
@@ -598,45 +600,45 @@ impl Codex {
         let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
         let account: AccountResponse =
             call(&mut adapter, 1, who, STARTING).await.map_err(|unanswered| match unanswered {
-                Unanswered::Refused(error) => format!(
+                CallFailure::Refused(error) => format!(
                     "Codex did not say whether anyone is signed in to it: {} {}",
                     error.message,
                     versions(version.as_deref())
                 ),
-                Unanswered::Unreadable => format!(
+                CallFailure::Unreadable => format!(
                     "Codex said whether anyone is signed in to it in a way Lithium cannot follow. {}",
                     versions(version.as_deref())
                 ),
-                Unanswered::Stopped(why) => why,
+                CallFailure::Stopped(why) => why,
             })?;
         if !account.signed_in() {
             return Err(NOBODY_SIGNED_IN.to_owned());
         }
         let (request, doing) = match opening {
-            Opening::Resume(id) => {
+            ConversationStart::Resume(id) => {
                 let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
                 (ClientRequest::ThreadResume(params), "resume this thread's conversation")
             }
-            Opening::Fork(id, last_turn) => {
+            ConversationStart::Fork(id, last_turn) => {
                 let last_turn_id = last_turn.map(str::to_owned);
                 let params = ThreadForkParams { thread_id: id.to_owned(), last_turn_id, exclude_turns: true, config };
                 (ClientRequest::ThreadFork(params), "fork the conversation")
             }
-            Opening::New => {
+            ConversationStart::New => {
                 let cwd = folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
                 (ClientRequest::ThreadStart(ThreadStartParams { cwd, config }), "start a conversation")
             }
         };
         let loaded: ThreadResponse =
             call(&mut adapter, 2, request, STARTING).await.map_err(|unanswered| match unanswered {
-                Unanswered::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
+                CallFailure::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
                     format!("Codex could not {doing}: {} {}", error.message, versions(version.as_deref()))
                 }
-                Unanswered::Refused(error) => format!("Codex could not {doing}: {}", error.message),
-                Unanswered::Unreadable => {
+                CallFailure::Refused(error) => format!("Codex could not {doing}: {}", error.message),
+                CallFailure::Unreadable => {
                     format!("Codex answered in a way Lithium cannot follow. {}", versions(version.as_deref()))
                 }
-                Unanswered::Stopped(why) => why,
+                CallFailure::Stopped(why) => why,
             })?;
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
@@ -682,13 +684,13 @@ fn additional_context(guidance: &Guidance) -> BTreeMap<String, AdditionalContext
 struct Delivered {
     server: Server,
     started: RequestId,
-    owed: Owed,
+    owed: OwedAnswer,
 }
 
 impl CodexAgent {
     /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
     /// Writing the message counts toward the time Codex has to answer it.
-    async fn deliver(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<Option<Delivered>, TurnFailed> {
+    async fn deliver(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<Option<Delivered>, TurnFailed> {
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
         {
@@ -704,8 +706,8 @@ impl CodexAgent {
             };
             match given {
                 Ok(()) => return Ok(Some(Delivered { server, started, owed })),
-                Err(Ungiven::Late) => return Err(late()),
-                Err(Ungiven::Ended) => {}
+                Err(DeliveryFailure::Late) => return Err(late()),
+                Err(DeliveryFailure::Ended) => {}
             }
         }
         let Some(mut server) = self.connect(turn).await? else { return Ok(None) };
@@ -715,18 +717,18 @@ impl CodexAgent {
         };
         match given {
             Ok(()) => Ok(Some(Delivered { server, started, owed })),
-            Err(Ungiven::Late) => Err(late()),
-            Err(Ungiven::Ended) => {
+            Err(DeliveryFailure::Late) => Err(late()),
+            Err(DeliveryFailure::Ended) => {
                 Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
             }
         }
     }
 
-    fn opening(&self) -> Opening<'_> {
+    fn opening(&self) -> ConversationStart<'_> {
         match (&self.conversation, &self.forking) {
-            (Some(conversation), _) => Opening::Resume(conversation),
-            (None, Some((conversation, last_turn))) => Opening::Fork(conversation, last_turn.as_deref()),
-            (None, None) => Opening::New,
+            (Some(conversation), _) => ConversationStart::Resume(conversation),
+            (None, Some((conversation, last_turn))) => ConversationStart::Fork(conversation, last_turn.as_deref()),
+            (None, None) => ConversationStart::New,
         }
     }
 
@@ -767,7 +769,7 @@ impl CodexAgent {
             Ok(Changed::Done(reply)) => reply,
             Ok(Changed::Started(text)) => {
                 self.server = Some(server);
-                let begin = text.as_deref().map_or(Begin::Resume, Begin::Message);
+                let begin = text.as_deref().map_or(TurnInput::Resume, TurnInput::Message);
                 return self.run(turn, begin, true).await;
             }
             Err((well, failed)) => {
@@ -788,7 +790,7 @@ impl CodexAgent {
         Ok(())
     }
 
-    async fn run(&mut self, turn: &mut Turn, begin: Begin<'_>, activate: bool) -> Result<(), TurnFailed> {
+    async fn run(&mut self, turn: &mut Turn, begin: TurnInput<'_>, activate: bool) -> Result<(), TurnFailed> {
         let Some(Delivered { mut server, started, owed }) = self.deliver(turn, begin).await? else {
             return Ok(());
         };
@@ -798,7 +800,7 @@ impl CodexAgent {
             turn,
             started,
             owed: Some(owed),
-            named_by_start: matches!(begin, Begin::Compact),
+            named_by_start: matches!(begin, TurnInput::Compact),
             activate,
             activating: None,
             continuing: None,
@@ -854,7 +856,7 @@ impl CodexAgent {
         let reverted =
             call::<IgnoredAny>(&mut server.adapter, id, ClientRequest::ThreadRevert(params), REVERTING).await;
         let version = server.version.clone();
-        if !matches!(reverted, Err(Unanswered::Stopped(_))) {
+        if !matches!(reverted, Err(CallFailure::Stopped(_))) {
             self.server = Some(server);
         }
         let failed = match reverted {
@@ -862,11 +864,13 @@ impl CodexAgent {
                 self.turns.truncate(at);
                 return Ok(());
             }
-            Err(Unanswered::Refused(error)) => format!("Codex could not take the conversation back: {}", error.message),
-            Err(Unanswered::Unreadable) => {
+            Err(CallFailure::Refused(error)) => {
+                format!("Codex could not take the conversation back: {}", error.message)
+            }
+            Err(CallFailure::Unreadable) => {
                 format!("Codex answered in a way Lithium cannot follow. {}", versions(version.as_deref()))
             }
-            Err(Unanswered::Stopped(why)) => why,
+            Err(CallFailure::Stopped(why)) => why,
         };
         Err(NotRewound::Failed(failed))
     }
@@ -891,10 +895,10 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
         objective,
         status: Some(status),
     };
-    let failed = |unanswered: Unanswered| match unanswered {
-        Unanswered::Refused(error) => (true, TurnFailed(format!("Codex did not do this: {}", error.message))),
-        Unanswered::Unreadable => (true, TurnFailed("Codex answered in a way Lithium cannot follow.".to_owned())),
-        Unanswered::Stopped(why) => (false, TurnFailed(why)),
+    let failed = |unanswered: CallFailure| match unanswered {
+        CallFailure::Refused(error) => (true, TurnFailed(format!("Codex did not do this: {}", error.message))),
+        CallFailure::Unreadable => (true, TurnFailed("Codex answered in a way Lithium cannot follow.".to_owned())),
+        CallFailure::Stopped(why) => (false, TurnFailed(why)),
     };
     let current: GoalResponse = server.call(ClientRequest::ThreadGoalGet(thread(server))).await.map_err(failed)?;
     let current = current.goal.filter(|goal| !goal.objective.trim().is_empty());
@@ -938,7 +942,7 @@ struct Following<'t> {
     server: Server,
     turn: &'t mut Turn,
     started: RequestId,
-    owed: Option<Owed>,
+    owed: Option<OwedAnswer>,
     /// Codex names a compaction, and a goal's next turn, as it starts it, not in its answer to the request.
     named_by_start: bool,
     activate: bool,
@@ -950,13 +954,13 @@ struct Following<'t> {
     /// Codex's id for the first of its own turns this turn started.
     named: Option<String>,
     items: HashMap<String, OpenItem>,
-    asked: HashMap<RequestId, (OpenItem, Asked)>,
-    allowed: &'t mut Allowed,
+    asked: HashMap<RequestId, (OpenItem, RequestKind)>,
+    allowed: &'t mut SessionAllowance,
     interrupted: bool,
     interrupt: Option<RequestId>,
     steering: Vec<RequestId>,
     /// Held while answers in `steering` are owed, since Codex may say it did not take a message sent as the turn ended.
-    ended: Option<Ending>,
+    ended: Option<EndOfTurn>,
 }
 
 struct Followed {
@@ -965,7 +969,7 @@ struct Followed {
     outcome: Result<(), TurnFailed>,
 }
 
-struct Ending {
+struct EndOfTurn {
     well: bool,
     outcome: Result<(), TurnFailed>,
 }
@@ -991,12 +995,12 @@ impl Following<'_> {
         }
     }
 
-    fn end(self, ending: Ending) -> Followed {
+    fn end(self, ending: EndOfTurn) -> Followed {
         Followed { server: ending.well.then_some(self.server), named: self.named, outcome: ending.outcome }
     }
 
     /// `None` if what came was the user's, or a line passed over.
-    async fn next(&mut self) -> Result<Option<Incoming>, Ending> {
+    async fn next(&mut self) -> Result<Option<Incoming>, EndOfTurn> {
         let continuing = self.continuing;
         let waited = tokio::time::sleep_until(continuing.unwrap_or_else(tokio::time::Instant::now));
         let awaited = tokio::select! {
@@ -1006,15 +1010,15 @@ impl Following<'_> {
                 // Codex did not go on with the goal, which is paused, so that it is not left active with no turn.
                 self.pause_goal();
                 self.close();
-                return Err(Ending { well: true, outcome: Ok(()) });
+                return Err(EndOfTurn { well: true, outcome: Ok(()) });
             }
         };
         let line = match awaited {
-            Awaited::Line(line) => line,
-            Awaited::Late => return Err(Ending { well: false, outcome: Err(late()) }),
-            Awaited::Ended => {
+            LineWait::Line(line) => line,
+            LineWait::Late => return Err(EndOfTurn { well: false, outcome: Err(late()) }),
+            LineWait::Ended => {
                 let why = self.server.adapter.stopped(Some("Codex stopped before the turn finished.".to_owned())).await;
-                return Err(Ending { well: false, outcome: Err(TurnFailed(why)) });
+                return Err(EndOfTurn { well: false, outcome: Err(TurnFailed(why)) });
             }
         };
         match Incoming::read(&line) {
@@ -1026,15 +1030,15 @@ impl Following<'_> {
         }
     }
 
-    fn unfollowable(&self) -> Ending {
+    fn unfollowable(&self) -> EndOfTurn {
         let why = format!(
             "Codex wrote what Lithium cannot follow, so this turn was stopped. {}",
             versions(self.server.version.as_deref())
         );
-        Ending { well: false, outcome: Err(TurnFailed(why)) }
+        EndOfTurn { well: false, outcome: Err(TurnFailed(why)) }
     }
 
-    async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<Ending> {
+    async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<EndOfTurn> {
         let conversation_of = self.server.conversation.clone();
         let ours = |about: &About| about.conversation.as_deref() == Some(conversation_of.as_str());
         match incoming {
@@ -1047,7 +1051,7 @@ impl Following<'_> {
                 }
                 None
             }
-            Incoming::Notification { kind: Telling::TurnStarted, message }
+            Incoming::Notification { kind: NotificationMethod::TurnStarted, message }
                 if self.named_by_start && self.translator.is_none() && ours(&message.about) =>
             {
                 self.server.hear_own(&message.about, &Notification::TurnStarted);
@@ -1056,9 +1060,10 @@ impl Following<'_> {
                 self.name(turn, conversation);
                 None
             }
-            Incoming::Notification { kind: kind @ (Telling::GoalUpdated | Telling::GoalCleared), message }
-                if ours(&message.about) =>
-            {
+            Incoming::Notification {
+                kind: kind @ (NotificationMethod::GoalUpdated | NotificationMethod::GoalCleared),
+                message,
+            } if ours(&message.about) => {
                 match kind.read(&message) {
                     Ok(Notification::GoalUpdated(updated)) => self.server.goal = Some(updated.goal.status),
                     Ok(_) => self.server.goal = None,
@@ -1068,7 +1073,7 @@ impl Following<'_> {
                 let stopped = self.continuing.is_some() && !self.goal_goes_on();
                 stopped.then(|| {
                     self.close();
-                    Ending { well: true, outcome: Ok(()) }
+                    EndOfTurn { well: true, outcome: Ok(()) }
                 })
             }
             Incoming::Response { id, outcome } if self.steering.contains(&id) => {
@@ -1125,7 +1130,7 @@ impl Following<'_> {
                 }
                 // A command an earlier turn left running ends in this one.
                 Whose::Another
-                    if kind == Telling::ItemCompleted
+                    if kind == NotificationMethod::ItemCompleted
                         && message.about.conversation.as_deref() == Some(self.server.conversation.as_str()) =>
                 {
                     match kind.read(&message) {
@@ -1161,7 +1166,7 @@ impl Following<'_> {
         }
     }
 
-    async fn tell(&mut self, kind: Telling, message: &Unread) -> Option<Ending> {
+    async fn tell(&mut self, kind: NotificationMethod, message: &Unread) -> Option<EndOfTurn> {
         let notification = match kind.read(message) {
             Ok(notification) => notification,
             Err(error) => {
@@ -1173,13 +1178,13 @@ impl Following<'_> {
         let steps = self.translator.as_mut()?.read(notification);
         for step in steps {
             if let Some(outcome) = self.take(step).await {
-                return Some(Ending { well: true, outcome });
+                return Some(EndOfTurn { well: true, outcome });
             }
         }
         None
     }
 
-    fn tell_of_subagent(&mut self, kind: Telling, message: &Unread) {
+    fn tell_of_subagent(&mut self, kind: NotificationMethod, message: &Unread) {
         let notification = match kind.read(message) {
             Ok(notification) => notification,
             Err(error) => return eprintln!("lithiumd: skipped what Codex said of a subagent, which is {error}"),
@@ -1192,7 +1197,7 @@ impl Following<'_> {
         }
     }
 
-    fn hear(&mut self, kind: Telling, message: &Unread) {
+    fn hear(&mut self, kind: NotificationMethod, message: &Unread) {
         match kind.read(message) {
             Ok(Notification::RateLimitsUpdated(updated)) => self.turn.limits(translate::limits(updated.rate_limits)),
             Ok(_) => {}
@@ -1204,7 +1209,7 @@ impl Following<'_> {
         &mut self,
         outcome: Result<Box<RawValue>, RpcError>,
         conversation: &mut Option<String>,
-    ) -> Option<Ending> {
+    ) -> Option<EndOfTurn> {
         let started = match outcome {
             Ok(result) => serde_json::from_str::<TurnStartResponse>(result.get()),
             Err(error) => {
@@ -1213,7 +1218,7 @@ impl Following<'_> {
                     why = format!("{why} {}", versions(self.server.version.as_deref()));
                 }
                 self.close();
-                return Some(Ending { well: true, outcome: Err(TurnFailed(why)) });
+                return Some(EndOfTurn { well: true, outcome: Err(TurnFailed(why)) });
             }
         };
         if self.named_by_start {
@@ -1268,7 +1273,7 @@ impl Following<'_> {
     }
 
     /// An interrupt before Codex has named the turn has no turn to name to Codex, so it ends the turn at once.
-    async fn act(&mut self, action: FromUser) -> Option<Ending> {
+    async fn act(&mut self, action: FromUser) -> Option<EndOfTurn> {
         match action {
             FromUser::Interrupt if self.ended.is_some() => return self.ended.take(),
             FromUser::Interrupt => {
@@ -1276,7 +1281,7 @@ impl Following<'_> {
                 let Some(turn) = self.translator.as_ref().map(|translator| translator.turn().to_owned()) else {
                     // Between a goal's turns the app-server is well, and is kept to write the pause; before Codex has
                     // named a turn it started, it is dropped, which ends that turn.
-                    return Some(Ending { well: self.continuing.is_some(), outcome: Ok(()) });
+                    return Some(EndOfTurn { well: self.continuing.is_some(), outcome: Ok(()) });
                 };
                 self.interrupted = true;
                 self.interrupt = Some(self.server.stop(turn));
@@ -1322,7 +1327,7 @@ impl Following<'_> {
         None
     }
 
-    fn take_asked(&mut self, item: ItemId) -> Option<(RequestId, Asked)> {
+    fn take_asked(&mut self, item: ItemId) -> Option<(RequestId, RequestKind)> {
         let id = self.asked.iter().find(|(_, (open, _))| open.id() == item).map(|(id, _)| id.clone())?;
         self.asked.remove(&id).map(|(_, asked)| (id, asked))
     }
@@ -1390,7 +1395,7 @@ impl Following<'_> {
         None
     }
 
-    async fn ask(&mut self, id: RequestId, kind: Asking, message: &Unread) {
+    async fn ask(&mut self, id: RequestId, kind: RequestMethod, message: &Unread) {
         let request = match kind.read(message) {
             Ok(request) => request,
             Err(error) => return refuse_unreadable(&mut self.server.adapter, &id, &error),
@@ -1408,8 +1413,8 @@ impl Following<'_> {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
         let (item, asked) = match ask::put(translator, &request) {
-            Put::Questions(questions, asked) => (self.turn.ask_questions(questions), asked),
-            Put::Request(Question { call, text, detail, asked }) => {
+            UserPrompt::Questions(questions, asked) => (self.turn.ask_questions(questions), asked),
+            UserPrompt::Request(Question { call, text, detail, asked }) => {
                 let call = call.filter(|_| conversation == self.server.conversation);
                 let detail = detail.join("\n");
                 let call = call.and_then(|call| self.items.get(&call));
@@ -1472,7 +1477,7 @@ impl Agent for CodexAgent {
             }
             let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
             let text = carried.as_deref().unwrap_or(text);
-            let begin = if bare && commands::compacts(text) { Begin::Compact } else { Begin::Message(text) };
+            let begin = if bare && commands::compacts(text) { TurnInput::Compact } else { TurnInput::Message(text) };
             self.run(turn, begin, false).await
         })
     }
@@ -1508,11 +1513,11 @@ impl Agent for CodexAgent {
                             Err(_) => eprintln!("lithiumd: skipped what Codex said of a subagent between turns"),
                         }
                     }
-                    Ok(Incoming::Notification { kind: Telling::TurnStarted, .. }) => {
+                    Ok(Incoming::Notification { kind: NotificationMethod::TurnStarted, .. }) => {
                         eprintln!("lithiumd: passed over a turn Codex started by itself");
                     }
                     Ok(Incoming::Notification {
-                        kind: kind @ (Telling::ItemStarted | Telling::ItemCompleted),
+                        kind: kind @ (NotificationMethod::ItemStarted | NotificationMethod::ItemCompleted),
                         message,
                     }) => {
                         if let Ok(notification) = kind.read(&message) {
@@ -1520,7 +1525,7 @@ impl Agent for CodexAgent {
                         }
                     }
                     Ok(Incoming::Notification {
-                        kind: kind @ (Telling::GoalUpdated | Telling::GoalCleared),
+                        kind: kind @ (NotificationMethod::GoalUpdated | NotificationMethod::GoalCleared),
                         message,
                     }) => match kind.read(&message) {
                         Ok(Notification::GoalUpdated(updated)) => server.goal = Some(updated.goal.status),
@@ -1805,7 +1810,9 @@ mod tests {
         let gone = std::env::temp_dir().join("lithium-no-such-folder-for-codex");
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let Err(why) = codex.connect(ThreadId(1), &gone, Opening::New, None).await else { panic!("Codex started") };
+        let Err(why) = codex.connect(ThreadId(1), &gone, ConversationStart::New, None).await else {
+            panic!("Codex started")
+        };
 
         let expected =
             format!("Codex would not start in this thread's folder, {}, which is not there.", gone.display());

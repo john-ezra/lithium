@@ -12,13 +12,13 @@ use tokio::time::Instant;
 const EVERY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
-pub(crate) struct Asking {
+pub(crate) struct LimitsPoller {
     /// By account id.
     asked: Mutex<HashMap<String, Instant>>,
     looking: Notify,
 }
 
-impl Asking {
+impl LimitsPoller {
     pub(crate) fn look(&self) {
         self.looking.notify_one();
     }

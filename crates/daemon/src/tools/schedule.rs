@@ -1,8 +1,8 @@
 use super::Caller;
 use super::arguments::{invalid, text};
-use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::within;
-use crate::schedules::{self, Asked, Trigger, time};
+use crate::schedules::{self, ScheduleRequest, Trigger, time};
 use crate::thread::Thread;
 use lithium_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
 use serde_json::{Map, Value, json};
@@ -120,7 +120,7 @@ pub(super) const RUN_NOW: Tool = Tool {
     call: run_now,
 };
 
-fn schedule(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn schedule(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let parent = calling(&caller)?;
         let prompt = text(&arguments, "prompt", PROMPT_LIMIT)?.filter(|prompt| !prompt.trim().is_empty());
@@ -146,7 +146,7 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> Calling {
             let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
             return Err(invalid(message.to_owned()));
         }
-        let asked = Asked {
+        let asked = ScheduleRequest {
             title,
             prompt,
             schedule,
@@ -214,7 +214,7 @@ async fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Chang
     })
 }
 
-fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let project = match arguments.get("projectId") {
             None | Some(Value::Null) => caller.daemon.thread(caller.thread).map(|thread| thread.project()),
@@ -235,7 +235,7 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn delete(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn delete(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let parent = calling(&caller)?;
         let id = task_id(&arguments, "scheduledTaskId")?
@@ -249,7 +249,7 @@ fn delete(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn run_now(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn run_now(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let parent = calling(&caller)?;
         let held = parent.selection().unwrap_or_default();

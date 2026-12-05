@@ -10,31 +10,31 @@ use tokio::task::{AbortHandle, JoinHandle};
 #[derive(Clone)]
 pub(super) struct Start {
     pub(super) send_id: SendId,
-    pub(super) making: Making,
+    pub(super) making: StartKind,
 }
 
 /// A fork is answered as a start is.
 #[derive(Clone)]
-pub(super) enum Making {
+pub(super) enum StartKind {
     Thread { agent: Option<String>, folder: String, worktree: Option<NewWorktree>, first: Option<String> },
     Fork { thread: ThreadId, at: ForkAt },
 }
 
-pub(super) struct Starting {
+pub(super) struct StartTask {
     pub(super) start: Start,
     pub(super) task: JoinHandle<Result<Arc<Thread>, String>>,
 }
 
-impl Starting {
+impl StartTask {
     pub(super) fn carried_out(daemon: &Arc<Daemon>, start: Start) -> Self {
         let daemon = daemon.clone();
         let Start { send_id, making } = start.clone();
         let task = tokio::spawn(async move {
             match making {
-                Making::Thread { agent, folder, worktree, first } => {
+                StartKind::Thread { agent, folder, worktree, first } => {
                     daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
                 }
-                Making::Fork { thread, at } => daemon.fork(send_id, thread, at).await,
+                StartKind::Fork { thread, at } => daemon.fork(send_id, thread, at).await,
             }
         });
         Self { start, task }
@@ -43,18 +43,18 @@ impl Starting {
 
 /// A start that found its thread, until it is answered. Dropped unanswered, because the thread was gone or its follower
 /// ended before reading it, it goes back to the connection, which carries the start out afresh.
-pub(super) struct Unanswered {
+pub(super) struct UnansweredStart {
     pub(super) start: Option<Start>,
     pub(super) back: mpsc::UnboundedSender<Start>,
 }
 
-impl Unanswered {
+impl UnansweredStart {
     fn answered(mut self) {
         self.start = None;
     }
 }
 
-impl Drop for Unanswered {
+impl Drop for UnansweredStart {
     fn drop(&mut self) {
         if let Some(start) = self.start.take() {
             // Fails only once the connection has ended, when no one waits for the answer.
@@ -63,7 +63,7 @@ impl Drop for Unanswered {
     }
 }
 
-pub(super) enum Asked {
+pub(super) enum ThreadRequest {
     Start(Start),
     Open,
 }
@@ -83,29 +83,29 @@ impl Answer {
 /// A thread the connection follows.
 pub(super) struct Follower {
     /// Hands the follower a start sent again.
-    again: mpsc::UnboundedSender<Unanswered>,
+    again: mpsc::UnboundedSender<UnansweredStart>,
     pub(super) task: AbortHandle,
 }
 
 impl<W> Connection<'_, W> {
     /// A connection follows a thread once. A start sent again of a followed thread is answered by the thread's
     /// follower, since the client's copy then begins again.
-    pub(super) fn opened_answer(&mut self, asked: Asked, opened: Result<Arc<Thread>, String>) -> Answer {
+    pub(super) fn opened_answer(&mut self, asked: ThreadRequest, opened: Result<Arc<Thread>, String>) -> Answer {
         let thread = match opened {
             Ok(thread) => thread,
             Err(reason) => return Answer::now(DaemonMessage::Refused { reason }),
         };
         let id = thread.id();
         match asked {
-            Asked::Open if self.following.contains_key(&id) => Answer::now(DaemonMessage::Refused {
+            ThreadRequest::Open if self.following.contains_key(&id) => Answer::now(DaemonMessage::Refused {
                 reason: format!("this connection already follows thread {}", id.0),
             }),
-            Asked::Open => match self.follow_thread(thread) {
+            ThreadRequest::Open => match self.follow_thread(thread) {
                 Some(snapshot) => Answer::now(DaemonMessage::Opened { thread: snapshot }),
                 None => Answer::now(DaemonMessage::Refused { reason: no_such_thread(id) }),
             },
-            Asked::Start(start) => {
-                let unanswered = Unanswered { start: Some(start), back: self.back.clone() };
+            ThreadRequest::Start(start) => {
+                let unanswered = UnansweredStart { start: Some(start), back: self.back.clone() };
                 if let Some(follower) = self.following.get(&id) {
                     if follower.again.send(unanswered).is_err() {
                         self.following.remove(&id);
@@ -138,7 +138,7 @@ pub(super) fn answers_again(message: &DaemonMessage, thread: ThreadId) -> bool {
 pub(super) async fn follow(
     thread: Arc<Thread>,
     mut events: Changes,
-    mut asked_again: mpsc::UnboundedReceiver<Unanswered>,
+    mut asked_again: mpsc::UnboundedReceiver<UnansweredStart>,
     outbox: mpsc::Sender<DaemonMessage>,
 ) -> Option<ThreadId> {
     let id = thread.id();

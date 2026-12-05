@@ -5,9 +5,9 @@
 use super::rpc::{self, Calls, Incoming, Refusal};
 use super::{API_KEY, Antigravity, cancelled, translate};
 use crate::accounts::Setup;
-use crate::child::Awaited;
+use crate::child::LineWait;
 use crate::git::actions::Scratch;
-use crate::writer::{WRITING_LIMIT, Write, Writing, json_object};
+use crate::writer::{WRITING_LIMIT, WriteFn, WriteInput, json_object};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     AuthenticateRequest, CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
@@ -35,7 +35,7 @@ const ITS_OWN: [&str; 4] = [".agents", ".agents/skills", ".gemini", ".gemini/ski
 
 impl Antigravity {
     /// Says why it did not write, with the account's values and key hidden.
-    pub fn writer(&self) -> Write {
+    pub fn writer(&self) -> WriteFn {
         let antigravity = self.clone();
         Arc::new(move |writing| {
             let antigravity = antigravity.clone();
@@ -49,7 +49,7 @@ impl Antigravity {
         })
     }
 
-    async fn write(&self, writing: Writing) -> Result<Value, String> {
+    async fn write(&self, writing: WriteInput) -> Result<Value, String> {
         let scratch =
             Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
         let folder = std::fs::canonicalize(&scratch.0).map_err(|error| format!("the daemon cannot write: {error}"))?;
@@ -64,7 +64,7 @@ impl Antigravity {
             .map_err(|_| "Antigravity returned invalid structured output.".to_owned())
     }
 
-    async fn converse(&self, folder: &Path, writing: &Writing) -> Result<String, String> {
+    async fn converse(&self, folder: &Path, writing: &WriteInput) -> Result<String, String> {
         let (mut helper, opened) = Helper::open(self, folder, self.launching.now()).await.map_err(said)?;
         let session = translate::opened(&opened).filter(|session| is_uuid_v4(session));
         let Some(session) = session else {
@@ -98,7 +98,7 @@ impl Antigravity {
                 let option = config.model_option.clone().unwrap_or_else(|| "model".to_owned());
                 let set = SetSessionConfigOptionRequest::new(session.clone(), option, model);
                 let answered = helper.call("session/set_config_option", set).await.map_err(|halted| match halted {
-                    Halted::SignIn => SIGN_IN.to_owned(),
+                    WriteFailure::SignIn => SIGN_IN.to_owned(),
                     _ => "Could not select the Antigravity model for text generation.".to_owned(),
                 })?;
                 config.model = Some(model.to_owned());
@@ -109,7 +109,7 @@ impl Antigravity {
         if let Some((option, level)) = config.thinking_chosen(&writing.options) {
             let set = SetSessionConfigOptionRequest::new(session.clone(), option, level.as_str());
             match helper.call("session/set_config_option", set).await {
-                Ok(_) | Err(Halted::Invalid) => {}
+                Ok(_) | Err(WriteFailure::Invalid) => {}
                 Err(halted) => return Err(said(halted)),
             }
         }
@@ -125,7 +125,7 @@ pub(super) struct Helper {
     calls: Calls,
 }
 
-pub(super) enum Halted {
+pub(super) enum WriteFailure {
     Unstarted(std::io::Error),
     SignIn,
     /// It refused the call, did not answer it, or does not speak version 1 of the protocol.
@@ -135,12 +135,12 @@ pub(super) enum Halted {
     Asked(&'static str),
 }
 
-fn said(halted: Halted) -> String {
+fn said(halted: WriteFailure) -> String {
     match halted {
-        Halted::Unstarted(error) => format!("Antigravity would not start: {error}"),
-        Halted::SignIn => SIGN_IN.to_owned(),
-        Halted::Failed | Halted::Invalid => FAILED.to_owned(),
-        Halted::Asked(refusal) => refusal.to_owned(),
+        WriteFailure::Unstarted(error) => format!("Antigravity would not start: {error}"),
+        WriteFailure::SignIn => SIGN_IN.to_owned(),
+        WriteFailure::Failed | WriteFailure::Invalid => FAILED.to_owned(),
+        WriteFailure::Asked(refusal) => refusal.to_owned(),
     }
 }
 
@@ -150,13 +150,14 @@ impl Helper {
         antigravity: &Antigravity,
         folder: &Path,
         setup: Setup,
-    ) -> Result<(Self, Box<RawValue>), Halted> {
+    ) -> Result<(Self, Box<RawValue>), WriteFailure> {
         let keyed = setup.key.is_some();
-        let adapter = (antigravity.launch)(None, folder.to_owned(), None, setup).await.map_err(Halted::Unstarted)?;
+        let adapter =
+            (antigravity.launch)(None, folder.to_owned(), None, setup).await.map_err(WriteFailure::Unstarted)?;
         let mut helper = Helper { adapter, calls: Calls::default() };
         let initialized = helper.call("initialize", InitializeRequest::new(ProtocolVersion::V1)).await?;
         if translate::initialized(&initialized).is_none_or(|agreed| agreed.version != 1) {
-            return Err(Halted::Failed);
+            return Err(WriteFailure::Failed);
         }
         if keyed {
             helper.call("authenticate", AuthenticateRequest::new(API_KEY)).await?;
@@ -166,23 +167,25 @@ impl Helper {
     }
 
     /// `agy` owes the result at once; whatever it asks meanwhile is refused.
-    async fn call(&mut self, method: &'static str, params: impl Serialize) -> Result<Box<RawValue>, Halted> {
+    async fn call(&mut self, method: &'static str, params: impl Serialize) -> Result<Box<RawValue>, WriteFailure> {
         let (id, line) = self.calls.call(method, params);
         let owed = self.adapter.ask(&line);
         loop {
-            let Awaited::Line(line) = self.adapter.awaiting(Some(&owed)).await else { return Err(Halted::Failed) };
+            let LineWait::Line(line) = self.adapter.awaiting(Some(&owed)).await else {
+                return Err(WriteFailure::Failed);
+            };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome }) if answered == id => {
                     return outcome.map_err(|refusal| match refusal.code {
-                        ErrorCode::AuthRequired => Halted::SignIn,
-                        ErrorCode::InvalidParams => Halted::Invalid,
-                        _ => Halted::Failed,
+                        ErrorCode::AuthRequired => WriteFailure::SignIn,
+                        ErrorCode::InvalidParams => WriteFailure::Invalid,
+                        _ => WriteFailure::Failed,
                     });
                 }
                 Ok(Incoming::Request { id, method, .. }) => {
                     let refusal = refusal_of(&method);
                     self.refuse(id, &method);
-                    return Err(Halted::Asked(refusal));
+                    return Err(WriteFailure::Asked(refusal));
                 }
                 _ => {}
             }
@@ -195,7 +198,7 @@ impl Helper {
         self.adapter.send(&line);
         let mut written = String::new();
         let rejected = loop {
-            let Awaited::Line(line) = self.adapter.awaiting(None).await else { return Err(FAILED.to_owned()) };
+            let LineWait::Line(line) = self.adapter.awaiting(None).await else { return Err(FAILED.to_owned()) };
             match self.calls.read(&line) {
                 Ok(Incoming::Answer { id: answered, outcome }) if answered == id => {
                     let result = outcome.map_err(refused)?;
@@ -318,7 +321,7 @@ mod tests {
         let unlisted = Arc::new(|| -> crate::agent::ListFuture {
             Box::pin(async { ModelList::Unavailable { reason: String::new() } })
         });
-        let writing = Writing {
+        let writing = WriteInput {
             folder: "/".into(),
             prompt: "Name it.".to_owned(),
             schema: serde_json::json!({}),

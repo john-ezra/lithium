@@ -3,7 +3,7 @@
 //! message's.
 
 use super::translate::{SUBAGENT_TOOL, Step as Translated, Translator, lenient};
-use crate::subagents::{Started, Step, Stops, Subagent, Subagents};
+use crate::subagents::{NewSubagent, Step, StopSender, Subagent, Subagents};
 use lithium_protocol::{ItemKind, TaskStatus};
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,7 +23,7 @@ const SYNTHETIC: &str = "<synthetic>";
 pub(super) struct Natives {
     /// None for an adapter that only answers a question rather than running a thread's session.
     told: Option<Subagents>,
-    stops: Stops,
+    stops: StopSender,
     /// By the call's id, until Claude Code says the subagent started.
     launches: HashMap<String, Launch>,
     /// By Claude Code's id for each.
@@ -64,7 +64,7 @@ struct Native {
 }
 
 impl Natives {
-    pub(super) fn new(told: Option<Subagents>, stops: Stops) -> Self {
+    pub(super) fn new(told: Option<Subagents>, stops: StopSender) -> Self {
         let (launches, started, calls) = (HashMap::new(), HashMap::new(), HashMap::new());
         Self { told, stops, launches, started, titles: HashMap::new(), calls, early: Vec::new(), forks: Vec::new() }
     }
@@ -198,7 +198,7 @@ impl Natives {
         self.titles.insert(task.clone(), title.clone());
         let request = call.clone().unwrap_or_else(|| task.clone());
         let stops = Some(self.stops.clone());
-        let started = Started { call: request, native: task.clone(), title, prompt, model: model.clone(), stops };
+        let started = NewSubagent { call: request, native: task.clone(), title, prompt, model: model.clone(), stops };
         let background = background || heard.is_backgrounded == Some(true);
         let native = Native::running(told.start(started), model, background, forked.is_some());
         self.started.insert(task.clone(), native);

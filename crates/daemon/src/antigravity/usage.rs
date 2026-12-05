@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 /// `None` when it tells of none, as when `agy` is not signed in, says it failed, or is older than 1.5.22, which has no
 /// `usage`.
 pub(super) fn limits(printed: &[u8]) -> Option<Vec<Limit>> {
-    let printed: Printed = serde_json::from_slice(printed).ok()?;
+    let printed: UsageOutput = serde_json::from_slice(printed).ok()?;
     if printed.status != "SUCCESS" {
         return None;
     }
@@ -20,7 +20,7 @@ pub(super) fn limits(printed: &[u8]) -> Option<Vec<Limit>> {
 }
 
 #[derive(Deserialize)]
-struct Printed {
+struct UsageOutput {
     status: String,
     command: Command,
 }

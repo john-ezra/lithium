@@ -2,7 +2,7 @@
 //! nothing else. Once paired, each link is proven by the keys, and Tailscale is asked nothing more.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
-use super::roster::{Naming, TAKEN};
+use super::roster::{MemberName, TAKEN};
 use super::{Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
@@ -53,11 +53,11 @@ impl Machines {
             return Err(format!("Tailscale gives {} no IPv4 address to reach it at", found.name));
         };
         let naming = match name {
-            Some(typed) => Naming::Typed(typed),
-            None => Naming::Found(found.name),
+            Some(typed) => MemberName::Typed(typed),
+            None => MemberName::Found(found.name),
         };
         named(match &naming {
-            Naming::Typed(name) | Naming::Found(name) => name,
+            MemberName::Typed(name) | MemberName::Found(name) => name,
         })?;
         if port == 0 {
             return Err("an address needs a port other than 0".to_owned());
@@ -66,7 +66,7 @@ impl Machines {
         let address = SocketAddr::new(ip, port);
         // A typed name another member has is refused once the other's key is known, before it is asked anything.
         let hold = |target: &PublicKey| match &naming {
-            Naming::Typed(typed) if self.roster()?.taken(typed, target) => Err(TAKEN.to_owned()),
+            MemberName::Typed(typed) if self.roster()?.taken(typed, target) => Err(TAKEN.to_owned()),
             _ => Ok(()),
         };
         let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, back, hold))
@@ -126,7 +126,7 @@ impl Machines {
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
         };
-        let kept = self.change(|roster| roster.join(caller, Naming::Found(name), address).map_err(str::to_owned));
+        let kept = self.change(|roster| roster.join(caller, MemberName::Found(name), address).map_err(str::to_owned));
         if let Err(error) = &kept {
             eprintln!("lithiumd: cannot keep the pairing another machine made over Tailscale: {error}");
         }

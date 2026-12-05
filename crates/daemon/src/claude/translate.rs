@@ -1,6 +1,6 @@
 //! Depends on nothing but the lines, so that a recorded session replays exactly.
 
-use crate::agent::{Compacted, Given};
+use crate::agent::{CompactionOutcome, ItemInput};
 use lithium_protocol::{
     BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
     TodoState, Used, Window, decode,
@@ -43,7 +43,7 @@ pub enum Step {
     },
     Input {
         key: Key,
-        given: Given,
+        given: ItemInput,
     },
     Complete {
         key: Key,
@@ -101,9 +101,9 @@ pub enum Step {
     TurnEnded(Result<(), String>),
     /// The reason is in words for the user.
     AdapterFailed(String),
-    Skipped(Passed),
+    Skipped(SkipReason),
     /// What a call of one of [`TODO_TOOLS`] that ran did to the list, which [`Todos`] keeps.
-    Todos(Listed),
+    Todos(TodoChange),
 }
 
 /// Claude's tools for its list of its own work: `TodoWrite` says the list whole, and Claude Code's task tools, which
@@ -111,7 +111,7 @@ pub enum Step {
 const TODO_TOOLS: [&str; 4] = ["TodoWrite", "TaskCreate", "TaskUpdate", "TaskList"];
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Listed {
+pub enum TodoChange {
     Whole(Vec<Todo>),
     /// Each with Claude Code's id for it.
     Tasks(Vec<(String, Todo)>),
@@ -137,28 +137,28 @@ pub struct Todos(Vec<(Option<String>, Todo)>);
 
 impl Todos {
     /// The list, whole, where the change changed it.
-    pub fn apply(&mut self, listed: Listed) -> Option<Vec<Todo>> {
+    pub fn apply(&mut self, listed: TodoChange) -> Option<Vec<Todo>> {
         let was = self.0.clone();
         match listed {
-            Listed::Whole(todos) => self.0 = todos.into_iter().map(|todo| (None, todo)).collect(),
-            Listed::Tasks(tasks) => self.0 = tasks.into_iter().map(|(id, todo)| (Some(id), todo)).collect(),
-            Listed::Created { id, text } => {
+            TodoChange::Whole(todos) => self.0 = todos.into_iter().map(|todo| (None, todo)).collect(),
+            TodoChange::Tasks(tasks) => self.0 = tasks.into_iter().map(|(id, todo)| (Some(id), todo)).collect(),
+            TodoChange::Created { id, text } => {
                 self.0.retain(|(held, _)| held.as_ref() != Some(&id));
                 self.0.push((Some(id), Todo { text, state: TodoState::Pending }));
             }
-            Listed::Updated { id, text, state } => {
+            TodoChange::Updated { id, text, state } => {
                 let (_, todo) = self.0.iter_mut().find(|(held, _)| held.as_ref() == Some(&id))?;
                 todo.text = text.unwrap_or(todo.text.clone());
                 todo.state = state.unwrap_or(todo.state);
             }
-            Listed::Deleted { id } => self.0.retain(|(held, _)| held.as_ref() != Some(&id)),
+            TodoChange::Deleted { id } => self.0.retain(|(held, _)| held.as_ref() != Some(&id)),
         }
         (self.0 != was).then(|| self.0.iter().map(|(_, todo)| todo.clone()).collect())
     }
 }
 
 /// `said` is what Claude Code says the call came to, beside the result it gives Claude.
-fn listed(name: &str, input: &serde_json::Value, said: Option<&serde_json::Value>) -> Option<Listed> {
+fn listed(name: &str, input: &serde_json::Value, said: Option<&serde_json::Value>) -> Option<TodoChange> {
     let text = |value: &serde_json::Value, field: &str| {
         value[field].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
     };
@@ -172,22 +172,22 @@ fn listed(name: &str, input: &serde_json::Value, said: Option<&serde_json::Value
     match name {
         "TodoWrite" => {
             let todo = |todo| Some(Todo { text: text(todo, "content")?, state: state(todo)? });
-            Some(Listed::Whole(input["todos"].as_array()?.iter().filter_map(todo).collect()))
+            Some(TodoChange::Whole(input["todos"].as_array()?.iter().filter_map(todo).collect()))
         }
         "TaskList" => {
             let task = |task| Some((text(task, "id")?, Todo { text: text(task, "subject")?, state: state(task)? }));
-            Some(Listed::Tasks(said["tasks"].as_array()?.iter().filter_map(task).collect()))
+            Some(TodoChange::Tasks(said["tasks"].as_array()?.iter().filter_map(task).collect()))
         }
         "TaskCreate" => {
             let task = &said["task"];
             let id = text(task, "id")?;
-            Some(Listed::Created { id, text: text(task, "subject").or_else(|| text(input, "subject"))? })
+            Some(TodoChange::Created { id, text: text(task, "subject").or_else(|| text(input, "subject"))? })
         }
         "TaskUpdate" if said["success"] != false => {
             let id = text(input, "taskId")?;
             Some(match input["status"] == "deleted" {
-                true => Listed::Deleted { id },
-                false => Listed::Updated { id, text: text(input, "subject"), state: state(input) },
+                true => TodoChange::Deleted { id },
+                false => TodoChange::Updated { id, text: text(input, "subject"), state: state(input) },
             })
         }
         _ => None,
@@ -196,7 +196,7 @@ fn listed(name: &str, input: &serde_json::Value, said: Option<&serde_json::Value
 
 /// Described by where it was and how it failed, never by anything it held, since it goes to the daemon's log.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Passed {
+pub enum SkipReason {
     /// `number` counts from 1.
     Unexpected {
         item: &'static str,
@@ -210,18 +210,18 @@ pub enum Passed {
     Line(&'static str),
 }
 
-impl fmt::Display for Passed {
+impl fmt::Display for SkipReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Passed::Unexpected { item, number, list } => {
+            SkipReason::Unexpected { item, number, list } => {
                 write!(formatter, "{item} {number} of {list}, which is not of the expected shape")
             }
-            Passed::Unsettled { position } => write!(
+            SkipReason::Unsettled { position } => write!(
                 formatter,
                 "the whole text of block {position} of an assistant message, which does not go on from what its \
                  stream showed"
             ),
-            Passed::Line(what) => formatter.write_str(what),
+            SkipReason::Line(what) => formatter.write_str(what),
         }
     }
 }
@@ -235,7 +235,7 @@ pub struct NamelessFailure {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Between {
+pub enum BetweenTurns {
     Turn,
     /// The sentence is for the user. It may start Claude's next turn.
     Notified(String),
@@ -310,33 +310,33 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 
 /// Claude Code begins each turn with the system's `init`, so that alone begins one; any other line of a turn's can only
 /// be of one that has ended.
-pub fn between(line: &str) -> Between {
+pub fn between(line: &str) -> BetweenTurns {
     let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tasks, .. }) =
         serde_json::from_str(line)
     else {
-        return Between::Skipped("a line that is not a message");
+        return BetweenTurns::Skipped("a line that is not a message");
     };
     match (kind.as_str(), subtype.as_deref()) {
         // A subagent's line is part of a task of Claude's, of which the conversation shows nothing.
-        _ if parent_tool_use_id.is_some() => Between::Nothing,
-        ("system", Some("init")) => Between::Turn,
+        _ if parent_tool_use_id.is_some() => BetweenTurns::Nothing,
+        ("system", Some("init")) => BetweenTurns::Turn,
         ("system", Some("task_notification")) => match summary.filter(|summary| !summary.trim().is_empty()) {
             // A task Claude is never told of does not wake it.
-            Some(summary) if skip_transcript != Some(true) => Between::Notified(summary),
-            _ => Between::Nothing,
+            Some(summary) if skip_transcript != Some(true) => BetweenTurns::Notified(summary),
+            _ => BetweenTurns::Nothing,
         },
-        ("system", Some("background_tasks_changed")) => Between::Background(Background::of(tasks)),
-        ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => Between::Nothing,
-        ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
-        ("adapter_error", _) => Between::Failed,
+        ("system", Some("background_tasks_changed")) => BetweenTurns::Background(Background::of(tasks)),
+        ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => BetweenTurns::Nothing,
+        ("system", _) => BetweenTurns::Skipped("a system message of a subtype the daemon does not know"),
+        ("adapter_error", _) => BetweenTurns::Failed,
         ("permission_request", _) => match id {
-            Some(_) => Between::Asked,
-            None => Between::Skipped("a permission request of no id"),
+            Some(_) => BetweenTurns::Asked,
+            None => BetweenTurns::Skipped("a permission request of no id"),
         },
-        ("permission_withdrawn", _) => Between::Withdrawn,
-        (kind, _) if OF_A_TURN.contains(&kind) => Between::Skipped("a line of a turn that had ended"),
-        (kind, _) if NOTHING.contains(&kind) => Between::Nothing,
-        _ => Between::Skipped("a message of a type the daemon does not know"),
+        ("permission_withdrawn", _) => BetweenTurns::Withdrawn,
+        (kind, _) if OF_A_TURN.contains(&kind) => BetweenTurns::Skipped("a line of a turn that had ended"),
+        (kind, _) if NOTHING.contains(&kind) => BetweenTurns::Nothing,
+        _ => BetweenTurns::Skipped("a message of a type the daemon does not know"),
     }
 }
 
@@ -429,7 +429,7 @@ pub enum Taking {
     Held,
     /// The message's turn hears it at once, after the lines of the turn begun.
     Own,
-    Between(Between),
+    Between(BetweenTurns),
 }
 
 pub fn initialized(line: &str) -> bool {
@@ -585,7 +585,7 @@ pub struct Translator {
     interrupted: bool,
     /// In a result that names no message, since the last line that named the turn.
     nameless_failure: Option<NamelessFailure>,
-    streaming: Option<Streaming>,
+    streaming: Option<StreamedMessage>,
     /// By the id their results name.
     tools: HashMap<String, Key>,
     /// Calls of the question tool and the Agent tool, which show as their questions and subagents, by the id their
@@ -612,9 +612,9 @@ impl Keys {
 }
 
 /// Its whole copy is the message itself, and shows only what the stream did not.
-struct Streaming {
+struct StreamedMessage {
     id: String,
-    blocks: HashMap<usize, Shown>,
+    blocks: HashMap<usize, TextBlock>,
     /// Also the index of the next to come: Claude Code sends each block whole in a message of its own, and a message
     /// sent whole instead of streamed has them all.
     whole: usize,
@@ -622,14 +622,14 @@ struct Streaming {
 
 /// It becomes an item only once it holds more than whitespace, so neither blank lines before a tool call nor thinking
 /// with no text make one.
-struct Shown {
+struct TextBlock {
     kind: ItemKind,
     text: String,
     item: Option<Key>,
     ended: bool,
 }
 
-impl Shown {
+impl TextBlock {
     fn new(kind: ItemKind) -> Self {
         Self { kind, text: String::new(), item: None, ended: false }
     }
@@ -670,13 +670,13 @@ impl Shown {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Answered {
+pub enum CallAnswer {
     /// As much of it as the daemon asked for.
     With(serde_json::Value),
     Refused,
 }
 
-pub fn answer(line: &str, id: u64) -> Option<Answered> {
+pub fn answer(line: &str, id: u64) -> Option<CallAnswer> {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum Answer {
@@ -684,8 +684,8 @@ pub fn answer(line: &str, id: u64) -> Option<Answered> {
         CallError { id: u64 },
     }
     match serde_json::from_str(line).ok()? {
-        Answer::CallResult { id: answered, result } if answered == id => Some(Answered::With(result)),
-        Answer::CallError { id: answered } if answered == id => Some(Answered::Refused),
+        Answer::CallResult { id: answered, result } if answered == id => Some(CallAnswer::With(result)),
+        Answer::CallError { id: answered } if answered == id => Some(CallAnswer::Refused),
         _ => None,
     }
 }
@@ -844,8 +844,8 @@ impl Translator {
                 false
             }
             Whose::Another(_) | Whose::Stray => {
-                if let Between::Skipped(what) = between(line) {
-                    steps.push(Step::Skipped(Passed::Line(what)));
+                if let BetweenTurns::Skipped(what) = between(line) {
+                    steps.push(Step::Skipped(SkipReason::Line(what)));
                 }
                 return Ok(steps);
             }
@@ -1048,10 +1048,10 @@ impl Translator {
                 if let Some(after) = after {
                     steps.push(Step::UsedAfterCompaction(after.round() as u64));
                 }
-                Compacted::Done(before.zip(after))
+                CompactionOutcome::Done(before.zip(after))
             }
-            ("status", _, Some("failed")) if self.compacting && self.interrupted => Compacted::Stopped,
-            ("status", _, Some("failed")) if self.compacting => Compacted::Failed(compact_error.clone()),
+            ("status", _, Some("failed")) if self.compacting && self.interrupted => CompactionOutcome::Stopped,
+            ("status", _, Some("failed")) if self.compacting => CompactionOutcome::Failed(compact_error.clone()),
             _ => return,
         };
         self.compacting = false;
@@ -1065,7 +1065,7 @@ impl Translator {
             if let Some(ended) = self.streaming.as_mut() {
                 ended.blocks.values_mut().for_each(|block| block.end(steps));
             }
-            self.streaming = Some(Streaming { id: message.id, blocks: HashMap::new(), whole: 0 });
+            self.streaming = Some(StreamedMessage { id: message.id, blocks: HashMap::new(), whole: 0 });
             return;
         }
         let Some(streaming) = self.streaming.as_mut() else {
@@ -1079,7 +1079,11 @@ impl Translator {
                     // A tool call is shown once its input is whole, from the whole message.
                     _ => return,
                 };
-                streaming.blocks.entry(index).or_insert_with(|| Shown::new(kind)).show(&text, &mut self.keys, steps);
+                streaming.blocks.entry(index).or_insert_with(|| TextBlock::new(kind)).show(
+                    &text,
+                    &mut self.keys,
+                    steps,
+                );
             }
             StreamEvent::ContentBlockDelta {
                 index,
@@ -1130,13 +1134,13 @@ impl Translator {
                 }
                 ContentBlock::Other => continue,
             };
-            let mut unstreamed = Shown::new(kind);
+            let mut unstreamed = TextBlock::new(kind);
             let shown = match streamed.as_deref_mut() {
                 Some(blocks) => blocks.entry(first + position).or_insert(unstreamed),
                 None => &mut unstreamed,
             };
             if !shown.settle(&text, &mut self.keys, steps) {
-                steps.push(Step::Skipped(Passed::Unsettled { position }));
+                steps.push(Step::Skipped(SkipReason::Unsettled { position }));
             }
         }
     }
@@ -1596,15 +1600,15 @@ struct Usage {
 }
 
 /// `input` includes what was read from the cache.
-struct Measured {
+struct TokenCounts {
     input: u64,
     output: u64,
 }
 
 impl Usage {
-    fn read(&self) -> Measured {
+    fn read(&self) -> TokenCounts {
         let counted = [self.input_tokens, self.cache_creation_input_tokens, self.cache_read_input_tokens];
-        Measured { input: counted.into_iter().flatten().sum(), output: self.output_tokens.unwrap_or(0) }
+        TokenCounts { input: counted.into_iter().flatten().sum(), output: self.output_tokens.unwrap_or(0) }
     }
 }
 
@@ -1667,7 +1671,7 @@ impl<T> Each<T> {
             let number = position + 1;
             match result {
                 Maybe::Expected(value) => read.push((position, value)),
-                Maybe::Unexpected(_) => steps.push(Step::Skipped(Passed::Unexpected { item, number, list })),
+                Maybe::Unexpected(_) => steps.push(Step::Skipped(SkipReason::Unexpected { item, number, list })),
             }
         }
         read
@@ -1800,7 +1804,7 @@ impl Input {
         Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
     }
 
-    fn given(&self, name: &str) -> Given {
+    fn given(&self, name: &str) -> ItemInput {
         let field = |names: &[&str]| {
             names.iter().find_map(|wanted| {
                 let (_, value) = self.0.iter().find(|(name, _)| name == wanted)?;
@@ -1809,10 +1813,10 @@ impl Input {
         };
         let tool: String = name.chars().filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-')).collect();
         let given = match tool.to_lowercase().as_str() {
-            "bash" => field(&["command", "cmd", "script"]).map(Given::Command),
+            "bash" => field(&["command", "cmd", "script"]).map(ItemInput::Command),
             "edit" | "multiedit" | "notebookedit" | "write" => {
                 field(&["file_path", "notebook_path", "path", "filename", "fileName"])
-                    .map(|path| Given::Edit(vec![path]))
+                    .map(|path| ItemInput::Edit(vec![path]))
             }
             _ => None,
         };
@@ -1822,7 +1826,7 @@ impl Input {
                 .iter()
                 .map(|(name, value)| format!("{}:{value}", serde_json::Value::from(name.as_str())))
                 .collect();
-            Given::Tool(format!("{{{}}}", fields.join(",")))
+            ItemInput::Tool(format!("{{{}}}", fields.join(",")))
         })
     }
 
@@ -1895,9 +1899,9 @@ mod tests {
         assert_eq!(texts, ["Bash cargo test", "Bash", "Write /notes.txt"]);
         let todos = r#"{"todos":[{"content":"nested text is not the gist"}]}"#;
         let given_whole = [
-            Given::Command("\n  cargo test\n  --locked".to_owned()),
-            Given::Tool(todos.to_owned()),
-            Given::Edit(vec!["/notes.txt".to_owned()]),
+            ItemInput::Command("\n  cargo test\n  --locked".to_owned()),
+            ItemInput::Tool(todos.to_owned()),
+            ItemInput::Edit(vec!["/notes.txt".to_owned()]),
         ];
         assert_eq!(given, given_whole);
     }
@@ -2071,7 +2075,7 @@ mod tests {
         );
         assert_eq!(
             assistant[0],
-            Step::Skipped(Passed::Unexpected { item: "block", number: 1, list: "an assistant message" })
+            Step::Skipped(SkipReason::Unexpected { item: "block", number: 1, list: "an assistant message" })
         );
         let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[2..] else {
             panic!("the unexpected shapes were not said to be skipped: {steps:?}");
@@ -2195,7 +2199,7 @@ mod tests {
         let skipped: Vec<_> =
             steps.iter().filter_map(|step| if let Step::Skipped(what) = step { Some(what) } else { None }).collect();
         let [what] = &skipped[..] else { panic!("not said to be skipped once: {steps:?}") };
-        assert_eq!(**what, Passed::Unsettled { position: 0 });
+        assert_eq!(**what, SkipReason::Unsettled { position: 0 });
         let completed = steps.iter().filter(|step| **step == Step::Complete { key: Key(1) }).count();
         assert_eq!(completed, 1, "{steps:?}");
     }

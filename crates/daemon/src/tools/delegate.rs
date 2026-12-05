@@ -1,7 +1,7 @@
 use super::Caller;
 use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
-use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::{self, Asked, mode_name, remote, status_name};
+use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use crate::delegation::{self, DelegationRequest, mode_name, remote, status_name};
 use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -124,14 +124,14 @@ fn delegate_input() -> Value {
     })
 }
 
-fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let task = text(&arguments, "task", TASK_LIMIT)?.filter(|task| !task.trim().is_empty());
         let task = task.ok_or_else(|| invalid("`task` must say what the child is to do.".to_owned()))?;
         let target = object(&arguments, "target")?;
         let worktree = one_of(&arguments, "isolation", &["shared", "worktree"])? == Some("worktree");
         let waits = one_of(&arguments, "mode", &["async", "wait"])? == Some("wait");
-        let asked = Asked {
+        let asked = DelegationRequest {
             task,
             worktree,
             title: text(&arguments, "title", TITLE_LIMIT)?,
@@ -179,7 +179,7 @@ async fn wait(caller: &Caller, task: &Task, timeout: Duration) -> bool {
     delegation::wait(&parent, child.as_ref(), task.id, timeout).await
 }
 
-fn status(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn status(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move { read(&caller, task_id(&arguments)?, false).await })
 }
 
@@ -188,7 +188,7 @@ fn task_id(arguments: &Map<String, Value>) -> Result<u32, Failure> {
     id.ok_or_else(|| invalid("`taskId` must be the number of a task this thread delegated.".to_owned()))
 }
 
-fn cancel(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let id = task_id(&arguments)?;
         // Read only to refuse one too long; only a task on another machine is told the reason.

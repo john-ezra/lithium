@@ -3,7 +3,7 @@
 use super::Caller;
 use super::arguments::{count, flag, invalid, item, needed, number, one_of, text, thread, timeout};
 use super::delegate::NEXT;
-use super::mcp::{Access, Calling, Failure, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation;
 use crate::thread::Thread;
 use lithium_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
@@ -152,7 +152,7 @@ pub(super) const INTERRUPT: Tool = Tool {
     call: interrupt,
 };
 
-fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let everywhere = flag(&arguments, "allProjects")?;
         let project = match number(&arguments, "projectId", 0)? {
@@ -220,7 +220,7 @@ struct Page {
     chars: usize,
 }
 
-fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let id = needed(thread(&arguments, "threadId")?, "threadId")?;
         let page = Page {
@@ -419,7 +419,7 @@ fn ended(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "interrupted" | "cancelled")
 }
 
-fn wait(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let id = needed(thread(&arguments, "threadId")?, "threadId")?;
         let asked = item(&arguments, "runId")?;
@@ -469,7 +469,7 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
+fn interrupt(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let id = needed(thread(&arguments, "threadId")?, "threadId")?;
         let asked = item(&arguments, "runId")?;

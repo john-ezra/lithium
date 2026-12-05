@@ -1,29 +1,29 @@
 use crate::account::Account;
-use crate::accounts::{Accounts, Launching, Provided, Provider};
+use crate::accounts::{Accounts, LaunchSetup, Provider, ProviderParts};
 use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
 use crate::checkpoint::Checkpoints;
 use crate::files;
-use crate::git::{Git, Made, WorkTree};
-use crate::git_actions::Acting;
+use crate::git::{CreatedWorktree, Git, WorkTree};
+use crate::git_actions::ActionContext;
 use crate::github::{Target, pulls};
 use crate::head::Heads;
-use crate::limits::Asking;
+use crate::limits::LimitsPoller;
 use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project};
-use crate::remembered::{DefaultMode, Remembering, Writing};
+use crate::remembered::{DefaultMode, RememberedChoices, RememberedWriter};
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
-use crate::search::{Found, Searching};
+use crate::search::{SearchResults, ThreadSearch};
 use crate::setup::AskedBy;
 use crate::store::{Origin, Store, StoredThread, Worktree};
-use crate::subagents::{Natives, Relay, Said};
-use crate::sync::Syncing;
-use crate::terminal::{Feed, Following, Histories, Terminal, Terminals};
-use crate::thread::{ForkAt, HeldSummary, ListChange, Listing, Remake, Sent, Thread};
+use crate::subagents::{Natives, Relay, SubagentEvent};
+use crate::sync::SyncQueue;
+use crate::terminal::{Feed, Histories, Terminal, TerminalFollower, Terminals};
+use crate::thread::{ForkAt, HeldSummary, ListChange, ListSender, Remake, SentMessage, Thread};
 use crate::tools::Tools;
-use crate::writer::{Write, Writer};
+use crate::writer::{WriteFn, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
     GitStatus, ItemId, ItemKind, Model, ModelList, NewWorktree, Organize, Project, ProjectAction, ProjectId,
@@ -43,7 +43,7 @@ const LIST_BACKLOG: usize = 1024;
 pub struct Agents {
     registry: RwLock<Registry>,
     /// Each by the name of its first account, in the order provided.
-    providers: Vec<(String, Provider, Launching)>,
+    providers: Vec<(String, Provider, LaunchSetup)>,
     tools: Tools,
     /// None means [`linear::ENDPOINT`].
     linear: Option<String>,
@@ -62,9 +62,9 @@ struct Registry {
     /// Their providers learn the models they offer as they go, so their lists are not held.
     live: BTreeSet<String>,
     /// Only the agents that are the user's accounts.
-    launchings: BTreeMap<String, Launching>,
+    launchings: BTreeMap<String, LaunchSetup>,
     /// Each with its provider's name.
-    writers: BTreeMap<String, (String, Write)>,
+    writers: BTreeMap<String, (String, WriteFn)>,
     /// Starts a thread whose start names no agent.
     first: Option<String>,
 }
@@ -108,19 +108,19 @@ impl Agents {
 
     /// The first account is registered now as `kind`; every other comes from the daemon's file of accounts.
     pub fn provide(mut self, kind: impl Into<String>, provider: Provider) -> Self {
-        let (kind, launching) = (kind.into(), Launching::default());
+        let (kind, launching) = (kind.into(), LaunchSetup::default());
         self.providers.push((kind.clone(), provider, launching.clone()));
         self.add(&kind, &kind, launching);
         self
     }
 
-    pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Provider, &Launching)> {
+    pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Provider, &LaunchSetup)> {
         self.providers.iter().map(|(kind, provider, launching)| (kind.as_str(), provider, launching))
     }
 
-    pub(crate) fn add(&self, id: &str, kind: &str, launching: Launching) {
+    pub(crate) fn add(&self, id: &str, kind: &str, launching: LaunchSetup) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let Provided { constructor, lister, commander, asker, changed, live, writer } =
+        let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
             (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.launchings.insert(id.to_owned(), launching);
@@ -170,7 +170,7 @@ impl Agents {
         self.read().constructors.get(name).cloned()
     }
 
-    fn launching(&self, name: &str) -> Launching {
+    fn launching(&self, name: &str) -> LaunchSetup {
         self.read().launchings.get(name).cloned().unwrap_or_default()
     }
 
@@ -194,7 +194,7 @@ impl Agents {
         self.read().first.clone()
     }
 
-    fn write(&self, name: &str) -> Option<(String, Write)> {
+    fn write(&self, name: &str) -> Option<(String, WriteFn)> {
         self.read().writers.get(name).cloned()
     }
 
@@ -217,7 +217,7 @@ impl Agents {
         self
     }
 
-    pub fn writing(mut self, name: impl Into<String>, write: Write) -> Self {
+    pub fn writing(mut self, name: impl Into<String>, write: WriteFn) -> Self {
         let name = name.into();
         self.registry.get_mut().expect("the agents are consistent").writers.insert(name.clone(), (name, write));
         self
@@ -244,27 +244,27 @@ pub(crate) struct Daemon {
     pub(crate) machines: Arc<Machines>,
     /// Held while a thread joins it and while the list is taken, so that a client taking the list is told of every
     /// thread, as it stands or as it joins.
-    threads: Mutex<HashMap<ThreadId, Served>>,
+    threads: Mutex<HashMap<ThreadId, ServedThread>>,
     /// Each start's one place its outcome comes to, so that a start sent again while under way is answered with that
     /// outcome. Taken before `threads`, never after.
-    starting: Mutex<HashMap<SendId, Arc<Starting>>>,
-    list: Listing,
+    starting: Mutex<HashMap<SendId, Arc<PendingStart>>>,
+    list: ListSender,
     /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
     limits: AccountLimits,
-    asking: Asking,
+    asking: LimitsPoller,
     accounts: Accounts,
     models: Arc<Mutex<HashMap<String, ModelList>>>,
-    remembering: Remembering,
-    writing: Writing,
+    remembering: RememberedChoices,
+    writing: RememberedWriter,
     linear: Arc<Linear>,
     default_mode: DefaultMode,
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
     scratch: Scratch,
-    syncing: Arc<Syncing>,
+    syncing: Arc<SyncQueue>,
     natives: Natives,
-    heard: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Said>>>,
+    heard: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<SubagentEvent>>>,
     /// Found as it started, and told to every list so that no thread goes missing from it unsaid.
     not_loaded: Vec<ThreadNotLoaded>,
 }
@@ -280,17 +280,17 @@ pub(crate) struct Launch<'a> {
     pub asked_by: AskedBy,
 }
 
-pub(crate) enum Unlaunched {
+pub(crate) enum LaunchFailure {
     Unstarted(String),
     Unkept(Arc<Thread>, String),
 }
 
 const NOT_CHOSEN: &str = "Lithium cannot change the model or the permission mode of this agent yet.";
 
-struct AccountLimits(Mutex<HashMap<String, Account>>, Listing);
+struct AccountLimits(Mutex<HashMap<String, Account>>, ListSender);
 
 impl AccountLimits {
-    fn of(&self, name: &str, agent: &dyn Agent, launching: Launching) -> Account {
+    fn of(&self, name: &str, agent: &dyn Agent, launching: LaunchSetup) -> Account {
         let mut accounts = self.0.lock().expect("the accounts are consistent");
         let made = || Account::telling(agent.hears_limits(), self.1.clone());
         let account = accounts.entry(name.to_owned()).or_insert_with(made).clone();
@@ -318,17 +318,17 @@ pub(crate) fn no_such_thread(id: ThreadId) -> String {
     format!("this daemon has no thread {}", id.0)
 }
 
-pub(crate) enum Opened {
-    Terminal(Following, Feed),
+pub(crate) enum TerminalOpening {
+    Terminal(TerminalFollower, Feed),
     Ended,
     Failed(String),
 }
 
 /// Closes without an outcome when its making ends without one, as on a panic.
-struct Starting(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
+struct PendingStart(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
 /// Dropped however the making ends, a panic included, so that the start is never left under way.
-enum Making<'a> {
+enum StartKind<'a> {
     Thread {
         agent: Option<&'a str>,
         folder: &'a str,
@@ -342,27 +342,27 @@ enum Making<'a> {
     },
 }
 
-struct Ending<'a> {
+struct StartGuard<'a> {
     daemon: &'a Daemon,
     send_id: SendId,
-    under_way: &'a Arc<Starting>,
+    under_way: &'a Arc<PendingStart>,
     telling: watch::Sender<Option<Result<Arc<Thread>, String>>>,
 }
 
-impl Ending<'_> {
+impl StartGuard<'_> {
     fn tell(self, outcome: &Result<Arc<Thread>, String>) {
         self.telling.send_replace(Some(outcome.clone()));
     }
 }
 
-impl Drop for Ending<'_> {
+impl Drop for StartGuard<'_> {
     fn drop(&mut self) {
         forget(&mut self.daemon.starting(), self.send_id, self.under_way);
     }
 }
 
 /// Unless another start of that name has taken its place.
-fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_way: &Arc<Starting>) {
+fn forget(starting: &mut HashMap<SendId, Arc<PendingStart>>, send_id: SendId, under_way: &Arc<PendingStart>) {
     if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, under_way)) {
         starting.remove(&send_id);
     }
@@ -378,7 +378,7 @@ const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This
      another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you \
      no longer need.";
 
-fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
+fn restorable(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> bool {
     let Some(served) = threads.get(&id).filter(|served| served.origin.worktree.is_some()) else { return false };
     let folder = PathBuf::from(served.thread.folder());
     let descends = |thread: &Thread| {
@@ -408,7 +408,7 @@ fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
 
 /// The threads inside `id`, as T3 Code finds them by lineage: its side chats and the threads of its subagents, a
 /// provider's own included, and theirs in turn. Parents come before their children.
-fn within(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> Vec<ThreadId> {
+fn within(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> Vec<ThreadId> {
     let parent = |thread: &lithium_protocol::Thread| {
         thread.delegated_from.as_ref().map(|from| from.thread).or(thread.side_chat_of())
     };
@@ -427,7 +427,7 @@ fn within(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> Vec<ThreadId> {
 }
 
 /// Its terminals end as it is dropped.
-struct Served {
+struct ServedThread {
     thread: Arc<Thread>,
     head: Heads,
     origin: Origin,
@@ -435,24 +435,24 @@ struct Served {
     checkpoints: Checkpoints,
 }
 
-struct Serving<'a> {
+struct ThreadServices<'a> {
     store: &'a Store,
-    list: &'a Listing,
+    list: &'a ListSender,
     git: &'a Git,
-    syncing: &'a Arc<Syncing>,
+    syncing: &'a Arc<SyncQueue>,
     natives: &'a Natives,
 }
 
-impl Served {
+impl ServedThread {
     fn taken_up(
         mut stored: StoredThread,
         agent: Box<dyn Agent>,
         chooses: bool,
         account: Account,
-        serving: Serving<'_>,
+        serving: ThreadServices<'_>,
         setting_up: bool,
     ) -> Self {
-        let Serving { store, list, git, syncing, natives } = serving;
+        let ThreadServices { store, list, git, syncing, natives } = serving;
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         let origin = std::mem::take(&mut stored.origin);
@@ -516,10 +516,9 @@ impl Daemon {
         stored.sort_unstable_by_key(|stored| stored.thread.id.0);
         for stored in stored {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
-            let forked =
-                stored.thread.forked_from.as_ref().and_then(|from| {
-                    threads.get(&from.thread).and_then(|source: &Served| source.thread.point_of(from))
-                });
+            let forked = stored.thread.forked_from.as_ref().and_then(|from| {
+                threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.point_of(from))
+            });
             // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked.
             let conversation = match (stored.kept.clone(), &forked) {
                 (kept, Some(point)) if kept.is_none() || stored.thread.turns.is_empty() => point.conversation(),
@@ -533,15 +532,16 @@ impl Daemon {
             let chooses = agents.chooses(&stored.thread.agent);
             let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
-            let serving = Serving { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
+            let serving =
+                ThreadServices { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
             let folder = stored.thread.folder.clone();
-            let served = Served::taken_up(stored, agent, chooses, account, serving, false);
+            let served = ServedThread::taken_up(stored, agent, chooses, account, serving, false);
             if let Some(point) = &forked {
                 served.thread.fork(point, remaking(constructor.clone(), &folder));
             }
             threads.insert(id, served);
         }
-        let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
+        let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &ServedThread| served.thread.clone()).collect();
         let machines = Arc::new(Machines::new(store.machines().to_owned()));
         let models = Arc::default();
         let listing = |agent: String| -> ListFuture { Box::pin(listing(&agents, &models, agent)) };
@@ -552,8 +552,8 @@ impl Daemon {
             linear,
             agents,
             machines,
-            remembering: Remembering::open(store.remembered().to_owned()),
-            writing: Writing::open(store.writer().to_owned()),
+            remembering: RememberedChoices::open(store.remembered().to_owned()),
+            writing: RememberedWriter::open(store.writer().to_owned()),
             default_mode: DefaultMode::open(store.defaults().to_owned()),
             scratch: Scratch::new(store.home().clone()),
             store,
@@ -564,7 +564,7 @@ impl Daemon {
             list,
             projects,
             limits,
-            asking: Asking::default(),
+            asking: LimitsPoller::default(),
             accounts,
             models,
             schedules,
@@ -579,7 +579,7 @@ impl Daemon {
         &self.natives
     }
 
-    pub(crate) fn take_subagents(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Said>> {
+    pub(crate) fn take_subagents(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<SubagentEvent>> {
         self.heard.lock().expect("the subagents' feed is taken once").take()
     }
 
@@ -607,17 +607,17 @@ impl Daemon {
         first: Option<&str>,
         asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
-        self.once(send_id, Making::Thread { agent, folder, worktree, first, asked_by }).await
+        self.once(send_id, StartKind::Thread { agent, folder, worktree, first, asked_by }).await
     }
 
     /// Starts a thread that carries on `thread`'s conversation, as [`lithium_protocol::ClientMessage::Fork`] and
     /// [`lithium_protocol::ClientMessage::SideChat`] say, once for each `send_id` as a start is.
     pub(crate) async fn fork(&self, send_id: SendId, thread: ThreadId, at: ForkAt) -> Result<Arc<Thread>, String> {
-        self.once(send_id, Making::Fork { thread, at }).await
+        self.once(send_id, StartKind::Fork { thread, at }).await
     }
 
     /// Makes the thread a start names, unless its `send_id` already started one the daemon still has or is starting.
-    async fn once(&self, send_id: SendId, making: Making<'_>) -> Result<Arc<Thread>, String> {
+    async fn once(&self, send_id: SendId, making: StartKind<'_>) -> Result<Arc<Thread>, String> {
         loop {
             let (under_way, claimed) = {
                 let mut starting = self.starting();
@@ -635,7 +635,7 @@ impl Daemon {
                     Some(under_way) => (under_way.clone(), None),
                     None => {
                         let (telling, outcome) = watch::channel(None);
-                        let under_way = Arc::new(Starting(outcome));
+                        let under_way = Arc::new(PendingStart(outcome));
                         starting.insert(send_id, under_way.clone());
                         (under_way, Some(telling))
                     }
@@ -643,12 +643,12 @@ impl Daemon {
             };
             // Only the start that put its making among those under way makes it, and only while it is there.
             if let Some(telling) = claimed {
-                let ending = Ending { daemon: self, send_id, under_way: &under_way, telling };
+                let ending = StartGuard { daemon: self, send_id, under_way: &under_way, telling };
                 let outcome = match making {
-                    Making::Thread { agent, folder, worktree, first, asked_by } => {
+                    StartKind::Thread { agent, folder, worktree, first, asked_by } => {
                         self.make(send_id, &under_way, agent, folder, worktree, first, asked_by).await
                     }
-                    Making::Fork { thread, at } => self.make_fork(send_id, &under_way, thread, at).await,
+                    StartKind::Fork { thread, at } => self.make_fork(send_id, &under_way, thread, at).await,
                 };
                 ending.tell(&outcome);
                 return outcome;
@@ -667,7 +667,7 @@ impl Daemon {
     async fn make(
         &self,
         send_id: SendId,
-        under_way: &Arc<Starting>,
+        under_way: &Arc<PendingStart>,
         agent: Option<&str>,
         folder: &str,
         worktree: Option<&NewWorktree>,
@@ -722,7 +722,7 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
+        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
@@ -742,7 +742,7 @@ impl Daemon {
     async fn make_fork(
         &self,
         send_id: SendId,
-        under_way: &Arc<Starting>,
+        under_way: &Arc<PendingStart>,
         thread: ThreadId,
         at: ForkAt,
     ) -> Result<Arc<Thread>, String> {
@@ -769,7 +769,7 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), false);
+        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), false);
         served.thread.fork(&point, remake);
         if let Some(selection) = point.selection.take() {
             served.thread.select(selection);
@@ -784,16 +784,17 @@ impl Daemon {
     }
 
     /// With no message, the thread holds the launch's selection until one comes.
-    pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, Unlaunched> {
+    pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, LaunchFailure> {
         let Launch { start, agent, folder, worktree, message, selection, asked_by } = launch;
         let first = message.as_ref().map(|(text, _)| text.as_str());
         let started = self.start_asked(start, Some(agent), folder, worktree, first, asked_by).await;
-        let thread = started.map_err(Unlaunched::Unstarted)?;
+        let thread = started.map_err(LaunchFailure::Unstarted)?;
         match (message, selection) {
             (Some((text, send_id)), selection) => {
-                let sent = Sent { text, send_id, selection, steer: None, attachments: Vec::new(), unattended: true };
+                let sent =
+                    SentMessage { text, send_id, selection, steer: None, attachments: Vec::new(), unattended: true };
                 if let Err(why) = thread.send(sent) {
-                    return Err(Unlaunched::Unkept(thread, why));
+                    return Err(LaunchFailure::Unkept(thread, why));
                 }
             }
             (None, Some(selection)) => thread.select(selection),
@@ -872,7 +873,7 @@ impl Daemon {
         };
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
+        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -887,7 +888,7 @@ impl Daemon {
         &self,
         folder: String,
         worktree: Option<&NewWorktree>,
-    ) -> Result<(String, Origin, Option<Made>), String> {
+    ) -> Result<(String, Origin, Option<CreatedWorktree>), String> {
         let Some(NewWorktree { branch, base }) = worktree else {
             let started_at = self.git.commit(Path::new(&folder)).await;
             return Ok((folder, Origin { started_at, ..Origin::default() }, None));
@@ -927,7 +928,7 @@ impl Daemon {
         }
     }
 
-    async fn unplaced(&self, made: Option<Made>, why: String) -> String {
+    async fn unplaced(&self, made: Option<CreatedWorktree>, why: String) -> String {
         match made {
             Some(made) => self.git.undone(&made, why).await,
             None => why,
@@ -1213,12 +1214,18 @@ impl Daemon {
         &self.git
     }
 
-    pub(crate) fn syncing(&self) -> &Syncing {
+    pub(crate) fn syncing(&self) -> &SyncQueue {
         &self.syncing
     }
 
-    fn serving(&self) -> Serving<'_> {
-        Serving { store: &self.store, list: &self.list, git: &self.git, syncing: &self.syncing, natives: &self.natives }
+    fn serving(&self) -> ThreadServices<'_> {
+        ThreadServices {
+            store: &self.store,
+            list: &self.list,
+            git: &self.git,
+            syncing: &self.syncing,
+            natives: &self.natives,
+        }
     }
 
     pub(crate) fn writing(&self) -> lithium_protocol::Writer {
@@ -1236,10 +1243,10 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
+    pub(crate) fn acting(&self, id: ThreadId) -> Option<ActionContext> {
         let threads = self.lock();
         let served = threads.get(&id)?;
-        Some(Acting {
+        Some(ActionContext {
             git: self.git.clone(),
             thread: served.thread.clone(),
             heads: served.head.clone(),
@@ -1346,7 +1353,7 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn search(&self, query: String) -> impl Future<Output = Found> + Send + 'static {
+    pub(crate) fn search(&self, query: String) -> impl Future<Output = SearchResults> + Send + 'static {
         let mut threads: Vec<(ThreadId, Arc<Thread>)> =
             self.lock().iter().map(|(id, served)| (*id, served.thread.clone())).collect();
         threads.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.0));
@@ -1355,7 +1362,7 @@ impl Daemon {
             projects.into_iter().map(|project| (project.id, project.title)).collect();
         async move {
             let searched = tokio::task::spawn_blocking(move || {
-                let mut searching = Searching::new(&query);
+                let mut searching = ThreadSearch::new(&query);
                 for (_, thread) in &threads {
                     // A conversation set aside is read back only for a thread whose messages are searched.
                     let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
@@ -1375,7 +1382,12 @@ impl Daemon {
 
     /// One started where none of the number is kept takes up the history of the last, as after the daemon restarts;
     /// one started in place of one that ended starts with none, as T3 Code clears an exited terminal's history.
-    pub(crate) fn open_terminal(&self, id: ThreadId, number: TerminalNumber, size: TerminalSize) -> Option<Opened> {
+    pub(crate) fn open_terminal(
+        &self,
+        id: ThreadId,
+        number: TerminalNumber,
+        size: TerminalSize,
+    ) -> Option<TerminalOpening> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
         if served.terminals.get(&number).is_some_and(Terminal::ended)
@@ -1385,7 +1397,7 @@ impl Daemon {
         }
         if let Some(terminal) = served.terminals.get(&number) {
             let (following, feed) = terminal.open(size);
-            return Some(Opened::Terminal(following, feed));
+            return Some(TerminalOpening::Terminal(following, feed));
         }
         let folder = served.thread.folder();
         // Weak, so that the terminal does not keep a deleted thread.
@@ -1396,9 +1408,9 @@ impl Daemon {
         Some(match self.terminals.start(id, Path::new(&folder), size, self.histories().of(id, number), told) {
             Ok(terminal) => {
                 let (following, feed) = served.terminals.entry(number).or_insert(terminal).open(size);
-                Opened::Terminal(following, feed)
+                TerminalOpening::Terminal(following, feed)
             }
-            Err(error) => Opened::Failed(format!("cannot start a shell in {folder}: {error}")),
+            Err(error) => TerminalOpening::Failed(format!("cannot start a shell in {folder}: {error}")),
         })
     }
 
@@ -1410,15 +1422,15 @@ impl Daemon {
         number: TerminalNumber,
         terminal: TerminalId,
         size: TerminalSize,
-    ) -> Option<Opened> {
+    ) -> Option<TerminalOpening> {
         let threads = self.lock();
         let kept = threads.get(&id)?.terminals.get(&number).filter(|kept| kept.id() == terminal);
         Some(match kept.filter(|kept| !kept.ended()) {
             Some(kept) => {
                 let (following, feed) = kept.follow(size);
-                Opened::Terminal(following, feed)
+                TerminalOpening::Terminal(following, feed)
             }
-            None => Opened::Ended,
+            None => TerminalOpening::Ended,
         })
     }
 
@@ -1495,7 +1507,7 @@ impl Daemon {
         // Those within it work in it too, and are deleted with it.
         let deleted: HashSet<ThreadId> = within(&threads, id).into_iter().chain([id]).collect();
         // Every folder is named with its links resolved, as the daemon made the worktree's.
-        let works_in = |served: &Served| Path::new(&served.thread.folder()).starts_with(&worktree.path);
+        let works_in = |served: &ServedThread| Path::new(&served.thread.folder()).starts_with(&worktree.path);
         let shared = threads.iter().any(|(other, served)| !deleted.contains(other) && works_in(served));
         (!shared).then_some(worktree)
     }
@@ -1503,7 +1515,8 @@ impl Daemon {
     /// Its side chats, which live inside it, as T3 Code's do.
     fn side_chats_of(&self, id: ThreadId) -> Vec<Arc<Thread>> {
         let threads = self.lock();
-        let beside = |served: &&Served| served.thread.glance(|thread| thread.side_chat_of() == Some(id)) == Some(true);
+        let beside =
+            |served: &&ServedThread| served.thread.glance(|thread| thread.side_chat_of() == Some(id)) == Some(true);
         threads.values().filter(beside).map(|served| served.thread.clone()).collect()
     }
 
@@ -1612,7 +1625,7 @@ impl Daemon {
         self.list.receiver_count() > 0
     }
 
-    pub(crate) fn asking(&self) -> &Asking {
+    pub(crate) fn asking(&self) -> &LimitsPoller {
         &self.asking
     }
 
@@ -1699,12 +1712,12 @@ impl Daemon {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, ServedThread>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
     }
 
-    fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<Starting>>> {
+    fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<PendingStart>>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
@@ -1859,7 +1872,7 @@ mod tests {
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use crate::thread::Sent;
+    use crate::thread::SentMessage;
     use lithium_protocol::AccountChange;
     use lithium_protocol::{
         Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,
@@ -1959,7 +1972,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(Sent::typed(format!("message {turn}"))).unwrap();
+                thread.send(SentMessage::typed(format!("message {turn}"))).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -2010,7 +2023,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(Sent::typed(title.clone())).unwrap();
+                thread.send(SentMessage::typed(title.clone())).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
@@ -2194,11 +2207,11 @@ mod tests {
             let alone = |text: &str| {
                 let start = SendId::new().unwrap();
                 let thread = runtime.block_on(daemon.start(start, None, &scratch, None, Some(text))).unwrap();
-                thread.send(Sent::typed(text.to_owned())).unwrap();
+                thread.send(SentMessage::typed(text.to_owned())).unwrap();
                 thread
             };
             let (turned, other) = (alone("Sort the photos"), alone("Count the words"));
-            let asked = crate::delegation::Asked {
+            let asked = crate::delegation::DelegationRequest {
                 task: "Check the dates".to_owned(),
                 title: None,
                 worktree: false,
@@ -2245,7 +2258,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let started = started.clone();
-            let agent = Arc::new(move |launching: Launching| {
+            let agent = Arc::new(move |launching: LaunchSetup| {
                 let started = started.clone();
                 let constructor: Constructor = Arc::new(move |_: &Path, _| {
                     started.lock().unwrap().push(launching.now().variables);
@@ -2255,7 +2268,7 @@ mod tests {
                     Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
                         as crate::agent::CommandsFuture
                 });
-                Provided {
+                ProviderParts {
                     constructor,
                     lister: TestAgent::lister(),
                     commander,
@@ -2305,7 +2318,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    struct Echoing(Launching);
+    struct Echoing(LaunchSetup);
 
     impl Agent for Echoing {
         fn run_turn<'a>(&'a mut self, _: Start<'a>, _: &'a mut Turn) -> TurnFuture<'a> {
@@ -2322,14 +2335,14 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let folder = directory.0.to_str().unwrap().to_owned();
-        let agent = Arc::new(|launching: Launching| {
+        let agent = Arc::new(|launching: LaunchSetup| {
             let constructor: Constructor =
                 Arc::new(move |_: &Path, _| Box::new(Echoing(launching.clone())) as Box<dyn Agent>);
             let commander: Commander = Arc::new(|_: &Path| {
                 Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
                     as crate::agent::CommandsFuture
             });
-            Provided {
+            ProviderParts {
                 constructor,
                 lister: TestAgent::lister(),
                 commander,
@@ -2359,7 +2372,7 @@ mod tests {
         let thread =
             runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&account), &folder, None, None)).unwrap();
 
-        thread.send(Sent::typed("Hello")).unwrap();
+        thread.send(SentMessage::typed("Hello")).unwrap();
         until("the turn's failure", &|| thread.hold_summary().unwrap().summary().state == ThreadState::Failed);
 
         let items = thread.subscribe().unwrap().0.items;
@@ -2558,7 +2571,7 @@ mod tests {
         std::fs::write(bin.join("gh"), gh).unwrap();
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = isolated().given(&[("PATH", std::ffi::OsStr::new(&path))]);
+        let runs = isolated().with_variables(&[("PATH", std::ffi::OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
         let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, runs, no_terminals()).unwrap());
         let started = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None);

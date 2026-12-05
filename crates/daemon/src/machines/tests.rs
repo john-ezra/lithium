@@ -29,7 +29,7 @@ impl Daemon {
 
     async fn listen(&mut self) -> SocketAddr {
         let (serve, _) = mpsc::unbounded_channel();
-        let place = Listen::At("127.0.0.1:0".parse().unwrap());
+        let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
         self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve, std::future::pending())));
@@ -66,8 +66,8 @@ impl Drop for Daemon {
 
 async fn said_of(machines: &Arc<Machines>, request: MachinesRequest) -> MachinesAnswer {
     match machines.answer(request, async |_: &str| (0, 0)).await {
-        Answered::Said(answer) => answer,
-        Answered::Linked(_) => panic!("linked where an answer was due"),
+        MachinesReply::Said(answer) => answer,
+        MachinesReply::Linked(_) => panic!("linked where an answer was due"),
     }
 }
 
@@ -196,7 +196,7 @@ async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted
     let target = Daemon::new();
     let (serve, _served) = mpsc::unbounded_channel();
     let _running =
-        tokio::spawn(target.machines.keep_listening(vec![Listen::At("127.0.0.1:0".parse().unwrap())], serve));
+        tokio::spawn(target.machines.keep_listening(vec![ListenAddress::At("127.0.0.1:0".parse().unwrap())], serve));
     let set = |by| target.ask(MachinesRequest::SetReachability { by });
     let MachinesAnswer::Reachability { listening, .. } = set(ReachableBy::Code).await else { panic!("not listening") };
     let code = target.allow("Framework").await;

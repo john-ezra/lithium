@@ -11,18 +11,18 @@ mod usage;
 pub use translate::takes_up;
 
 use crate::account::Account;
-use crate::accounts::Launching;
+use crate::accounts::LaunchSetup;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
     RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
-use crate::child::{Adapter, Awaited};
+use crate::child::{Adapter, LineWait};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::subagents::Subagents;
-use crate::tools::{Bridge, Issued, Server};
+use crate::tools::{Bridge, Server, ToolToken};
 use lithium_protocol::{
     Answer, CommandList, Context, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection, Takes, ThreadId,
 };
@@ -38,7 +38,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Todos, Translator};
+use translate::{BetweenTurns, CallAnswer, Key, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
@@ -116,16 +116,16 @@ fn runtime_mode(mode: &str) -> Option<RuntimeMode> {
 /// The permission mode is taken only as a query starts. A model, effort, or fast mode of `None` leaves it to Claude
 /// Code's own settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct On {
+struct SessionSettings {
     model: Option<String>,
     mode: &'static str,
     effort: Option<String>,
     fast: Option<bool>,
 }
 
-impl On {
+impl SessionSettings {
     fn of(selection: Selection) -> Self {
-        let options::Compiled { model, effort, fast } =
+        let options::ResolvedOptions { model, effort, fast } =
             options::compile(selection.model.as_deref(), &selection.options);
         Self { mode: permission_mode(&selection), model, effort, fast }
     }
@@ -150,7 +150,7 @@ fn allowing_for_session(id: u64, input: Value, updates: Value) -> Value {
 }
 
 /// `for_session` holds the permission updates that allow it for the session, where Claude Code offers them.
-struct Asked {
+struct OpenRequest {
     request: u64,
     input: Value,
     for_session: Option<Value>,
@@ -158,7 +158,7 @@ struct Asked {
     questions: bool,
 }
 
-impl Asked {
+impl OpenRequest {
     fn unaskable(&self) -> Value {
         denial(self.request, if self.questions { UNASKABLE_QUESTIONS } else { UNASKABLE })
     }
@@ -185,8 +185,9 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
 ];
 
 /// Holds what it is handed for as long as the adapter's program runs.
-type Launch =
-    dyn Fn(Option<ThreadId>, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+type Launch = dyn Fn(Option<ThreadId>, Option<ToolToken>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+    + Send
+    + Sync;
 
 #[derive(Clone)]
 pub struct Claude {
@@ -195,7 +196,7 @@ pub struct Claude {
     environment: Option<Map<String, Value>>,
     groups: Groups,
     bridge: Option<Bridge>,
-    launching: Launching,
+    launching: LaunchSetup,
     starts_within: Duration,
 }
 
@@ -222,7 +223,7 @@ impl Claude {
             environment: None,
             groups: Groups::default(),
             bridge: None,
-            launching: Launching::default(),
+            launching: LaunchSetup::default(),
             starts_within: STARTS_WITHIN,
         }
     }
@@ -262,7 +263,7 @@ impl Claude {
             environment: Some(claudes.collect()),
             groups,
             bridge: None,
-            launching: Launching::default(),
+            launching: LaunchSetup::default(),
             starts_within: STARTS_WITHIN,
         }
     }
@@ -277,7 +278,7 @@ impl Claude {
     }
 
     /// `launching` is read as each adapter starts, the account's variables over the environment it has.
-    pub fn on(&self, launching: Launching) -> Self {
+    pub fn on(&self, launching: LaunchSetup) -> Self {
         Self { launching, ..self.clone() }
     }
 
@@ -311,7 +312,7 @@ impl Claude {
                 let Some(here) = here else {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
-                let on = On { mode: "default", ..On::default() };
+                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
                 let options = match claude.agent(&here, Conversation::New).options(&on, None) {
                     Ok(options) => options,
                     Err(reason) => return unlisted(&reason),
@@ -319,13 +320,13 @@ impl Claude {
                 let Ok(adapter) = (claude.launch)(None, None).await else {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
-                let mut kept = Kept::new(adapter, On::default(), None);
+                let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
                 kept.adapter.send(&options);
                 let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
                 match kept.call(call).await {
-                    Some(Answered::With(listed)) => options::models(listed)
+                    Some(CallAnswer::With(listed)) => options::models(listed)
                         .unwrap_or_else(|| unlisted("Claude did not say which models it offers.")),
-                    Some(Answered::Refused) => unlisted("Claude did not say which models it offers."),
+                    Some(CallAnswer::Refused) => unlisted("Claude did not say which models it offers."),
                     None => unlisted("Claude's adapter stopped before saying which models Claude offers."),
                 }
             })
@@ -344,7 +345,7 @@ impl Claude {
 
     async fn limits(&self) -> Option<Vec<Limit>> {
         let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
-        let on = On { mode: "default", ..On::default() };
+        let on = SessionSettings { mode: "default", ..SessionSettings::default() };
         let mut options = self.agent(&here, Conversation::New).options(&on, None).ok()?;
         options["persistSession"] = json!(false);
         options["settings"] = json!({"disableAllHooks": true});
@@ -355,11 +356,11 @@ impl Claude {
             environment.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), json!("false"));
         }
         let adapter = (self.launch)(None, None).await.ok()?;
-        let mut kept = Kept::new(adapter, On::default(), None);
+        let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
         kept.adapter.send(&options);
         match kept.call(json!({"type": "usage", "fields": usage::fields()})).await? {
-            Answered::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
-            Answered::Refused => None,
+            CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
+            CallAnswer::Refused => None,
         }
     }
 
@@ -368,7 +369,7 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
-                let on = On { mode: "default", ..On::default() };
+                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
                 let options = match claude.agent(&folder, Conversation::New).options(&on, None) {
                     Ok(options) => options,
                     Err(reason) => return CommandList::Unavailable { reason },
@@ -377,7 +378,7 @@ impl Claude {
                     let reason = "Claude's adapter would not start to say which commands Claude offers.";
                     return CommandList::Unavailable { reason: reason.to_owned() };
                 };
-                let mut kept = Kept::new(adapter, On::default(), None);
+                let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
                 kept.adapter.send(&options);
                 let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
                 let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
@@ -440,7 +441,7 @@ pub struct ClaudeAgent {
     /// A fork's [`crate::agent::Fork::preface`], given ahead of the first message until this thread keeps a session.
     history: Option<String>,
     /// Kept only when the last turn ended as Claude said it did, or was set aside.
-    kept: Option<Kept>,
+    kept: Option<LiveAdapter>,
     /// The message whose turn was set aside, as Claude began a turn of its own before taking it up. Its turn comes
     /// next, and the message is not written again: if the adapter it went to has gone, no one knows whether Claude took
     /// it.
@@ -462,17 +463,17 @@ pub struct ClaudeAgent {
     todos: Todos,
 }
 
-struct Told {
+struct TurnHandles {
     subagents: Subagents,
     account: Account,
     commands: Background,
 }
 
 /// What it wrote that is still to be read goes with it.
-struct Kept {
+struct LiveAdapter {
     adapter: Adapter,
     /// What it was started on, or set to since.
-    on: On,
+    on: SessionSettings,
     /// If it has said since the adapter started.
     said: Option<String>,
     /// Each call is told from the others by this count.
@@ -489,21 +490,21 @@ struct Kept {
     usage: usage::Usage,
     /// They go to the adapter as it is read.
     stopping: mpsc::UnboundedReceiver<String>,
-    starting: Starting,
+    starting: StartPhase,
 }
 
 /// From the adapter's start until the SDK says Claude Code has started, whatever Claude Code writes meanwhile, as of
 /// its hooks; then from its first request to Claude until anything comes of it. Only a new process's first request is
 /// part of its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Starting {
+enum StartPhase {
     Launching { since: Instant },
     Started,
     Connecting,
     Over,
 }
 
-impl Starting {
+impl StartPhase {
     fn after(self, line: &str) -> Self {
         match self {
             Self::Launching { .. } if translate::initialized(line) => Self::Started,
@@ -530,11 +531,11 @@ impl Starting {
     }
 }
 
-impl Kept {
-    fn new(adapter: Adapter, on: On, told: Option<Told>) -> Self {
+impl LiveAdapter {
+    fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
         let (subagents, account, commands) = match told {
-            Some(Told { subagents, account, commands }) => (Some(subagents), Some(account), Some(commands)),
+            Some(TurnHandles { subagents, account, commands }) => (Some(subagents), Some(account), Some(commands)),
             None => (None, None, None),
         };
         let natives = subagents::Natives::new(subagents, stops);
@@ -550,12 +551,12 @@ impl Kept {
             natives,
             usage: usage::Usage::new(account),
             stopping,
-            starting: Starting::Launching { since: Instant::now() },
+            starting: StartPhase::Launching { since: Instant::now() },
         }
     }
 
     /// What the adapter writes of subagents, limits, and Claude Code's start may come at any time.
-    fn heard(&mut self, line: &str) {
+    fn observe(&mut self, line: &str) {
         self.natives.hear(line);
         self.usage.hear(line);
         self.starting = self.starting.after(line);
@@ -585,7 +586,7 @@ impl Kept {
             if translate::reports_failure(line) {
                 return false;
             }
-            if let Between::Background(now) = translate::between(line) {
+            if let BetweenTurns::Background(now) = translate::between(line) {
                 background = Some(now);
             }
         }
@@ -604,7 +605,7 @@ impl Kept {
 
     /// A permission mode is taken only as a query starts, and Claude goes into plan mode by itself where its leaving
     /// plan is denied. An effort, once set, is cleared only by a new query.
-    fn runs(&self, on: &On) -> bool {
+    fn runs(&self, on: &SessionSettings) -> bool {
         let clears_effort = self.on.effort.is_some() && on.effort.is_none();
         self.on.mode == on.mode && (self.said.as_deref() != Some(PLAN) || on.mode == PLAN) && !clears_effort
     }
@@ -619,8 +620,8 @@ impl Kept {
             return Some(true);
         }
         match self.call(json!({"type": "set_model", "model": model, "fields": []})).await {
-            Some(Answered::With(_)) => self.on.model.clone_from(model),
-            Some(Answered::Refused) => return Some(false),
+            Some(CallAnswer::With(_)) => self.on.model.clone_from(model),
+            Some(CallAnswer::Refused) => return Some(false),
             None => {
                 eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of model");
                 return None;
@@ -629,13 +630,13 @@ impl Kept {
         Some(true)
     }
 
-    async fn set_flags(&mut self, on: &On) -> Option<bool> {
+    async fn set_flags(&mut self, on: &SessionSettings) -> Option<bool> {
         if (&self.on.effort, self.on.fast) == (&on.effort, on.fast) {
             return Some(true);
         }
         match self.call(json!({"type": "apply_flag_settings", "settings": on.flags(), "fields": []})).await {
-            Some(Answered::With(_)) => (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast),
-            Some(Answered::Refused) => return Some(false),
+            Some(CallAnswer::With(_)) => (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast),
+            Some(CallAnswer::Refused) => return Some(false),
             None => {
                 eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of its settings");
                 return None;
@@ -647,8 +648,8 @@ impl Kept {
     /// `None` if it did not answer or was refused.
     async fn listed(&mut self, call: &str, fields: &[&str]) -> Option<Value> {
         match self.call(json!({"type": call, "fields": fields})).await {
-            Some(Answered::With(listed)) => Some(listed),
-            Some(Answered::Refused) | None => None,
+            Some(CallAnswer::With(listed)) => Some(listed),
+            Some(CallAnswer::Refused) | None => None,
         }
     }
 
@@ -665,21 +666,21 @@ impl Kept {
 
     /// `None` if it does not answer. What the adapter writes meanwhile is read as between turns, but a turn Claude
     /// begins, or a request, is held for the turn.
-    async fn call(&mut self, mut call: Value) -> Option<Answered> {
+    async fn call(&mut self, mut call: Value) -> Option<CallAnswer> {
         self.calls += 1;
         let id = self.calls;
         call["id"] = json!(id);
         let owed = self.adapter.ask(&call);
         loop {
             let line = match self.adapter.awaiting(Some(&owed)).await {
-                Awaited::Line(line) => match translate::answer(&line, id) {
+                LineWait::Line(line) => match translate::answer(&line, id) {
                     Some(answered) => return Some(answered),
                     None => {
-                        self.heard(&line);
+                        self.observe(&line);
                         line
                     }
                 },
-                Awaited::Ended | Awaited::Late => return None,
+                LineWait::Ended | LineWait::Late => return None,
             };
             // A turn's lines are all held once its first is.
             if !self.held.is_empty() {
@@ -687,20 +688,24 @@ impl Kept {
                 continue;
             }
             match translate::between(&line) {
-                Between::Turn | Between::Asked => self.held.push_back(line),
-                Between::Failed => return None,
+                BetweenTurns::Turn | BetweenTurns::Asked => self.held.push_back(line),
+                BetweenTurns::Failed => return None,
                 between => self.hear(between),
             }
         }
     }
 
     /// But for a turn it begins, what it asks, and its failure, which are its reader's.
-    fn hear(&mut self, between: Between) {
+    fn hear(&mut self, between: BetweenTurns) {
         match between {
-            Between::Notified(why) => self.notified.push(why),
-            Between::Background(background) => self.backgrounded(background),
-            Between::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter between turns"),
-            Between::Turn | Between::Asked | Between::Withdrawn | Between::Failed | Between::Nothing => {}
+            BetweenTurns::Notified(why) => self.notified.push(why),
+            BetweenTurns::Background(background) => self.backgrounded(background),
+            BetweenTurns::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter between turns"),
+            BetweenTurns::Turn
+            | BetweenTurns::Asked
+            | BetweenTurns::Withdrawn
+            | BetweenTurns::Failed
+            | BetweenTurns::Nothing => {}
         }
     }
 
@@ -725,7 +730,7 @@ impl Kept {
     }
 
     /// Shows how far Claude Code has come in starting before anything of the line is reported.
-    async fn line(&mut self, turn: &mut Turn, reading: &mut Reading, within: Duration) -> Next {
+    async fn line(&mut self, turn: &mut Turn, reading: &mut TurnReader, within: Duration) -> Next {
         turn.starting(self.starting.words());
         if let Some(line) = self.held.pop_front() {
             return Next::Line(line);
@@ -758,7 +763,7 @@ impl Kept {
                         FromUser::Steer(_) if reading.over => continue,
                         FromUser::Steer(message) => return Next::Steer(message),
                         FromUser::Answer { request, answer } => {
-                            let Some(Asked { request: id, input, for_session, .. }) = reading.asked.remove(&request)
+                            let Some(OpenRequest { request: id, input, for_session, .. }) = reading.asked.remove(&request)
                             else {
                                 continue;
                             };
@@ -770,7 +775,7 @@ impl Kept {
                             }
                         }
                         FromUser::Reply { questions, replies } => {
-                            let Some(Asked { request: id, input, .. }) = reading.asked.remove(&questions) else {
+                            let Some(OpenRequest { request: id, input, .. }) = reading.asked.remove(&questions) else {
                                 continue;
                             };
                             allowing(id, translate::replied(input, &replies))
@@ -785,7 +790,7 @@ impl Kept {
             };
             return match line {
                 Ok(Some(line)) => {
-                    self.heard(&line);
+                    self.observe(&line);
                     turn.starting(self.starting.words());
                     Next::Line(line)
                 }
@@ -810,10 +815,10 @@ impl Kept {
     }
 }
 
-struct Reading {
+struct TurnReader {
     translator: Translator,
     items: HashMap<Key, OpenItem>,
-    asked: HashMap<ItemId, Asked>,
+    asked: HashMap<ItemId, OpenRequest>,
     /// By the identifier it was sent with.
     steers: HashMap<String, String>,
     /// Claude is in no turn of its own, and the turn goes on only for what it still asks the user: one a request
@@ -821,7 +826,7 @@ struct Reading {
     over: bool,
 }
 
-impl Reading {
+impl TurnReader {
     fn settled(&self) -> bool {
         self.over && self.asked.is_empty()
     }
@@ -873,7 +878,7 @@ const WOKEN: &str = "Claude started this turn by itself.";
 
 impl ClaudeAgent {
     /// The adapter passes them to the SDK's `query()` untouched. The error is for the user.
-    fn options(&self, on: &On, tools: Option<&Server>) -> Result<Value, String> {
+    fn options(&self, on: &SessionSettings, tools: Option<&Server>) -> Result<Value, String> {
         let setup = self.claude.launching.now();
         // Claude Code holds a tool server's tools back until Claude loads them by its ToolSearch.
         let held_back = if tools.is_some() { Tools::Deferred } else { Tools::Absent };
@@ -947,14 +952,14 @@ impl ClaudeAgent {
     }
 
     /// The message is written once, whichever adapter it goes to.
-    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Kept, TurnFailed> {
+    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<LiveAdapter, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
         let mut prompt = attachments::with_paths(prompt, turn.attachments());
         if let Some(history) = &self.history {
             prompt = handoff::with_history(history, &prompt);
         }
         let prompt = &prompt;
-        let on = On::of(turn.selection());
+        let on = SessionSettings::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
         {
@@ -997,8 +1002,9 @@ impl ClaudeAgent {
         let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let told = Told { subagents: turn.subagents(), account: turn.account().clone(), commands: turn.background() };
-        let mut kept = Kept::new(adapter, on, Some(told));
+        let told =
+            TurnHandles { subagents: turn.subagents(), account: turn.account().clone(), commands: turn.background() };
+        let mut kept = LiveAdapter::new(adapter, on, Some(told));
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
@@ -1012,8 +1018,13 @@ impl ClaudeAgent {
     /// Until it returns the adapter is this future's alone, so that dropping the future ends it. Until Claude takes the
     /// message up, what it writes is read as [`translate::taking`] says, and a turn it begins meanwhile is held until a
     /// line says whose it is.
-    async fn follow(&mut self, mut kept: Kept, turn: &mut Turn, answering: Option<String>) -> Result<(), Unfinished> {
-        let mut reading = Reading {
+    async fn follow(
+        &mut self,
+        mut kept: LiveAdapter,
+        turn: &mut Turn,
+        answering: Option<String>,
+    ) -> Result<(), Unfinished> {
+        let mut reading = TurnReader {
             translator: Translator::answering(answering.clone()),
             items: HashMap::new(),
             asked: HashMap::new(),
@@ -1050,7 +1061,7 @@ impl ClaudeAgent {
                             let set_aside: Vec<String> = begun.into_iter().flatten().chain([line]).collect();
                             // A notice held with the turn begun is why Claude began it, as one before would be.
                             kept.notified.extend(set_aside.iter().filter_map(|line| match translate::between(line) {
-                                Between::Notified(why) => Some(why),
+                                BetweenTurns::Notified(why) => Some(why),
                                 _ => None,
                             }));
                             kept.held = set_aside.into_iter().chain(std::mem::take(&mut kept.held)).collect();
@@ -1066,7 +1077,7 @@ impl ClaudeAgent {
                         }
                         Taking::Own => (begun.take().into_iter().flatten().chain([line]).collect(), false),
                         // Asked in this turn, which is open, whoever's the turn Claude has begun turns out to be.
-                        Taking::Between(Between::Asked | Between::Withdrawn) => (vec![line], false),
+                        Taking::Between(BetweenTurns::Asked | BetweenTurns::Withdrawn) => (vec![line], false),
                         Taking::Between(between) => {
                             kept.hear(between);
                             continue;
@@ -1079,7 +1090,7 @@ impl ClaudeAgent {
                         return Ok(());
                     }
                     (None, _) if reading.over => match translate::between(&line) {
-                        Between::Turn => {
+                        BetweenTurns::Turn => {
                             reading.over = false;
                             for why in std::mem::take(&mut kept.notified) {
                                 let notice = turn.start_item(ItemKind::Notice, &why);
@@ -1087,7 +1098,7 @@ impl ClaudeAgent {
                             }
                             (vec![line], false)
                         }
-                        Between::Asked | Between::Withdrawn | Between::Failed => (vec![line], false),
+                        BetweenTurns::Asked | BetweenTurns::Withdrawn | BetweenTurns::Failed => (vec![line], false),
                         between => {
                             kept.hear(between);
                             (Vec::new(), false)
@@ -1127,7 +1138,7 @@ impl ClaudeAgent {
 
     /// With the priority `next`, for Claude Code to take up at its next chance, ahead of its queue. A skill it names is
     /// not run, since only the adapter can say which skills Claude has, and it answers that only between turns.
-    async fn steer(&mut self, kept: &mut Kept, reading: &mut Reading, turn: &mut Turn, message: ItemId) {
+    async fn steer(&mut self, kept: &mut LiveAdapter, reading: &mut TurnReader, turn: &mut Turn, message: ItemId) {
         let Some(steer) = turn.steer(message) else { return };
         let attached = turn.attached(&steer.attachments);
         let text = attachments::with_paths(&steer.text, &attached);
@@ -1152,8 +1163,8 @@ impl ClaudeAgent {
     /// interrupt and would answer it next.
     fn ended(
         &mut self,
-        mut kept: Kept,
-        reading: Reading,
+        mut kept: LiveAdapter,
+        reading: TurnReader,
         turn: &mut Turn,
         outcome: Result<(), String>,
     ) -> Result<(), Unfinished> {
@@ -1173,12 +1184,12 @@ impl ClaudeAgent {
         outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
     }
 
-    async fn read(&mut self, reading: &mut Reading, kept: &mut Kept, turn: &mut Turn, line: &str) -> Read {
+    async fn read(&mut self, reading: &mut TurnReader, kept: &mut LiveAdapter, turn: &mut Turn, line: &str) -> Read {
         let steps = reading.translator.read(line).unwrap_or_else(|error| {
             eprintln!("lithiumd: skipped a line from Claude's adapter, which is {error}");
             Vec::new()
         });
-        let Reading { items, asked, .. } = reading;
+        let TurnReader { items, asked, .. } = reading;
         for step in steps {
             if let Some(answer) = kept.answers(&step) {
                 kept.adapter.send(&answer);
@@ -1219,13 +1230,13 @@ impl ClaudeAgent {
                     let call = call.and_then(|call| items.get(&call));
                     let takes = Takes { session: for_session.is_some(), words: true };
                     let item = turn.ask(&text, call, detail.as_deref(), takes).await;
-                    asked.insert(item.id(), Asked { request, input, for_session, questions: false });
+                    asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
                     items.insert(key, item);
                 }
                 Step::Questions { key, request, questions, input } => {
                     let item = turn.ask_questions(questions);
-                    asked.insert(item.id(), Asked { request, input, for_session: None, questions: true });
+                    asked.insert(item.id(), OpenRequest { request, input, for_session: None, questions: true });
                     items.insert(key, item);
                 }
                 Step::Proposed { request, plan } => {
@@ -1298,7 +1309,7 @@ impl ClaudeAgent {
 }
 
 /// The turn ends without its answer, and what made it would wait for one for ever.
-fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
+fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, OpenRequest>) {
     for asked in asked.into_values() {
         if asked.questions {
             eprintln!("lithiumd: denied questions still open when Claude's turn ended");
@@ -1309,7 +1320,7 @@ fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
     }
 }
 
-fn say_unread(turn: &mut Turn, reading: &Reading) {
+fn say_unread(turn: &mut Turn, reading: &TurnReader) {
     for text in reading.translator.unread().iter().filter_map(|message| reading.steers.get(message)) {
         let notice = turn.start_item(ItemKind::Notice, &unread(text));
         turn.complete(notice);
@@ -1426,7 +1437,7 @@ impl Agent for ClaudeAgent {
                         return std::future::pending().await;
                     }
                     return match translate::between(line) {
-                        Between::Asked => kept.why_asked(line),
+                        BetweenTurns::Asked => kept.why_asked(line),
                         _ => kept.why_woken(),
                     };
                 }
@@ -1436,7 +1447,7 @@ impl Agent for ClaudeAgent {
                 let between = tokio::select! {
                     peeked = kept.adapter.peek() => match peeked {
                         Ok(Some(line)) => translate::between(line),
-                        Ok(None) | Err(_) => Between::Failed,
+                        Ok(None) | Err(_) => BetweenTurns::Failed,
                     },
                     Some(task) = kept.stopping.recv() => {
                         kept.stop_task(task);
@@ -1444,8 +1455,8 @@ impl Agent for ClaudeAgent {
                     }
                 };
                 match between {
-                    Between::Turn => return kept.why_woken(),
-                    Between::Failed => {
+                    BetweenTurns::Turn => return kept.why_woken(),
+                    BetweenTurns::Failed => {
                         self.kept = None;
                         continue;
                     }
@@ -1453,13 +1464,13 @@ impl Agent for ClaudeAgent {
                         let Ok(Some(line)) = kept.adapter.peek().await else { continue };
                         let line = line.to_owned();
                         let answer = match between {
-                            Between::Asked => match translate::request(&line).map(|step| kept.answers(&step)) {
+                            BetweenTurns::Asked => match translate::request(&line).map(|step| kept.answers(&step)) {
                                 Some(None) => return kept.why_asked(&line),
                                 answer => answer.flatten(),
                             },
                             _ => None,
                         };
-                        kept.heard(&line);
+                        kept.observe(&line);
                         kept.adapter.skip();
                         kept.hear(between);
                         if let Some(answer) = answer {
@@ -1528,7 +1539,8 @@ mod tests {
         }
         assert_eq!(names, ADAPTER_ENVIRONMENT);
 
-        let options = claude.agent(Path::new("/"), Conversation::New).options(&On::default(), None).unwrap();
+        let options =
+            claude.agent(Path::new("/"), Conversation::New).options(&SessionSettings::default(), None).unwrap();
         let given = &options["env"];
         assert_eq!(
             (&given["LITHIUM_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
@@ -1547,7 +1559,7 @@ mod tests {
     fn no_option_that_would_turn_on_debug_output_is_set() {
         let options = printing_its_environment()
             .agent(Path::new("/"), Conversation::Kept("session".to_owned()))
-            .options(&On::default(), None)
+            .options(&SessionSettings::default(), None)
             .unwrap();
 
         let set: Vec<_> = DEBUGGING.iter().filter(|&&option| options.get(option).is_some()).collect();

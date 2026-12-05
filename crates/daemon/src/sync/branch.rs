@@ -27,10 +27,10 @@ const FAILED_MAX_MS: u64 = 15 * 60_000;
 type Branch = (PathBuf, String);
 
 #[derive(Default)]
-pub(crate) struct Memory(HashMap<Branch, Looked>);
+pub(crate) struct Memory(HashMap<Branch, BranchLookup>);
 
 #[derive(Default)]
-struct Looked {
+struct BranchLookup {
     /// Set when the branch is chosen, before its lookup.
     at: Option<u64>,
     /// Some when the last lookup that answered found a pull request, holding whether it is open.
@@ -231,7 +231,7 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         std::fs::write(bin.join("gh"), GH).unwrap();
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
         let daemon = Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();

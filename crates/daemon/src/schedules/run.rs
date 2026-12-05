@@ -1,9 +1,9 @@
 use super::{Schedules, time};
 use crate::child;
-use crate::daemon::{Daemon, Launch, Unlaunched, no_such_thread};
+use crate::daemon::{Daemon, Launch, LaunchFailure, no_such_thread};
 use crate::projects::no_such_project;
 use crate::setup::AskedBy;
-use crate::thread::{Sent, Thread};
+use crate::thread::{SentMessage, Thread};
 use lithium_protocol::{
     Item, ItemKind, NewWorktree, RunStatus, Schedule, ScheduleId, ScheduledTask, SendId, Thread as Snapshot, ThreadId,
     ThreadMode,
@@ -24,7 +24,7 @@ pub(crate) enum Trigger {
     Manual,
 }
 
-pub(crate) struct Ran {
+pub(crate) struct TaskRun {
     pub task: ScheduledTask,
     pub thread: Option<ThreadId>,
 }
@@ -52,29 +52,29 @@ pub(crate) async fn keep(daemon: Arc<Daemon>) {
 }
 
 /// An error says why a run did not start; a run that started and failed is not an error.
-pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trigger) -> Result<Ran, String> {
+pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trigger) -> Result<TaskRun, String> {
     let schedules = daemon.schedules();
     let manual = trigger == Trigger::Manual;
     let Some(_reserved) = schedules.reserve(task.id) else {
         return match manual {
             true => Err("Schedule task is already running.".to_owned()),
-            false => Ok(Ran { task, thread: None }),
+            false => Ok(TaskRun { task, thread: None }),
         };
     };
     let started = time::now();
     let Some(active) = schedules.get(task.id) else {
         return match manual {
             true => Err("Schedule task not found.".to_owned()),
-            false => Ok(Ran { task, thread: None }),
+            false => Ok(TaskRun { task, thread: None }),
         };
     };
     if !manual && (!active.enabled || active.next_run_at.is_none_or(|next| next > started)) {
-        return Ok(Ran { task: active, thread: None });
+        return Ok(TaskRun { task: active, thread: None });
     }
     // A thread that stays busy would otherwise gather one copy of the prompt each time.
     if !manual && !matches!(active.schedule, Schedule::Once { .. }) && still_waits(daemon, &active) {
         reschedule(schedules, &active, started, None);
-        return Ok(Ran { task: active, thread: None });
+        return Ok(TaskRun { task: active, thread: None });
     }
     schedules.update(active.id, |task| {
         task.updated_at = started;
@@ -121,13 +121,13 @@ pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trig
         tokio::spawn(follow(daemon.clone(), active.id, started, thread, sent));
     }
     let task = recorded.or_else(|| schedules.get(active.id)).unwrap_or(active);
-    Ok(Ran { task, thread: thread.map(|(thread, _)| thread) })
+    Ok(TaskRun { task, thread: thread.map(|(thread, _)| thread) })
 }
 
 async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result<ThreadId, String> {
     if let Some(id) = task.thread {
         let thread = daemon.thread(id).ok_or_else(|| no_such_thread(id))?;
-        thread.send(Sent {
+        thread.send(SentMessage {
             text: task.prompt.clone(),
             send_id: sent,
             selection: None,
@@ -153,7 +153,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
     };
     match daemon.launch(launch).await {
         Ok(thread) => Ok(thread.id()),
-        Err(Unlaunched::Unstarted(why) | Unlaunched::Unkept(_, why)) => Err(why),
+        Err(LaunchFailure::Unstarted(why) | LaunchFailure::Unkept(_, why)) => Err(why),
     }
 }
 

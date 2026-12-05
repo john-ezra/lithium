@@ -11,7 +11,7 @@ use lithium_protocol::{
     ItemState, Limit, Limits, ModelList, Organize, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
     Takes, TaskStatus, Thread, ThreadEvent, ThreadId, Todo, TodoState, Upload, Used, Window,
 };
-use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provided, Provider};
+use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -955,22 +955,22 @@ async fn a_thread_rewound_to_before_a_message_resumes_the_session_at_the_turn_be
     assert_eq!(started, [options(None), resumed]);
 }
 
-fn started_by(launches: &Path) -> Started {
+fn started_by(launches: &Path) -> SpawnedGroup {
     let file = format!("{}.child", launches.display());
     let ids = std::fs::read_to_string(file).unwrap();
     let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
         panic!("not two ids: {ids:?}");
     };
-    Started { group, child }
+    SpawnedGroup { group, child }
 }
 
 /// Killed with whatever is still in the group once the test is over, so that a test that fails leaves nothing behind.
-struct Started {
+struct SpawnedGroup {
     group: libc::pid_t,
     child: libc::pid_t,
 }
 
-impl Drop for Started {
+impl Drop for SpawnedGroup {
     fn drop(&mut self) {
         // SAFETY: getpgid and kill take integers and touch no memory.
         unsafe {
@@ -2439,7 +2439,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
                 Arc::new(|| Box::pin(std::future::ready(ModelList::Unavailable { reason: "-".into() })));
             let commander: Commander =
                 Arc::new(|_: &Path| Box::pin(std::future::ready(CommandList::Unavailable { reason: "-".into() })));
-            Provided { constructor, lister, commander, asker: None, changed: None, live: false, writer: None }
+            ProviderParts { constructor, lister, commander, asker: None, changed: None, live: false, writer: None }
         }),
     };
     client::start_daemon(&path, Agents::new().provide("claude", provider));

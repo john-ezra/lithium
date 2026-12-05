@@ -1,12 +1,12 @@
-use crate::account::{Account, Following};
+use crate::account::{Account, LimitsFollower};
 use crate::agent::{
-    self, Agent, CANNOT_REWIND, Conversation, EndedFuture, Ending, Fork, FromUser, NotRewound, Opening, Start, Turn,
-    TurnFailed,
+    self, Agent, CANNOT_REWIND, Conversation, EndedFuture, Fork, FromUser, NotRewound, Start, Turn, TurnFailed,
+    TurnOpener, TurnOutcome,
 };
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
-use crate::naming::{Said, TitledFrom, Titling};
-use crate::store::{Activity, Journal, Store, StoredThread, Unrecorded};
+use crate::naming::{ConversationMessage, TitleRequest, TitledFrom};
+use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
@@ -30,7 +30,7 @@ use tokio::time::Instant;
 const EVENT_BACKLOG: usize = 1024;
 
 /// Each change goes here before the thread's own clients hear of it.
-pub(crate) type Listing = broadcast::Sender<ListChange>;
+pub(crate) type ListSender = broadcast::Sender<ListChange>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListChange {
@@ -65,7 +65,7 @@ const PROVIDERS_OWN: &str = "a subagent's conversation is its provider's own, an
 const SIDE_CHAT: &str = "Side chat";
 
 /// Carried out between turns by the task that answers the thread's messages.
-struct Rewinding {
+struct RewindRequest {
     rewind: Rewind,
     said: oneshot::Sender<Result<(), String>>,
 }
@@ -83,13 +83,13 @@ pub(crate) struct Thread {
     started_by: Option<SendId>,
     record: Arc<Record>,
     waiting: mpsc::UnboundedSender<()>,
-    rewinds: mpsc::UnboundedSender<Rewinding>,
+    rewinds: mpsc::UnboundedSender<RewindRequest>,
     /// Held until the thread is deleted; the future returns once nothing the agent started still runs.
     ending: Mutex<Option<(tokio::task::JoinHandle<()>, EndedFuture)>>,
-    limits: Mutex<Option<Following>>,
+    limits: Mutex<Option<LimitsFollower>>,
 }
 
-pub struct Sent {
+pub struct SentMessage {
     pub text: String,
     pub send_id: SendId,
     pub selection: Option<Selection>,
@@ -101,7 +101,7 @@ pub struct Sent {
 }
 
 #[cfg(test)]
-impl Sent {
+impl SentMessage {
     pub(crate) fn typed(text: impl Into<String>) -> Self {
         let send_id = SendId::new().unwrap();
         Self { text: text.into(), send_id, selection: None, steer: None, attachments: Vec::new(), unattended: false }
@@ -116,7 +116,7 @@ impl Thread {
         stored: StoredThread,
         store: Store,
         agent: Box<dyn Agent>,
-        list: Listing,
+        list: ListSender,
         account: Account,
     ) -> Self {
         Self::start_with(stored, store, agent, list, account, None, Natives::none(), false)
@@ -129,7 +129,7 @@ impl Thread {
         stored: StoredThread,
         store: Store,
         agent: Box<dyn Agent>,
-        list: Listing,
+        list: ListSender,
         account: Account,
         checkpoints: Option<Checkpoints>,
         natives: Natives,
@@ -143,15 +143,15 @@ impl Thread {
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             // A subagent's child says it was cut short, as its task does once its parent is served.
             turn.finish(match native_child {
-                true => Ending::Interrupted(crate::subagents::CUT_SHORT.to_owned()),
-                false => Ending::Failed(TurnFailed(STOPPED_DURING.to_owned())),
+                true => TurnOutcome::Interrupted(crate::subagents::CUT_SHORT.to_owned()),
+                false => TurnOutcome::Failed(TurnFailed(STOPPED_DURING.to_owned())),
             });
         }
         let handed = record.next_waiting().filter(|message| Some(message.id) == handed);
-        if let Some((turn, _)) = handed
-            .and_then(|message| Turn::begin(record.clone(), store.clone(), account.clone(), &Opening::Message(message)))
-        {
-            turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
+        if let Some((turn, _)) = handed.and_then(|message| {
+            Turn::begin(record.clone(), store.clone(), account.clone(), &TurnOpener::Message(message))
+        }) {
+            turn.finish(TurnOutcome::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
         // For tasks that ended as the daemon stopped, before the agent was told of them; the answering task below finds
         // the wake.
@@ -269,8 +269,8 @@ impl Thread {
     /// The message is taken only once the thread's file has it, before anyone is told it waits; on error, in words for
     /// the user, nothing of it is in the thread. A thread deleted, or whose daemon is stopping, takes nothing and says
     /// nothing here, as its clients are told of that otherwise. Returns whether the message is new to the thread.
-    pub fn send(&self, sent: Sent) -> Result<bool, String> {
-        let Sent { text, send_id, selection, steer, attachments, unattended } = sent;
+    pub fn send(&self, sent: SentMessage) -> Result<bool, String> {
+        let SentMessage { text, send_id, selection, steer, attachments, unattended } = sent;
         let Some(added) = self.record.wait(text, send_id, selection, attachments, unattended)? else {
             return Ok(false);
         };
@@ -384,7 +384,7 @@ impl Thread {
         let (said, saying) = oneshot::channel();
         // The task that answers ends only with the thread or its store, when nothing more of it changes.
         let gone = || "the daemon is no longer answering this thread".to_owned();
-        self.rewinds.send(Rewinding { rewind: Rewind { message, files }, said }).map_err(|_| gone())?;
+        self.rewinds.send(RewindRequest { rewind: Rewind { message, files }, said }).map_err(|_| gone())?;
         saying.await.map_err(|_| gone())?
     }
 }
@@ -408,7 +408,7 @@ async fn answer(
     answering: Answering,
     mut agent: Box<dyn Agent>,
     mut waits: mpsc::UnboundedReceiver<()>,
-    mut rewinds: mpsc::UnboundedReceiver<Rewinding>,
+    mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
     let Answering { record, store, account, checkpoints } = answering;
     let folder = record.peek().thread.folder.clone();
@@ -424,21 +424,21 @@ async fn answer(
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
-            Some(Rewinding { rewind: asked, said }) = rewinds.recv() => {
+            Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
                 let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
                 let rewound = rewind(&record, &account, &mut agent, checkpoints, folder, asked);
                 let _ = said.send(Box::pin(rewound).await);
                 continue;
             }
             woke = agent::wake(agent.as_mut()), if listening => match woke {
-                Some(why) => Opening::Woke(why),
+                Some(why) => TurnOpener::Woke(why),
                 None => {
                     listening = false;
                     continue;
                 }
             },
             message = waiting(&record, &mut waits) => match message {
-                Some(message) => Opening::Message(message),
+                Some(message) => TurnOpener::Message(message),
                 None => return,
             },
         };
@@ -447,7 +447,7 @@ async fn answer(
         // As T3 Code settles a fork's conversation as its first message goes, so that it carries on from where the
         // thread forked from stands then, and a side chat hears all that thread has done since its starting point.
         if turns == 0
-            && matches!(opening, Opening::Message(_))
+            && matches!(opening, TurnOpener::Message(_))
             && let Some(reforked) = record.reforked()
         {
             agent = reforked;
@@ -566,7 +566,10 @@ async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Op
     }
 }
 
-async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrupted: oneshot::Receiver<()>) -> Ending {
+async fn run(
+    running: impl Future<Output = Result<(), TurnFailed>>,
+    mut interrupted: oneshot::Receiver<()>,
+) -> TurnOutcome {
     let mut running = pin!(running);
     let mut deadline = None;
     loop {
@@ -586,14 +589,14 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
                 // looked for the signal, in the same poll, before it was.
                 let interrupted = deadline.is_some() || interrupted.try_recv().is_ok();
                 return match (interrupted, outcome) {
-                    (true, _) => Ending::Interrupted(INTERRUPTED.to_owned()),
-                    (false, Ok(())) => Ending::Completed,
-                    (false, Err(failed)) => Ending::Failed(failed),
+                    (true, _) => TurnOutcome::Interrupted(INTERRUPTED.to_owned()),
+                    (false, Ok(())) => TurnOutcome::Completed,
+                    (false, Err(failed)) => TurnOutcome::Failed(failed),
                 };
             }
             () = stopped => {
                 // The agent ends as its future is dropped, which for one with a program of its own takes time.
-                return Ending::Interrupted(format!(
+                return TurnOutcome::Interrupted(format!(
                     "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
                      ended the turn without it, and is stopping the agent.",
                     STOP_WITHIN.as_secs()
@@ -625,14 +628,14 @@ fn command_of(item: &Item) -> Option<String> {
     }
 }
 
-pub(crate) enum Begun {
+pub(crate) enum TaskStart {
     New(Task),
     /// The call's key named this task already.
     Again(Task),
 }
 
 /// The summary stays as it is, and nothing is sent to the list, while this lives.
-pub struct HeldSummary<'a>(Held<'a>);
+pub struct HeldSummary<'a>(LockedState<'a>);
 
 impl HeldSummary<'_> {
     pub fn summary(&self) -> &ThreadSummary {
@@ -647,7 +650,7 @@ pub(crate) struct Record {
     state: Arc<Mutex<State>>,
     natives: Natives,
     /// A fork's, once it is served.
-    forked: OnceLock<Forked>,
+    forked: OnceLock<ForkSource>,
 }
 
 /// Makes a fork's agent, which carries on the conversation given it.
@@ -656,7 +659,7 @@ pub(crate) type Remake = Box<dyn Fn(Conversation) -> Box<dyn Agent> + Send + Syn
 /// What a fork shows ahead of its own items, unless it is a side chat, which shows none: those of the thread it was
 /// forked from, through the end of the turn it was forked at, read whenever they are shown, so that they are kept once,
 /// in that thread's file, and go with it.
-struct Forked {
+struct ForkSource {
     source: Arc<Record>,
     from: ForkedFrom,
     remake: Remake,
@@ -670,10 +673,10 @@ pub(crate) enum ForkAt {
     SideChat,
 }
 
-/// What a fork shows ahead of its own, as [`Forked`] says: the items, the turns they make up, and the ends of those
+/// What a fork shows ahead of its own, as [`ForkSource`] says: the items, the turns they make up, and the ends of those
 /// that ended, each oldest first.
 #[derive(Default)]
-struct Shown {
+struct InheritedItems {
     items: Vec<Item>,
     turns: Vec<ItemId>,
     turn_ends: Vec<TurnEnd>,
@@ -726,9 +729,9 @@ struct State {
     events: Option<Followers>,
     /// As last sent to `list`.
     summary: ThreadSummary,
-    list: Listing,
+    list: ListSender,
     /// Only a turn this daemon started.
-    turn: Option<Running>,
+    turn: Option<LiveTurn>,
     /// Handed to the agent and yet to be taken up: the agent's already, through any turn set aside before the agent
     /// takes it. The file records the handing once, however many adapters the agent writes the message to.
     handed: Option<ItemId>,
@@ -802,7 +805,7 @@ impl Drop for Changes {
     fn drop(&mut self) {
         let Some(thread) = self.thread.upgrade() else { return };
         let Ok(state) = thread.lock() else { return };
-        let mut state = Held(state);
+        let mut state = LockedState(state);
         // To follow takes this lock, so a count of one is this follower alone.
         if let Some(followers) = &mut state.events
             && followers.channel.as_ref().is_some_and(|channel| channel.receiver_count() == 1)
@@ -813,9 +816,9 @@ impl Drop for Changes {
 }
 
 /// A thread's state, locked. As it is let go, the thread's conversation is set aside unless something needs it.
-struct Held<'a>(MutexGuard<'a, State>);
+struct LockedState<'a>(MutexGuard<'a, State>);
 
-impl Deref for Held<'_> {
+impl Deref for LockedState<'_> {
     type Target = State;
 
     fn deref(&self) -> &Self::Target {
@@ -823,13 +826,13 @@ impl Deref for Held<'_> {
     }
 }
 
-impl DerefMut for Held<'_> {
+impl DerefMut for LockedState<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for LockedState<'_> {
     fn drop(&mut self) {
         self.0.settle();
     }
@@ -848,7 +851,7 @@ struct SettingUp {
 
 /// What the record takes in, it hands over under the same lock, so the agent hears in the record's order, and hears
 /// nothing the record refused.
-struct Running {
+struct LiveTurn {
     to_agent: mpsc::UnboundedSender<FromUser>,
     /// `None` once the user has interrupted.
     interrupt: Option<oneshot::Sender<()>>,
@@ -882,7 +885,7 @@ impl State {
 }
 
 impl Record {
-    fn open(stored: StoredThread, list: Listing) -> Self {
+    fn open(stored: StoredThread, list: ListSender) -> Self {
         let StoredThread { thread, next_item, journal, activity, kept, rested, .. } = stored;
         let events = Some(Followers::default());
         let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
@@ -921,27 +924,27 @@ impl Record {
 
     /// The thread a fork shows items of, and the turn it shows them through; `None` for a side chat or no fork.
     fn inherits(&self) -> Option<(&Arc<Self>, ItemId)> {
-        let Forked { source, from, .. } = self.forked.get()?;
+        let ForkSource { source, from, .. } = self.forked.get()?;
         Some((source, from.turn.filter(|_| !from.side_chat)?))
     }
 
-    /// What a fork shows ahead of its own, as [`Forked`] says; nothing for a thread that shows none, or once the thread
+    /// What a fork shows ahead of its own, as [`ForkSource`] says; nothing for a thread that shows none, or once the thread
     /// it was forked from no longer has it.
-    fn inherited(&self) -> Shown {
-        let Some((source, turn)) = self.inherits() else { return Shown::default() };
+    fn inherited(&self) -> InheritedItems {
+        let Some((source, turn)) = self.inherits() else { return InheritedItems::default() };
         source.through(turn).unwrap_or_default()
     }
 
     /// For a fork about to take its first turn of its own: an agent that carries on from where the thread it was
     /// forked from stands now; `None` for no fork, and once that thread is gone or no longer has the turn forked at.
     fn reforked(&self) -> Option<Box<dyn Agent>> {
-        let Forked { source, from, remake } = self.forked.get()?;
+        let ForkSource { source, from, remake } = self.forked.get()?;
         Some(remake(source.point(from.clone())?.conversation()))
     }
 
     /// What it shows, what it was forked with first, through the end of the turn `turn` opened; `None` once it is
     /// deleted, or where it has no such turn.
-    fn through(&self, turn: ItemId) -> Option<Shown> {
+    fn through(&self, turn: ItemId) -> Option<InheritedItems> {
         let mut shown = self.inherited();
         let state = self.lock();
         state.events.as_ref()?;
@@ -1068,7 +1071,7 @@ impl Record {
     /// item or changes one. Blocks on the disk then, but reads outside the lock, which a long conversation would
     /// otherwise hold for as long as it takes to read, from everything else that needs the thread. One that cannot be
     /// read stays set aside, to be read at the next asking.
-    fn lock(&self) -> Held<'_> {
+    fn lock(&self) -> LockedState<'_> {
         let mut state = self.peek();
         // A deleted thread's file is gone.
         while state.resting && state.events.is_some() {
@@ -1093,9 +1096,9 @@ impl Record {
 
     /// The thread as it is held, its conversation perhaps set aside as [`Snapshot::rest`] says: for whatever reads no
     /// item and changes none. One set aside has no item open.
-    fn peek(&self) -> Held<'_> {
+    fn peek(&self) -> LockedState<'_> {
         // Nothing panics while the lock is held except on a bug that already corrupted the thread.
-        Held(self.state.lock().expect("the thread record is consistent"))
+        LockedState(self.state.lock().expect("the thread record is consistent"))
     }
 
     /// `None` once the thread is deleted.
@@ -1176,7 +1179,7 @@ impl Record {
     /// Set once, as a fork is served: from then on it shows what it was forked with ahead of its own items, and is given
     /// an agent `remake` makes from where it carries on from whenever it is about to take its first turn of its own.
     pub(crate) fn fork(&self, point: &ForkPoint, remake: Remake) {
-        let forked = Forked { source: point.source.clone(), from: point.from.clone(), remake };
+        let forked = ForkSource { source: point.source.clone(), from: point.from.clone(), remake };
         let _ = self.forked.set(forked);
     }
 
@@ -1423,7 +1426,7 @@ impl Record {
         self.peek().thread.title().into_owned()
     }
 
-    pub(crate) fn begin_title_again(&self) -> Option<Titling> {
+    pub(crate) fn begin_title_again(&self) -> Option<TitleRequest> {
         let mut state = self.lock();
         state.events.as_ref()?;
         let said = state.thread.items.iter().filter(|item| item.state != ItemState::Open);
@@ -1433,10 +1436,10 @@ impl Record {
                 ItemKind::AssistantText => false,
                 _ => return None,
             };
-            Some(Said { user, text: item.text.clone(), attachments: item.attachments.clone() })
+            Some(ConversationMessage { user, text: item.text.clone(), attachments: item.attachments.clone() })
         });
         let from = TitledFrom::Conversation(said.collect());
-        Some(Titling { request: Self::start_titling(&mut state), from })
+        Some(TitleRequest { request: Self::start_titling(&mut state), from })
     }
 
     pub(crate) fn is_titling(&self, request: u64) -> bool {
@@ -1503,13 +1506,13 @@ impl Record {
     /// A turn the agent started opens in the conversation at once; a message's, once the agent takes the message up.
     pub(crate) fn begin_turn(
         &self,
-        opening: &Opening,
+        opening: &TurnOpener,
     ) -> Option<(ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
         let mut state = self.lock();
         let (item, pending) = match opening {
-            Opening::Message(_) if state.journal.closed() => return None,
-            Opening::Message(message) => (message.id, Some(message.id)),
-            Opening::Woke(text) => {
+            TurnOpener::Message(_) if state.journal.closed() => return None,
+            TurnOpener::Message(message) => (message.id, Some(message.id)),
+            TurnOpener::Woke(text) => {
                 let item = state.next_id();
                 if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text: text.clone(), at: None }) {
                     return None;
@@ -1518,7 +1521,7 @@ impl Record {
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending });
+        state.turn = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending });
         let ended = std::mem::take(&mut state.ended);
         if !ended.is_empty() {
             let went = |command: &BackgroundCommand| command.id.as_ref().is_some_and(|id| ended.contains(id));
@@ -1615,11 +1618,11 @@ impl Record {
         &self,
         request: Option<&str>,
         task: impl FnOnce(u32, Option<ItemId>) -> Task,
-    ) -> Result<Begun, String> {
+    ) -> Result<TaskStart, String> {
         let mut state = self.lock();
         let held = state.thread.tasks.iter().find(|held| request.is_some() && held.request.as_deref() == request);
         if let Some(held) = held {
-            return Ok(Begun::Again(held.clone()));
+            return Ok(TaskStart::Again(held.clone()));
         }
         let id = u32::try_from(state.thread.tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
         let task =
@@ -1627,11 +1630,11 @@ impl Record {
         let started = ThreadEvent::TaskStarted { task: Box::new(task.clone()) };
         match state.journal.record_whole(&started) {
             Ok(()) => {}
-            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
-            Err(Unrecorded::Failed(why)) => return Err(why),
+            Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(RecordFailure::Failed(why)) => return Err(why),
         }
         Self::tell_locked(&mut state, started);
-        Ok(Begun::New(task))
+        Ok(TaskStart::New(task))
     }
 
     /// A subagent the provider ran is delivered as it ends, since the agent heard of its end from its provider, unless
@@ -1859,7 +1862,7 @@ impl Record {
     }
 
     /// A message the agent was handed already is its own, as before a turn the agent woke for, and is never refused.
-    fn refusal(&self, folder: &str) -> Option<Ending> {
+    fn refusal(&self, folder: &str) -> Option<TurnOutcome> {
         let mut state = self.peek();
         if Self::handed(&state) {
             return None;
@@ -1867,17 +1870,17 @@ impl Record {
         let message = state.turn.as_ref().and_then(|turn| turn.pending);
         if message.is_some_and(|message| state.withdrawn.is_some_and(|last| message.0 <= last.0)) {
             let why = "The task this thread works on was stopped, so this message was not sent to the agent.";
-            return Some(Ending::Interrupted(why.to_owned()));
+            return Some(TurnOutcome::Interrupted(why.to_owned()));
         }
         if Self::interrupted(&state) {
-            return Some(Ending::Interrupted(INTERRUPTED.to_owned()));
+            return Some(TurnOutcome::Interrupted(INTERRUPTED.to_owned()));
         }
         if let Some(why) = message.and_then(|_| state.setup_failed.take()) {
-            return Some(Ending::Failed(TurnFailed(why)));
+            return Some(TurnOutcome::Failed(TurnFailed(why)));
         }
         drop(state);
         (!Path::new(folder).is_dir()).then(|| {
-            Ending::Failed(TurnFailed(format!(
+            TurnOutcome::Failed(TurnFailed(format!(
                 "The folder this thread works in, {folder}, is not there, so the message was not sent to the agent. \
                  Messages are answered again once it is back."
             )))
@@ -2030,8 +2033,8 @@ impl Record {
         let waiting = ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments, held, unattended };
         match state.journal.record_whole(&waiting) {
             Ok(()) => {}
-            Err(Unrecorded::Closed) => return Ok(None),
-            Err(Unrecorded::Failed(why)) => return Err(why),
+            Err(RecordFailure::Closed) => return Ok(None),
+            Err(RecordFailure::Failed(why)) => return Err(why),
         }
         state.next_id();
         state.activity = state.activity.resumed_at(crate::projects::now(), unattended);
@@ -2122,8 +2125,8 @@ impl Record {
         let event = ThreadEvent::ProjectChanged { project };
         match state.journal.record_whole(&event) {
             Ok(()) => {}
-            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
-            Err(Unrecorded::Failed(why)) => return Err(why),
+            Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(RecordFailure::Failed(why)) => return Err(why),
         }
         Self::tell_locked(state, event);
         Ok(())
@@ -2170,8 +2173,8 @@ impl Record {
         let Some(event) = event else { return Ok(()) };
         match state.journal.record_whole(&event) {
             Ok(()) => {}
-            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
-            Err(Unrecorded::Failed(why)) => return Err(why),
+            Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(RecordFailure::Failed(why)) => return Err(why),
         }
         let ends_watches = matches!(event, ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. });
         let renamed = matches!(event, ThreadEvent::Renamed { .. });
@@ -2186,7 +2189,7 @@ impl Record {
         Ok(())
     }
 
-    pub(crate) fn begin_title(&self, send_id: SendId) -> Option<Titling> {
+    pub(crate) fn begin_title(&self, send_id: SendId) -> Option<TitleRequest> {
         let mut state = self.lock();
         let thread = &state.thread;
         if thread.renamed.is_some() || thread.delegated_from.is_some() || state.events.is_none() {
@@ -2205,7 +2208,7 @@ impl Record {
         }
         let (text, attachments) = sent.filter(|(text, attachments)| !keeps_the_program(text, attachments))?;
         let from = TitledFrom::First { text: text.clone(), attachments: attachments.clone() };
-        Some(Titling { request: Self::start_titling(&mut state), from })
+        Some(TitleRequest { request: Self::start_titling(&mut state), from })
     }
 
     fn start_titling(state: &mut State) -> u64 {
@@ -2282,8 +2285,8 @@ impl Record {
         }
         match state.journal.record_whole(&change) {
             Ok(()) => {}
-            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
-            Err(Unrecorded::Failed(why)) => return Err(why),
+            Err(RecordFailure::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(RecordFailure::Failed(why)) => return Err(why),
         }
         Self::tell_locked(state, change);
         Ok(())
@@ -2319,9 +2322,9 @@ impl Record {
     }
 
     /// The thread as a follower is first shown it, `inherited` ahead of its own; `None` once it is deleted.
-    fn shown(&self, inherited: Shown, state: &State) -> Option<Snapshot> {
+    fn shown(&self, inherited: InheritedItems, state: &State) -> Option<Snapshot> {
         state.events.as_ref()?;
-        let Shown { items, turns, turn_ends } = inherited;
+        let InheritedItems { items, turns, turn_ends } = inherited;
         let mut thread = state.thread.clone();
         thread.items.splice(0..0, items);
         thread.inherited_turns = turns;
@@ -2407,7 +2410,7 @@ mod tests {
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{Limit, Setting, ThreadState, Used, Window};
 
-    fn unlisted() -> Listing {
+    fn unlisted() -> ListSender {
         broadcast::channel(1).0
     }
 
@@ -2527,7 +2530,7 @@ mod tests {
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::AssistantText, .. }) {}
 
         let asked = Instant::now();
@@ -2561,8 +2564,8 @@ mod tests {
             Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("First".to_owned())).unwrap();
-        thread.send(Sent::typed("Second".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
         let asked = Instant::now();
@@ -2672,9 +2675,9 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (thread, gate, prompts) = gated(&store);
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
-        thread.send(Sent::typed("Second".to_owned())).unwrap();
+        thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         waits(&mut events, "Second").await;
 
         store.close();
@@ -2822,11 +2825,11 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, [gate, bell], opened) = ringing(&store);
             let (_, mut events) = thread.subscribe().unwrap();
-            thread.send(Sent::typed("First".to_owned())).unwrap();
+            thread.send(SentMessage::typed("First".to_owned())).unwrap();
             while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
 
             bell.notify_one();
-            thread.send(Sent::typed("Second".to_owned())).unwrap();
+            thread.send(SentMessage::typed("Second".to_owned())).unwrap();
             waits(&mut events, "Second").await;
             gate.notify_one();
             let three_turns = async {
@@ -2922,7 +2925,7 @@ mod tests {
         };
 
         let before = asked_at_least(1).await;
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         let answered = async {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
             asked_at_least(2).await
@@ -2971,7 +2974,7 @@ mod tests {
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         let answered = async { while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {} };
 
         assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
@@ -3013,7 +3016,7 @@ mod tests {
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         let mut turn = None;
         loop {
             match events.recv().await.unwrap() {
@@ -3042,9 +3045,9 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (thread, given, mut events, turn) = steering(&store).await;
 
-        thread.send(Sent { steer: Some(turn), ..Sent::typed("Second".to_owned()) }).unwrap();
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed("Second".to_owned()) }).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::Steered { .. }) {}
-        thread.send(Sent { steer: Some(turn), ..Sent::typed("/compact".to_owned()) }).unwrap();
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed("/compact".to_owned()) }).unwrap();
         thread.interrupt(turn);
         let started = turn_ends(&mut events).await;
         let command = thread.subscribe().unwrap().0.running_turn;
@@ -3075,8 +3078,8 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (thread, given, events, turn) = steering(&store).await;
 
-        thread.send(Sent::typed("Second".to_owned())).unwrap();
-        thread.send(Sent::typed("Third".to_owned())).unwrap();
+        thread.send(SentMessage::typed("Second".to_owned())).unwrap();
+        thread.send(SentMessage::typed("Third".to_owned())).unwrap();
         let waiting: Vec<ItemId> = thread.subscribe().unwrap().0.waiting.iter().map(|message| message.id).collect();
         thread.edit_waiting(waiting[0], "Second, edited".to_owned()).unwrap();
         thread.remove_waiting(waiting[1]).unwrap();
@@ -3160,7 +3163,7 @@ mod tests {
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
         for _ in 0..3000 {
-            thread.send(Sent::typed("List".to_owned())).unwrap();
+            thread.send(SentMessage::typed("List".to_owned())).unwrap();
             let (mut turn, mut request) = (None, None);
             while request.is_none() {
                 match events.recv().await.unwrap() {
@@ -3244,7 +3247,7 @@ mod tests {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
         };
 
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         asked(&mut events).await;
         let (request, questions) = (ItemId(1), ItemId(2));
         thread.answer(questions, Answer::Allow);
@@ -3259,7 +3262,7 @@ mod tests {
         thread.reply(questions, 0, Reply::Chose(vec![0]));
         thread.interrupt(ItemId(0));
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
-        thread.send(Sent::typed("Second".to_owned())).unwrap();
+        thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         asked(&mut events).await;
         thread.interrupt(ItemId(4));
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
@@ -3293,8 +3296,8 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _) = gated(&store);
             let (_, mut events) = thread.subscribe().unwrap();
-            thread.send(Sent::typed("First".to_owned())).unwrap();
-            thread.send(Sent::typed("Second".to_owned())).unwrap();
+            thread.send(SentMessage::typed("First".to_owned())).unwrap();
+            thread.send(SentMessage::typed("Second".to_owned())).unwrap();
             let second = waits(&mut events, "Second").await;
 
             gate.notify_one();
@@ -3344,14 +3347,14 @@ mod tests {
             Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
         thread.delete(store.clone()).await.unwrap();
         thread.stop().await;
         let mut is_dropped = is_dropped;
         let agent_dropped = is_dropped.try_recv().is_ok();
-        thread.send(Sent::typed("After".to_owned())).unwrap();
+        thread.send(SentMessage::typed("After".to_owned())).unwrap();
         thread.interrupt(ItemId(0));
         let after = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
 
@@ -3387,11 +3390,11 @@ mod tests {
         let ((_, first), (_, mut second)) = (thread.subscribe().unwrap(), thread.subscribe().unwrap());
 
         drop(first);
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         reply(&mut second).await;
         drop(second);
         let (_, mut third) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("Second".to_owned())).unwrap();
+        thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         reply(&mut third).await;
     }
 
@@ -3500,7 +3503,7 @@ mod tests {
             Account::new(false),
         );
         let (_, events) = thread.subscribe().unwrap();
-        thread.send(Sent::typed("First".to_owned())).unwrap();
+        thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while opened.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -3618,7 +3621,7 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _, _) = overtaken(&store, "/", &origin).await;
             let id = thread.id();
-            thread.send(Sent::typed("Second".to_owned())).unwrap();
+            thread.send(SentMessage::typed("Second".to_owned())).unwrap();
             store.close();
             // Lets the agent's turn end, and with it the thread's hold on the store.
             gate.notify_one();
@@ -3689,7 +3692,7 @@ mod tests {
 
     async fn exchange(thread: &Thread, text: &str) {
         let mut events = thread.events().unwrap();
-        thread.send(Sent::typed(text.to_owned())).unwrap();
+        thread.send(SentMessage::typed(text.to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
     }
 

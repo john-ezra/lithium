@@ -7,7 +7,7 @@ use super::protocol::{
     ThreadItem, TurnStatus, UserContent,
 };
 use super::translate::{Step as Translated, Translator, command_title, first_line};
-use crate::subagents::{Started, Step, Subagent, Subagents};
+use crate::subagents::{NewSubagent, Step, Subagent, Subagents};
 use lithium_protocol::TaskStatus;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -175,7 +175,7 @@ impl Natives {
                 // Codex names the conversations it started only once the call completes.
                 if completed {
                     for conversation in receiver_thread_ids {
-                        let started = Started {
+                        let started = NewSubagent {
                             call: format!("{id}:{conversation}"),
                             native: conversation.clone(),
                             title: String::new(),
@@ -197,7 +197,7 @@ impl Natives {
                 }
             }
             ThreadItem::SubAgentActivity { id, kind: ActivityKind::Started, agent_thread_id, agent_path, model } => {
-                let started = Started {
+                let started = NewSubagent {
                     call: format!("{id}:{agent_thread_id}"),
                     native: agent_thread_id.clone(),
                     title: agent_path.clone(),
@@ -223,7 +223,7 @@ impl Natives {
         true
     }
 
-    fn start(&mut self, within: Option<&str>, turn: Option<&str>, conversation: &str, started: Started) {
+    fn start(&mut self, within: Option<&str>, turn: Option<&str>, conversation: &str, started: NewSubagent) {
         if self.agents.contains_key(conversation) {
             return;
         }
