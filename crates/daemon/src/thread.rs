@@ -18,9 +18,10 @@ use lithium_protocol::{
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
@@ -177,8 +178,14 @@ impl Thread {
     }
 
     /// `None` once the thread is deleted.
-    pub fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
+    pub fn subscribe(&self) -> Option<(Snapshot, Changes)> {
         self.record.subscribe()
+    }
+
+    /// What a follower is first shown, for one who only reads it. `None` once the thread is deleted.
+    pub(crate) fn snapshot(&self) -> Option<Snapshot> {
+        let shown = self.record.inherited();
+        self.record.shown(shown, &self.record.lock())
     }
 
     /// `read` runs under the thread's lock, so it should be quick.
@@ -188,8 +195,16 @@ impl Thread {
         Some(read(&state.thread))
     }
 
-    pub fn events(&self) -> Option<broadcast::Receiver<ThreadEvent>> {
-        Some(self.record.lock().events.as_ref()?.subscribe())
+    pub fn events(&self) -> Option<Changes> {
+        Some(self.record.lock().events.as_ref()?.follow())
+    }
+
+    /// `watcher` is told each change from now on, under the thread's lock, so it must be quick and ask the thread
+    /// nothing. It is dropped once the thread is deleted.
+    pub(crate) fn watch(&self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+        if let Some(followers) = &mut self.record.lock().events {
+            followers.watchers.push(Box::new(watcher));
+        }
     }
 
     pub fn project(&self) -> ProjectId {
@@ -825,6 +840,8 @@ async fn answer(
     // How many turns the thread had when the last turn here ended and its checkpoint was made, or found not makeable,
     // as it would be again before the next turn.
     let mut checkpointed = None;
+    // What a rewind, a checkpoint, and a turn wait on is boxed, since a task is as large as its largest wait, and every
+    // thread has this one from the daemon's start.
     loop {
         let opening = tokio::select! {
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
@@ -833,7 +850,7 @@ async fn answer(
             Some(Rewinding { rewind: asked, said }) = rewinds.recv() => {
                 let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
                 let rewound = rewind(&record, &account, &mut agent, checkpoints, folder, asked);
-                let _ = said.send(rewound.await);
+                let _ = said.send(Box::pin(rewound).await);
                 continue;
             }
             woke = agent::wake(agent.as_mut()), if listening => match woke {
@@ -867,13 +884,13 @@ async fn answer(
         if let Some(checkpoints) = &checkpoints
             && checkpointed != Some(turns)
         {
-            checkpoints.before_turn(Path::new(&folder), turns).await;
+            Box::pin(checkpoints.before_turn(Path::new(&folder), turns)).await;
         }
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder is
         // there.
         let ending = match (opening.start(), record.refusal(&folder)) {
             (Start::Message(_), Some(refused)) => refused,
-            (start, _) => run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted).await,
+            (start, _) => Box::pin(run(agent::run_turn(agent.as_mut(), start, &mut turn), interrupted)).await,
         };
         listening = true;
         if turn.is_set_aside() {
@@ -882,7 +899,7 @@ async fn answer(
         turn.finish(ending);
         if let Some(checkpoints) = &checkpoints {
             let turns = record.turns();
-            checkpoints.after_turn(Path::new(&folder), turns).await;
+            Box::pin(checkpoints.after_turn(Path::new(&folder), turns)).await;
             checkpointed = Some(turns);
         }
     }
@@ -1123,7 +1140,7 @@ struct State {
     next_item: u64,
     journal: Journal,
     /// `None` once the thread is deleted, which ends the events of each subscriber.
-    events: Option<broadcast::Sender<ThreadEvent>>,
+    events: Option<Followers>,
     /// As last sent to `list`.
     summary: ThreadSummary,
     list: Listing,
@@ -1153,6 +1170,73 @@ struct State {
     kept: Option<String>,
     /// By the item that opened each turn, as [`crate::agent::Turn::mark`] marked its end.
     marks: HashMap<ItemId, String>,
+}
+
+/// Those told of a thread's changes.
+#[derive(Default)]
+struct Followers {
+    channel: Arc<Mutex<Channel>>,
+    watchers: Vec<Watcher>,
+}
+
+type Watcher = Box<dyn Fn(&ThreadEvent) + Send>;
+
+/// Made as the first follows and dropped as the last goes: a channel allocates its whole backlog at once, some quarter
+/// of a megabyte, which a thread nobody follows would hold for nothing.
+type Channel = Option<broadcast::Sender<ThreadEvent>>;
+
+impl Followers {
+    fn follow(&self) -> Changes {
+        let mut channel = self.channel.lock().expect("nothing panics while the channel is held");
+        let events = match &*channel {
+            Some(channel) => channel.subscribe(),
+            None => {
+                let (made, events) = broadcast::channel(EVENT_BACKLOG);
+                *channel = Some(made);
+                events
+            }
+        };
+        Changes { events, channel: Arc::downgrade(&self.channel) }
+    }
+
+    fn tell(&self, event: ThreadEvent) {
+        self.watchers.iter().for_each(|watcher| watcher(&event));
+        if let Some(channel) = &*self.channel.lock().expect("nothing panics while the channel is held") {
+            // No followers is not a failure: the record still holds the change.
+            let _ = channel.send(event);
+        }
+    }
+}
+
+/// A thread's changes from when it was followed, which end once the thread is deleted.
+pub struct Changes {
+    events: broadcast::Receiver<ThreadEvent>,
+    channel: Weak<Mutex<Channel>>,
+}
+
+impl Deref for Changes {
+    type Target = broadcast::Receiver<ThreadEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+impl DerefMut for Changes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.events
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        let Some(channel) = self.channel.upgrade() else { return };
+        let Ok(mut channel) = channel.lock() else { return };
+        // To follow takes this lock, so a count of one is this follower alone.
+        if channel.as_ref().is_some_and(|channel| channel.receiver_count() == 1) {
+            *channel = None;
+        }
+    }
 }
 
 pub(crate) type FirstMessage = (String, Vec<Attachment>);
@@ -1187,7 +1271,7 @@ impl State {
 impl Record {
     fn open(stored: StoredThread, list: Listing) -> Self {
         let StoredThread { thread, next_item, journal, activity, kept, .. } = stored;
-        let events = Some(broadcast::channel(EVENT_BACKLOG).0);
+        let events = Some(Followers::default());
         let summary = thread.summary();
         // No one following the list is not a failure.
         let _ = list.send(ListChange::Listed(summary.clone()));
@@ -2214,14 +2298,21 @@ impl Record {
         state.thread.next_waiting().filter(|_| !state.naming && !setting_up).cloned()
     }
 
-    fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
-        let Shown { items, turns, turn_ends } = self.inherited();
+    fn subscribe(&self) -> Option<(Snapshot, Changes)> {
+        let shown = self.inherited();
         let state = self.lock();
+        Some((self.shown(shown, &state)?, state.events.as_ref()?.follow()))
+    }
+
+    /// The thread as a follower is first shown it, `inherited` ahead of its own; `None` once it is deleted.
+    fn shown(&self, inherited: Shown, state: &State) -> Option<Snapshot> {
+        state.events.as_ref()?;
+        let Shown { items, turns, turn_ends } = inherited;
         let mut thread = state.thread.clone();
         thread.items.splice(0..0, items);
         thread.inherited_turns = turns;
         thread.turn_ends.splice(0..0, turn_ends);
-        Some((thread, state.events.as_ref()?.subscribe()))
+        Some(thread)
     }
 
     fn delete(&self, store: &Store) -> io::Result<()> {
@@ -2252,7 +2343,9 @@ impl Record {
 
     fn tell_locked(state: &mut State, event: ThreadEvent) {
         // A thread deleted has told its clients and the list its last.
-        let Some(events) = &state.events else { return };
+        if state.events.is_none() {
+            return;
+        }
         state.thread.apply(&event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
@@ -2276,8 +2369,9 @@ impl Record {
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.
             let _ = state.list.send(ListChange::Listed(state.summary.clone()));
         }
-        // No subscribers is not a failure: the record still holds the change.
-        let _ = events.send(event);
+        if let Some(followers) = &state.events {
+            followers.tell(event);
+        }
     }
 }
 
@@ -2546,7 +2640,7 @@ mod tests {
         )
     }
 
-    async fn waits(events: &mut broadcast::Receiver<ThreadEvent>, text: &str) -> ItemId {
+    async fn waits(events: &mut Changes, text: &str) -> ItemId {
         loop {
             if let ThreadEvent::MessageWaiting { item, text: waiting, .. } = events.recv().await.unwrap()
                 && waiting == text
@@ -2898,7 +2992,7 @@ mod tests {
         }
     }
 
-    async fn steering(store: &Store) -> (Thread, Arc<Mutex<Vec<String>>>, broadcast::Receiver<ThreadEvent>, ItemId) {
+    async fn steering(store: &Store) -> (Thread, Arc<Mutex<Vec<String>>>, Changes, ItemId) {
         let given = Arc::new(Mutex::new(Vec::new()));
         let agent = Steered { given: Arc::clone(&given) };
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
@@ -2916,7 +3010,7 @@ mod tests {
         (thread, given, events, turn.unwrap())
     }
 
-    async fn turn_ends(events: &mut broadcast::Receiver<ThreadEvent>) -> Vec<ItemId> {
+    async fn turn_ends(events: &mut Changes) -> Vec<ItemId> {
         let mut started = Vec::new();
         loop {
             match events.recv().await.unwrap() {
@@ -3131,7 +3225,7 @@ mod tests {
             Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
-        let asked = async |events: &mut broadcast::Receiver<ThreadEvent>| {
+        let asked = async |events: &mut Changes| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
         };
 
@@ -3255,6 +3349,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_follower_hears_the_thread_after_another_leaves_and_so_does_one_who_follows_once_all_have_left() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let thread = Thread::start(
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
+            store.clone(),
+            Box::new(crate::TestAgent::new(Duration::ZERO)),
+            unlisted(),
+            Account::new(false),
+        );
+        let reply = async |events: &mut Changes| {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+                if let ThreadEvent::TurnCompleted { .. } =
+                    event.expect("the follower heard no end of the turn").unwrap()
+                {
+                    break;
+                }
+            }
+        };
+        let ((_, first), (_, mut second)) = (thread.subscribe().unwrap(), thread.subscribe().unwrap());
+
+        drop(first);
+        thread.send(Sent::typed("First".to_owned())).unwrap();
+        reply(&mut second).await;
+        drop(second);
+        let (_, mut third) = thread.subscribe().unwrap();
+        thread.send(Sent::typed("Second".to_owned())).unwrap();
+        reply(&mut third).await;
+    }
+
+    #[tokio::test]
     async fn where_a_deleted_threads_folder_stands_reaches_no_one() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
@@ -3318,7 +3444,7 @@ mod tests {
         store: &Store,
         folder: &str,
         origin: &Origin,
-    ) -> (Thread, Arc<tokio::sync::Notify>, Opened, broadcast::Receiver<ThreadEvent>) {
+    ) -> (Thread, Arc<tokio::sync::Notify>, Opened, Changes) {
         let (gate, opened) = (Arc::<tokio::sync::Notify>::default(), Opened::default());
         let agent = Overtaken { gate: Arc::clone(&gate), opened: Arc::clone(&opened), began: false };
         let thread = Thread::start(

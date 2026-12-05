@@ -217,7 +217,7 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
     };
     // A child on another machine is read there, by `thread_read`; its questions and approvals are answered there.
     let local = task.machine.is_none().then(|| caller.daemon.thread(task.child)).flatten();
-    let child = local.and_then(|child| child.subscribe()).map(|(child, _)| child);
+    let child = local.and_then(|child| child.snapshot());
     let open = |kind| {
         let open = |item: &&lithium_protocol::Item| item.kind == kind && item.state == ItemState::Open;
         child.as_ref().and_then(|child| child.items.iter().find(open).map(|item| item.id.0))

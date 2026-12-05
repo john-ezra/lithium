@@ -12,13 +12,12 @@ use crate::github::Target;
 use crate::github::pulls::{self, Summary};
 use crate::thread::Thread;
 use crate::watch::{closes_any, now, target_of};
-use lithium_protocol::{PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
+use lithium_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::Notify;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
 const SWEEP: Duration = Duration::from_secs(60);
@@ -104,40 +103,61 @@ pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSna
 
 /// Must be called inside a Tokio runtime.
 pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<Syncing>) {
-    if let Some(events) = thread.events() {
-        tokio::spawn(followed(Arc::downgrade(thread), events, syncing.clone()));
+    let (seeing, seen) = mpsc::unbounded_channel();
+    thread.watch(move |event| {
+        if let Some(seen) = Seen::of(event) {
+            // The follower ends only with the thread.
+            let _ = seeing.send(seen);
+        }
+    });
+    tokio::spawn(followed(Arc::downgrade(thread), seen, syncing.clone()));
+}
+
+/// What of a thread's changes its pull requests are read again for. Small, since each thread's channel of them
+/// allocates room for several at once.
+enum Seen {
+    /// A link yet to be read.
+    Linked(Box<PullRequestLink>),
+    ItemEnded(ItemId),
+    TurnEnded,
+    Settled,
+    Resumed,
+}
+
+impl Seen {
+    fn of(event: &ThreadEvent) -> Option<Self> {
+        Some(match event {
+            ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => Self::Linked(Box::new(link.clone())),
+            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. } => Self::ItemEnded(*item),
+            ThreadEvent::TurnCompleted { .. } => Self::TurnEnded,
+            ThreadEvent::Settled { .. } => Self::Settled,
+            ThreadEvent::Unsettled | ThreadEvent::Unarchived => Self::Resumed,
+            _ => return None,
+        })
     }
 }
 
-async fn followed(thread: Weak<Thread>, mut events: broadcast::Receiver<ThreadEvent>, syncing: Arc<Syncing>) {
+async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Seen>, syncing: Arc<Syncing>) {
     // Whether a command of the turn under way had `gh` merge or close a pull request.
     let mut closing = false;
-    loop {
-        let event = match events.recv().await {
-            Ok(event) => event,
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => return,
-        };
+    while let Some(seen) = seen.recv().await {
         let Some(thread) = thread.upgrade() else { return };
-        match event {
-            ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => {
-                syncing.request(&link.host, &link.repository, link.number);
+        match seen {
+            Seen::Linked(link) => syncing.request(&link.host, &link.repository, link.number),
+            Seen::ItemEnded(item) => {
+                if thread.command(item).is_some_and(|command| closes_any(&command)) {
+                    closing = true;
+                    syncing.request_unmerged(&thread);
+                }
             }
-            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. }
-                if thread.command(item).is_some_and(|command| closes_any(&command)) =>
-            {
-                closing = true;
-                syncing.request_unmerged(&thread);
-            }
-            ThreadEvent::TurnCompleted { .. } => {
+            Seen::TurnEnded => {
                 if std::mem::take(&mut closing) {
                     syncing.request_unmerged(&thread);
                 }
                 syncing.request_branch(thread.id());
             }
-            ThreadEvent::Settled { .. } => syncing.request_unmerged(&thread),
-            ThreadEvent::Unsettled | ThreadEvent::Unarchived => syncing.request_branch(thread.id()),
-            _ => {}
+            Seen::Settled => syncing.request_unmerged(&thread),
+            Seen::Resumed => syncing.request_branch(thread.id()),
         }
     }
 }
