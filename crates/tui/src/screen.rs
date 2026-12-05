@@ -4102,7 +4102,7 @@ impl Screen {
         let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
         // A subagent's child is not rewound: its conversation is its provider's.
         let own = self.subagent_parent().is_none();
-        self.reachable() && idle && own && !Rewind::messages(&thread).is_empty() && !self.rewinding_shown()
+        self.reachable() && idle && own && Rewind::has_messages(&thread) && !self.rewinding_shown()
     }
 
     fn forks(&self) -> bool {

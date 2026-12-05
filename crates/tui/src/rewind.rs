@@ -10,7 +10,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::window::Window;
-use lithium_protocol::{ItemId, ItemKind, Thread, ThreadId};
+use lithium_protocol::{Item, ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -80,20 +80,24 @@ impl Rewind {
         }
     }
 
-    /// Not the daemon's word of ended tasks, nor a child thread's task from its parent.
     pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
+        let rewound_to = Self::rewound_to(thread);
+        rewound_to.map(|item| (item.id, lithium_client::comments::typed(&item.text).to_owned())).collect()
+    }
+
+    /// Asked on every keystroke, so it stops at the first message rather than gathering them all.
+    pub fn has_messages(thread: &Thread) -> bool {
+        Self::rewound_to(thread).next().is_some()
+    }
+
+    /// Not the daemon's word of ended tasks, nor a child thread's task from its parent.
+    fn rewound_to(thread: &Thread) -> impl Iterator<Item = &Item> {
         let task = thread.parent_task();
-        let users = |item: &&lithium_protocol::Item| {
+        let users = move |item: &&Item| {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && thread.woken_by(item.id).next().is_none()
         };
-        let opened = |item: &&lithium_protocol::Item| thread.turns.contains(&item.id);
-        thread
-            .items
-            .iter()
-            .filter(users)
-            .filter(opened)
-            .map(|item| (item.id, lithium_client::comments::typed(&item.text).to_owned()))
-            .collect()
+        let opened = |item: &&Item| thread.turns.contains(&item.id);
+        thread.items.iter().filter(users).filter(opened)
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {

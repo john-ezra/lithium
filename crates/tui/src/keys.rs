@@ -319,12 +319,16 @@ impl Keys {
         let place = entry_of(command).place;
         let mut taken: Vec<Shortcut> = Vec::new();
         let mut bounds = Vec::new();
-        for binding in self.bindings.iter().rev() {
+        // Only a binding on one of the command's own keys can take that key from it, so no other is asked whether it
+        // works: the answer can cost as much as building the whole thread list, and the hints ask on every keystroke.
+        let own: Vec<Shortcut> =
+            self.bindings.iter().filter(|binding| binding.command == command).map(|binding| binding.shortcut).collect();
+        for binding in self.bindings.iter().rev().filter(|binding| own.contains(&binding.shortcut)) {
             let other = entry_of(binding.command).place;
             let shares = other.holds(place) || place.holds(other);
-            let other_idle = binding.command != command && !works(binding.command);
+            let other_idle = || binding.command != command && !works(binding.command);
             let never = matches!(&binding.when, Some((When::Name(name), _)) if name == "false");
-            if taken.contains(&binding.shortcut) || !shares || other_idle || never {
+            if taken.contains(&binding.shortcut) || !shares || never || other_idle() {
                 continue;
             }
             taken.push(binding.shortcut);
