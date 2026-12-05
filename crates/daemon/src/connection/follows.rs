@@ -163,7 +163,11 @@ async fn follow_reachability(
     }
 }
 
-async fn follow_schedules(daemon: Arc<Daemon>, request: RequestId, outbox: mpsc::Sender<DaemonLine>) -> Option<ThreadId> {
+async fn follow_schedules(
+    daemon: Arc<Daemon>,
+    request: RequestId,
+    outbox: mpsc::Sender<DaemonLine>,
+) -> Option<ThreadId> {
     let mut changed = daemon.schedules().follow();
     let mut answering = Some(request);
     loop {

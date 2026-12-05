@@ -131,9 +131,9 @@ impl DaemonLine {
 pub enum ClientMessage {
     /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
     /// Answered with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`]. On a connection already following the
-    /// thread, the answer replaces what it had, as a snapshot does. A `send_id` whose thread the daemon has, or is starting, is answered with that thread and starts
-    /// nothing; one whose start was refused or whose thread was deleted starts afresh. A start that cannot make its
-    /// `worktree` is refused and leaves nothing behind.
+    /// thread, the answer replaces what it had, as a snapshot does. A `send_id` whose thread the daemon has, or is
+    /// starting, is answered with that thread and starts nothing; one whose start was refused or whose thread was
+    /// deleted starts afresh. A start that cannot make its `worktree` is refused and leaves nothing behind.
     ///
     /// In the folder [`DaemonMessage::Scratch`] names, the thread gets a new folder of its own there, named partly from
     /// `first`, the text the client will send it first, and never a worktree.
@@ -261,7 +261,6 @@ pub enum ClientMessage {
         message: ItemId,
         files: bool,
     },
-    /// The [`DaemonMessage::Worktree`] answer may come after answers to later requests.
     Worktree {
         thread: ThreadId,
     },
@@ -293,13 +292,11 @@ pub enum ClientMessage {
         folder: String,
         query: String,
     },
-    /// `folder` is absolute on the daemon's machine. Asks no remote. The [`DaemonMessage::Head`] answer names `folder`
-    /// and may come after answers to later requests.
+    /// `folder` is absolute on the daemon's machine. Asks no remote. Answered with [`DaemonMessage::Head`].
     Head {
         folder: String,
     },
-    /// `folder` is absolute on the daemon's machine. Asks no remote. The [`DaemonMessage::Branches`] answer names
-    /// `folder` and may come after answers to later requests.
+    /// `folder` is absolute on the daemon's machine. Asks no remote. Answered with [`DaemonMessage::Branches`].
     Branches {
         folder: String,
     },
@@ -325,16 +322,16 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<ItemId>,
     },
-    /// Read through the user's own `gh` in the thread's folder, as he signed it in. An unknown thread, or a pull request
-    /// GitHub did not give, gets a [`DaemonMessage::NoPullRequest`].
+    /// Read through the user's own `gh` in the thread's folder, as he signed it in. An unknown thread, or a pull
+    /// request GitHub did not give, gets a [`DaemonMessage::NoPullRequest`].
     PullRequest {
         thread: ThreadId,
         host: String,
         repository: String,
         number: u64,
     },
-    /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it needs
-    /// no branch checked out. A pull request too large for GitHub to give whole comes as its files, a page of them to
+    /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it
+    /// needs no branch checked out. A pull request too large for GitHub to give whole comes as its files, a page of them to
     /// an answer: with no `page` the answer holds the first, and with the `more` of an answer, those that follow it.
     /// An unknown thread, or changes GitHub did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
     PullRequestDiff {
@@ -355,8 +352,8 @@ pub enum ClientMessage {
         number: u64,
         act: PullRequestAct,
     },
-    /// A second answer follows if a fetch of the upstream, started or found under way by the asking, ends within seconds and changes
-    /// where the folder stands.
+    /// A second answer follows if a fetch of the upstream, started or found under way by the asking, ends within
+    /// seconds and changes where the folder stands.
     GitStatus {
         thread: ThreadId,
     },

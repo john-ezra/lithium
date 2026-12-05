@@ -3,8 +3,8 @@ mod repository;
 
 use client::{Client, Run, SocketPath, start_daemon};
 use lithium_protocol::{
-    Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, SendId, RequestId, Since, Thread,
-    ThreadId,
+    Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, RequestId,
+    SendId, Since, Thread, ThreadId,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use repository::{empty_repository, folder_beside, git, repository, text};

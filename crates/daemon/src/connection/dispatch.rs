@@ -1,5 +1,5 @@
-use super::threads::{Answer, Start, StartKind, ThreadRequest};
 use super::Connection;
+use super::threads::{Answer, Start, StartKind, ThreadRequest};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
 use crate::pull_requests;
@@ -39,7 +39,9 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::NoProject => {
                 let daemon = daemon.clone();
-                self.detach(request, async move { project_answer(daemon.scratch().project(daemon.git(), daemon.projects()).await) })
+                self.detach(request, async move {
+                    project_answer(daemon.scratch().project(daemon.git(), daemon.projects()).await)
+                })
             }
             ClientMessage::ProjectFromThread { thread } => {
                 let daemon = daemon.clone();
@@ -259,10 +261,9 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Head { folder } => {
                 let git = daemon.git().clone();
-                self.read(
-                    request,
-                    async move { DaemonMessage::Head { standing: git.standing(Path::new(&folder)).await, folder } },
-                );
+                self.read(request, async move {
+                    DaemonMessage::Head { standing: git.standing(Path::new(&folder)).await, folder }
+                });
             }
             ClientMessage::Branches { folder } => {
                 let git = daemon.git().clone();
@@ -313,9 +314,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     let read = pull_requests::detail(daemon.clone(), thread.folder(), host, repository, number);
                     self.read(request, async move {
                         match read.await {
-                            Ok(read) => {
-                                DaemonMessage::PullRequest { thread: id, pull_request: Box::new(read) }
-                            }
+                            Ok(read) => DaemonMessage::PullRequest { thread: id, pull_request: Box::new(read) },
                             Err(reason) => DaemonMessage::NoPullRequest { thread: id, reason },
                         }
                     });
@@ -325,24 +324,22 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     self.answer(request, DaemonMessage::NoPullRequest { thread: id, reason }).await?;
                 }
             },
-            ClientMessage::PullRequestDiff { thread: id, host, repository, number, page } => {
-                match daemon.thread(id) {
-                    Some(thread) => {
-                        let git = daemon.git().clone();
-                        let read = pull_requests::changes(git, thread.folder(), host, repository, number, page);
-                        self.read(request, async move {
-                            match read.await {
-                                Ok((diff, more)) => DaemonMessage::PullRequestDiff { thread: id, diff, more },
-                                Err(reason) => DaemonMessage::NoPullRequestDiff { thread: id, reason },
-                            }
-                        });
-                    }
-                    None => {
-                        let reason = no_such_thread(id);
-                        self.answer(request, DaemonMessage::NoPullRequestDiff { thread: id, reason }).await?;
-                    }
+            ClientMessage::PullRequestDiff { thread: id, host, repository, number, page } => match daemon.thread(id) {
+                Some(thread) => {
+                    let git = daemon.git().clone();
+                    let read = pull_requests::changes(git, thread.folder(), host, repository, number, page);
+                    self.read(request, async move {
+                        match read.await {
+                            Ok((diff, more)) => DaemonMessage::PullRequestDiff { thread: id, diff, more },
+                            Err(reason) => DaemonMessage::NoPullRequestDiff { thread: id, reason },
+                        }
+                    });
                 }
-            }
+                None => {
+                    let reason = no_such_thread(id);
+                    self.answer(request, DaemonMessage::NoPullRequestDiff { thread: id, reason }).await?;
+                }
+            },
             ClientMessage::File { thread: id, path } => match daemon.thread(id) {
                 Some(thread) => {
                     let read = crate::viewer::read(thread.folder(), path, daemon.store().home().userdata());
@@ -353,9 +350,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                         }
                     });
                 }
-                None => {
-                    self.answer(request, DaemonMessage::NoFile { thread: id, reason: no_such_thread(id) }).await?
-                }
+                None => self.answer(request, DaemonMessage::NoFile { thread: id, reason: no_such_thread(id) }).await?,
             },
             ClientMessage::Diff { thread: id, turn } => {
                 if let Some(earlier) = self.diffing.take() {
@@ -386,7 +381,6 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                         retitling.await.map(|retitled| DaemonMessage::Retitled { thread: id, retitled })
                     });
                 }
-                // Answered when the writing ends, not in turn, so a `Refused` would seem to answer another question.
                 None => {
                     let retitled = RetitleOutcome::Failed { reason: no_such_thread(id) };
                     self.answer(request, DaemonMessage::Retitled { thread: id, retitled }).await?;

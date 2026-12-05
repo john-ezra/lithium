@@ -451,7 +451,8 @@ mod tests {
                 first: None,
                 send_id: SendId::new().unwrap(),
             };
-            let mut written = [encode(&Hello::current()), encode(&ClientLine { id: RequestId(1), message: start })].concat();
+            let mut written =
+                [encode(&Hello::current()), encode(&ClientLine { id: RequestId(1), message: start })].concat();
             if !ended {
                 assert_eq!(written.pop(), Some(b'\n'));
             }

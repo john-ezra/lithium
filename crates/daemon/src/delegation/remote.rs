@@ -9,8 +9,9 @@ use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, ModelList, Options, OrganizeAction, Project, ProjectId, ProjectRepository,
-    RequestId, Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
+    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, ModelList, Options, OrganizeAction, Project,
+    ProjectId, ProjectRepository, RequestId, Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent,
+    ThreadId, decode,
 };
 use std::io;
 use std::sync::Arc;
@@ -138,7 +139,7 @@ impl RemoteDaemon {
     pub(crate) async fn open(&mut self, thread: ThreadId) -> io::Result<Option<Snapshot>> {
         let request = self.send(ClientMessage::Open { thread }).await?;
         self.answer(request, None, |message| match message {
-            DaemonMessage::Opened { thread: opened } if opened.id == thread => Some(Some(opened)),
+            DaemonMessage::Opened { thread } => Some(Some(thread)),
             DaemonMessage::Refused { .. } => Some(None),
             _ => None,
         })
@@ -157,7 +158,7 @@ impl RemoteDaemon {
     pub(crate) async fn models(&mut self, agent: &str) -> io::Result<Option<ModelList>> {
         let request = self.send(ClientMessage::Models { agent: agent.to_owned() }).await?;
         let answered = self.answer(request, None, |message| match message {
-            DaemonMessage::Models { agent: of, models } if of == agent => Some(models),
+            DaemonMessage::Models { models, .. } => Some(models),
             _ => None,
         });
         match tokio::time::timeout(MODELS_WITHIN, answered).await {

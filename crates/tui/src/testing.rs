@@ -13,8 +13,9 @@ use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Transpo
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
-    AcceptedAnswers, Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project,
-    ProjectId, Question, SendId, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    AcceptedAnswers, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Item, ItemId, ItemKind,
+    ItemState, Project, ProjectId, Question, RequestId, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -198,6 +199,8 @@ fn built(
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
     FOLLOWINGS.with_borrow_mut(Vec::clear);
+    LINES.with_borrow_mut(Vec::clear);
+    UNANSWERED.with_borrow_mut(Vec::clear);
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
     let notifications = Notifications::kept_nowhere(Box::new(RecordingNotifier));
     let home = Some("/home/someone".to_owned());
@@ -236,6 +239,64 @@ pub(crate) struct FromMachine<M> {
     pub said: M,
 }
 
+/// The stand-in daemon answers what it answers once in the order asked, as a daemon given time to answer each does: a
+/// test's bare message that answers a request goes under the id of the oldest still unanswered that it answers, and
+/// under none where there is none. A test answers any other request under its id, with a [`DaemonLine`].
+fn answering(machine: Machine, said: DaemonMessage) -> DaemonLine {
+    let request = UNANSWERED.with_borrow_mut(|unanswered| {
+        let at = unanswered.iter().position(|(to, _, asked)| *to == machine && answers(asked, &said))?;
+        Some(unanswered.remove(at).1)
+    });
+    DaemonLine { request, message: said }
+}
+
+fn answers(asked: &ClientMessage, said: &DaemonMessage) -> bool {
+    use ClientMessage as Asked;
+    use DaemonMessage as Said;
+    match said {
+        Said::Opened { .. }
+        | Said::Refused { .. }
+        | Said::Project { .. }
+        | Said::ProjectRemoved { .. }
+        | Said::Organized { .. }
+        | Said::Deleted { .. } => matches!(
+            asked,
+            Asked::Open { .. }
+                | Asked::Start { .. }
+                | Asked::Fork { .. }
+                | Asked::SideChat { .. }
+                | Asked::Delete { .. }
+                | Asked::AddProject { .. }
+                | Asked::NoProject
+                | Asked::RenameProject { .. }
+                | Asked::SetProjectDefaults { .. }
+                | Asked::SetProjectActions { .. }
+                | Asked::RemoveProject { .. }
+                | Asked::Organize { .. }
+                | Asked::ProjectFromThread { .. }
+                | Asked::ChangeAccount { .. }
+        ),
+        Said::AccountChanged { .. } => matches!(asked, Asked::ChangeAccount { .. }),
+        Said::Head { .. } => matches!(asked, Asked::Head { .. }),
+        Said::Branches { .. } => matches!(asked, Asked::Branches { .. }),
+        Said::Models { .. } => matches!(asked, Asked::Models { .. }),
+        Said::Switched { .. } => matches!(asked, Asked::Switch { .. }),
+        Said::NotRewound { .. } => matches!(asked, Asked::Rewind { .. }),
+        _ => false,
+    }
+}
+
+/// The id of the last request sent that `asked` says is the one.
+pub(crate) fn request_of(asked: impl Fn(&ClientMessage) -> bool) -> RequestId {
+    let request = LINES.with_borrow(|lines| lines.iter().rev().find(|(_, _, sent)| asked(sent)).map(|(_, id, _)| *id));
+    request.expect("no such request was sent")
+}
+
+/// Every request the app last built sent, with its id, in the order sent.
+pub(crate) fn requests() -> Vec<(RequestId, ClientMessage)> {
+    LINES.with_borrow(|lines| lines.iter().map(|(_, id, sent)| (*id, sent.clone())).collect())
+}
+
 /// What a test sends the app reaches the library's inbox as the links would hand it over, in the order sent, and the
 /// screen takes it in the same turn, as it takes what the links hear in the turn the links' wake comes in.
 pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clone + 'static) {
@@ -248,18 +309,26 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     };
     let said = hear(inbox);
     app.on_message(move |cx, message: &DaemonMessage| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(message.clone())));
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(answering(Machine::HERE, message.clone()))));
     });
     let said = hear(inbox);
     app.on_message(move |cx, FromMachine { machine, said: message }: &FromMachine<DaemonMessage>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(message.clone())));
+        said(cx.app(), *machine, Heard::Said(Box::new(answering(*machine, message.clone()))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, line: &DaemonLine| said(cx.app(), Machine::HERE, Heard::Said(Box::new(line.clone()))));
+    let said = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, said: line }: &FromMachine<DaemonLine>| {
+        said(cx.app(), *machine, Heard::Said(Box::new(line.clone())));
     });
     let dropped = hear(inbox);
     app.on_message(move |cx, disconnected: &Disconnected| {
+        unanswered_dropped(Machine::HERE);
         dropped(cx.app(), Machine::HERE, Heard::Dropped(disconnected.clone()));
     });
     let dropped = hear(inbox);
     app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<Disconnected>| {
+        unanswered_dropped(*machine);
         dropped(cx.app(), *machine, Heard::Dropped(said.clone()));
     });
     let back = hear(inbox);
@@ -272,27 +341,31 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     app.on_message(move |cx, reply: &MachinesReply| answered(cx.app(), Machine::HERE, Heard::Machines(reply.clone())));
 }
 
+/// A connection that ends answers nothing it was asked.
+fn unanswered_dropped(machine: Machine) {
+    UNANSWERED.with_borrow_mut(|unanswered| unanswered.retain(|(to, ..)| *to != machine));
+}
+
 /// Records what the screen sends, and takes it while [`LINK_TAKES`] says the link does.
 struct Sent(Box<dyn FnMut(Machine, ClientMessage)>);
 
 impl Transport for Sent {
-    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
-        let taken = LINK_TAKES.get();
-        if taken
-            && let ClientMessage::OpenTerminal { following, .. } | ClientMessage::FollowTerminal { following, .. } =
-                &message
-        {
-            FOLLOWINGS.with_borrow_mut(|all| all.push(*following));
+    fn send(&mut self, machine: Machine, ClientLine { id, message }: ClientLine) -> bool {
+        if !LINK_TAKES.get() {
+            return false;
         }
+        LINES.with_borrow_mut(|lines| lines.push((machine, id, message.clone())));
+        UNANSWERED.with_borrow_mut(|unanswered| unanswered.push((machine, id, message.clone())));
         match message {
-            ClientMessage::Repositories { request } if taken => {
-                REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, request)));
+            ClientMessage::OpenTerminal { .. } | ClientMessage::FollowTerminal { .. } => {
+                FOLLOWINGS.with_borrow_mut(|all| all.push(id));
+                (self.0)(machine, message);
             }
+            ClientMessage::Repositories => REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, id))),
             ClientMessage::Head { .. } | ClientMessage::Branches { .. } => {}
-            message if taken => (self.0)(machine, message),
-            _ => {}
+            message => (self.0)(machine, message),
         }
-        taken
+        true
     }
 
     fn link(&mut self, _: Machine, _: &str) {}
@@ -310,12 +383,12 @@ pub(crate) fn machines_asked() -> Vec<(u64, MachinesRequest)> {
     ASKED.with_borrow_mut(std::mem::take)
 }
 
-/// The number the `nth` following of a terminal the app last built sent carries, counting from 1.
-pub(crate) fn following(nth: usize) -> u64 {
+/// The id the `nth` following of a terminal the app last built sent carries, counting from 1.
+pub(crate) fn following(nth: usize) -> RequestId {
     FOLLOWINGS.with_borrow(|all| all.get(nth - 1).copied()).unwrap_or_else(|| panic!("no terminal followed {nth}th"))
 }
 
-pub(crate) fn repositories_asked() -> Vec<(Machine, u64)> {
+pub(crate) fn repositories_asked() -> Vec<(Machine, RequestId)> {
     REPOSITORIES_ASKED.with_borrow_mut(std::mem::take)
 }
 
@@ -328,8 +401,12 @@ thread_local! {
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
-    static REPOSITORIES_ASKED: RefCell<Vec<(Machine, u64)>> = const { RefCell::new(Vec::new()) };
-    static FOLLOWINGS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static REPOSITORIES_ASKED: RefCell<Vec<(Machine, RequestId)>> = const { RefCell::new(Vec::new()) };
+    static FOLLOWINGS: RefCell<Vec<RequestId>> = const { RefCell::new(Vec::new()) };
+    /// Every line the app last built sent, with the id its answers carry.
+    static LINES: RefCell<Vec<(Machine, RequestId, ClientMessage)>> = const { RefCell::new(Vec::new()) };
+    /// Of [`LINES`], those the stand-in daemon has yet to answer.
+    static UNANSWERED: RefCell<Vec<(Machine, RequestId, ClientMessage)>> = const { RefCell::new(Vec::new()) };
 }
 
 struct RecordingNotifier;

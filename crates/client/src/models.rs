@@ -23,6 +23,14 @@ impl Catalog {
         self.0.borrow_mut().insert((machine, agent), None);
     }
 
+    /// Asked of a connection that ended, so to be asked again unless listed meanwhile.
+    pub fn unask(&self, machine: Machine, agent: &str) {
+        let mut lists = self.0.borrow_mut();
+        if let Some(None) = lists.get(&(machine, agent.to_owned())) {
+            lists.remove(&(machine, agent.to_owned()));
+        }
+    }
+
     pub fn listed(&self, machine: Machine, agent: String, models: ModelList) {
         self.0.borrow_mut().insert((machine, agent), Some(models));
     }

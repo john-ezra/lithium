@@ -3,8 +3,8 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, RequestId, SendId, TerminalEvent, TerminalId, TerminalNumber,
-    TerminalSize, ThreadEvent, ThreadId, decode, encode,
+    Bytes, Change, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, RequestId, SendId, TerminalEvent,
+    TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, decode, encode,
 };
 use lithiumd::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -244,12 +244,7 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
 
         let never = TerminalId(7);
         client
-            .send(ClientMessage::FollowTerminal {
-                thread: thread.id,
-                number: ONE,
-                terminal: never,
-                size: SIZE,
-            })
+            .send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal: never, size: SIZE })
             .await;
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following started a terminal");
@@ -262,12 +257,7 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
 
         let ended = shown.terminal.unwrap();
         client
-            .send(ClientMessage::FollowTerminal {
-                thread: thread.id,
-                number: ONE,
-                terminal: ended,
-                size: SIZE,
-            })
+            .send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal: ended, size: SIZE })
             .await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.ended).await;
@@ -335,8 +325,7 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let again = run.block_on(async {
         let mut back = Client::join(&path.0).await;
         back.open(thread).await;
-        back.send(ClientMessage::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE })
-            .await;
+        back.send(ClientMessage::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE }).await;
         let mut again = TerminalScreen::new(thread);
         again.until(&mut back, |shown| shown.ended || shown.screens > 0).await;
         again
@@ -457,7 +446,8 @@ fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_co
         let request = client.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE }).await;
 
         let answer = client.said().await.expect("the daemon answers");
-        let DaemonMessage::Terminal { thread: answered, event: TerminalEvent::Failed { reason } } = answer.message else {
+        let DaemonMessage::Terminal { thread: answered, event: TerminalEvent::Failed { reason } } = answer.message
+        else {
             panic!("the daemon did not answer for the terminal: {answer:?}")
         };
         assert_eq!((answered, answer.request, reason.as_str()), (thread, Some(request), "this daemon has no thread 7"));
@@ -481,9 +471,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
         let mut watcher = Client::join(&path.0).await;
         watcher.open(thread.id).await;
         let terminal = shown.terminal.unwrap();
-        watcher
-            .send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal, size: SIZE })
-            .await;
+        watcher.send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal, size: SIZE }).await;
         let mut watched = TerminalScreen::new(thread.id);
         watched.until(&mut watcher, |shown| shown.screens == 1).await;
 
