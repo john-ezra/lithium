@@ -1150,6 +1150,9 @@ struct State {
     thread: Snapshot,
     /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
     resting: bool,
+    /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
+    /// one still set aside.
+    rests: u64,
     next_item: u64,
     journal: Journal,
     /// `None` once the thread is deleted, which ends the events of each subscriber.
@@ -1301,25 +1304,12 @@ impl State {
         self.turn.is_some() || self.setup.is_some() || followed || self.thread.watched().next().is_some()
     }
 
-    /// Reads the conversation back where it was set aside. One that cannot be read stays set aside, to be read at the
-    /// next asking.
-    fn load(&mut self) {
-        // A deleted thread's file is gone.
-        if !self.resting || self.events.is_none() {
-            return;
-        }
-        match Store::conversation(self.thread.id, &self.journal) {
-            Ok(items) => (self.thread.items, self.resting) = (items, false),
-            Err(why) => eprintln!("lithiumd: cannot read the conversation of thread {}: {why}", self.thread.id.0),
-        }
-    }
-
     /// Sets the conversation aside unless something needs it. Only once the file has every change recorded: until
     /// then the items held here are the only whole copy. From then on the file has every item, since each change to
     /// one is made with the conversation read back.
     fn settle(&mut self) {
-        if !self.resting && !self.needed() && self.journal.caught_up() {
-            self.resting = self.thread.rest();
+        if !self.resting && !self.needed() && self.journal.caught_up() && self.thread.rest() {
+            (self.resting, self.rests) = (true, self.rests + 1);
         }
     }
 }
@@ -1335,6 +1325,7 @@ impl Record {
             state: Arc::new(Mutex::new(State {
                 thread,
                 resting: rested,
+                rests: 0,
                 next_item,
                 journal,
                 events,
@@ -1507,10 +1498,29 @@ impl Record {
     }
 
     /// The thread with its conversation, read back from its file first where it was set aside: for whatever reads an
-    /// item or changes one. Blocks on the disk then.
+    /// item or changes one. Blocks on the disk then, but reads outside the lock, which a long conversation would
+    /// otherwise hold for as long as it takes to read, from everything else that needs the thread. One that cannot be
+    /// read stays set aside, to be read at the next asking.
     fn lock(&self) -> Held<'_> {
         let mut state = self.peek();
-        state.load();
+        // A deleted thread's file is gone.
+        while state.resting && state.events.is_some() {
+            let (id, rests, lines) = (state.thread.id, state.rests, state.journal.whole_lines());
+            drop(state);
+            let read = Store::conversation(id, &lines);
+            state = self.peek();
+            // Read back by another and set aside again meanwhile, perhaps changed since this read.
+            if !state.resting || state.events.is_none() || state.rests != rests {
+                continue;
+            }
+            match read {
+                Ok(items) => (state.thread.items, state.resting) = (items, false),
+                Err(why) => {
+                    eprintln!("lithiumd: cannot read the conversation of thread {}: {why}", id.0);
+                    break;
+                }
+            }
+        }
         state
     }
 

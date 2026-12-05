@@ -5,7 +5,7 @@
 mod content;
 mod journal;
 
-pub(crate) use journal::{Journal, Unrecorded};
+pub(crate) use journal::{Journal, Unrecorded, WholeLines};
 
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
@@ -554,8 +554,8 @@ impl Store {
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
     /// nothing of the conversation, says why they could not be. Blocks on the disk.
-    pub(crate) fn conversation(id: ThreadId, journal: &Journal) -> Result<Vec<Item>, String> {
-        let lines = journal.read().map_err(|error| error.to_string())?;
+    pub(crate) fn conversation(id: ThreadId, lines: &WholeLines) -> Result<Vec<Item>, String> {
+        let lines = lines.read().map_err(|error| error.to_string())?;
         replay(id, &lines).map(|replayed| replayed.thread.items)
     }
 
