@@ -1463,8 +1463,6 @@ impl Daemon {
         threads.values().filter(beside).map(|served| served.thread.clone()).collect()
     }
 
-    /// Archiving a thread archives its side chats with it, and unarchiving it brings back those its archive took, as T3
-    /// Code's do.
     /// Returns once the thread is gone from disk or, with `remove_worktree`, once its worktree is removed, which Git
     /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Its side chats go with
     /// it, as T3 Code's do.

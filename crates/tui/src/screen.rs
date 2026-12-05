@@ -939,6 +939,13 @@ struct Draft {
     edit: Option<Edit>,
 }
 
+impl Draft {
+    fn is_empty(&self) -> bool {
+        let Self { text, files, contexts, notes, edit } = self;
+        text.is_empty() && files.is_empty() && contexts.is_empty() && notes.is_empty() && edit.is_none()
+    }
+}
+
 struct Edit {
     message: ItemId,
     original: String,
@@ -1513,15 +1520,7 @@ impl Screen {
                     self.rewound(app, At::new(machine, *thread), *message, None);
                 }
                 self.follow_edit(app);
-                // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an
-                // answer refused loses nothing typed. What is attached waits for a message, which an answer is not.
-                if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
-                | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. } = event
-                    && self.message.text() == *words
-                {
-                    self.message.set_text("");
-                    self.follow_menu(false);
-                }
+                self.answer_taken(At::new(machine, *thread), event);
                 self.refresh(app);
                 match event {
                     ThreadEvent::PullRequestSynced { host, repository, number, snapshot } => {
@@ -1549,6 +1548,8 @@ impl Screen {
                 }
                 if let Some(conversation) = self.child(id) {
                     conversation.borrow_mut().apply(app, event);
+                    self.answer_taken(id, event);
+                    self.follow_typed(app);
                     self.draw_child(app, id);
                 }
                 if let ThreadEvent::Rewound { message } = event {
@@ -1966,7 +1967,13 @@ impl Screen {
             }
             Shown::New(_) => return false,
         };
-        let words = key.matches("enter") && !self.message.text().trim().is_empty();
+        // As T3 Code lets a side chat command win over a request that would take the words as its answer.
+        let text = self.message.text();
+        if key.matches("enter") && self.editing().is_none() && self.side_chats() && side_command(&text).is_some() {
+            self.send_typed(app, &text, Sending::Steering);
+            return true;
+        }
+        let words = key.matches("enter") && !text.trim().is_empty();
         if words && self.carries() && conversation.borrow().takes_words() {
             self.note("Send approval feedback without attachments or added context.".to_owned());
             self.refresh(app);
@@ -2344,15 +2351,17 @@ impl Screen {
         let Some(pane) = self.child_panes.get(&id) else { return false };
         let typed = pane.writing.text();
         let conversation = pane.conversation().cloned();
-        let did = conversation.as_ref().map(|conversation| {
-            conversation.borrow_mut().set_typed(app, typed.clone());
-            conversation.borrow_mut().key(app, key)
-        });
+        let did = conversation.as_ref().map(|conversation| conversation.borrow_mut().key(app, key));
         let running = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
         let took = match did {
             Some(Key::Passed) | None => {
                 if key.matches("enter") {
                     self.send_side_chat(app, id, &typed, running);
+                    true
+                } else if key.matches("escape")
+                    && let Some(finding) = conversation.as_ref().filter(|shown| shown.borrow().found().is_some())
+                {
+                    finding.borrow_mut().end_find();
                     true
                 } else if key.matches("escape") {
                     match running {
@@ -2374,7 +2383,13 @@ impl Screen {
     }
 
     fn send_side_chat(&mut self, app: &App, id: ThreadAt, typed: &str, running: Option<ItemId>) {
-        if typed.trim().is_empty() || !self.up(id.machine) || !self.following.contains(&id) {
+        if !self.up(id.machine) || !self.following.contains(&id) {
+            return;
+        }
+        if typed.trim().is_empty() {
+            if self.holds_queue(id) {
+                self.resume(app, id);
+            }
             return;
         }
         match self.submit(id, typed, Vec::new(), Vec::new(), running) {
@@ -2964,20 +2979,31 @@ impl Screen {
         })
     }
 
-    fn refresh(&self, app: &App) {
-        let theme = app.theme();
-        self.dress(app);
-        if let Shown::Thread(conversation) = &self.shown {
-            let typed = self.message.text();
+    /// What each box on screen holds is kept as its thread's draft, and is what its conversation answers a request with.
+    fn follow_typed(&self, app: &App) {
+        let page = match &self.shown {
+            Shown::Thread(conversation) => Some((conversation, &self.message, comments::of(&self.contexts))),
+            Shown::New(_) => None,
+        };
+        let panes = self.child_panes.values().filter(|pane| pane.is_side_chat());
+        let panes = panes.filter_map(|pane| Some((pane.conversation()?, &pane.writing, Vec::new())));
+        for (conversation, typed, comments) in page.into_iter().chain(panes) {
+            let typed = typed.text();
             let conversation_now = conversation.borrow();
             if let Some(started_by) = conversation_now.thread().started_by {
                 // What the box held before an edit of a waiting message is the draft, rather than the edit.
                 let draft = conversation_now.editing().map_or(typed.as_str(), |editing| editing.draft.as_str());
-                self.kept_drafts.keep(app, started_by, draft, &comments::of(&self.contexts));
+                self.kept_drafts.keep(app, started_by, draft, &comments);
             }
             drop(conversation_now);
             conversation.borrow_mut().set_typed(app, typed);
         }
+    }
+
+    fn refresh(&self, app: &App) {
+        let theme = app.theme();
+        self.dress(app);
+        self.follow_typed(app);
         let width = usize::from(self.room.width());
         let (title, project, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -3144,6 +3170,7 @@ impl Screen {
         let aside =
             (choosing && !alone).then(|| named(Command::NewWithoutProject, "start without a project")).flatten();
         let threads_key = bindings.key_of(Command::Threads, works);
+        let agents_key = bindings.key_of(Command::Agents, works);
         drop(bindings);
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
@@ -3194,15 +3221,26 @@ impl Screen {
         let cued = !keys_line::plain(&cue).is_empty();
         self.cue.set_text(cue);
         let others = self.list.asking_besides(self.shown_id());
+        // As T3 Code's thread says its side chat waits: one whose pane is closed asks nowhere else.
+        let side_chats = self.shown_id().map(|shown| self.list.side_chats(shown)).unwrap_or_default();
+        let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
+            summary.state == ThreadState::Asking && !self.panes.shows(Companion::Child(*id))
+        };
+        let side_chats = side_chats.iter().filter(|chat| asking(chat)).count();
         // Under a dialog, the key reaches no page.
-        let threads_key = threads_key.filter(|_| !self.over.is_some_and(Over::pops_up));
-        let threads_key = threads_key.map(|key| format!(" · {key}")).unwrap_or_default();
-        let says = match others {
-            0 => Vec::new(),
-            1 => vec![format!("another thread is asking{threads_key}"), "another thread is asking".to_owned()],
-            others => {
+        let reached = |key: Option<String>| {
+            let key = key.filter(|_| !self.over.is_some_and(Over::pops_up));
+            key.map(|key| format!(" · {key}")).unwrap_or_default()
+        };
+        let (threads_key, agents_key) = (reached(threads_key), reached(agents_key));
+        let says = match (side_chats, others) {
+            (0, 0) => Vec::new(),
+            (1, _) => vec![format!("a side chat is asking{agents_key}"), "a side chat is asking".to_owned()],
+            (0, 1) => vec![format!("another thread is asking{threads_key}"), "another thread is asking".to_owned()],
+            (0, others) => {
                 vec![format!("{others} other threads are asking{threads_key}"), format!("{others} others are asking")]
             }
+            (chats, _) => vec![format!("{chats} side chats are asking{agents_key}"), format!("{chats} side chats ask")],
         };
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(margins));
         let notice = said.is_some();
@@ -3900,12 +3938,7 @@ impl Screen {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 let thread = conversation.thread();
-                let kept = |started_by| {
-                    let Written { text, comments } = self.kept_drafts.read(started_by);
-                    let contexts = comments.into_iter().map(Context::Comment).collect();
-                    Draft { text, contexts, ..Draft::default() }
-                };
-                self.drafts.remove(&At::new(machine, thread.id)).or_else(|| thread.started_by.map(kept))
+                self.draft_of(At::new(machine, thread.id), thread.started_by)
             }
             Shown::New(_) => {
                 self.choice.reset();
@@ -3922,9 +3955,7 @@ impl Screen {
                     self.kept_drafts.keep_now(started_by, kept);
                 }
                 let id = At::new(left_on, left.id);
-                let Draft { text, files, contexts, notes, edit } = &typed;
-                let any = !text.is_empty() || !files.is_empty() || !contexts.is_empty() || !notes.is_empty();
-                if any || edit.is_some() {
+                if !typed.is_empty() {
                     self.drafts.insert(id, typed);
                 }
                 self.followed.insert(id, left);
@@ -3960,6 +3991,29 @@ impl Screen {
         let went_on = self.onward.take_if(|onward| matches!(onward, Onward::Listed(_)));
         if listed && went_on == Some(Onward::Listed(self.shown_id())) {
             self.cover(app, Over::List);
+        }
+    }
+
+    /// What was typed for a thread whose box is not on screen: kept here since its box went, or else on disk.
+    fn draft_of(&mut self, id: ThreadAt, started_by: Option<SendId>) -> Option<Draft> {
+        let kept = |started_by| {
+            let Written { text, comments } = self.kept_drafts.read(started_by);
+            let contexts = comments.into_iter().map(Context::Comment).collect();
+            Draft { text, contexts, ..Draft::default() }
+        };
+        self.drafts.remove(&id).or_else(|| started_by.map(kept))
+    }
+
+    /// As the page keeps what its box held for the thread it leaves, so that it comes back with the thread.
+    fn keep_draft(&mut self, id: ThreadAt, text: String) {
+        if let Some(started_by) = self.held(id).and_then(|thread| thread.started_by) {
+            let comments = self.drafts.get(&id).map(|draft| comments::of(&draft.contexts)).unwrap_or_default();
+            self.kept_drafts.keep_now(started_by, Written { text: text.clone(), comments });
+        }
+        let draft = self.drafts.entry(id).or_default();
+        draft.text = text;
+        if draft.is_empty() {
+            self.drafts.remove(&id);
         }
     }
 
@@ -4117,12 +4171,25 @@ impl Screen {
         self.list.draw(app, &here);
     }
 
+    /// Only the conversation whose pane has the keys shows, and none under a dialog, so that the answer keys act only on
+    /// a request seen where they are pressed.
+    fn tell_showing(&self, app: &App) {
+        let keys = self.over.is_none().then(|| self.panes.keys());
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().set_showing(app, keys == Some(Pane::Thread));
+        }
+        for (id, pane) in self.child_panes.iter().filter(|(_, pane)| pane.is_side_chat()) {
+            if let Some(conversation) = pane.conversation() {
+                conversation.borrow_mut().set_showing(app, keys == Some(Pane::Companion(Companion::Child(*id))));
+            }
+        }
+    }
+
     fn cover(&mut self, app: &App, over: Over) {
         self.acting = false;
-        if let Shown::Thread(conversation) = &self.shown {
-            conversation.borrow_mut().set_showing(app, false);
-        }
-        match self.over.replace(over) {
+        let covered = self.over.replace(over);
+        self.tell_showing(app);
+        match covered {
             Some(shown) if over.pops_up() && !shown.pops_up() => {
                 if shown == Over::List {
                     self.list.hide();
@@ -4813,7 +4880,8 @@ impl Screen {
                 return self.note(format!("Not started, as the system gave nothing to name it by: {error}."));
             }
         };
-        let words = !text.trim().is_empty() || self.carries();
+        // The box holds a waiting message being edited, whose words are that message's.
+        let words = self.editing().is_none() && (!text.trim().is_empty() || self.carries());
         let first = words.then(|| Submitted {
             send_id: first_id,
             text: text.to_owned(),
@@ -5274,7 +5342,8 @@ impl Screen {
     fn open_beside(&mut self, app: &App, id: ThreadAt) {
         let companion = Companion::Child(id);
         if self.panes.shows(companion) {
-            return self.keys_to(app, Pane::Companion(companion));
+            self.panes.give(Pane::Companion(companion));
+            return self.reveal(app);
         }
         // Before its pane is laid out, which places only the children's panes there are.
         self.engage(app, companion);
@@ -5294,6 +5363,7 @@ impl Screen {
                     if let Some(screen) = this.upgrade()
                         && let Ok(screen) = screen.try_borrow()
                     {
+                        screen.follow_typed(cx.app());
                         screen.draw_child(cx.app(), id);
                     }
                 });
@@ -5753,12 +5823,24 @@ impl Screen {
     fn show_child(&mut self, app: &App, id: ThreadAt) {
         let reachable = self.up(id.machine) && self.following.contains(&id);
         let has_keys = self.keys_in() == Some(Companion::Child(id));
+        let Some(thread) = self.followed.get(&id) else { return };
+        let started_by = thread.started_by;
+        let takes =
+            thread.side_chat_of().is_some() && self.child_panes.get(&id).is_some_and(|pane| !pane.is_side_chat());
+        // As the page's box takes the draft of the thread it shows.
+        let draft = takes.then(|| self.draft_of(id, started_by).unwrap_or_default());
         let (Some(pane), Some(thread)) = (self.child_panes.get_mut(&id), self.followed.get(&id)) else { return };
-        if thread.side_chat_of().is_some() && !pane.is_side_chat() {
+        if let Some(Draft { text, notes, .. }) = draft {
             pane.take_messages(SIDE_CHAT_PLACEHOLDER);
+            pane.writing.set_text(text);
             if has_keys {
                 app.blur();
                 pane.writing.focus();
+            }
+            for note in notes {
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
             }
         }
         match pane.conversation() {
@@ -5783,6 +5865,9 @@ impl Screen {
                 pane.show(shown);
             }
         }
+        self.tell_showing(app);
+        self.find_waiting(app);
+        self.refresh(app);
         self.draw_child(app, id);
     }
 
@@ -5814,11 +5899,29 @@ impl Screen {
     fn close_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
         for companion in companions {
+            let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
             if self.panes.close(companion, middle, height) {
                 self.release_companion(companion);
+                if let Companion::Child(id) = companion
+                    && unused
+                    && self.up(id.machine)
+                    && (self.send)(id.machine, ClientMessage::Delete { thread: id.id, remove_worktree: false })
+                {
+                    self.opening(id.machine).push_back(Opening::Delete(id.id));
+                }
             }
         }
         self.reveal(app);
+    }
+
+    /// As T3 Code deletes a side chat whose tab the user closes before it has run; one with words waiting, sent or typed,
+    /// stays.
+    fn unused_side_chat(&self, id: ThreadAt) -> bool {
+        let unused =
+            |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty() && thread.waiting.is_empty();
+        self.followed.get(&id).is_some_and(unused)
+            && self.submitted.get(&id).is_none_or(Vec::is_empty)
+            && self.box_text(Some(id)).trim().is_empty()
     }
 
     fn release_companion(&mut self, companion: Companion) {
@@ -5832,20 +5935,13 @@ impl Screen {
                     page.view.detach();
                 }
             }
-            // Its thread stays followed, as every thread opened does. A side chat never sent a message goes, as T3 Code
-            // deletes one whose tab closes before it has run.
+            // Its thread stays followed, as every thread opened does.
             Companion::Child(id) => {
                 if let Some(pane) = self.child_panes.remove(&id) {
                     pane.view.detach();
-                }
-                let unused = |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty();
-                let unsent = self.submitted.get(&id).is_none_or(Vec::is_empty);
-                if unsent
-                    && self.followed.get(&id).is_some_and(unused)
-                    && self.up(id.machine)
-                    && (self.send)(id.machine, ClientMessage::Delete { thread: id.id, remove_worktree: false })
-                {
-                    self.opening(id.machine).push_back(Opening::Delete(id.id));
+                    if pane.is_side_chat() {
+                        self.keep_draft(id, pane.writing.text());
+                    }
                 }
             }
             Companion::PullRequest(id) => {
@@ -6250,9 +6346,7 @@ impl Screen {
         self.frame(app);
         self.draw_threads(app);
         let keys = self.keys_in();
-        if let Shown::Thread(conversation) = &self.shown {
-            conversation.borrow_mut().set_showing(app, keys.is_none());
-        }
+        self.tell_showing(app);
         match keys {
             None if self.find.is_open() => self.find.focus(),
             None => self.message.focus(),
@@ -6925,14 +7019,17 @@ impl Screen {
         let handed = (self.send)(id.machine, submitted.message(id.id));
         self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
-        if self.holds_queue() {
+        if self.holds_queue(id) {
             (self.send)(id.machine, ClientMessage::Resume { thread: id.id });
         }
         Ok(())
     }
 
-    fn holds_queue(&self) -> bool {
-        matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().holds_queue())
+    fn holds_queue(&self, id: ThreadAt) -> bool {
+        match self.conversation_of(id) {
+            Some(conversation) => conversation.borrow().thread().holds_queue(),
+            None => self.followed.get(&id).is_some_and(Thread::holds_queue),
+        }
     }
 
     fn send_typed(&mut self, app: &App, text: &str, how: Sending) {
@@ -6940,8 +7037,10 @@ impl Screen {
         if !self.reachable() || self.starting() || self.rewinding_shown() || self.unplaced() {
             return;
         }
-        if empty && self.editing().is_none() && self.holds_queue() {
-            return self.resume(app);
+        if let Some(shown) =
+            self.shown_id().filter(|shown| empty && self.editing().is_none() && self.holds_queue(*shown))
+        {
+            return self.resume(app, shown);
         }
         if empty {
             return;
@@ -7049,10 +7148,8 @@ impl Screen {
         self.show_page(app, self.on, Shown::New(new));
     }
 
-    fn resume(&mut self, app: &App) {
-        let Shown::Thread(conversation) = &self.shown else { return };
-        let thread = conversation.borrow().thread().id;
-        (self.send)(self.on, ClientMessage::Resume { thread });
+    fn resume(&mut self, app: &App, id: ThreadAt) {
+        (self.send)(id.machine, ClientMessage::Resume { thread: id.id });
         self.refresh(app);
     }
 
@@ -7149,16 +7246,40 @@ impl Screen {
         self.follow_menu(false);
     }
 
-    fn box_text(&self, id: Option<ThreadAt>) -> String {
-        match id {
-            Some(id) if self.shown_id() != Some(id) => self.drafts.get(&id).map(|draft| draft.text.clone()),
-            _ => Some(self.message.text()),
+    /// The box on screen that what is typed for `id` is in: the page's for the thread shown, or its side chat pane's.
+    /// Without one, it waits in the thread's draft.
+    fn box_of(&self, id: ThreadAt) -> Option<Textarea> {
+        match self.shown_id() == Some(id) {
+            true => Some(self.message.clone()),
+            false => self.child_panes.get(&id).filter(|pane| pane.is_side_chat()).map(|pane| pane.writing.clone()),
         }
-        .unwrap_or_default()
     }
 
+    fn box_text(&self, id: Option<ThreadAt>) -> String {
+        let Some(id) = id else { return self.message.text() };
+        match self.box_of(id) {
+            Some(typed) => typed.text(),
+            None => self.drafts.get(&id).map(|draft| draft.text.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an answer refused
+    /// loses nothing typed. What is attached waits for a message, which an answer is not.
+    fn answer_taken(&mut self, id: ThreadAt, event: &ThreadEvent) {
+        let (ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
+        | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. }) = event
+        else {
+            return;
+        };
+        if let Some(typed) = self.box_of(id).filter(|typed| typed.text() == *words) {
+            typed.set_text("");
+            self.follow_menu(false);
+        }
+    }
+
+    /// Said on the page wherever the thread's box is on screen, as a side chat's pane has no line of its own for it.
     fn tell(&mut self, id: ThreadAt, note: &str) {
-        match self.shown_id() == Some(id) {
+        match self.box_of(id).is_some() {
             true => self.note(note.to_owned()),
             false => {
                 let notes = &mut self.drafts.entry(id).or_default().notes;
@@ -7180,8 +7301,12 @@ impl Screen {
         let text = above(texts, &self.box_text(id));
         let (attached, pending) = match id {
             Some(id) if self.shown_id() != Some(id) => {
+                let beside = self.box_of(id);
                 let draft = self.drafts.entry(id).or_default();
-                draft.text = text;
+                match beside {
+                    Some(typed) => drop(typed.set_text(text)),
+                    None => draft.text = text,
+                }
                 (&mut draft.files, &mut draft.contexts)
             }
             _ => {
@@ -7198,8 +7323,8 @@ impl Screen {
             && let Some(started_by) = self.followed.get(&id).and_then(|thread| thread.started_by)
             && let Some(draft) = self.drafts.get(&id)
         {
-            self.kept_drafts
-                .keep_now(started_by, Written { text: draft.text.clone(), comments: comments::of(&draft.contexts) });
+            let comments = comments::of(&draft.contexts);
+            self.kept_drafts.keep_now(started_by, Written { text: self.box_text(Some(id)), comments });
         }
     }
 
@@ -7271,12 +7396,13 @@ impl Screen {
                 thread
             }
             None => {
+                texts.push(self.box_text(Some(id)));
                 if let Some(pane) = self.child_panes.get_mut(&id) {
+                    pane.writing.set_text("");
                     pane.say(format!("The daemon no longer has this thread: {why}."));
                     self.draw_child(app, id);
                 }
                 let draft = self.drafts.remove(&id).unwrap_or_default();
-                texts.push(draft.text);
                 files.extend(draft.files);
                 contexts.extend(draft.contexts);
                 let Some(thread) = self.followed.remove(&id) else { return };
@@ -7696,13 +7822,22 @@ impl Screen {
         self.refresh(app);
     }
 
+    /// A side chat's hit is lit in its pane, as the thread shown's is on the page.
     fn find_waiting(&mut self, app: &App) {
-        if let Some((thread, query, item)) = self.find_after.take() {
-            if self.shown_id() == Some(thread) && self.over.is_none() {
-                self.open_find(app, Some(&query), Some(item));
-            } else if self.wanted == Some(thread) {
-                self.find_after = Some((thread, query, item));
+        let Some((thread, query, item)) = self.find_after.take() else { return };
+        let beside = self.child(thread).filter(|_| self.is_side_chat_pane(thread)).cloned();
+        match beside {
+            _ if self.over.is_some() => {}
+            _ if self.shown_id() == Some(thread) => return self.open_find(app, Some(&query), Some(item)),
+            Some(conversation) => {
+                conversation.borrow_mut().find(app, &query, Some(item));
+                return self.draw_child(app, thread);
             }
+            None => {}
+        }
+        let opening = self.side_chat_wanted == Some(thread) || self.child_panes.contains_key(&thread);
+        if self.wanted == Some(thread) || opening {
+            self.find_after = Some((thread, query, item));
         }
     }
 
@@ -7857,8 +7992,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        Answer, Change, Contents, Diff, FileDiff, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models,
-        NewWorktree, Place, ProjectRepository, Question, RemoteChild, Reply, Setting, Settings, Since, Takes,
+        Answer, Change, Contents, Diff, FileDiff, FileEntry, ForkedFrom, Head, Heard, ItemId, ItemKind, Limit, Limits,
+        Models, NewWorktree, Place, ProjectRepository, Question, RemoteChild, Reply, Setting, Settings, Since, Takes,
         ThreadEvent, ThreadState, ThreadSummary, Used, Window,
     };
     use opentui::testing::TestApp;
@@ -10531,5 +10666,81 @@ mod tests {
         assert!(dialog.contains("Search commands"), "{dialog}");
         assert_eq!(unnamed(&sent.borrow()), Vec::new(), "a click through the dialog replied");
         assert!(!after.contains("Search commands") && after.contains("Luxon"), "{after}");
+    }
+
+    /// The words after a side chat command are the side chat's question, which a request open on the page would
+    /// otherwise send the agent as the reason it is denied.
+    #[test]
+    fn a_side_chat_command_starts_a_side_chat_while_a_request_takes_words() {
+        let (app, sent) = screen_of_height(30);
+        let asks = ThreadEvent::Asked {
+            item: ItemId(4),
+            text: WRITE.to_owned(),
+            call: Some(ItemId(3)),
+            input: None,
+            takes: Takes { session: false, words: true },
+            at: None,
+        };
+        for message in [
+            waiting(2, "Take notes"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            started(3, ItemKind::ToolCall, WRITE),
+            event(asks),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        app.advance(ARM_AFTER);
+
+        app.type_text("/side Which file is it?");
+        app.press("enter");
+
+        let sent = sent.borrow();
+        assert!(sent.iter().any(|message| matches!(message, ClientMessage::SideChat { thread: THREAD, .. })));
+        assert!(!sent.iter().any(|message| matches!(message, ClientMessage::Answer { .. })), "{sent:?}");
+    }
+
+    /// A message the user sent a side chat is their work, which closing its pane before the side chat has run would
+    /// delete.
+    #[test]
+    fn closing_a_side_chat_whose_message_waits_keeps_it() {
+        let (app, sent) = screen_of_height(30);
+        app.type_text("Which file is it?");
+        app.press("ctrl+alt+a");
+        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+        let side_chat = Thread {
+            id: ThreadId(2),
+            started_by: None,
+            forked_from: Some(from),
+            turns: Vec::new(),
+            items: Vec::new(),
+            ended: None,
+            seen: None,
+            ..earlier()
+        };
+        app.proxy().send(DaemonMessage::Opened { thread: side_chat }).unwrap();
+        settled(&app);
+        let first = sent.borrow().iter().find_map(|message| match message {
+            ClientMessage::Send { thread: ThreadId(2), send_id, .. } => Some(*send_id),
+            _ => None,
+        });
+        let waits = ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Which file is it?".to_owned(),
+            send_id: Some(first.expect("the side chat is sent its first message")),
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+        };
+        app.proxy().send(DaemonMessage::Event { thread: ThreadId(2), event: waits }).unwrap();
+        let open = settled(&app);
+
+        app.press("escape");
+        let closed = settled(&app);
+
+        assert!(open.contains(SIDE_CHAT_PLACEHOLDER) && !closed.contains(SIDE_CHAT_PLACEHOLDER), "{open}\n{closed}");
+        let deleted = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete { .. }));
+        assert!(!deleted, "{:?}", sent.borrow());
     }
 }
