@@ -6,9 +6,9 @@ use crate::checkpoint::Checkpoints;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use lithium_protocol::{
-    Answer, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits, OrganizeAction, Project, ProjectId,
-    RememberedChoice, Reply, RuntimeMode, Selection, SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, WaitingMessage, Writer,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits,
+    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
+    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage, Writer,
 };
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -459,8 +459,12 @@ impl Thread {
 
     fn see(&self, turn: Option<ItemId>) {
         let mut state = self.record.peek();
-        let ended = state.log.thread().ended;
-        if ended.is_some() && turn.is_none_or(|turn| ended == Some(turn)) && turn != state.log.thread().seen {
+        let thread = state.log.thread();
+        let sees = match turn {
+            Some(turn) => thread.ended == Some(turn) && thread.seen != Some(turn),
+            None => thread.allows(Action::MarkUnread),
+        };
+        if sees {
             state.log.publish(ThreadEvent::Seen { turn });
         }
     }
@@ -803,8 +807,7 @@ impl State {
     }
 
     fn working(&self) -> bool {
-        // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
-        self.turn.running() || self.log.thread().running_turn.is_some() || !self.log.thread().waiting.is_empty()
+        self.turn.running() || !self.log.thread().allows(Action::ChangeProject)
     }
 
     /// The thread as a follower is first shown it, `inherited` ahead of its own; `None` once it is deleted.
@@ -861,8 +864,22 @@ impl State {
     fn organize(&mut self, change: OrganizeAction, now: u64) -> Result<(), String> {
         let thread = self.log.thread();
         let place = thread.place;
-        // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
-        let running = self.turn.running() || thread.running_turn.is_some();
+        let action = match change {
+            OrganizeAction::Rename(_) => None,
+            OrganizeAction::Pin | OrganizeAction::Unpin => Some(Action::Pin),
+            OrganizeAction::Settle => Some(Action::Settle),
+            OrganizeAction::Unsettle => Some(Action::Unsettle),
+            OrganizeAction::Archive => Some(Action::Archive),
+            OrganizeAction::Unarchive => Some(Action::Unarchive),
+        };
+        if let Some(refused) = action.and_then(|action| thread.refuses(action)) {
+            return Err(refused.to_owned());
+        }
+        match change {
+            OrganizeAction::Settle if self.turn.running() => return Err(SETTLING_WHILE_RUNNING.to_owned()),
+            OrganizeAction::Archive if self.turn.running() => return Err(ARCHIVING_WHILE_RUNNING.to_owned()),
+            _ => {}
+        }
         let event = match change {
             OrganizeAction::Rename(title) => {
                 let title = title.trim();
@@ -871,30 +888,12 @@ impl State {
                 }
                 (title != thread.title()).then(|| ThreadEvent::Renamed { title: title.to_owned() })
             }
-            OrganizeAction::Archive if place.archived.is_some() => return Err("it is archived already".to_owned()),
-            OrganizeAction::Unarchive => match place.archived {
-                Some(_) => Some(ThreadEvent::Unarchived),
-                None => return Err("it is not archived".to_owned()),
-            },
-            _ if place.archived.is_some() => return Err("it is archived: unarchive it first".to_owned()),
             OrganizeAction::Pin => place.pinned.is_none().then_some(ThreadEvent::Pinned { at: now }),
             OrganizeAction::Unpin => place.pinned.is_some().then_some(ThreadEvent::Unpinned),
-            OrganizeAction::Settle if thread.state() == ThreadState::Asking => {
-                return Err("it is waiting on an approval or question. Answer it before settling.".to_owned());
-            }
-            OrganizeAction::Settle if running => return Err("it is still running. Stop it before settling.".to_owned()),
-            OrganizeAction::Settle if !thread.waiting.is_empty() => {
-                return Err("it has a queued message. Send it or remove it from the queue before settling.".to_owned());
-            }
             OrganizeAction::Settle => place.settled.is_none().then_some(ThreadEvent::Settled { at: now }),
             OrganizeAction::Unsettle => place.settled.is_some().then_some(ThreadEvent::Unsettled),
-            OrganizeAction::Archive if running || !thread.waiting.is_empty() => {
-                return Err("it is still running. Stop it before archiving.".to_owned());
-            }
-            OrganizeAction::Archive if thread.tasks.iter().any(|task| task.ended.is_none()) => {
-                return Err("it has running delegated tasks. Wait for them or cancel them before archiving.".to_owned());
-            }
             OrganizeAction::Archive => Some(ThreadEvent::Archived { at: now }),
+            OrganizeAction::Unarchive => Some(ThreadEvent::Unarchived),
         };
         let Some(event) = event else { return Ok(()) };
         let ends_watches = matches!(event, ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. });
@@ -1001,8 +1000,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{
-        AcceptedAnswers, ItemKind, ItemState, Limit, Question, RetitleOutcome, Setting, TerminalNumber, UsedPercent,
-        Window,
+        AcceptedAnswers, ItemKind, ItemState, Limit, Question, RetitleOutcome, Setting, TerminalNumber, ThreadState,
+        UsedPercent, Window,
     };
 
     fn unlisted() -> ListSender {

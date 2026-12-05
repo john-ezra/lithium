@@ -456,6 +456,7 @@ impl ServedThread {
         let ThreadServices { store, list, git, syncing, natives } = serving;
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
+        stored.thread.rewinds = agent.rewinds();
         let origin = std::mem::take(&mut stored.origin);
         let checkpoints = Checkpoints::of(git.clone(), stored.thread.id, stored.thread.started_by);
         // As T3 Code makes none for a side chat, which only answers beside its thread in the thread's folder.

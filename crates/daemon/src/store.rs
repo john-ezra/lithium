@@ -978,6 +978,7 @@ pub(crate) mod tests {
             limits: lithium_protocol::Limits::NotYetKnown,
             ended: Some(ItemId(0)),
             seen: None,
+            rewinds: false,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }

@@ -20,9 +20,10 @@ use crate::window::Window;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
+    Action, CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod,
+    PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict,
+    checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -1462,14 +1463,11 @@ impl PullRequestPane {
         }
     }
 
-    /// Whether the thread's agent watches it, where the thread can watch it or does, as T3 Code offers its toggle only
-    /// to a thread that is not a subagent's, settled, or archived.
+    /// Whether the thread's agent watches it, where the thread can watch it or does.
     fn watch(&self, around: &companions::PaneSurroundings) -> Option<bool> {
         let thread = around.thread()?;
         let watching = self.id.in_thread(&thread).is_some_and(|link| link.watching().is_some());
-        let starts =
-            thread.delegated_from.is_none() && thread.place.settled.is_none() && thread.place.archived.is_none();
-        (watching || starts).then_some(watching)
+        (watching || thread.allows(Action::Watch)).then_some(watching)
     }
 
     fn act(&mut self, app: &App, act: PullRequestAct, around: &companions::PaneSurroundings) {

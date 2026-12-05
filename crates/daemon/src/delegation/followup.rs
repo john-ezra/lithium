@@ -4,10 +4,8 @@
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{SentMessage, TaskStart, Thread};
-use lithium_protocol::{Selection, Task, ThreadId};
+use lithium_protocol::{Action, Selection, Task, ThreadId};
 use std::sync::Arc;
-
-const TAKES_NO_MESSAGES: &str = "This subagent runs on its own and takes no messages.";
 
 /// `None` where the thread held the message already, as one sent again; otherwise the task it is part of, if any.
 pub(crate) fn send(
@@ -16,8 +14,10 @@ pub(crate) fn send(
     sent: SentMessage,
     sender: Option<ThreadId>,
 ) -> Result<Option<Option<u32>>, String> {
-    if thread.delegated_from().is_some_and(|from| from.native) {
-        return Err(TAKES_NO_MESSAGES.to_owned());
+    // One the thread holds already was taken, whatever it allows now, and is answered as before.
+    let refused = thread.read(|held| held.refuses(Action::Send).filter(|_| !held.holds(sent.send_id))).flatten();
+    if let Some(refused) = refused {
+        return Err(refused.to_owned());
     }
     let selection = sent.selection.clone();
     if !thread.send(sent)? {
