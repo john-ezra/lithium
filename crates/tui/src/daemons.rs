@@ -1,7 +1,7 @@
 //! What the interface knows of each machine's daemon, and what it owes it, apart from anything that draws it: whether
 //! the link is up, what the daemon offers, the models its agents list, the Git standing of the folders a new thread's
-//! page asks about, a copy of each thread followed, and what was asked and awaits its answer. Everything sent to a
-//! daemon goes through here. The screen tells it what each daemon says and what the user asks for, asks it for facts,
+//! page asks about, a copy of each thread followed, what was asked and awaits its answer, and what was sent that the
+//! daemon has yet to show it took. Everything sent to a daemon goes through here. The screen tells it what each daemon says and what the user asks for, asks it for facts,
 //! and draws what it says changed.
 
 use crate::catch_up::same;
@@ -11,9 +11,10 @@ use crate::machine::{At, Machine, ThreadAt};
 use crate::models::Catalog;
 use lithium_protocol::{
     Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, Organize, ProjectId, Remembered,
-    RuntimeMode, Selection, SendId, Thread, ThreadId, Upload, Writer,
+    RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io;
 
 pub struct Daemons {
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
@@ -41,6 +42,38 @@ struct Daemon {
     following: HashSet<ThreadId>,
     /// A daemon answers in the order asked.
     asked: VecDeque<Opening>,
+    /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
+    submitted: HashMap<ThreadId, Vec<Submitted>>,
+    /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
+    chosen: HashMap<ThreadId, Selection>,
+    /// The prompt of the message each was rewound to before, which goes back to the box once the thread is rewound.
+    rewinding: HashMap<(ThreadId, ItemId), String>,
+}
+
+impl Daemon {
+    /// A choice carried by a message the daemon took is from then what the thread runs on, so it is no longer held
+    /// here.
+    fn settle(&mut self, thread: ThreadId, holds: impl Fn(SendId) -> bool) {
+        let Some(submitted) = self.submitted.get_mut(&thread) else { return };
+        let chosen = self.chosen.get(&thread);
+        let mut carried = false;
+        submitted.retain(|submitted| {
+            let taken = holds(submitted.send_id);
+            carried |= taken && chosen.is_some() && submitted.selection.as_ref() == chosen;
+            !taken
+        });
+        if carried {
+            self.chosen.remove(&thread);
+        }
+    }
+}
+
+/// What a connection that ended leaves.
+pub struct Dropped {
+    /// Asked and not answered, in the order asked.
+    pub unanswered: VecDeque<Opening>,
+    /// Where no connection is to come, what the daemon had yet to show it took, by thread in order of number.
+    pub unsent: Vec<(ThreadId, Vec<Submitted>)>,
 }
 
 /// What was asked of a daemon whose answer is the next of a few kinds of message.
@@ -225,17 +258,21 @@ impl Daemons {
                 }
             }
             DaemonMessage::Event { thread, event } => {
-                if let Some(held) = self.each.get_mut(&machine).and_then(|daemon| daemon.followed.get_mut(thread)) {
+                let Some(daemon) = self.each.get_mut(&machine) else { return Heard::Nothing };
+                // Besides the daemon's whole copy, only a waiting message settles what was handed to the daemon.
+                if let ThreadEvent::MessageWaiting { send_id: Some(taken), .. } = event {
+                    daemon.settle(*thread, |send_id| send_id == *taken);
+                }
+                if let Some(held) = daemon.followed.get_mut(thread) {
                     held.apply(event);
                 }
                 Heard::Nothing
             }
             DaemonMessage::Snapshot { thread } => {
-                let Some(held) = self.each.get_mut(&machine).and_then(|daemon| daemon.followed.get_mut(&thread.id))
-                else {
-                    return Heard::Nothing;
-                };
+                let Some(daemon) = self.each.get_mut(&machine) else { return Heard::Nothing };
+                let Some(held) = daemon.followed.get_mut(&thread.id) else { return Heard::Nothing };
                 held.clone_from(thread);
+                daemon.settle(thread.id, |send_id| thread.holds(send_id));
                 Heard::Replaced(At::new(machine, thread.id))
             }
             DaemonMessage::Opened { thread } => {
@@ -250,6 +287,7 @@ impl Daemons {
                         return Heard::Another(id, Box::new(thread.clone()));
                     }
                     held.clone_from(thread);
+                    daemon.settle(thread.id, |send_id| thread.holds(send_id));
                     return Heard::Reopened(id);
                 }
                 daemon.followed.insert(thread.id, thread.clone());
@@ -278,12 +316,20 @@ impl Daemons {
         &mut self.each.entry(machine).or_default().asked
     }
 
-    /// The connection that ended follows nothing, and answers nothing it was asked: what was waiting is given back.
-    pub fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> VecDeque<Opening> {
+    /// The connection that ended follows nothing and answers nothing it was asked. What the daemon had yet to show it
+    /// took is sent again on the next connection or, if none is to come, given back.
+    pub fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> Dropped {
         let daemon = self.each.entry(machine).or_default();
+        let retrying = disconnected.retrying;
         daemon.down = Some(disconnected);
         daemon.following.clear();
-        std::mem::take(&mut daemon.asked)
+        daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
+        let mut unsent: Vec<(ThreadId, Vec<Submitted>)> = match retrying {
+            true => Vec::new(),
+            false => daemon.submitted.drain().collect(),
+        };
+        unsent.sort_by_key(|(thread, _)| thread.0);
+        Dropped { unanswered: std::mem::take(&mut daemon.asked), unsent }
     }
 
     /// The new connection is asked for the list.
@@ -365,9 +411,97 @@ impl Daemons {
         }
     }
 
-    /// Of a thread the daemon no longer has: the copy that was held.
-    pub fn let_go(&mut self, id: ThreadAt) -> Option<Thread> {
-        self.each.get_mut(&id.machine)?.followed.remove(&id.id)
+    /// Of a thread the daemon no longer has: the copy that was held, and what was sent to it that it had yet to show it
+    /// took.
+    pub fn let_go(&mut self, id: ThreadAt) -> (Option<Thread>, Vec<Submitted>) {
+        let Some(daemon) = self.each.get_mut(&id.machine) else { return (None, Vec::new()) };
+        daemon.chosen.remove(&id.id);
+        let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
+        (daemon.followed.remove(&id.id), unsent)
+    }
+
+    /// Handed to the link, and sent again to each new connection until the daemon shows it took it.
+    pub fn hand(&mut self, id: ThreadAt, mut submitted: Submitted) {
+        submitted.handed = self.send(id.machine, submitted.message(id.id));
+        self.each.entry(id.machine).or_default().submitted.entry(id.id).or_default().push(submitted);
+    }
+
+    /// A message the user sent, carrying the thread's choice, if one is held.
+    pub fn submit(
+        &mut self,
+        id: ThreadAt,
+        text: &str,
+        files: Vec<Upload>,
+        contexts: Vec<Context>,
+        steer: Option<ItemId>,
+    ) -> io::Result<()> {
+        let send_id = SendId::new()?;
+        let selection = self.chosen(id).cloned();
+        let submitted = Submitted { send_id, text: text.to_owned(), files, contexts, selection, steer, handed: false };
+        self.hand(id, submitted);
+        // The daemon leaves releasing held messages to the client, which knows a person sent this one.
+        if self.thread(id).is_some_and(Thread::holds_queue) {
+            self.send(id.machine, ClientMessage::Resume { thread: id.id });
+        }
+        Ok(())
+    }
+
+    /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it
+    /// comes.
+    pub fn resend(&mut self, id: ThreadAt) {
+        let Some(daemon) = self.each.get_mut(&id.machine) else { return };
+        let untaken = daemon.submitted.get_mut(&id.id).into_iter().flatten().filter(|sent| !sent.handed);
+        for untaken in untaken {
+            untaken.handed = (self.send)(id.machine, untaken.message(id.id));
+        }
+    }
+
+    /// The message the daemon could not keep, which is no longer sent.
+    pub fn not_kept(&mut self, id: ThreadAt, send_id: SendId) -> Option<Submitted> {
+        let submitted = self.each.get_mut(&id.machine)?.submitted.get_mut(&id.id)?;
+        let at = submitted.iter().position(|submitted| submitted.send_id == send_id)?;
+        Some(submitted.remove(at))
+    }
+
+    /// Whether something sent to the thread awaits the daemon showing it took it.
+    pub fn unsettled(&self, id: ThreadAt) -> bool {
+        self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id)).is_some_and(|sent| !sent.is_empty())
+    }
+
+    pub fn chosen(&self, id: ThreadAt) -> Option<&Selection> {
+        self.each.get(&id.machine)?.chosen.get(&id.id)
+    }
+
+    pub fn choose(&mut self, id: ThreadAt, selection: Selection) {
+        self.each.entry(id.machine).or_default().chosen.insert(id.id, selection);
+    }
+
+    /// Whether the daemon was handed the rewind, which then awaits the thread showing it.
+    pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) -> bool {
+        let sent = self.send(id.machine, ClientMessage::Rewind { thread: id.id, message, files });
+        if sent {
+            self.each.entry(id.machine).or_default().rewinding.insert((id.id, message), prompt);
+        }
+        sent
+    }
+
+    pub fn rewinding(&self, id: ThreadAt) -> bool {
+        self.each.get(&id.machine).is_some_and(|daemon| daemon.rewinding.keys().any(|(thread, _)| *thread == id.id))
+    }
+
+    /// The prompt of the message rewound to before, once the rewind is no longer awaited.
+    pub fn rewound(&mut self, id: ThreadAt, message: ItemId) -> Option<String> {
+        self.each.get_mut(&id.machine)?.rewinding.remove(&(id.id, message))
+    }
+
+    /// The rewinds awaited of the thread that its copy shows done, whose event may have been missed while behind or
+    /// while the link was down.
+    pub fn rewinds_done(&self, id: ThreadAt) -> Vec<ItemId> {
+        let Some(daemon) = self.each.get(&id.machine) else { return Vec::new() };
+        let Some(thread) = daemon.followed.get(&id.id) else { return Vec::new() };
+        let done =
+            |(at, message): &&(ThreadId, ItemId)| *at == id.id && !thread.items.iter().any(|item| item.id == *message);
+        daemon.rewinding.keys().filter(done).map(|(_, message)| *message).collect()
     }
 
     /// Of a machine removed, whose number is never used again.
