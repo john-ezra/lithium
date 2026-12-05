@@ -335,8 +335,7 @@ impl Action<'_> {
         }
         progress("Generating PR content...");
         let range = self.git.range(self.folder, &self.range_base(&base).await).await?;
-        let thread =
-            self.thread.subscribe().map(|(snapshot, _)| conversation(&snapshot)).filter(|text| !text.is_empty());
+        let thread = self.thread.snapshot().map(|snapshot| conversation(&snapshot)).filter(|text| !text.is_empty());
         let (agent, settings) = self.thread.runs_on();
         let made_by = settings.model.as_deref().map(str::to_owned).map(|model| (model, harness(&agent)));
         self.read_style().await;
