@@ -42,6 +42,7 @@ mod machine;
 mod machines;
 mod machines_page;
 mod menu;
+mod message_box;
 mod models;
 mod not_loaded;
 mod notify;

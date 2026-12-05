@@ -106,6 +106,9 @@ pub struct FindLine {
     count: Text,
     open: bool,
     room: Room,
+    /// Numbers each change typed; `ran` is the last that find has looked for.
+    typed: u64,
+    ran: u64,
 }
 
 impl FindLine {
@@ -118,7 +121,7 @@ impl FindLine {
         // Its right edge lines up with the message box's.
         let view = View::new(app).row().justify(Justify::End).padding_edge(Edge::Right, RIGHT).child(&panel);
         view.visible(false);
-        Self { view, panel, says, input, count, open: false, room: room.clone() }
+        Self { view, panel, says, input, count, open: false, room: room.clone(), typed: 0, ran: 0 }
     }
 
     pub fn is_open(&self) -> bool {
@@ -149,6 +152,31 @@ impl FindLine {
 
     pub fn query(&self) -> String {
         self.input.value()
+    }
+
+    /// Numbers a change typed.
+    pub fn changed(&mut self) -> u64 {
+        self.typed += 1;
+        self.typed
+    }
+
+    /// Whether find is open and has yet to look for the change numbered `typed`, the latest.
+    pub fn due(&self, typed: u64) -> bool {
+        typed == self.typed && self.ran != typed && self.open
+    }
+
+    /// Whether find has looked for what was last typed.
+    pub fn looked(&self) -> bool {
+        self.ran == self.typed
+    }
+
+    pub fn latest(&self) -> u64 {
+        self.typed
+    }
+
+    /// Find has looked for what was last typed.
+    pub fn ran(&mut self) {
+        self.ran = self.typed;
     }
 
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
