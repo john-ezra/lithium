@@ -2293,9 +2293,14 @@ impl Screen {
                 Command::TerminalScroll(Scroll::Bottom),
             ],
             Companion::Launcher => &[Command::Threads, Command::Changes, Command::Terminal],
-            Companion::Child(id) if self.is_side_chat_pane(id) => {
-                &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps, Command::AddToChat]
-            }
+            Companion::Child(id) if self.is_side_chat_pane(id) => &[
+                Command::Threads,
+                Command::Changes,
+                Command::Terminal,
+                Command::Steps,
+                Command::AddToChat,
+                Command::Stop,
+            ],
             Companion::Child(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
             Companion::File(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Find],
         };
@@ -2342,8 +2347,7 @@ impl Screen {
         }
     }
 
-    /// As the page's message box sends, steering a running turn, and the rest are the box's to take. Escape stops a
-    /// running turn, as on the page, and else closes the pane.
+    /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
     fn side_chat_key(&mut self, app: &App, id: ThreadAt, key: &KeyEvent) -> bool {
         let Some(pane) = self.child_panes.get(&id) else { return false };
         let typed = pane.writing.text();
@@ -2357,12 +2361,9 @@ impl Screen {
                 true
             }
             Some(Key::Passed) | None if key.matches("escape") => {
-                match (finding, running) {
-                    (Some(finding), _) => finding.borrow_mut().end_find(),
-                    (None, Some(turn)) => {
-                        (self.send)(id.machine, ClientMessage::Interrupt { thread: id.id, turn });
-                    }
-                    (None, None) => self.close_companion(app, Companion::Child(id)),
+                match finding {
+                    Some(finding) => finding.borrow_mut().end_find(),
+                    None => self.close_companion(app, Companion::Child(id)),
                 }
                 true
             }
@@ -2520,10 +2521,7 @@ impl Screen {
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
             Command::Image => self.attaching(),
-            Command::Stop => {
-                let stops = thread.is_some_and(|conversation| conversation.stopping().is_some());
-                !editing && stops && !subagent
-            }
+            Command::Stop => self.stopping().is_some(),
             Command::Queue => reachable && thread.is_some() && !editing && !subagent,
             Command::SendNow | Command::EditQueued => reachable && thread.is_some() && !subagent,
             Command::Links => matches!(self.shown, Shown::Thread(_)) && self.keys_in().is_none(),
@@ -2754,12 +2752,11 @@ impl Screen {
             Command::Issues => self.show_issues(app, Issues::show),
             Command::Image => Self::clip(app),
             Command::Stop => {
-                let Shown::Thread(conversation) = &self.shown else { return };
-                let stopping = conversation.borrow().stopping();
-                if let Some(stopping) = stopping {
-                    (self.send)(self.on, stopping);
+                if let Some((machine, stopping)) = self.stopping() {
+                    (self.send)(machine, stopping);
                 }
                 self.refresh(app);
+                self.draw_companions(app);
             }
             Command::Links => {
                 let Shown::Thread(conversation) = &self.shown else { return };
@@ -5187,6 +5184,21 @@ impl Screen {
         Children::new(machine, self.machines.clone(), self.models.clone())
     }
 
+    /// What stops the side chat whose pane has the keys, and else the thread shown.
+    fn stopping(&self) -> Option<(Machine, ClientMessage)> {
+        if let Some(Companion::Child(id)) = self.keys_in()
+            && self.is_side_chat_pane(id)
+        {
+            let turn = self.child(id)?.borrow().thread().running_turn?;
+            return Some((id.machine, ClientMessage::Interrupt { thread: id.id, turn }));
+        }
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let conversation = conversation.borrow();
+        // A subagent's child runs only as its provider has it.
+        let held = conversation.editing().is_some() || self.subagent_parent().is_some();
+        conversation.stopping().filter(|_| !held).map(|stopping| (self.on, stopping))
+    }
+
     fn subagent_parent(&self) -> Option<ThreadAt> {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let from = conversation.borrow().thread().delegated_from.clone()?;
@@ -6215,7 +6227,8 @@ impl Screen {
             None => {
                 let bindings = self.keys.borrow();
                 let works = |command| self.works(app, command);
-                let key = |command| bindings.hint(command, keys::entry_of(command).hint, works);
+                let named = |command, word| bindings.hint(command, word, works);
+                let key = |command| named(command, keys::entry_of(command).hint);
                 let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
@@ -6229,7 +6242,8 @@ impl Screen {
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
                     side_chat.then(|| Hint::own("enter", "send")),
-                    Some(Hint::own("esc", if side_chat && running { "interrupt" } else { "close" })),
+                    Some(Hint::own("esc", "close")),
+                    (side_chat && running).then(|| named(Command::Stop, "interrupt")).flatten(),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
                     away.then(|| Hint::own("ctrl+end", "latest")),
                     scrolls.then(|| Hint::own("pgup pgdn", "scroll")),

@@ -3359,11 +3359,8 @@ mod tests {
     }
 
     #[test]
-    fn escape_interrupts_the_running_turn_and_nothing_while_none_runs() {
+    fn escape_leaves_a_running_turn_running() {
         let (app, sent) = screen();
-        app.press("escape");
-        let sent_while_idle = sent.borrow().clone();
-
         app.proxy().send(waiting(2, "Ping")).unwrap();
         app.render();
         app.press("escape");
@@ -3371,13 +3368,11 @@ mod tests {
         app.render();
         app.press("escape");
 
-        assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
-        let interrupt = ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) };
-        assert_eq!(unnamed(&sent.borrow()), [interrupt.clone(), interrupt]);
+        assert!(sent.borrow().is_empty(), "escape sent {:?}", sent.borrow());
     }
 
     #[test]
-    fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_escape_interrupts_it() {
+    fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_the_stop_key_interrupts_it() {
         let (app, sent) = screen();
         let why = "Background command \"Wait\" completed (exit code 0)";
         for message in [
@@ -3388,7 +3383,7 @@ mod tests {
         }
 
         let frame = settled(&app);
-        app.press("escape");
+        app.press("ctrl+alt+x");
 
         assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
