@@ -52,6 +52,7 @@ pub use accounts::{Launching, Provided, Provider, Setup};
 pub use agent::{
     Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, Given,
     ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    end_on_panics_outside_agents,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;

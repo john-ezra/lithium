@@ -1,7 +1,8 @@
 use lithium_protocol::{Home, RESTART_PENDING, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provided, Provider, SERVICE_COMMAND, Store,
-    TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, serve, service, take_login_environment,
+    TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, end_on_panics_outside_agents, serve,
+    service, take_login_environment,
 };
 use std::io::Write;
 use std::path::Path;
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
 #[tokio::main]
 async fn daemon() -> ExitCode {
     log_panics_by_place_only("lithiumd");
+    end_on_panics_outside_agents();
     if let Err(unread) = refuse_unread_settings() {
         eprintln!("lithiumd: {unread}");
         return ExitCode::FAILURE;

@@ -1,11 +1,13 @@
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use crate::window::Window;
+use lithium_protocol::ClientMessage;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -222,10 +224,6 @@ impl Agents {
         self.draw(app, title, agents);
     }
 
-    pub fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     pub fn not_stopped(&mut self, task: u32, reason: &str) {
         if self.stopping == Some(task) {
             self.stopping = None;
@@ -279,11 +277,6 @@ impl Agents {
             Row::Agent(group, at) => self.shown.of(*group).get(*at),
             Row::Previous | Row::More(_) => None,
         }
-    }
-
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.cursor = self.window.pointed(row)?;
-        Some(Pointed::enter())
     }
 
     fn marked(&self, row: Row) -> Marked {
@@ -425,5 +418,65 @@ impl Agents {
         if !count.is_empty() {
             view.add(&Text::new(app, format!("  {count}")).fg(theme.muted).wrap(WrapMode::None));
         }
+    }
+}
+
+impl Dialog for Agents {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, among the agents", self.named.all())
+    }
+
+    fn opened_by(&self) -> Option<Command> {
+        Some(Command::Agents)
+    }
+
+    fn about_the_thread(&self) -> bool {
+        true
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        let (title, agents) = around.agents().unwrap_or_default();
+        self.show(app, &title, agents);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        match Agents::key(self, key, back) {
+            Some(Chosen::Open(thread)) => Done::Open(thread),
+            Some(Chosen::OpenBeside(thread)) => Done::OpenBeside(thread),
+            Some(Chosen::Stop(thread)) if around.up(thread.machine) => {
+                around.send(thread.machine, ClientMessage::Stop { thread: thread.id });
+                Done::Draw
+            }
+            Some(Chosen::StopSubagent(task)) => {
+                let (on, shown) = (around.on(), around.thread().map(|thread| thread.id));
+                let sent = shown.is_some_and(|thread| {
+                    around.up(on) && around.send(on, ClientMessage::StopSubagent { thread, task })
+                });
+                if !sent {
+                    self.not_stopped(task, "The daemon cannot be reached.");
+                }
+                Done::Draw
+            }
+            Some(Chosen::Back) => Done::Close,
+            _ => Done::Draw,
+        }
+    }
+
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row)?;
+        Some(Pointed::enter())
+    }
+
+    fn draw(&mut self, app: &App, around: &dyn Around) {
+        let (title, agents) = around.agents().unwrap_or_default();
+        Agents::draw(self, app, &title, agents);
     }
 }

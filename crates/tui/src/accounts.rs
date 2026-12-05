@@ -2,13 +2,16 @@
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
+use crate::dialogs::{Around, Awaited, Dialog, Done};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits;
+use crate::link::DROPPED;
+use crate::machine::Machine;
 use crate::window::Window;
-use lithium_protocol::{Account, AccountChange, SignIn};
+use lithium_protocol::{Account, AccountChange, ClientMessage, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -106,6 +109,8 @@ pub struct Accounts {
     /// Seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     room: Room,
+    /// Whose daemon's accounts show.
+    on: Machine,
 }
 
 impl Accounts {
@@ -135,7 +140,12 @@ impl Accounts {
             asking,
             now,
             room: room.clone(),
+            on: Machine::HERE,
         }
+    }
+
+    pub fn on(&self) -> Machine {
+        self.on
     }
 
     pub fn show(&mut self, app: &App, accounts: Vec<Account>, machine: Option<String>) {
@@ -144,10 +154,6 @@ impl Accounts {
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
-    }
-
-    pub fn hide(&mut self) {
-        self.view.visible(false);
     }
 
     pub fn listed(&mut self, app: &App, accounts: Vec<Account>) {
@@ -170,15 +176,6 @@ impl Accounts {
 
     pub fn tell(&mut self, app: &App, reason: &str) {
         self.notice.set_text(format!("Cannot change it: {}", shown_reason(app, reason))).visible(true);
-    }
-
-    pub fn paste(&mut self, app: &App, text: &str) {
-        if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, Asking::Remove(..))
-        {
-            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
-            self.draw(app);
-        }
     }
 
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
@@ -226,12 +223,6 @@ impl Accounts {
         }
         self.draw(app);
         None
-    }
-
-    /// Does nothing while the view asks for something, which enter would answer.
-    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
-        Some(Pointed::enter())
     }
 
     /// A removal is confirmed by ctrl+y alone, which is never text.
@@ -433,6 +424,61 @@ impl Accounts {
         }
         view.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         view
+    }
+}
+
+impl Dialog for Accounts {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn keys(&self) -> (&'static str, Vec<Hint>) {
+        ("Here, in the accounts", self.named.all())
+    }
+
+    fn shown(&mut self, app: &App, around: &mut dyn Around) {
+        self.on = around.on();
+        let machine = around.machine_named(app, self.on);
+        self.show(app, around.accounts(self.on), machine);
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn Around) -> Done {
+        match Accounts::key(self, app, key, back) {
+            Some(Chosen::Change(change)) => {
+                let on = self.on;
+                if !(around.up(on) && around.ask(on, ClientMessage::ChangeAccount { change }, Awaited::ChangeAccount)) {
+                    self.tell(app, DROPPED);
+                    Accounts::draw(self, app);
+                }
+                Done::Took
+            }
+            Some(Chosen::Back) => Done::Settings(None),
+            None => Done::Took,
+        }
+    }
+
+    /// Does nothing while the view asks for something, which enter would answer.
+    fn point(&mut self, _: &App, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        Some(Pointed::enter())
+    }
+
+    fn paste(&mut self, app: &App, text: &str) -> Done {
+        if let Some((asking, typed)) = &mut self.asking
+            && !matches!(asking, Asking::Remove(..))
+        {
+            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
+            Accounts::draw(self, app);
+        }
+        Done::Took
+    }
+
+    fn draw(&mut self, app: &App, _: &dyn Around) {
+        Accounts::draw(self, app);
     }
 }
 

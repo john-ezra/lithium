@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 /// The daemon says hello as soon as it accepts.
+pub const DROPPED: &str = "the link to the daemon dropped before it answered";
+
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
 
 const FIRST_WAIT: Duration = Duration::from_millis(250);
