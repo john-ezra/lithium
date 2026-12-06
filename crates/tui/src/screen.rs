@@ -1820,18 +1820,18 @@ impl Screen {
         taken.unwrap_or(false)
     }
 
-    /// What a pane wants done once it has taken a key, a click, or what the daemon said.
-    fn send_to(&mut self, app: &App, id: ThreadAt, typed: &str, running: Option<ItemId>) {
+    /// Its box is emptied once the message is sent.
+    fn send_to(&mut self, app: &App, id: ThreadAt, text: &str, steer: Option<ItemId>) {
         if !self.up(id.machine) || !self.daemons.follows(id) {
             return;
         }
-        if typed.trim().is_empty() {
+        if text.trim().is_empty() {
             if self.holds_queue(id) {
                 self.resume(app, id);
             }
             return;
         }
-        match self.daemons.submit(id, typed, Vec::new(), Vec::new(), running) {
+        match self.daemons.submit(id, text, Vec::new(), Vec::new(), steer) {
             Ok(()) => {
                 self.daemons.unsent_mut().type_in(DraftOf::Thread(id), "");
                 self.show_draft(DraftOf::Thread(id));
