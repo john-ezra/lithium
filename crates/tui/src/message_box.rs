@@ -404,6 +404,7 @@ impl Feature for MessageBox {
             Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),
             Command::SideChat => side_chats(model),
+            Command::NewLocal => model.shown().is_some(),
             _ => false,
         }
     }
@@ -430,6 +431,7 @@ impl Feature for MessageBox {
                 }
             }
             Command::Image => attach::clip(app),
+            Command::NewLocal => cx.queue(Ask::NewHere),
             Command::SideChat => {
                 let text = self.text();
                 self.side_chat(&text, cx);

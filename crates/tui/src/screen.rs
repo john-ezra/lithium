@@ -1936,7 +1936,6 @@ impl Screen {
             Command::Palette => !in_terminal && self.over.dialog != Some(DialogKind::Search),
             Command::Keys => !in_terminal && self.over.dialog != Some(DialogKind::Keys),
             Command::Threads | Command::AddProject | Command::Settings => !self.starting(),
-            Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Changes => self.has_changes(),
@@ -2097,7 +2096,6 @@ impl Screen {
                     }
                 }
             }
-            Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone() {
                     self.ask_daemon(machine, ClientMessage::NoProject, PendingRequest::NoProject);
