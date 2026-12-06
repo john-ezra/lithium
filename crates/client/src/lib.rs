@@ -15,4 +15,5 @@ pub mod inbox;
 pub mod link;
 pub mod machine;
 pub mod models;
+pub mod new_thread;
 pub mod unsent;
