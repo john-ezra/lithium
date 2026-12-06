@@ -612,7 +612,7 @@ impl Dialog for Chooser {
                 around.close();
                 let run_on = around.model().run_on();
                 if let Some((machine, folder)) = run_on.into_iter().find(|(listed, _)| *listed == machine) {
-                    move_new(around, machine, folder);
+                    around.queue(Ask::MoveNew { machine, folder });
                 }
                 DialogOutcome::Took
             }
@@ -682,7 +682,7 @@ impl Feature for Chooser {
                 let machines = model.run_on();
                 let at = machines.iter().position(|(machine, _)| *machine == model.on()).unwrap_or_default();
                 if let Some((machine, folder)) = machines.into_iter().cycle().nth(at + 1) {
-                    move_new(cx, machine, folder);
+                    cx.queue(Ask::MoveNew { machine, folder });
                 }
             }
             Command::Host => {
@@ -712,18 +712,6 @@ fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
     cx.daemons().unsent_mut().want_worktree(wants);
     cx.queue(Ask::ShowWorktree(wants));
     cx.queue(Ask::Refresh);
-}
-
-/// The new thread the page shows moves to `folder` on `machine`, keeping what was typed, as T3 Code moves a draft, and
-/// the page follows it. Not where it is already, nor while it starts.
-pub fn move_new(cx: &mut (impl Context + ?Sized), machine: Machine, folder: String) {
-    let model = cx.model();
-    let here = (model.on(), model.unsent().new_thread().folder.clone());
-    if model.shown().is_some() || model.unsent().starting() || (machine, folder.as_str()) == (here.0, here.1.as_str()) {
-        return;
-    }
-    cx.daemons().move_new(machine, folder);
-    cx.queue(Ask::NewMoved(machine));
 }
 
 /// The thread shown takes the choice from its next message, or the new thread takes the part chosen.

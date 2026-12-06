@@ -276,8 +276,12 @@ pub enum Ask {
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
-    /// The new thread the page shows moved to the machine, and the page follows it there.
-    NewMoved(Machine),
+    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, as T3 Code moves a draft,
+    /// and the page follows it there. Not where it is already, nor while it starts.
+    MoveNew {
+        machine: Machine,
+        folder: String,
+    },
     /// The command runs, where it applies.
     Run(Command),
 }
