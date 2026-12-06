@@ -19,10 +19,11 @@ use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
-use lithium_client::comments::{Comment, MessageContext};
+use lithium_client::comments::Comment;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::unsent::Draft;
 use lithium_protocol::{DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -186,8 +187,8 @@ pub struct PaneSurroundings<'a> {
     pub panes: &'a Panes,
     pub now: &'a dyn Fn() -> u64,
     pub home: Option<&'a str>,
-    /// Those on the thread's next message.
-    pub contexts: &'a [MessageContext],
+    /// What the page's box holds, whose contexts go with the thread's next message.
+    pub page: Arc<Draft>,
     pub asks: Vec<Ask>,
 }
 
