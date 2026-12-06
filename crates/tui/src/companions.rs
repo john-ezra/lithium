@@ -8,7 +8,7 @@ use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
-use crate::feature::{Ask, Context, Feature, Keyed, Model};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
@@ -210,8 +210,7 @@ impl Context for PaneSurroundings<'_> {
             Some(Companion::Child(id)) => id.machine,
             _ => self.on,
         };
-        let keys = Keyed { here: by.is_some() && by == self.keys_in, pane: self.keys_in.is_some() };
-        Model::new(self.daemons, on, self.shown_id(), keys)
+        Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in)
     }
 
     fn queue(&mut self, ask: Ask) {
