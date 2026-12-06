@@ -11,9 +11,10 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt};
 use lithium_client::models::Catalog;
+use lithium_client::response::Response;
 use lithium_protocol::{
-    Action, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
-    RememberedChoice, RuntimeMode, Selection,
+    Action, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice, RuntimeMode,
+    Selection,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -707,11 +708,11 @@ impl Feature for Chooser {
         let Some(at) = self.setting.iter().position(|asked| *asked == ticket) else { return };
         self.setting.remove(at);
         let reason = match answer {
-            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
-            Answer::Dropped => DROPPED,
+            Answer::Response(Response::Refused(reason)) => reason,
+            Answer::Dropped => DROPPED.to_owned(),
             _ => return,
         };
-        cx.queue(Ask::Say(SaidIn::List, format!("Cannot set its defaults: {}", shown_reason(app, reason))));
+        cx.queue(Ask::Say(SaidIn::List, format!("Cannot set its defaults: {}", shown_reason(app, &reason))));
     }
 }
 

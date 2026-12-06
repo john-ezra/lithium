@@ -14,9 +14,11 @@ use crate::theme;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{Account, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
-use lithium_protocol::{Account, DaemonMessage, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_client::response::Response;
+use lithium_client::response::project::ProjectResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -227,8 +229,8 @@ pub struct Settings {
     room: Room,
     /// Whether the projects list had the keys as Settings opened, which it gives them back to.
     from_list: bool,
-    /// The tickets the removals asked are answered under.
-    removals: Vec<Ticket>,
+    /// The tickets the removals asked are answered under, with the name each project shows by.
+    removals: Vec<(Ticket, String)>,
 }
 
 impl Settings {
@@ -595,8 +597,8 @@ impl Dialog for Settings {
 
 impl Settings {
     fn remove(&mut self, project: ProjectAt, named: String, cx: &mut dyn Context) {
-        match cx.remove_project(project, named) {
-            Some(ticket) => self.removals.push(ticket),
+        match cx.remove_project(project) {
+            Some(ticket) => self.removals.push((ticket, named)),
             None => self.tell("Not removed, as the daemon could not be reached."),
         }
     }
@@ -636,15 +638,15 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some(at) = self.removals.iter().position(|asked| *asked == ticket) else { return };
-        self.removals.remove(at);
+        let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else { return };
+        let (_, named) = self.removals.remove(at);
         let reason = match answer {
-            Answer::Said(DaemonMessage::Refused { reason }) => reason,
+            Answer::Response(Response::Project(ProjectResponse::Removed)) => return cx.queue(Ask::Removed(named)),
+            Answer::Response(Response::Refused(reason)) => reason,
             Answer::Dropped => return cx.queue(Ask::Say(SaidIn::List, REMOVE_DROPPED.to_owned())),
-            // Removed, the shell has taken it as told and said so.
             _ => return,
         };
-        let said = format!("Cannot remove it: {}", shown_reason(app, reason));
+        let said = format!("Cannot remove it: {}", shown_reason(app, &reason));
         if cx.model().has_keys() {
             self.tell(&said);
         }

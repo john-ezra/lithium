@@ -383,6 +383,8 @@ pub enum Ask {
     ChooseDefaults(ProjectAt),
     /// Said in the place's own notice line, where the shell puts it as [`SaidIn`] says.
     Say(SaidIn, String),
+    /// The projects list says the project, by the name it showed by, is removed.
+    Removed(String),
     /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
     /// thread's page follows once it has.
     Start {
@@ -467,9 +469,9 @@ pub trait Context {
     }
 
     /// The ticket its answer comes back to [`Feature::heard`] under, once handed to the link, and the project shows as being
-    /// removed, wherever it is read, until the daemon answers. `named` is the name it shows by, which the removal is said under.
-    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
-        let ticket = self.model().daemons.remove_project(project, named)?;
+    /// removed, wherever it is read, until the daemon answers.
+    fn remove_project(&mut self, project: ProjectAt) -> Option<Ticket> {
+        let ticket = self.model().daemons.remove_project(project)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
         Some(ticket)
     }

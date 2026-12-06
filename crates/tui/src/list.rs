@@ -23,11 +23,14 @@ use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::project::ProjectResponse;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use lithium_protocol::{
-    Action, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
-    PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadPlace, ThreadState,
-    ThreadSummary, UncommittedCounts,
+    Action, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge, PullRequestStanding,
+    RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary,
+    UncommittedCounts,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -75,7 +78,8 @@ enum Awaiting {
     },
     RenameProject,
     Delete(ThreadAt),
-    RemoveProject,
+    /// With the name it shows by, which the removal is said under.
+    RemoveProject(String),
     /// With the thread's title, which the project takes.
     TurnIntoProject(String),
     /// With the folder as typed, to ask for again where the daemon does not add it.
@@ -2683,8 +2687,8 @@ impl List {
     }
 
     fn ask_removal(&mut self, app: &App, project: ProjectAt, cx: &mut dyn Context) {
-        match cx.remove_project(project, self.named(app, project)) {
-            Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::RemoveProject),
+        match cx.remove_project(project) {
+            Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::RemoveProject(self.named(app, project))),
             None => self.tell("Not removed, as the daemon could not be reached.".to_owned()),
         }
     }
@@ -2809,16 +2813,17 @@ impl Feature for List {
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(awaited) = self.awaiting.remove(&ticket) else { return };
         match (awaited, answer) {
-            (Awaiting::Organize { thread, change, leaving }, Answer::Said(DaemonMessage::Organized { thread: id }))
-                if *id == thread.id =>
-            {
+            (
+                Awaiting::Organize { thread, change, leaving },
+                Answer::Response(Response::Thread(ThreadResponse::Organized)),
+            ) => {
                 self.organized(app, thread, &change);
                 if let Some(then) = leaving {
                     cx.queue(Ask::Leave { thread, to: self.first_open(&then) });
                 }
             }
-            (Awaiting::Organize { thread, change, .. }, Answer::Said(DaemonMessage::Refused { reason })) => {
-                if let Some(said) = self.not_organized(app, thread, &change, reason) {
+            (Awaiting::Organize { thread, change, .. }, Answer::Response(Response::Refused(reason))) => {
+                if let Some(said) = self.not_organized(app, thread, &change, &reason) {
                     self.tell_of(thread, said, cx);
                 }
             }
@@ -2830,52 +2835,54 @@ impl Feature for List {
                     self.shelved();
                 }
             }
-            (Awaiting::RenameProject, Answer::Said(DaemonMessage::Refused { reason })) => {
-                self.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
+            (Awaiting::RenameProject, Answer::Response(Response::Refused(reason))) => {
+                self.tell(format!("Cannot rename it: {}", shown_reason(app, &reason)));
             }
             (Awaiting::RenameProject, Answer::Dropped) => {
                 self.tell(format!("Cannot rename it: {}", shown_reason(app, DROPPED)));
             }
-            (Awaiting::Delete(thread), Answer::Said(DaemonMessage::Deleted { thread: id, not_removed }))
-                if *id == thread.id =>
-            {
+            (Awaiting::Delete(thread), Answer::Response(Response::Thread(ThreadResponse::Deleted(not_removed)))) => {
                 if let Some(started_by) = self.deleted(app, thread, not_removed.as_deref()) {
                     cx.queue(Ask::Forget(started_by));
                 }
             }
-            (Awaiting::Delete(thread), Answer::Said(DaemonMessage::Deleted { .. })) => self.not_deleted(thread),
-            (Awaiting::Delete(thread), Answer::Said(DaemonMessage::Refused { reason })) => {
+            (Awaiting::Delete(thread), Answer::Response(Response::Refused(reason))) => {
                 self.not_deleted(thread);
-                self.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
+                self.tell(format!("Cannot delete it: {}", shown_reason(app, &reason)));
             }
-            (Awaiting::RemoveProject, Answer::Said(DaemonMessage::Refused { reason })) => {
-                self.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
+            (Awaiting::RemoveProject(named), Answer::Response(Response::Project(ProjectResponse::Removed))) => {
+                self.removed(&named);
             }
-            (Awaiting::RemoveProject, Answer::Dropped) => self.tell(REMOVE_DROPPED.to_owned()),
-            (Awaiting::TurnIntoProject(title), Answer::Said(DaemonMessage::Project { .. })) => self.turned(app, &title),
-            (Awaiting::TurnIntoProject(_), Answer::Said(DaemonMessage::Refused { reason })) => {
-                self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));
+            (Awaiting::RemoveProject(_), Answer::Response(Response::Refused(reason))) => {
+                self.tell(format!("Cannot remove it: {}", shown_reason(app, &reason)));
             }
-            (Awaiting::AddProject(_), Answer::Said(DaemonMessage::Project { project })) => {
+            (Awaiting::RemoveProject(_), Answer::Dropped) => self.tell(REMOVE_DROPPED.to_owned()),
+            (Awaiting::TurnIntoProject(title), Answer::Response(Response::Project(ProjectResponse::Project(_)))) => {
+                self.turned(app, &title);
+            }
+            (Awaiting::TurnIntoProject(_), Answer::Response(Response::Refused(reason))) => {
+                self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, &reason)));
+            }
+            (Awaiting::AddProject(_), Answer::Response(Response::Project(ProjectResponse::Project(project)))) => {
                 if cx.model().has_keys() {
                     cx.queue(Ask::Enter(ProjectAt::new(machine, project.id)));
                 }
             }
-            (Awaiting::AddProject(folder), Answer::Said(DaemonMessage::Refused { reason })) => {
-                self.not_added(app, machine, &folder, reason, cx);
+            (Awaiting::AddProject(folder), Answer::Response(Response::Refused(reason))) => {
+                self.not_added(app, machine, &folder, &reason, cx);
             }
             (Awaiting::AddProject(folder), Answer::Dropped) => self.not_added(app, machine, &folder, DROPPED, cx),
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
             }
-            (Awaiting::NoProject, Answer::Said(DaemonMessage::Project { project })) => {
+            (Awaiting::NoProject, Answer::Response(Response::Project(ProjectResponse::Project(project)))) => {
                 // Where the page's new thread is starting, the page stays and so does the row chosen.
                 if !cx.model().starting() {
                     self.choose_project(ProjectAt::new(machine, project.id));
                 }
-                cx.queue(Ask::New { machine, folder: project.folder.clone(), text: None });
+                cx.queue(Ask::New { machine, folder: project.folder, text: None });
             }
-            (Awaiting::NoProject, Answer::Said(DaemonMessage::Refused { reason })) => self.not_alone(app, reason, cx),
+            (Awaiting::NoProject, Answer::Response(Response::Refused(reason))) => self.not_alone(app, &reason, cx),
             (Awaiting::NoProject, Answer::Dropped) => self.not_alone(app, DROPPED, cx),
             _ => {}
         }

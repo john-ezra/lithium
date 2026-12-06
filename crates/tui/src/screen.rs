@@ -52,6 +52,7 @@ use lithium_client::link::{DROPPED, Disconnected, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
@@ -715,18 +716,33 @@ impl Screen {
         }
     }
 
-    /// To the feature that hears the ticket. An answer changes nothing the library holds, so nothing else on screen is
-    /// caught up with it. Only a feature heard a command whose answers are read, as only one hears them.
+    /// To the feature that hears the ticket, or the screen's own deletion of a side chat. What an answer changes of what
+    /// the library holds is told as a change, so nothing else on screen is caught up with it here.
     fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
-        let by = match self.asked.get(&ticket) {
-            Some(PendingRequest::Heard { by, .. }) => by.clone(),
+        let by = match self.asked.remove(&ticket) {
+            Some(PendingRequest::Heard { by, .. }) => by,
+            Some(PendingRequest::Delete(id)) => {
+                return self.side_chat_deleted(app, ThreadAt::new(ticket.machine(), id), response);
+            }
             _ => return unheard(ticket),
         };
-        self.asked.remove(&ticket);
         match self.heard_by(app, &by, ticket, ticket.machine(), feature::Answer::Response(response)) {
             Reached::Acted => {}
             Reached::Gone => self.daemons.stop_reading(ticket),
             Reached::NotAFeature => unheard(ticket),
+        }
+    }
+
+    fn side_chat_deleted(&mut self, app: &App, id: ThreadAt, response: Response) {
+        match response {
+            Response::Thread(ThreadResponse::Deleted(not_removed)) => {
+                if let Some(started_by) = self.list.deleted(app, id, not_removed.as_deref()) {
+                    self.forget(started_by);
+                }
+                self.list_changed(app);
+            }
+            Response::Refused(reason) => self.refused(app, id.machine, PendingRequest::Delete(id.id), &reason),
+            _ => {}
         }
     }
 
@@ -766,10 +782,6 @@ impl Screen {
                 self.marks.page(app);
             }
             ReceiveOutcome::Answered(ticket) => self.answered(app, machine, ticket, message),
-            ReceiveOutcome::Removed(named, ticket) => {
-                self.list.removed(&named);
-                self.answered(app, machine, ticket, message);
-            }
             // Heard once, unless the feature keeps hearing it; where it is not yet a feature, its answers go where they
             // went before.
             ReceiveOutcome::Requested(ticket) => {
@@ -1922,6 +1934,10 @@ impl Screen {
                 Ask::Say(SaidIn::List, said) => {
                     self.list.tell(said);
                     self.list_changed(app);
+                }
+                Ask::Removed(named) => {
+                    self.list.removed(&named);
+                    self.marks.list(app);
                 }
                 Ask::Say(SaidIn::Settings, said) if self.stack().dialog() == Some(DialogKind::Settings) => {
                     self.dialogs.borrow_mut().settings.tell(&said);
@@ -4701,8 +4717,8 @@ impl Context for Screen {
         self.queued.push(ask);
     }
 
-    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
-        let ticket = self.daemons.remove_project(project, named)?;
+    fn remove_project(&mut self, project: ProjectAt) -> Option<Ticket> {
+        let ticket = self.daemons.remove_project(project)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
         self.removal_asked = true;
         Some(ticket)

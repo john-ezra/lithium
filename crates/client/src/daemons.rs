@@ -170,12 +170,15 @@ enum Awaited {
     Start,
     /// Beside `parent`, with the message it is sent first, which goes back to the parent's box if it is not made.
     SideChat(ThreadId, Option<SubmittedMessage>),
-    /// As [`Awaited::Answer`], of the project being removed, with the name it showed by, which it is not listed under
-    /// by the time it is removed.
-    Removing {
-        project: ProjectId,
-        named: String,
-    },
+    /// As [`Awaited::Command`], of the project being removed.
+    Removing(ProjectId),
+}
+
+impl Awaited {
+    /// Whether its answers are read into responses.
+    fn read(&self) -> bool {
+        matches!(self, Self::Command | Self::Removing(_))
+    }
 }
 
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
@@ -327,8 +330,6 @@ pub enum ReceiveOutcome {
     /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked. A thread the
     /// message opened is followed, with its copy held.
     Answered(Option<Ticket>),
-    /// As [`ReceiveOutcome::Answered`], and the project the app asked to remove, by the name it showed by, is removed.
-    Removed(String, Option<Ticket>),
     /// The daemon refused the rewind to this message, which is no longer awaited.
     NotRewound(ThreadAt, ItemId),
     /// The message answers, or tells how far along is, what the app sent under this ticket through
@@ -501,14 +502,13 @@ impl Daemons {
     /// as [`Notice::Said`], as an answer to a command whose answers are not read is.
     pub fn stop_reading(&mut self, ticket: Ticket) {
         let Some(machine) = ticket.link() else { return };
-        self.answered_if(machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
+        self.answered_if(machine, Some(RequestId(ticket.request)), Awaited::read);
     }
 
     /// Whether the request's answers are read into responses.
     fn reads(&self, machine: Machine, request: RequestId) -> bool {
         let asked = self.asked.borrow();
-        let awaited = asked.get(&machine).and_then(|asked| asked.get(&request));
-        matches!(awaited, Some(Awaited::Command))
+        asked.get(&machine).and_then(|asked| asked.get(&request)).is_some_and(Awaited::read)
     }
 
     /// Of a command the daemon does not answer, once handed to the link.
@@ -730,28 +730,23 @@ impl Daemons {
                 self.unlist_project(machine, *project);
                 ReceiveOutcome::Nothing
             }
-            // Also told, under no request, of what another client asked.
+            // Read as responses where they answer, and folded here, as they are also told, under no request, of what
+            // another client asked.
             DaemonMessage::Project { project } => {
                 self.list_project(machine, project);
-                self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::ProjectRemoved { project } => {
                 self.unlist_project(machine, *project);
-                match self.answered(machine, request) {
-                    Some(Awaited::Removing { project: asked, named }) if asked == *project => {
-                        ReceiveOutcome::Removed(named, request.map(|request| Ticket::of(machine, request)))
-                    }
-                    _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
-                }
+                ReceiveOutcome::Nothing
             }
             // Gone on the answer, as an app shows it gone, not only when the `Unlisted` that follows comes.
             DaemonMessage::Deleted { thread, .. } => {
                 self.unlist(machine, *thread);
-                self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+                ReceiveOutcome::Nothing
             }
-            DaemonMessage::Organized { .. } | DaemonMessage::AccountChanged { .. } => {
+            DaemonMessage::Organized { .. } => ReceiveOutcome::Nothing,
+            DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
@@ -854,7 +849,7 @@ impl Daemons {
         let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
         for (id, awaited) in asked {
             match awaited {
-                Awaited::Answer | Awaited::Command | Awaited::Opening(_) | Awaited::Removing { .. } => {
+                Awaited::Answer | Awaited::Command | Awaited::Opening(_) | Awaited::Removing(_) => {
                     unanswered.push(Ticket::of(machine, id))
                 }
                 Awaited::SideChat(parent, first) => {
@@ -1640,18 +1635,17 @@ impl Daemons {
         })
     }
 
-    /// As [`Self::ask`], and the project shows as being removed until the daemon answers. `named` is the name it
-    /// shows by.
-    pub fn remove_project(&self, project: ProjectAt, named: String) -> Option<Ticket> {
+    /// As [`Self::command_read`], and the project shows as being removed until the daemon answers.
+    pub fn remove_project(&self, project: ProjectAt) -> Option<Ticket> {
         let remove = ClientMessage::RemoveProject { project: project.id };
-        let removing = Awaited::Removing { project: project.id, named };
+        let removing = Awaited::Removing(project.id);
         self.awaiting(project.machine, remove, removing).map(|request| Ticket::of(project.machine, request))
     }
 
     pub fn removing(&self, project: ProjectAt) -> bool {
         let asked = self.asked.borrow();
         let awaited = asked.get(&project.machine).into_iter().flat_map(|asked| asked.values());
-        awaited.into_iter().any(|awaited| matches!(awaited, Awaited::Removing { project: id, .. } if *id == project.id))
+        awaited.into_iter().any(|awaited| matches!(awaited, Awaited::Removing(id) if *id == project.id))
     }
 
     /// `shown` is the name the branch shows by until the daemon answers.
