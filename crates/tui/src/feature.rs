@@ -188,6 +188,8 @@ pub enum Ask {
     Draw,
     /// Every pane beside the page is placed and drawn again.
     DrawPanes,
+    /// Whatever more comes back under the ticket is no longer heard.
+    StopHearing(Ticket),
 }
 
 /// Lent to a feature for one call.
@@ -222,6 +224,12 @@ pub trait Context {
     /// drop first, [`Answer::Dropped`].
     fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
         self.queue(Ask::Hear(ticket, Some(machine)));
+    }
+
+    /// Of a request still heard that the feature no longer waits on, so that nothing more reaches it, the link dropping
+    /// included.
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.queue(Ask::StopHearing(ticket));
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.

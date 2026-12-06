@@ -2475,6 +2475,9 @@ impl Screen {
                     instance => self.draw_again(app, instance, None),
                 },
                 Ask::DrawPanes => self.draw_companions(app),
+                Ask::StopHearing(ticket) => {
+                    self.asked.remove(&ticket);
+                }
             }
         }
     }
@@ -3712,7 +3715,7 @@ impl Screen {
     /// The dialog shows over what showed, the column with the keys staying beneath it.
     fn cover(&mut self, app: &App, kind: DialogKind) {
         match self.over.dialog.take() {
-            Some(shown) => self.hide(shown),
+            Some(shown) => self.hide(app, shown),
             None if self.over.beneath == Some(Column::Threads) => self.list.hide(),
             None => {}
         }
@@ -3740,7 +3743,7 @@ impl Screen {
         let beneath = self.over.beneath.replace(column);
         self.tell_showing(app);
         if let Some(dialog) = dialog {
-            self.hide(dialog);
+            self.hide(app, dialog);
         }
         // A column a dialog showed over keeps its place as it gets the keys back.
         if let Some(beneath) = beneath.filter(|beneath| dialog.is_none() || *beneath != column) {
@@ -4946,7 +4949,7 @@ impl Screen {
             None => self.over.beneath == Some(Column::Details),
         };
         if about && let Some(kind) = self.over.dialog.take() {
-            self.hide(kind);
+            self.hide(app, kind);
         }
         let companions = self.panes.close_all();
         for companion in &companions {
@@ -4990,12 +4993,16 @@ impl Screen {
     }
 
     /// The palette and the keys view hide what they went over as they go.
-    fn hide(&mut self, kind: DialogKind) {
-        self.dialogs.borrow_mut().get_mut(kind).hide();
+    fn hide(&mut self, app: &App, kind: DialogKind) {
+        self.lend(app, kind, |dialogs, around| {
+            let dialog = dialogs.get_mut(kind);
+            dialog.hide();
+            dialog.hidden(app, around);
+        });
         if matches!(kind, DialogKind::Search | DialogKind::Keys)
             && let Some((Some(from), _)) = self.over.searched_from.take()
         {
-            self.hide(from);
+            self.hide(app, from);
         }
     }
 
@@ -5080,7 +5087,7 @@ impl Screen {
         self.wanted = None;
         self.acting = false;
         if let Some(dialog) = self.over.dialog.take() {
-            self.hide(dialog);
+            self.hide(app, dialog);
         }
         if let Some(column) = self.over.beneath.take() {
             self.hide_column(column);
@@ -6153,7 +6160,7 @@ impl Screen {
     /// The palette or the keys view goes, and what it went over shows again as it was.
     fn put_away(&mut self, app: &App) {
         let Some((dialog, focused)) = self.over.searched_from.take() else { return self.reveal(app) };
-        self.hide(DialogKind::Search);
+        self.hide(app, DialogKind::Search);
         self.over.dialog = dialog;
         if let Some(dialog) = dialog {
             self.dialogs.borrow().get(dialog).view().visible(true);
