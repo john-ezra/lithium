@@ -1821,27 +1821,6 @@ impl Screen {
         taken.unwrap_or(false)
     }
 
-    /// Its box is emptied once the message is sent.
-    fn send_to(&mut self, app: &App, id: ThreadAt, text: &str, steer: Option<ItemId>) {
-        if !self.up(id.machine) || !self.daemons.follows(id) {
-            return;
-        }
-        if text.trim().is_empty() {
-            if self.holds_queue(id) {
-                self.resume(app, id);
-            }
-            return;
-        }
-        match self.daemons.submit(id, text, Vec::new(), Vec::new(), steer) {
-            Ok(()) => {
-                self.daemons.unsent_mut().type_in(DraftOf::Thread(id), "");
-                self.show_draft(DraftOf::Thread(id));
-            }
-            Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
-        }
-        self.refresh(app);
-    }
-
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> KeyResolution {
         let context = self.context();
         self.keys.borrow().pressed(key, self.place(), works, |name| context.holds(name))
@@ -2425,15 +2404,6 @@ impl Screen {
                     instance => self.draw_again(app, instance, None),
                 },
                 Ask::DrawPanes => self.draw_companions(app),
-                Ask::Comment(comment) => {
-                    self.daemons.unsent_mut().comment(page_of(self.on, &self.shown), comment);
-                    self.refresh(app);
-                }
-                Ask::Uncomment(comment) => {
-                    self.daemons.unsent_mut().uncomment(page_of(self.on, &self.shown), &comment);
-                    self.refresh(app);
-                }
-                Ask::Send { thread, text, steer } => self.send_to(app, thread, &text, steer),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
                 Ask::StopHearing(ticket) => {
                     self.asked.remove(&ticket);
@@ -5346,10 +5316,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    fn holds_queue(&self, id: ThreadAt) -> bool {
-        self.daemons.thread(id).is_some_and(|thread| thread.holds_queue())
-    }
-
     /// The project of the page shown is the one a new thread starts in where nothing else says. A thread without a
     /// project is in none to come back to.
     fn use_project(&mut self) {
@@ -5398,11 +5364,6 @@ impl Screen {
         let (folder, agent) = self.project_here();
         let new = self.new_from_here(self.on, agent, folder);
         _ = self.show_page(app, self.on, Showing::New(Box::new(new)));
-    }
-
-    fn resume(&mut self, app: &App, id: ThreadAt) {
-        self.daemons.send(id.machine, ClientMessage::Resume { thread: id.id });
-        self.refresh(app);
     }
 
     fn editing(&self) -> Option<(ThreadId, ItemId)> {

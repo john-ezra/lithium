@@ -17,7 +17,8 @@ use crate::page;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::{ClientMessage, ItemKind, Thread};
+use lithium_client::unsent::DraftOf;
+use lithium_protocol::{ClientMessage, ItemId, ItemKind, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -326,6 +327,34 @@ impl ChildPane {
         true
     }
 
+    /// As the page's message box sends: what is typed joins the turn running, and with nothing typed, a queue the thread
+    /// holds is let go.
+    fn send(&self, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) {
+        let (reachable, holds_queue) = {
+            let model = cx.model();
+            let holds_queue = model.thread(self.id).is_some_and(|thread| thread.holds_queue());
+            (model.up(self.id.machine) && model.follows(self.id), holds_queue)
+        };
+        if !reachable {
+            return;
+        }
+        if text.trim().is_empty() {
+            if holds_queue {
+                cx.send(self.id.machine, ClientMessage::Resume { thread: self.id.id });
+                cx.queue(Ask::Refresh);
+            }
+            return;
+        }
+        match cx.daemons().submit(self.id, text, Vec::new(), Vec::new(), steer) {
+            Ok(()) => {
+                cx.daemons().unsent_mut().type_in(DraftOf::Thread(self.id), "");
+                self.writing.set_text("");
+            }
+            Err(error) => cx.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
+        }
+        cx.queue(Ask::Refresh);
+    }
+
     /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
     fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         let text = self.writing.text();
@@ -335,7 +364,7 @@ impl ChildPane {
         let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         match () {
             () if took => {}
-            () if key.matches("enter") => cx.queue(Ask::Send { thread: self.id, text, steer }),
+            () if key.matches("enter") => self.send(&text, steer, cx),
             () if key.matches("escape") => match finding {
                 Some(finding) => finding.borrow_mut().end_find(app),
                 None => {

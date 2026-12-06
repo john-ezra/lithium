@@ -13,7 +13,6 @@ use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
-use lithium_client::comments::Comment;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
@@ -316,17 +315,6 @@ pub enum Ask {
     Draw,
     /// Every pane beside the page is placed and drawn again.
     DrawPanes,
-    /// The comment goes on the page's next message.
-    Comment(Comment),
-    /// The comment comes off the page's next message.
-    Uncomment(Comment),
-    /// What is typed goes to the thread as the user's message, joining the turn `steer` while it runs. Nothing typed
-    /// lets go a queue the thread holds.
-    Send {
-        thread: ThreadAt,
-        text: String,
-        steer: Option<ItemId>,
-    },
     /// The pane shows beside the page, opening it.
     OpenPane(Companion),
     /// Whatever more comes back under the ticket is no longer heard.

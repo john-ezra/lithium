@@ -337,8 +337,16 @@ impl CompanionPane for Changes {
                 }
             }
             // The thread shown is the one whose changes show.
-            Some(ChangesRequest::Comment(comment)) => around.queue(Ask::Comment(comment)),
-            Some(ChangesRequest::Uncomment(comment)) => around.queue(Ask::Uncomment(comment)),
+            Some(ChangesRequest::Comment(comment)) => {
+                let page = around.model().page();
+                around.daemons().unsent_mut().comment(page, comment);
+                around.queue(Ask::Refresh);
+            }
+            Some(ChangesRequest::Uncomment(comment)) => {
+                let page = around.model().page();
+                around.daemons().unsent_mut().uncomment(page, &comment);
+                around.queue(Ask::Refresh);
+            }
             None => {}
         }
         around.draw_panes();
