@@ -5179,7 +5179,7 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = self.list_here(&folder, agent.as_deref(), project);
-        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&Instance::List)));
+        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id(), self.keyed(&Instance::List)));
         let chosen = self.list.key(app, key, &here, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::List, asks);
