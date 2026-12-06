@@ -3,15 +3,18 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
-use crate::fit::{cut_end, wrapped};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Ask, Context, Feature, SaidIn};
+use crate::fit::{cut_end, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_client::machine::ProjectAt;
-use lithium_protocol::{ClientMessage, Project, ProjectAction};
+use lithium_client::daemons::Ticket;
+use lithium_client::link::DROPPED;
+use lithium_client::machine::{Machine, ProjectAt};
+use lithium_protocol::{ClientMessage, DaemonMessage, Project, ProjectAction};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -61,6 +64,8 @@ pub struct SetupPage {
     room: Room,
     /// Whose setup command shows.
     project: Option<ProjectAt>,
+    /// The tickets that a setup command saved comes back under.
+    saving: Vec<Ticket>,
 }
 
 impl SetupPage {
@@ -94,6 +99,7 @@ impl SetupPage {
             actions: Vec::new(),
             room: room.clone(),
             project: None,
+            saving: Vec::new(),
         }
     }
 
@@ -198,9 +204,12 @@ impl Dialog for SetupPage {
             Some(SetupChoice::Actions(actions)) => {
                 let project = self.project.expect("the setup command shows only of a project");
                 let set = ClientMessage::SetProjectActions { project: project.id, actions };
-                match around.ask_awaiting(project.machine, set, DialogRequest::SetActions) {
-                    true => DialogOutcome::Settings(None),
-                    false => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
+                match around.ask(project.machine, set) {
+                    Some(ticket) => {
+                        self.saving.push(ticket);
+                        DialogOutcome::Settings(None)
+                    }
+                    None => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
                 }
             }
             None => DialogOutcome::Took,
@@ -224,5 +233,29 @@ impl Dialog for SetupPage {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         SetupPage::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+/// It owns no command yet, but hears whether the daemon kept a setup command saved, and says why not in Settings, which
+/// the page goes back to on saving.
+impl Feature for SetupPage {
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(at) = self.saving.iter().position(|asked| *asked == ticket) else { return };
+        self.saving.remove(at);
+        let reason = match answer {
+            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
+            Answer::Dropped => DROPPED,
+            _ => return,
+        };
+        let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
+        cx.queue(Ask::Say(SaidIn::Settings, said));
     }
 }
