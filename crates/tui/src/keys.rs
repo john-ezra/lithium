@@ -104,8 +104,8 @@ impl CommandPlace {
 /// their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageOrder {
-    /// Before find and the message box's menu, and never on to the message box, even where the command does nothing
-    /// then.
+    /// After the message box's menu and before find, and never on to the message box, even where the command does
+    /// nothing then.
     First,
     /// Only once find and an edit of a waiting message have had the key, which otherwise goes on to the conversation
     /// and the message box.

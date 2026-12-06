@@ -23,6 +23,7 @@ use crate::{attach, input, page, todos};
 use lithium_client::comments;
 use lithium_client::daemons::ThreadCopy;
 use lithium_client::machine::{ChildLocator, ThreadAt};
+use lithium_client::unsent::DraftOf;
 use lithium_protocol::{
     Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
     Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
@@ -55,6 +56,8 @@ enum Did {
         target: Target,
         elsewhere: bool,
     },
+    /// Taken, with a note for the page.
+    Notes(String),
 }
 
 impl Did {
@@ -71,6 +74,7 @@ impl Did {
             Did::Opens(thread) => cx.open(thread),
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
+            Did::Notes(note) => cx.note(note),
         }
         true
     }
@@ -1398,15 +1402,25 @@ impl Conversation {
 
     /// The keys that answer what asks are never text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        self.did_key(app, key).carried(cx)
+        let carries = {
+            let model = cx.model();
+            let own = ThreadAt::new(model.on(), self.thread.read().id);
+            model.unsent().draft(DraftOf::Thread(own)).carries()
+        };
+        self.did_key(app, key, carries).carried(cx)
     }
 
-    fn did_key(&mut self, app: &App, key: &KeyEvent) -> Did {
-        if let Some(did) = self.links_key(app, key) {
+    /// `carries` is whether this conversation's box holds files or contexts to go with what is typed.
+    fn did_key(&mut self, app: &App, key: &KeyEvent, carries: bool) -> Did {
+        // A reply's words are sent alone, so they are not sent while the box holds more to go with them.
+        if key.matches("enter") && !self.typed.trim().is_empty() && carries && self.takes_words() {
+            return Did::Notes(WORDS_ALONE.to_owned());
+        }
+        if let Some(did) = self.did_choose(app, key) {
             return did;
         }
-        if let Some(did) = self.did_read(app, key) {
-            return did;
+        if self.scroll_key(key) {
+            return Did::Taken;
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
             Some(RequestKind::Request) => self.request_key(app, key),
@@ -1520,6 +1534,19 @@ impl Conversation {
     /// Only the keys that move through the conversation, none that answers what it asks.
     pub fn read(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         self.did_read(app, key).is_some_and(|did| did.carried(cx))
+    }
+
+    /// While choosing among the steps or the links, what the key does to the choosing. `None` while not choosing, or
+    /// where the key ended it and goes on.
+    fn did_choose(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
+        if let Some(did) = self.links_key(app, key) {
+            return Some(did);
+        }
+        // The steps chosen among stay chosen as the conversation scrolls.
+        if self.chooses_steps() && self.scroll_key(key) {
+            return Some(Did::Taken);
+        }
+        self.steps_key(app, key)
     }
 
     fn did_read(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
@@ -2837,6 +2864,8 @@ const REQUEST_HINTS: &[Hint] =
 
 /// Never text, whether or not anything asks.
 const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
+
+const WORDS_ALONE: &str = "Send approval feedback without attachments or added context.";
 
 fn request_hints(request: &Item) -> &'static [Hint] {
     let session = request.request.as_ref().is_some_and(|request| request.takes.session);
