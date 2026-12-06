@@ -2681,7 +2681,8 @@ impl List {
     }
 }
 
-/// Its commands act on the row chosen, so only while it has the keys, but for settling the thread the page shows.
+/// Its commands act on the row chosen, so only while it has the keys, but for settling the thread the page shows and
+/// starting one without a project.
 impl Feature for List {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
