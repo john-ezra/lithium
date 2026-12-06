@@ -225,7 +225,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::Host, "composer.host", &["alt+h"], CommandPlace::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"])),
     first(entry(Command::CycleHost, "composer.cycleHost", &[], CommandPlace::PageOrList, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"])),
     first(entry(Command::Branch, "composer.branch", &["alt+j"], CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),
-    first(entry(Command::Worktree, "composer.workspace", &["alt+w"], CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"])),
+    owned(Owner::Dialog(DialogKind::Chooser), first(entry(Command::Worktree, "composer.workspace", &["alt+w"], CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]))),
     first(entry(Command::Terminal, "terminal.toggle", &["alt+t"], CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"])),
     first(entry(Command::SplitRight, "pane.splitRight", &["alt+\\"], CommandPlace::PageOrList, "split", "Split pane left and right", &["split", "pane", "new", "side by side", "vertical"])),
     first(entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+\\"], CommandPlace::PageOrList, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"])),

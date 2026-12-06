@@ -161,6 +161,11 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Whether the page shows a new thread that can start in a new worktree.
+    pub fn offers_worktree(&self) -> bool {
+        self.shown.is_none() && self.daemons.offers_worktree(self.on)
+    }
+
     /// What the next message of the thread shown would run on, or what the new thread would.
     pub fn selection(&self) -> Option<Selection> {
         match self.shown {
@@ -221,6 +226,9 @@ pub enum Ask {
     NewHere,
     /// The page is drawn again, as something it shows changed.
     Refresh,
+    /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
+    /// message box takes the keyboard.
+    ShowWorktree(bool),
 }
 
 /// Lent to a feature for one call.

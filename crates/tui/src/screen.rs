@@ -1971,7 +1971,6 @@ impl Screen {
                 !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
             }
             Command::Git => thread.is_some() && !self.alone(),
-            Command::Worktree => choosing && self.offers_workspace(),
             Command::Project => matches!(&*self.shown, PageContents::New(new) if !new.starting()),
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
@@ -2170,12 +2169,6 @@ impl Screen {
                 self.list_chose(app, chosen);
             }
             Command::Git => self.show_actions(app),
-            Command::Worktree => {
-                let wants = !self.wants_worktree();
-                self.daemons.unsent_mut().want_worktree(wants);
-                self.choice.show(wants, &self.message_box.message);
-                self.refresh(app);
-            }
             Command::Project => self.show_project_picker(app),
             Command::Host => self.show_run_context(app),
             Command::Branch => self.show_branch_picker(app),
@@ -2418,6 +2411,7 @@ impl Screen {
                 Ask::ClearNotes => self.notes.clear(),
                 Ask::NewHere => self.new_in_project(app),
                 Ask::Refresh => self.refresh(app),
+                Ask::ShowWorktree(on) => self.choice.show(on, &self.message_box.message),
             }
         }
     }
@@ -3070,12 +3064,8 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// A new worktree already chosen stays offered where the daemon later says there is no repository, and goes with
-    /// the first message for the daemon to refuse, rather than start the thread in the folder unasked.
     fn offers_workspace(&self) -> bool {
-        let Some(new) = self.new_shown() else { return false };
-        let outside = self.head_of(&new) == Some(GitStanding::Outside);
-        !new.folder.is_empty() && !self.alone() && (!outside || self.wants_worktree())
+        self.model().offers_worktree()
     }
 
     fn ask_head(&mut self) {
@@ -5929,7 +5919,6 @@ impl Screen {
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             Command::PreviousAgents if self.previous_open() => "Hide previous agents",
             _ if self.lists(command) => self.list.title(app, command),
-            Command::Worktree if self.wants_worktree() => "Start without a worktree",
             Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {
                 "Un-settle thread"
             }

@@ -920,6 +920,17 @@ impl Daemons {
         Some(self.chosen(id).unwrap_or_else(|| waiting.unwrap_or(held).clone()))
     }
 
+    /// Whether the new thread on `machine` can start in a new worktree: it has a folder, in a project, which the daemon
+    /// has not said is outside a repository. A new worktree already chosen stays offered where the daemon later says
+    /// there is no repository, and goes with the first message for the daemon to refuse, rather than start the thread
+    /// in the folder unasked.
+    pub fn offers_worktree(&self, machine: Machine) -> bool {
+        let new = self.unsent.new_thread();
+        let scratch = self.offered(machine).and_then(|offered| offered.scratch);
+        let outside = self.head(machine, &new.folder) == Some(GitStanding::Outside);
+        !new.folder.is_empty() && scratch.as_ref() != Some(&new.folder) && (!outside || new.worktree)
+    }
+
     /// The branch the new thread's worktree would start from, on `machine`.
     pub fn new_base(&self, machine: Machine) -> Option<String> {
         let new = self.unsent.new_thread();

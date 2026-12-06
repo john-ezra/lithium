@@ -4,7 +4,7 @@ use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogRequest, DialogSur
 use crate::feature::{self, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::machine::{Machine, ProjectAt};
@@ -642,11 +642,25 @@ impl Feature for Chooser {
             Command::Model | Command::Effort | Command::Mode => {
                 choosing(model).is_some() && (model.shown().is_none() || model.allows(Action::Send))
             }
+            Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
             _ => false,
         }
     }
 
+    fn title(&self, _: &App, command: Command, model: &feature::Model) -> &'static str {
+        match command {
+            Command::Worktree if wants_worktree(model) => "Start without a worktree",
+            command => entry_of(command).title,
+        }
+    }
+
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+        if command == Command::Worktree {
+            let wants = !wants_worktree(&cx.model());
+            cx.daemons().unsent_mut().want_worktree(wants);
+            cx.queue(Ask::ShowWorktree(wants));
+            return cx.queue(Ask::Refresh);
+        }
         if choosing(&cx.model()).is_some() {
             self.opening = Some(command);
             cx.cover(DialogKind::Chooser);
@@ -658,6 +672,10 @@ impl Feature for Chooser {
 fn choosing(model: &feature::Model) -> Option<(Selection, String)> {
     let chooses = model.reachable() && !model.unsent().starting();
     Some((model.selection().filter(|_| chooses)?, model.agent()?))
+}
+
+fn wants_worktree(model: &feature::Model) -> bool {
+    model.shown().is_none() && model.unsent().new_thread().worktree
 }
 
 /// The thread shown takes the choice from its next message, or the new thread takes the part chosen.
