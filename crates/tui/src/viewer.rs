@@ -728,7 +728,7 @@ impl CompanionPane for FilePane {
         companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal, Command::Find])
     }
 
-    fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
+    fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         self.read(app, around);
     }
 
@@ -759,7 +759,7 @@ impl CompanionPane for FilePane {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        _around: &PaneSurroundings,
+        _around: &mut PaneSurroundings,
     ) -> Option<PaneOutcome> {
         let said = match message {
             DaemonMessage::File { text, .. } => Ok(text.as_str()),
@@ -788,7 +788,7 @@ impl CompanionPane for FilePane {
         Some(self)
     }
 
-    fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
+    fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {
         self.unanswered(app, DROPPED);
     }
 }
