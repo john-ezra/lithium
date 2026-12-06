@@ -11,7 +11,7 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::{ProjectAt, ThreadAt};
-use lithium_client::request::Request;
+use lithium_protocol::ClientMessage;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 use lithium_protocol::{FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
 use opentui::input::KeyEvent;
@@ -280,7 +280,7 @@ impl Search {
     }
 
     /// `None` where nothing is to be asked.
-    pub fn due(&mut self, typed: u64) -> Option<Request> {
+    pub fn due(&mut self, typed: u64) -> Option<ClientMessage> {
         if typed != self.typed {
             return None;
         }
@@ -290,7 +290,7 @@ impl Search {
             self.answer = None;
             return None;
         }
-        Some(Request::Search { query })
+        Some(ClientMessage::Search { query })
     }
 
     /// `None` for a search the daemon could not be sent.

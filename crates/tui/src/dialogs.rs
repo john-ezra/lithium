@@ -133,11 +133,11 @@ pub trait DialogSurroundings: Context {
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
-    /// Sends what the daemon answers in turn, and waits for that answer once sent.
+    /// Sends what the daemon answers once, and waits for that answer once sent.
     fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
 }
 
-/// What the daemon answers in turn to what a dialog asked of it.
+/// What a dialog asked of the daemon that it answers once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogRequest {
     SetDefaults,

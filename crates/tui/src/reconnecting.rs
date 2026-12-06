@@ -3,8 +3,8 @@ use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_client::link::Link;
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
-    encode,
+    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, RequestId, SendId, Thread,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use lithiumd::{
     Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
@@ -425,7 +425,7 @@ async fn carry(
         let carried = tokio::select! {
             line = near_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
-                let next = match decode::<ClientMessage>(&line) {
+                let next = match decode::<ClientLine>(&line).map(|line| line.message) {
                     Ok(ClientMessage::Send { text, .. }) => {
                         sent.lock().unwrap().push(text);
                         std::mem::replace(&mut *next.lock().unwrap(), Next::Carry)
@@ -441,7 +441,8 @@ async fn carry(
             line = far_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
                 if muffled {
-                    if let Ok(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { .. }, .. }) = decode(&line) {
+                    let said = decode::<DaemonLine>(&line).map(|line| line.message);
+                    if let Ok(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { .. }, .. }) = said {
                         let _ = telling.send(Told::Kept);
                     }
                     continue;
@@ -471,6 +472,7 @@ async fn carry(
 struct Client {
     lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     writer: tokio::net::unix::OwnedWriteHalf,
+    asked: u64,
 }
 
 impl Client {
@@ -479,15 +481,16 @@ impl Client {
         let mut lines = BufReader::new(reader).lines();
         writer.write_all(&encode(&Hello::current())).await.unwrap();
         lines.next_line().await.unwrap().unwrap();
-        Self { lines, writer }
+        Self { lines, writer, asked: 0 }
     }
 
     async fn send(&mut self, message: ClientMessage) {
-        self.writer.write_all(&encode(&message)).await.unwrap();
+        self.asked += 1;
+        self.writer.write_all(&encode(&ClientLine { id: RequestId(self.asked), message })).await.unwrap();
     }
 
     async fn message(&mut self) -> DaemonMessage {
-        decode(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
+        decode::<DaemonLine>(&self.lines.next_line().await.unwrap().unwrap()).unwrap().message
     }
 
     async fn start(&mut self, places: &Places) -> Thread {

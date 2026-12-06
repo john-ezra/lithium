@@ -17,8 +17,7 @@ use crate::panes::Companion;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
-use lithium_client::request::Request;
-use lithium_protocol::{DaemonMessage, folded};
+use lithium_protocol::{ClientMessage, DaemonMessage, folded};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -776,7 +775,7 @@ impl FilePane {
     pub fn read(&mut self, app: &App, around: &PaneSurroundings) {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
-        let asked = Request::File { thread: thread.id, path: self.id.path() };
+        let asked = ClientMessage::File { thread: thread.id, path: self.id.path() };
         let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
         self.ask(ticket);
         if ticket.is_none() {
@@ -789,7 +788,7 @@ impl FilePane {
 mod tests {
     use crate::screen::StartPage;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage};
+    use lithium_protocol::{ClientMessage, DaemonLine, DaemonMessage};
 
     /// The same path may name a file on each machine, and only the thread's own is the one it meant.
     #[test]
@@ -817,15 +816,12 @@ mod tests {
     fn a_line_past_the_end_opens_the_file_at_its_end() {
         let mut thread = earlier();
         thread.items[1].text = "Changed `src/main.rs:12`.".to_owned();
-        let (app, sent) = showing(160, 24, thread);
+        let (app, _) = showing(160, 24, thread);
         app.press("alt+u");
         app.press("enter");
-        let request = sent.borrow().iter().find_map(|message| match message {
-            ClientMessage::File { request, .. } => Some(*request),
-            _ => None,
-        });
+        let request = request_of(|message| matches!(message, ClientMessage::File { .. }));
         let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
-        app.proxy().send(DaemonMessage::File { thread: THREAD, request: request.unwrap(), text }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::File { thread: THREAD, text })).unwrap();
 
         let shown = app.render().text();
         assert!(shown.contains("10 line 10"), "not at its end:\n{shown}");

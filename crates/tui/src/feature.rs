@@ -12,7 +12,6 @@ use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::request::Request;
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
 use opentui::prelude::App;
@@ -144,8 +143,8 @@ pub trait Context {
         self.model().daemons.send(machine, message)
     }
 
-    /// Of a message the daemon answers in turn, the ticket its answer comes back to [`Feature::heard`] under, once
-    /// handed to the link.
+    /// Of a message the daemon answers once, the ticket its answer comes back to [`Feature::heard`] under, once handed
+    /// to the link.
     fn ask(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
         let ticket = self.model().daemons.ask(machine, message)?;
         self.queue(Ask::Hear(ticket, Some(machine)));
@@ -154,8 +153,8 @@ pub trait Context {
 
     /// The ticket every answer to the request comes back to [`Feature::heard`] under, once handed to the link, until
     /// the link drops.
-    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket> {
-        let ticket = self.model().daemons.request(machine, request)?;
+    fn request(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
+        let ticket = self.model().daemons.request(machine, message)?;
         self.queue(Ask::Hear(ticket, Some(machine)));
         Some(ticket)
     }

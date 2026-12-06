@@ -6,7 +6,6 @@ use crate::keys::Hint;
 use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::request::Request;
 use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -171,7 +170,7 @@ impl Menu {
         cursor: usize,
         edited: bool,
         context: MenuContext,
-        request: impl FnOnce(Request) -> Option<Ticket>,
+        request: impl FnOnce(ClientMessage) -> Option<Ticket>,
     ) -> Vec<ClientMessage> {
         let at = Trigger::at(text, cursor);
         let dismissed =
@@ -211,7 +210,7 @@ impl Menu {
         self.entries = self.worked_out();
     }
 
-    fn asks(&mut self, request: impl FnOnce(Request) -> Option<Ticket>) -> Vec<ClientMessage> {
+    fn asks(&mut self, request: impl FnOnce(ClientMessage) -> Option<Ticket>) -> Vec<ClientMessage> {
         let Some(open) = &self.open else { return Vec::new() };
         let MenuContext { agent, folder, .. } = &self.context;
         match open.kind {
@@ -229,7 +228,7 @@ impl Menu {
                 if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
                     return Vec::new();
                 }
-                let ticket = request(Request::Files { folder: folder.clone(), query: query.clone() });
+                let ticket = request(ClientMessage::Files { folder: folder.clone(), query: query.clone() });
                 self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
                 Vec::new()
             }

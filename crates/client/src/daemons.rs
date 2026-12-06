@@ -7,17 +7,16 @@
 use crate::catch_up::same;
 use crate::comments::{self, MessageContext};
 use crate::inbox::Inbox;
-use crate::link::{Disconnected, Heard, MachinesReply, Transport};
+use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_request};
 use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
 use crate::models::Catalog;
-use crate::request::Request;
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, RememberedChoice, RuntimeMode, Selection,
-    SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
+    Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, GitStanding, ItemId, RememberedChoice,
+    RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
 };
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,14 +29,9 @@ pub struct Daemons {
     offers: Offers,
     models: Catalog,
     machines: Machines,
-    next_ticket: Cell<u64>,
-    /// What each daemon was asked, which it answers in the order asked. Borrowed only while asking, so that a view
-    /// reading the session can ask through it.
-    asked: RefCell<HashMap<Machine, VecDeque<Asked>>>,
-    /// Until answered. The page asks again only once its last asking is answered.
-    head_asked: Option<(Machine, String)>,
-    /// The folder moving to another branch, with the name the branch shows by until the daemon answers.
-    switching: Option<(Machine, String, String)>,
+    /// Of each machine's current connection, which alone answers them, by the id each answer carries. Borrowed only
+    /// while asking, so that a view reading the session can ask through it.
+    asked: RefCell<HashMap<Machine, HashMap<RequestId, Awaited>>>,
 }
 
 #[derive(Default)]
@@ -45,8 +39,6 @@ struct Daemon {
     down: Option<Disconnected>,
     heads: HashMap<String, GitStanding>,
     branches: HashMap<String, BranchList>,
-    /// On the connection that lists them; one that ends answers none of them.
-    branches_asked: HashSet<String>,
     /// The copy of each thread something on screen draws from. Kept while the link is down, so that the next
     /// connection is asked for each again.
     followed: HashMap<ThreadId, ThreadCopy>,
@@ -79,47 +71,36 @@ impl Daemon {
     }
 }
 
-/// Names one asking of a daemon, so that whoever asked can tell its answer from every other.
-/// Ordered as asked.
+/// Names one asking of a daemon, so that whoever asked can tell its answer from every other. It is the id the request
+/// and its every answer carry, and orders them as asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(u64);
 
-/// Asked of a daemon that answers in the order asked. `ticket` is `None` for what is asked here and not by the app.
-struct Asked {
-    ticket: Option<Ticket>,
-    awaited: Awaited,
+impl Ticket {
+    fn of(request: RequestId) -> Self {
+        Self(request.0)
+    }
 }
 
+/// What a request still to be answered is awaited for.
 enum Awaited {
+    /// By the app, which is told under its ticket if the connection ends first.
+    Answer,
+    /// As [`Awaited::Answer`]; asked again, it is not asked twice.
     Opening(ThreadId),
     /// Of a thread followed when the link dropped.
     Again(ThreadId),
-    /// Answered by the account changing or by a refusal; the daemon tells every client of a change, asked or not.
-    AccountChange,
-    Answer,
-}
-
-impl Awaited {
-    /// `None` for a message the daemon does not answer in turn.
-    fn of(message: &ClientMessage) -> Option<Self> {
-        match message {
-            ClientMessage::Open { thread } => Some(Awaited::Opening(*thread)),
-            ClientMessage::ChangeAccount { .. } => Some(Awaited::AccountChange),
-            ClientMessage::Start { .. }
-            | ClientMessage::Fork { .. }
-            | ClientMessage::SideChat { .. }
-            | ClientMessage::Delete { .. }
-            | ClientMessage::AddProject { .. }
-            | ClientMessage::NoProject
-            | ClientMessage::RenameProject { .. }
-            | ClientMessage::SetProjectDefaults { .. }
-            | ClientMessage::SetProjectActions { .. }
-            | ClientMessage::RemoveProject { .. }
-            | ClientMessage::Organize { .. }
-            | ClientMessage::ProjectFromThread { .. } => Some(Awaited::Answer),
-            _ => None,
-        }
-    }
+    /// The page asks again only once this is answered.
+    Head,
+    Branches(String),
+    /// With the name the branch shows by until the daemon answers.
+    Switch {
+        folder: String,
+        shown: String,
+    },
+    Models(String),
+    /// Answered only if refused; done, the thread shows it.
+    Rewind(ThreadId, ItemId),
 }
 
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
@@ -251,6 +232,8 @@ pub enum ReceiveOutcome {
     /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked. A thread the
     /// message opened is followed, with its copy held.
     Answered(Option<Ticket>),
+    /// The daemon refused the rewind to this message, which is no longer awaited.
+    NotRewound(ThreadAt, ItemId),
     /// The message answers, or tells how far along is, what the app sent under this ticket through
     /// [`Daemons::request`].
     Requested(Ticket),
@@ -313,16 +296,19 @@ impl Daemons {
             offers: Offers::default(),
             models: Catalog::default(),
             machines,
-            next_ticket: Cell::new(0),
             asked: RefCell::default(),
-            head_asked: None,
-            switching: None,
         }
     }
 
     /// Whether the message was handed to the link, which it is not while the link is down.
     pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {
-        self.transport.borrow_mut().send(machine, message)
+        self.sent(machine, message).is_some()
+    }
+
+    /// The id every answer to the message carries, once handed to the link.
+    fn sent(&self, machine: Machine, message: ClientMessage) -> Option<RequestId> {
+        let id = next_request();
+        self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
     }
 
     /// The oldest thing heard that waits, applied, or `None` once what waited at the first call since the last `None`
@@ -336,9 +322,10 @@ impl Daemons {
                 continue;
             }
             return Some(match heard {
-                Heard::Said(message) => {
-                    let outcome = self.receive(machine, &message);
-                    Notice::Said { machine, message, outcome }
+                Heard::Said(line) => {
+                    let DaemonLine { request, message } = *line;
+                    let outcome = self.receive(machine, request, &message);
+                    Notice::Said { machine, message: Box::new(message), outcome }
                 }
                 Heard::Dropped(disconnected) => {
                     let dropped = self.disconnected(machine, disconnected.clone());
@@ -358,21 +345,43 @@ impl Daemons {
 
     /// Asks this machine's daemon about the group, on a connection of its own.
     pub fn ask_machines(&self, asked: MachinesRequest) -> Ticket {
-        let ticket = self.ticket();
+        let ticket = Ticket::of(next_request());
         self.transport.borrow_mut().ask_machines(ticket.0, asked);
         ticket
     }
 
     /// The ticket every answer to the request comes back under, once handed to the link.
-    pub fn request(&self, machine: Machine, request: Request) -> Option<Ticket> {
-        let ticket = self.ticket();
-        self.send(machine, request.message(ticket.0)).then_some(ticket)
+    pub fn request(&self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
+        self.sent(machine, message).map(Ticket::of)
     }
 
-    fn ticket(&self) -> Ticket {
-        let ticket = Ticket(self.next_ticket.get());
-        self.next_ticket.set(ticket.0 + 1);
-        ticket
+    /// As [`Self::request`], and awaited until it is answered or `awaited` otherwise ends.
+    fn await_answer(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> Option<RequestId> {
+        self.daemon(machine);
+        self.awaiting(machine, message, awaited)
+    }
+
+    fn awaiting(&self, machine: Machine, message: ClientMessage, awaited: Awaited) -> Option<RequestId> {
+        let id = self.sent(machine, message)?;
+        self.offers.change(machine, |_| ());
+        self.asked.borrow_mut().entry(machine).or_default().insert(id, awaited);
+        Some(id)
+    }
+
+    /// What the request the message answers was awaited for, which it no longer is.
+    fn answered(&mut self, machine: Machine, request: Option<RequestId>) -> Option<Awaited> {
+        self.asked.get_mut().get_mut(&machine)?.remove(&request?)
+    }
+
+    /// As [`Self::answered`], for a request that `last` says this message answers for the last time.
+    fn answered_if(
+        &mut self,
+        machine: Machine,
+        request: Option<RequestId>,
+        last: impl Fn(&Awaited) -> bool,
+    ) -> Option<Awaited> {
+        let (asked, id) = (self.asked.get_mut().get_mut(&machine)?, request?);
+        asked.get(&id).is_some_and(last).then(|| asked.remove(&id)).flatten()
     }
 
     fn daemon(&mut self, machine: Machine) -> &mut Daemon {
@@ -380,7 +389,7 @@ impl Daemons {
         self.each.entry(machine).or_default()
     }
 
-    fn receive(&mut self, machine: Machine, message: &DaemonMessage) -> ReceiveOutcome {
+    fn receive(&mut self, machine: Machine, request: Option<RequestId>, message: &DaemonMessage) -> ReceiveOutcome {
         match message {
             DaemonMessage::List { agents, choosing, accounts, remembered, .. } => {
                 self.offers.change(machine, |offered| {
@@ -389,9 +398,6 @@ impl Daemons {
                     offered.remembered.clone_from(remembered);
                     offered.accounts.clone_from(accounts);
                 });
-                // What was asked on a connection that ended is not answered on this one.
-                self.daemon(machine).branches_asked.clear();
-                self.switching.take_if(|(switching, ..)| *switching == machine);
                 ReceiveOutcome::Facts
             }
             DaemonMessage::Accounts { agents, choosing, accounts } => {
@@ -424,11 +430,13 @@ impl Daemons {
                 ReceiveOutcome::Facts
             }
             DaemonMessage::Models { agent, models } => {
+                self.answered(machine, request);
                 self.models.listed(machine, agent.clone(), models.clone());
                 ReceiveOutcome::Facts
             }
             DaemonMessage::Head { folder, standing } => {
-                self.head_asked.take_if(|asked| *asked == (machine, folder.clone()));
+                // A switch is answered by the folder's head and then by its end.
+                self.answered_if(machine, request, |asked| matches!(asked, Awaited::Head));
                 let heads = &mut self.daemon(machine).heads;
                 match heads.insert(folder.clone(), standing.clone()).as_ref() == Some(standing) {
                     true => ReceiveOutcome::Nothing,
@@ -436,17 +444,20 @@ impl Daemons {
                 }
             }
             DaemonMessage::Branches { folder, listed } => {
-                let daemon = self.daemon(machine);
-                daemon.branches_asked.remove(folder);
-                daemon.branches.insert(folder.clone(), listed.clone());
+                self.answered(machine, request);
+                self.daemon(machine).branches.insert(folder.clone(), listed.clone());
                 ReceiveOutcome::Facts
             }
-            DaemonMessage::Switched { folder, .. } => {
-                match self.switching.take_if(|(switching, held, _)| (*switching, &*held) == (machine, folder)) {
-                    Some((_, _, branch)) => ReceiveOutcome::Switched(branch),
-                    None => ReceiveOutcome::Facts,
+            DaemonMessage::Switched { .. } => match self.answered(machine, request) {
+                Some(Awaited::Switch { shown, .. }) => ReceiveOutcome::Switched(shown),
+                _ => ReceiveOutcome::Facts,
+            },
+            DaemonMessage::NotRewound { .. } => match self.answered(machine, request) {
+                Some(Awaited::Rewind(thread, message)) => {
+                    ReceiveOutcome::NotRewound(ThreadAt::new(machine, thread), message)
                 }
-            }
+                _ => ReceiveOutcome::Nothing,
+            },
             DaemonMessage::Event { thread, event } => {
                 let Some(daemon) = self.each.get_mut(&machine) else { return ReceiveOutcome::Nothing };
                 // Besides the daemon's whole copy, only a waiting message settles what was handed to the daemon.
@@ -467,10 +478,10 @@ impl Daemons {
             }
             DaemonMessage::Opened { thread } => {
                 let id = ThreadAt::new(machine, thread.id);
-                let asked = self.asked_of(machine).pop_front();
+                let asked = self.answered(machine, request);
                 let daemon = self.daemon(machine);
                 daemon.following.insert(thread.id);
-                if let Some(Asked { awaited: Awaited::Again(_), .. }) = asked
+                if let Some(Awaited::Again(_)) = asked
                     && let Some(held) = daemon.followed.get(&thread.id)
                 {
                     if !same(&held.read(), thread) {
@@ -485,24 +496,22 @@ impl Daemons {
                     Some(held) => held.replace(thread),
                     None => _ = daemon.followed.insert(thread.id, ThreadCopy::new(thread.clone())),
                 }
-                ReceiveOutcome::Answered(asked.and_then(|asked| asked.ticket))
+                ReceiveOutcome::Answered(request.map(Ticket::of))
             }
-            DaemonMessage::Refused { reason } => match self.asked_of(machine).pop_front() {
-                Some(Asked { awaited: Awaited::Again(thread), .. }) => {
+            DaemonMessage::Refused { reason } => match self.answered(machine, request) {
+                Some(Awaited::Again(thread)) => {
                     ReceiveOutcome::NotReopened(ThreadAt::new(machine, thread), reason.clone())
                 }
-                asked => ReceiveOutcome::Answered(asked.and_then(|asked| asked.ticket)),
+                _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
             },
+            // Also told, under no request, of what another client asked.
             DaemonMessage::Project { .. }
             | DaemonMessage::ProjectRemoved { .. }
             | DaemonMessage::Organized { .. }
-            | DaemonMessage::Deleted { .. } => {
-                ReceiveOutcome::Answered(self.asked_of(machine).pop_front().and_then(|asked| asked.ticket))
-            }
-            DaemonMessage::AccountChanged { .. } => {
-                let asked = self.asked_of(machine);
-                let changing = asked.pop_front_if(|asked| matches!(asked.awaited, Awaited::AccountChange));
-                ReceiveOutcome::Answered(changing.and_then(|asked| asked.ticket))
+            | DaemonMessage::Deleted { .. }
+            | DaemonMessage::AccountChanged { .. } => {
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(Ticket::of))
             }
             DaemonMessage::Gone { thread } => {
                 if let Some(daemon) = self.each.get_mut(&machine) {
@@ -510,28 +519,31 @@ impl Daemons {
                 }
                 ReceiveOutcome::Nothing
             }
-            DaemonMessage::Browsed { request, .. }
-            | DaemonMessage::Files { request, .. }
-            | DaemonMessage::Found { request, .. }
-            | DaemonMessage::Diff { request, .. }
-            | DaemonMessage::NoDiff { request, .. }
-            | DaemonMessage::PullRequest { request, .. }
-            | DaemonMessage::NoPullRequest { request, .. }
-            | DaemonMessage::PullRequestDiff { request, .. }
-            | DaemonMessage::NoPullRequestDiff { request, .. }
-            | DaemonMessage::PullRequestActed { request, .. }
-            | DaemonMessage::PullRequestNotActed { request, .. }
-            | DaemonMessage::GitStatus { request, .. }
-            | DaemonMessage::NoGitStatus { request, .. }
-            | DaemonMessage::GitProgress { request, .. }
-            | DaemonMessage::GitActed { request, .. }
-            | DaemonMessage::GitFailed { request, .. }
-            | DaemonMessage::File { request, .. }
-            | DaemonMessage::NoFile { request, .. }
-            | DaemonMessage::Linear { request, .. }
-            | DaemonMessage::ScheduleActed { request, .. }
-            | DaemonMessage::Repositories { request, .. }
-            | DaemonMessage::Terminal { following: request, .. } => ReceiveOutcome::Requested(Ticket(*request)),
+            DaemonMessage::Browsed { .. }
+            | DaemonMessage::Files { .. }
+            | DaemonMessage::Found { .. }
+            | DaemonMessage::Diff { .. }
+            | DaemonMessage::NoDiff { .. }
+            | DaemonMessage::PullRequest { .. }
+            | DaemonMessage::NoPullRequest { .. }
+            | DaemonMessage::PullRequestDiff { .. }
+            | DaemonMessage::NoPullRequestDiff { .. }
+            | DaemonMessage::PullRequestActed { .. }
+            | DaemonMessage::PullRequestNotActed { .. }
+            | DaemonMessage::GitStatus { .. }
+            | DaemonMessage::NoGitStatus { .. }
+            | DaemonMessage::GitProgress { .. }
+            | DaemonMessage::GitActed { .. }
+            | DaemonMessage::GitFailed { .. }
+            | DaemonMessage::File { .. }
+            | DaemonMessage::NoFile { .. }
+            | DaemonMessage::Linear { .. }
+            | DaemonMessage::ScheduleActed { .. }
+            | DaemonMessage::Repositories { .. }
+            | DaemonMessage::Terminal { .. } => match request {
+                Some(request) => ReceiveOutcome::Requested(Ticket::of(request)),
+                None => ReceiveOutcome::Nothing,
+            },
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
                 let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
@@ -559,14 +571,11 @@ impl Daemons {
         Gone { machine, disconnected, dropped }
     }
 
-    fn asked_of(&mut self, machine: Machine) -> &mut VecDeque<Asked> {
-        self.offers.change(machine, |_| ());
-        self.asked.get_mut().entry(machine).or_default()
-    }
-
     /// The connection that ended follows nothing and answers nothing it was asked. What the daemon had yet to show it
     /// took is sent again on the next connection or, if none is to come, given back.
     fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> DroppedConnection {
+        let models = self.models.clone();
+        let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
         let daemon = self.daemon(machine);
         let retrying = disconnected.retrying;
         daemon.down = Some(disconnected);
@@ -577,8 +586,20 @@ impl Daemons {
             false => daemon.submitted.drain().collect(),
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
-        let asked = std::mem::take(self.asked_of(machine));
-        let unanswered = asked.into_iter().filter_map(|asked| asked.ticket).collect();
+        let mut unanswered = Vec::new();
+        for (id, awaited) in asked {
+            match awaited {
+                Awaited::Answer | Awaited::Opening(_) => unanswered.push(Ticket::of(id)),
+                Awaited::Models(agent) => models.unask(machine, &agent),
+                // Done, a rewind still shows in the thread, which the next connection is asked for.
+                Awaited::Rewind(..)
+                | Awaited::Again(_)
+                | Awaited::Head
+                | Awaited::Branches(_)
+                | Awaited::Switch { .. } => {}
+            }
+        }
+        unanswered.sort_by_key(|ticket| ticket.0);
         DroppedConnection { unanswered, unsent }
     }
 
@@ -595,35 +616,29 @@ impl Daemons {
     fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
         let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
         for id in first.into_iter().chain(others.collect::<Vec<_>>()) {
-            self.asked_of(machine).push_back(Asked { ticket: None, awaited: Awaited::Again(id) });
-            self.send(machine, ClientMessage::Open { thread: id });
+            self.await_answer(machine, ClientMessage::Open { thread: id }, Awaited::Again(id));
         }
     }
 
-    /// Of a request the daemon answers in turn, the ticket its answer comes back under, once handed to the link.
-    /// Panics on a message the daemon does not answer in turn, which no answer would ever settle.
+    /// Of a request the daemon answers once, the ticket its answer comes back under, once handed to the link. If the
+    /// connection ends first, the ticket is among those [`DroppedConnection`] says go unanswered.
     pub fn ask(&self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
-        let awaited = Awaited::of(&message).expect("only what the daemon answers in turn is asked");
-        if !self.send(machine, message) {
-            return None;
-        }
-        let ticket = self.ticket();
-        self.offers.change(machine, |_| ());
-        self.asked.borrow_mut().entry(machine).or_default().push_back(Asked { ticket: Some(ticket), awaited });
-        Some(ticket)
+        self.awaiting(machine, message, Awaited::Answer).map(Ticket::of)
     }
 
     /// The ticket of the thread's opening, asked now or before. `None` where it could not be asked.
     pub fn open(&mut self, id: ThreadAt) -> Option<Ticket> {
-        let opening = |asked: &&Asked| matches!(asked.awaited, Awaited::Opening(thread) if thread == id.id);
-        let asked = self.asked.get_mut().get(&id.machine).and_then(|asked| asked.iter().find(opening)?.ticket);
-        if asked.is_some() {
-            return asked;
+        let opening =
+            |(_, awaited): &(&RequestId, &Awaited)| matches!(awaited, Awaited::Opening(thread) if *thread == id.id);
+        let asked = self.asked.get_mut().get(&id.machine).and_then(|asked| asked.iter().find(opening));
+        if let Some((asked, _)) = asked {
+            return Some(Ticket::of(*asked));
         }
         if !self.up(id.machine) {
             return None;
         }
-        self.ask(id.machine, ClientMessage::Open { thread: id.id })
+        let opening = Awaited::Opening(id.id);
+        self.await_answer(id.machine, ClientMessage::Open { thread: id.id }, opening).map(Ticket::of)
     }
 
     /// Of a thread the daemon opened before the app began.
@@ -722,7 +737,7 @@ impl Daemons {
         let Some(daemon) = self.each.get_mut(&id.machine) else { return };
         let untaken = daemon.submitted.get_mut(&id.id).into_iter().flatten().filter(|sent| !sent.handed);
         for untaken in untaken {
-            untaken.handed = self.transport.get_mut().send(id.machine, untaken.message(id.id));
+            untaken.handed = self.transport.get_mut().send(id.machine, asking(untaken.message(id.id)));
         }
     }
 
@@ -748,7 +763,8 @@ impl Daemons {
 
     /// Whether the daemon was handed the rewind, which then awaits the thread showing it.
     pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) -> bool {
-        let sent = self.send(id.machine, ClientMessage::Rewind { thread: id.id, message, files });
+        let rewind = ClientMessage::Rewind { thread: id.id, message, files };
+        let sent = self.await_answer(id.machine, rewind, Awaited::Rewind(id.id, message)).is_some();
         if sent {
             self.daemon(id.machine).rewinding.insert((id.id, message), prompt);
         }
@@ -761,7 +777,13 @@ impl Daemons {
 
     /// The prompt of the message rewound to before, once the rewind is no longer awaited.
     pub fn rewound(&mut self, id: ThreadAt, message: ItemId) -> Option<String> {
-        self.each.get_mut(&id.machine)?.rewinding.remove(&(id.id, message))
+        let daemon = self.each.get_mut(&id.machine)?;
+        if let Some(asked) = self.asked.get_mut().get_mut(&id.machine) {
+            asked.retain(
+                |_, awaited| !matches!(awaited, Awaited::Rewind(thread, at) if (*thread, *at) == (id.id, message)),
+            );
+        }
+        daemon.rewinding.remove(&(id.id, message))
     }
 
     /// The rewinds awaited of the thread that its copy shows done, whose event may have been missed while behind or
@@ -821,7 +843,9 @@ impl Daemons {
     pub fn ask_models(&mut self, machine: Machine, agent: String) {
         if self.offers.chooses(machine, &agent)
             && !self.models.asked(machine, &agent)
-            && self.transport.get_mut().send(machine, ClientMessage::Models { agent: agent.clone() })
+            && self
+                .await_answer(machine, ClientMessage::Models { agent: agent.clone() }, Awaited::Models(agent.clone()))
+                .is_some()
         {
             self.models.ask(machine, agent);
         }
@@ -829,7 +853,7 @@ impl Daemons {
 
     /// Whether the daemon was told.
     pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
-        let told = self.up(machine) && self.transport.get_mut().send(machine, ClientMessage::SetDefaultMode { mode });
+        let told = self.up(machine) && self.send(machine, ClientMessage::SetDefaultMode { mode });
         if told {
             self.offered_mut(machine, |offered| offered.default_mode = mode);
         }
@@ -841,12 +865,12 @@ impl Daemons {
     }
 
     pub fn head_unasked(&self) -> bool {
-        self.head_asked.is_none()
+        !self.asked.borrow().values().flat_map(HashMap::values).any(|awaited| matches!(awaited, Awaited::Head))
     }
 
     pub fn ask_head(&mut self, machine: Machine, folder: String) {
-        if self.up(machine) && self.transport.get_mut().send(machine, ClientMessage::Head { folder: folder.clone() }) {
-            self.head_asked = Some((machine, folder));
+        if self.up(machine) {
+            self.await_answer(machine, ClientMessage::Head { folder }, Awaited::Head);
         }
     }
 
@@ -855,24 +879,24 @@ impl Daemons {
     }
 
     pub fn ask_branches(&mut self, machine: Machine, folder: String) {
-        if !self.up(machine) || self.each.get(&machine).is_some_and(|daemon| daemon.branches_asked.contains(&folder)) {
+        let asked = |awaited: &Awaited| matches!(awaited, Awaited::Branches(asked) if *asked == folder);
+        if !self.up(machine) || self.asked.get_mut().get(&machine).is_some_and(|awaited| awaited.values().any(asked)) {
             return;
         }
-        if self.transport.get_mut().send(machine, ClientMessage::Branches { folder: folder.clone() }) {
-            self.daemon(machine).branches_asked.insert(folder);
-        }
+        self.await_answer(machine, ClientMessage::Branches { folder: folder.clone() }, Awaited::Branches(folder));
     }
 
     /// The branch the folder is moving to, by the name it shows by until the daemon answers.
     pub fn switching(&self, machine: Machine, folder: &str) -> Option<String> {
-        let (switching, held, branch) = self.switching.as_ref()?;
-        (*switching == machine && held == folder).then(|| branch.clone())
+        self.asked.borrow().get(&machine)?.values().find_map(|awaited| match awaited {
+            Awaited::Switch { folder: switching, shown } if switching == folder => Some(shown.clone()),
+            _ => None,
+        })
     }
 
     /// `shown` is the name the branch shows by until the daemon answers.
     pub fn switch(&mut self, machine: Machine, folder: String, branch: String, shown: String, create: bool) {
-        if self.transport.get_mut().send(machine, ClientMessage::Switch { folder: folder.clone(), branch, create }) {
-            self.switching = Some((machine, folder, shown));
-        }
+        let switch = ClientMessage::Switch { folder: folder.clone(), branch, create };
+        self.await_answer(machine, switch, Awaited::Switch { folder, shown });
     }
 }

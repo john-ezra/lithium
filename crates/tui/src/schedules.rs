@@ -13,7 +13,6 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::Machine;
-use lithium_client::request::Request;
 use lithium_protocol::{
     ClientMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
 };
@@ -819,7 +818,7 @@ impl Dialog for Schedules {
         match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
             Some(SchedulesChoice::Back) => return DialogOutcome::Settings(None),
             Some(SchedulesChoice::Act(act)) => {
-                let ticket = around.request(on, Request::Schedule { act: act.clone() });
+                let ticket = around.request(on, ClientMessage::Schedule { act: act.clone() });
                 self.sent(&act, ticket);
             }
             None => {}
