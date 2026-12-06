@@ -2284,7 +2284,7 @@ impl Screen {
     /// The feature that answers for `owner`'s `command`, as the keys or the page have them.
     fn instance(&self, owner: Owner, command: Command, seat: Seat) -> Option<Instance> {
         let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
-        // A pane lets through only the commands it lists, which the page then answers for.
+        // A pane answers only for the commands whose keys reach it, which the page otherwise answers for.
         let pane = || {
             let pane = self.keys_in()?;
             let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(shown).pane(command));
