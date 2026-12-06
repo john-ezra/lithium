@@ -30,6 +30,7 @@ use crate::links::{self, Target};
 use crate::list::{
     List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, running_badge, standing_word,
 };
+use crate::marks::{self, Marked, Marks};
 use crate::menu;
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
@@ -272,9 +273,16 @@ pub fn build(
         }
     }
     let touched = now();
-    let screen = Rc::new_cyclic(|this| {
+    let screen = Rc::new_cyclic(|this: &Weak<RefCell<Screen>>| {
+        let flushed = this.clone();
+        let marks = Marks::new(move |app| {
+            if let Some(screen) = flushed.upgrade() {
+                screen.borrow_mut().flush(app);
+            }
+        });
         RefCell::new(Screen {
             this: this.clone(),
+            marks,
             side_chat_wanted: None,
             shown: Page::new(shown),
             homing,
@@ -369,7 +377,7 @@ pub fn build(
             if let Some(screen) = screen.upgrade() {
                 let mut screen = screen.borrow_mut();
                 if screen.stack().dialog() == Some(DialogKind::Schedules) {
-                    screen.draw_over(cx.app());
+                    screen.marks.over(cx.app());
                 } else {
                     screen.age(cx.app());
                 }
@@ -467,8 +475,8 @@ pub fn build(
         let screen = screen.clone();
         move |cx, Scrolled: &Scrolled| {
             let mut screen = screen.borrow_mut();
-            screen.refresh(cx.app());
-            screen.draw_companions(cx.app());
+            screen.marks.page(cx.app());
+            screen.marks.panes(cx.app());
         }
     });
     app.on_message({
@@ -491,7 +499,7 @@ pub fn build(
         move |cx, opener::EditorFailure(why): &opener::EditorFailure| {
             let mut screen = screen.borrow_mut();
             screen.note(why.clone());
-            screen.refresh(cx.app());
+            screen.marks.page(cx.app());
         }
     });
     app.on_message({
@@ -542,22 +550,12 @@ pub fn build(
     // Runs once the widgets under the pointer have had the event, unless one took it, as the terminal and a scrolling
     // conversation do.
     app.on_mouse({
-        let (screen, drawing) = (screen.clone(), Rc::new(Cell::new(false)));
+        let screen = screen.clone();
         move |cx, event| {
-            let then = screen.borrow_mut().mouse(cx.app(), event);
-            match then {
-                // Deferred until the mouse event is done with, as a key from the terminal is.
-                Some(FollowUp::Press(key)) => cx.app().defer(move |cx| cx.app().dispatch(Event::Key(key))),
-                // Drawn once, with the next frame, however many turns of the wheel come before it.
-                Some(FollowUp::Draw) if !drawing.replace(true) => {
-                    let (screen, drawing) = (screen.clone(), drawing.clone());
-                    cx.app().animate(move |cx, _| {
-                        drawing.set(false);
-                        screen.borrow_mut().draw(cx.app());
-                        false
-                    });
-                }
-                Some(FollowUp::Draw) | None => {}
+            let pressed = screen.borrow_mut().mouse(cx.app(), event);
+            // Deferred until the mouse event is done with, as a key from the terminal is.
+            if let Some(key) = pressed {
+                cx.app().defer(move |cx| cx.app().dispatch(Event::Key(key)));
             }
         }
     });
@@ -621,7 +619,7 @@ fn redrawn(screen: &Rc<RefCell<Screen>>, typed: impl Fn(&mut Dialogs) + 'static)
             && let Ok(mut screen) = screen.try_borrow_mut()
         {
             typed(&mut screen.dialogs.borrow_mut());
-            screen.draw_over(cx.app());
+            screen.marks.over(cx.app());
         }
     }
 }
@@ -645,11 +643,6 @@ fn after_pause(
             }
         });
     }
-}
-
-enum FollowUp {
-    Press(KeyEvent),
-    Draw,
 }
 
 /// Sent once [`REWIND_WITHIN`] has passed since a rewind of a thread to before a message was asked.
@@ -830,6 +823,7 @@ struct Screen {
     turn: usize,
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
     this: Weak<RefCell<Screen>>,
+    marks: Marks,
     /// A side chat asked for while its thread was not shown, which opens beside that thread once it shows.
     side_chat_wanted: Option<ThreadAt>,
 }
@@ -1039,12 +1033,12 @@ impl Screen {
             ReceiveOutcome::Nothing => self.pass_to_views(app, machine, message),
             ReceiveOutcome::Facts => {
                 self.pass_to_views(app, machine, message);
-                self.refresh(app);
+                self.marks.page(app);
             }
             ReceiveOutcome::Switched(branch) => {
                 self.notes.retain(|note| *note != still_switching(&branch));
                 self.pass_to_views(app, machine, message);
-                self.refresh(app);
+                self.marks.page(app);
             }
             ReceiveOutcome::Answered(ticket) => self.answered(app, machine, ticket, message),
             ReceiveOutcome::Removed(named, ticket) => {
@@ -1141,7 +1135,7 @@ impl Screen {
             }
             DaemonMessage::Files { entries, .. } => {
                 self.message_box.menu.found(ticket, entries.clone());
-                self.refresh(app);
+                self.marks.page(app);
             }
             _ => {}
         }
@@ -1190,7 +1184,7 @@ impl Screen {
                 }
                 self.follow_edit(app);
                 self.answer_taken(ThreadAt::new(machine, *thread), event);
-                self.refresh(app);
+                self.marks.page(app);
                 self.with_panes(app, |companions, around| companions.event(app, event, around));
                 if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event {
                     self.draw_if(app, DialogKind::Issues);
@@ -1202,7 +1196,7 @@ impl Screen {
                     conversation.borrow_mut().apply(app, event);
                     self.answer_taken(id, event);
                     self.show_typed(app);
-                    self.draw_companion(app, Companion::Child(id));
+                    self.marks.pane(app, Companion::Child(id));
                 }
                 if let ThreadEvent::Rewound { message } = event {
                     self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
@@ -1220,7 +1214,7 @@ impl Screen {
             }
             DaemonMessage::NotLoaded { threads } => {
                 self.list.not_loaded(machine, threads.clone());
-                self.refresh(app);
+                self.marks.page(app);
             }
             DaemonMessage::Repositories { .. } => {
                 self.list.regrouped();
@@ -1292,7 +1286,7 @@ impl Screen {
             }
             DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
                 self.message_box.menu.listed(agent, folder, commands.clone());
-                self.refresh(app);
+                self.marks.page(app);
             }
             DaemonMessage::Commands { .. } => {}
             DaemonMessage::Head { folder, standing } => {
@@ -1376,8 +1370,8 @@ impl Screen {
         // The last chip shown goes, and the contexts show after the files.
         if self.unattaches() && key.matches("backspace") {
             self.daemons.unsent_mut().unattach(page_of(self.on, &self.shown));
-            self.refresh(app);
-            self.draw_companions(app);
+            self.marks.page(app);
+            self.marks.panes(app);
             return true;
         }
         // Choosing among the steps or the links takes every key until it ends, but the one that ends it.
@@ -1404,7 +1398,7 @@ impl Screen {
             PageContents::New(new) if new.starting() => return false,
             PageContents::New(_) if self.wants_worktree() && key.matches("tab") => {
                 self.choice.switch(&self.message_box.message);
-                self.refresh(app);
+                self.marks.page(app);
                 return true;
             }
             PageContents::New(_) => return false,
@@ -1431,15 +1425,15 @@ impl Screen {
         };
         let recalls = !took && self.shown_allows(Action::Send);
         let recalled = recalls && direction.is_some_and(|direction| self.recall(direction));
-        self.refresh(app);
+        self.marks.page(app);
         self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
         took || recalled
     }
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
     /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
-    /// text, which is the left button's to select.
-    fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<FollowUp> {
+    /// text, which is the left button's to select. What it gives back is the key a click stands for.
+    fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
         self.touch(app);
         if self.stack().keys() == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
@@ -1470,7 +1464,10 @@ impl Screen {
             }
             MouseEventKind::Up(MouseButton::Left | MouseButton::Right) => {}
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                return self.clicks.turned(event).then_some(FollowUp::Draw);
+                if self.clicks.turned(event) {
+                    self.marks.all_by_frame(app);
+                }
+                return None;
             }
             _ => return None,
         }
@@ -1519,21 +1516,21 @@ impl Screen {
             && let Some(press) = self.details.pointed(row)
         {
             self.press(app, press);
-            return Some(FollowUp::Draw);
+            self.marks.all(app);
+            return None;
         }
         match on {
-            Some(Click::Key(key)) => Some(FollowUp::Press(key)),
-            Some(Click::Link(target)) => {
-                self.follow(app, target, false);
-                Some(FollowUp::Draw)
-            }
-            Some(Click::Row(row) | Click::Text(row)) => Some(match self.point(app, row)? {
-                PointerAction::Press(key) => FollowUp::Press(key),
-                PointerAction::Marked => FollowUp::Draw,
-            }),
+            Some(Click::Key(key)) => return Some(key),
+            Some(Click::Link(target)) => self.follow(app, target, false),
+            Some(Click::Row(row) | Click::Text(row)) => match self.point(app, row)? {
+                PointerAction::Press(key) => return Some(key),
+                PointerAction::Marked => {}
+            },
             // It may have given a text box the keyboard, which a view's keys line then says.
-            None => Some(FollowUp::Draw),
+            None => {}
         }
+        self.marks.all(app);
+        None
     }
 
     /// The address a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
@@ -1569,7 +1566,7 @@ impl Screen {
             details::DetailsAction::MoreAgents(group) => {
                 self.cover(app, DialogKind::Agents);
                 self.dialogs.borrow_mut().agents.show_whole(group);
-                self.draw_over(app);
+                self.marks.over(app);
             }
             details::DetailsAction::Parent(thread) => self.open(app, thread),
             details::DetailsAction::Child(thread) => self.open_beside(app, thread),
@@ -1896,7 +1893,7 @@ impl Screen {
             }
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
-                self.draw(app);
+                self.marks.all(app);
             }
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
@@ -1916,6 +1913,8 @@ impl Screen {
             Command::ThreadActionsCurrent => {
                 if let Some(thread) = self.shown_id() {
                     self.show_list(app);
+                    // The list scrolls as it first draws with the keys, and the menu then opens beside the row there.
+                    self.flush(app);
                     if self.list.mark(thread) {
                         self.run(app, Command::ThreadActions);
                         self.cover.set_acting(self.list.asks_the_user());
@@ -2171,9 +2170,9 @@ impl Screen {
             Instance::List => self.list_changed(app),
             Instance::Dialog(kind) => self.draw_if(app, *kind),
             Instance::Conversation(_) | Instance::Pane(_) | Instance::MessageBox => {
-                self.refresh(app);
+                self.marks.page(app);
                 if let Some(pane) = pane {
-                    self.draw_companion(app, pane);
+                    self.marks.pane(app, pane);
                 }
             }
         }
@@ -2205,12 +2204,12 @@ impl Screen {
                 }
                 Ask::Note(note) => {
                     self.note(note);
-                    self.refresh(app);
+                    self.marks.page(app);
                 }
                 Ask::Typed => {
                     self.mark_editing(app);
                     self.follow_box(app, false);
-                    self.draw_companions(app);
+                    self.marks.panes(app);
                 }
                 Ask::Hear(ticket, machine) => {
                     self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
@@ -2240,7 +2239,7 @@ impl Screen {
                 Ask::Leave { thread, to } => self.go_on(app, thread, to),
                 Ask::Tell(thread, said) => {
                     self.tell(thread, &said);
-                    self.refresh(app);
+                    self.marks.page(app);
                 }
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
@@ -2251,24 +2250,24 @@ impl Screen {
                 }
                 Ask::Say(SaidIn::Settings, said) if self.stack().dialog() == Some(DialogKind::Settings) => {
                     self.dialogs.borrow_mut().settings.tell(&said);
-                    self.draw_over(app);
+                    self.marks.over(app);
                 }
                 Ask::Say(SaidIn::Settings, said) => {
                     self.note(said);
-                    self.refresh(app);
+                    self.marks.page(app);
                 }
                 Ask::Start { then_new } => self.start_new(app, then_new),
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.notes.clear(),
                 Ask::NewHere => self.new_in_project(app),
-                Ask::Refresh => self.refresh(app),
+                Ask::Refresh => self.marks.page(app),
                 Ask::ShowWorktree(on) => self.choice.show(on, &self.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
                 Ask::Draw => match from {
-                    Instance::Pane(opened) => self.draw_companion(app, opened.companion),
+                    Instance::Pane(opened) => self.marks.pane(app, opened.companion),
                     instance => self.draw_again(app, instance, None),
                 },
-                Ask::DrawPanes => self.draw_companions(app),
+                Ask::DrawPanes => self.marks.panes(app),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
                 Ask::StopHearing(ticket) => {
                     self.asked.remove(&ticket);
@@ -2346,7 +2345,7 @@ impl Screen {
             }
         };
         self.daemons.unsent_mut().attach(page_of(self.on, &self.shown), files);
-        self.refresh(app);
+        self.marks.page(app);
         true
     }
 
@@ -2375,7 +2374,7 @@ impl Screen {
 
     fn follow_box(&mut self, app: &App, edited: bool) {
         self.follow_menu(edited);
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     fn follow_menu(&mut self, edited: bool) {
@@ -2424,7 +2423,7 @@ impl Screen {
         }
     }
 
-    fn refresh(&mut self, app: &App) {
+    fn draw_page(&mut self, app: &App) {
         let theme = app.theme();
         self.apply_theme(app);
         self.show_typed(app);
@@ -2953,9 +2952,9 @@ impl Screen {
         conversation.tick(app);
         drop(conversation);
         if self.stack().dialog() == Some(DialogKind::Agents) {
-            self.draw_over(app);
+            self.marks.over(app);
         } else if self.page_shows() && self.say_details(app) != self.detailed.get() {
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
@@ -2967,7 +2966,7 @@ impl Screen {
             self.list.spin(self.turn);
         }
         if self.details.spins() && self.page_shows() && self.say_details(app) != self.detailed.get() {
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
@@ -2978,7 +2977,7 @@ impl Screen {
             return;
         }
         if self.say_details(app) != self.detailed.get() {
-            return self.refresh(app);
+            return self.marks.page(app);
         }
         if self.detailed.get() || !self.session_room.get() {
             return;
@@ -2992,7 +2991,7 @@ impl Screen {
         if said.is_empty() == before.is_empty() {
             self.say_session(app, width);
         } else {
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
@@ -3377,7 +3376,7 @@ impl Screen {
             (_, Some(said)) => self.note(said),
             (_, None) => {}
         }
-        self.draw(app);
+        self.marks.all(app);
     }
 
     fn page_shows(&self) -> bool {
@@ -3391,7 +3390,7 @@ impl Screen {
         self.columns.threads > 0 || self.stack().column() == Some(Column::Threads)
     }
 
-    fn draw_threads(&mut self, app: &App) {
+    fn draw_list(&mut self, app: &App) {
         if !self.threads_show() {
             return;
         }
@@ -3455,9 +3454,9 @@ impl Screen {
         app.blur();
         self.ask_models();
         self.frame(app);
-        self.draw_threads(app);
-        self.refresh(app);
-        self.draw_companions(app);
+        self.marks.list(app);
+        self.marks.page(app);
+        self.marks.panes(app);
         // Shown, and given the keyboard, once it covers the page.
         self.lend(app, kind, |dialogs, around| dialogs.get_mut(kind).shown(app, around));
     }
@@ -3480,9 +3479,9 @@ impl Screen {
         }
         self.ask_models();
         self.frame(app);
-        self.draw_threads(app);
-        self.refresh(app);
-        self.draw_companions(app);
+        self.marks.list(app);
+        self.marks.page(app);
+        self.marks.panes(app);
     }
 
     /// Lends the dialogs, with the screen around them, to `lent`, which must not reach the dialogs through the screen.
@@ -3498,7 +3497,7 @@ impl Screen {
         let asks = std::mem::take(&mut self.queued);
         self.carry_out(app, &Instance::Dialog(kind), asks);
         if std::mem::take(&mut self.removal_asked) {
-            self.draw_threads(app);
+            self.marks.list(app);
         }
         made
     }
@@ -3546,7 +3545,7 @@ impl Screen {
         {
             self.daemons.unsent_mut().type_in(DraftOf::New, &text);
             self.show_page_draft();
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
@@ -3618,7 +3617,7 @@ impl Screen {
             // Asked of the daemon by Settings itself.
             Act::Remove(_) => {}
         }
-        self.draw_over(app);
+        self.marks.over(app);
     }
 
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
@@ -3787,7 +3786,7 @@ impl Screen {
         for (id, conversation) in self.children_shown() {
             conversation.borrow_mut().set_children(app, self.children_on(id.machine));
         }
-        self.draw_over(app);
+        self.marks.over(app);
     }
 
     fn accounts_listed(&mut self, app: &App, machine: Machine) {
@@ -3842,7 +3841,7 @@ impl Screen {
     fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
         if self.stack().dialog() == Some(DialogKind::Agents) && self.shown_id() == Some(id) {
             self.dialogs.borrow_mut().agents.not_stopped(task, reason);
-            self.draw_over(app);
+            self.marks.over(app);
         } else {
             self.tell(id, &agents::not_stopped(reason));
         }
@@ -3864,14 +3863,14 @@ impl Screen {
                 self.show_draft(of);
             }
         }
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     fn rewind_late(&mut self, app: &App, id: ThreadAt, message: ItemId) {
         self.rewinding.remove(&(id, message));
         if self.daemons.rewound(id, message).is_some() {
             self.tell(id, REWIND_LATE);
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
@@ -4009,7 +4008,7 @@ impl Screen {
             self.open_thread(ThreadAt::new(on, id));
         }
         if conversation.borrow_mut().set_delegated(app, delegated) {
-            self.refresh(app);
+            self.marks.page(app);
         }
         self.draw_if(app, DialogKind::Agents);
     }
@@ -4200,7 +4199,7 @@ impl Screen {
             Target::Web(url) | Target::PullRequest { url, .. } => {
                 if let Err(why) = opener::browse(&url) {
                     self.note(why);
-                    self.refresh(app);
+                    self.marks.page(app);
                 }
             }
             Target::File { path, line } if elsewhere => {
@@ -4215,7 +4214,7 @@ impl Screen {
     fn edit(&mut self, app: &App, path: std::path::PathBuf, line: u32) {
         if self.on != Machine::HERE {
             self.note("This thread's files are on another machine, so they open in an editor only there.".to_owned());
-            self.refresh(app);
+            self.marks.page(app);
             return;
         }
         opener::edit(app, path, line);
@@ -4234,7 +4233,7 @@ impl Screen {
         }
         if shows {
             self.keys_to(app, Pane::Companion(companion));
-            self.draw_companion(app, companion);
+            self.marks.pane(app, companion);
         } else {
             self.open_companion(app, companion);
         }
@@ -4246,13 +4245,13 @@ impl Screen {
         let folder = conversation.borrow().thread().folder.clone();
         for id in self.companions.files_showing(&folder, path) {
             self.with_panes(app, |companions, around| companions.read_file(app, id, around));
-            self.draw_companion(app, Companion::File(id));
+            self.marks.pane(app, Companion::File(id));
         }
     }
 
     fn file_colored(&mut self, app: &App, colored: &viewer::FileHighlight) {
         if let Some(companion) = self.companions.file_colored(colored) {
-            self.draw_companion(app, companion);
+            self.marks.pane(app, companion);
         }
     }
 
@@ -4365,14 +4364,14 @@ impl Screen {
         }
         self.tell_showing(app);
         self.find_waiting(app);
-        self.refresh(app);
-        self.draw_companion(app, Companion::Child(id));
+        self.marks.page(app);
+        self.marks.pane(app, Companion::Child(id));
     }
 
     fn unopened(&mut self, app: &App, id: ThreadAt, reason: &str) {
         if let Some(pane) = self.companions.child_mut(id) {
             pane.say(format!("Cannot open it: {}", shown_reason(app, reason)));
-            self.draw_companion(app, Companion::Child(id));
+            self.marks.pane(app, Companion::Child(id));
         }
     }
 
@@ -4575,9 +4574,9 @@ impl Screen {
         } else {
             if changed {
                 self.frame(app);
-                self.draw_companions(app);
+                self.marks.panes(app);
             }
-            self.draw_threads(app);
+            self.marks.list(app);
         }
     }
 
@@ -4602,10 +4601,7 @@ impl Screen {
         }
     }
 
-    fn draw_over(&mut self, app: &App) {
-        if self.stack().column() == Some(Column::Threads) {
-            self.draw_threads(app);
-        }
+    fn draw_dialog(&mut self, app: &App) {
         if let Some(kind) = self.stack().dialog() {
             self.lend(app, kind, |dialogs, around| dialogs.get_mut(kind).draw(app, around));
         }
@@ -4613,7 +4609,7 @@ impl Screen {
 
     fn draw_if(&mut self, app: &App, kind: DialogKind) {
         if self.stack().dialog() == Some(kind) {
-            self.draw_over(app);
+            self.marks.over(app);
         }
     }
 
@@ -4679,7 +4675,7 @@ impl Screen {
             self.hide_column(column);
         }
         self.frame(app);
-        self.draw_threads(app);
+        self.marks.list(app);
         let keys = self.stack().keys();
         self.tell_showing(app);
         match keys {
@@ -4695,8 +4691,8 @@ impl Screen {
             _ => self.message_box.focus(),
         }
         self.message_box.view.border_color(self.box_edge(&app.theme()));
-        self.draw_companions(app);
-        self.refresh(app);
+        self.marks.panes(app);
+        self.marks.page(app);
         self.visit();
         self.find_home(app);
     }
@@ -4857,7 +4853,7 @@ impl Screen {
             if self.show_page(app, machine, Showing::New(Box::new(new))) {
                 self.note("Started in background.".to_owned());
             }
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
@@ -4867,7 +4863,7 @@ impl Screen {
         let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
         self.let_go(app, id, format!("what it holds as thread {} is another conversation, in {folder}", id.id.0));
         self.daemons.hold(id, thread);
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     /// A thread followed when the link dropped, followed again on the new connection.
@@ -4902,7 +4898,7 @@ impl Screen {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
                 self.follow_edit(app);
-                self.refresh(app);
+                self.marks.page(app);
             }
             None => self.show_child(app, id),
         }
@@ -5045,7 +5041,7 @@ impl Screen {
             id,
             &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
         );
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     fn not_changed(&mut self, app: &App, id: ThreadAt, text: Option<&str>, reason: &str) {
@@ -5058,7 +5054,7 @@ impl Screen {
             }
             None => self.tell(id, &format!("Not removed: {reason}.")),
         }
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     fn gone(&mut self, app: &App, id: ThreadAt) {
@@ -5082,7 +5078,7 @@ impl Screen {
         }
         self.show_page_draft();
         self.note(note);
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     /// What the daemon had yet to show it took, which the library put back in the thread's box as the link dropped for
@@ -5090,7 +5086,7 @@ impl Screen {
     fn given_back(&mut self, app: &App, id: ThreadAt) {
         self.show_draft(DraftOf::Thread(id));
         self.tell(id, GAVE_UP);
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     /// The project of the page shown is the one a new thread starts in where nothing else says. A thread without a
@@ -5106,7 +5102,7 @@ impl Screen {
     fn start_new(&mut self, app: &App, then_new: bool) {
         if let Some(why) = self.start_waits(app) {
             self.note(why);
-            return self.refresh(app);
+            return self.marks.page(app);
         }
         let alone = self.alone();
         let Some(new) = self.shown.new_mut() else { return };
@@ -5116,11 +5112,11 @@ impl Screen {
                 self.use_project();
                 self.empty_box();
                 self.notes.clear();
-                self.draw_companions(app);
+                self.marks.panes(app);
             }
             Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
         }
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     /// As T3 Code's does, for a thread settled or archived while it shows.
@@ -5288,11 +5284,11 @@ impl Screen {
                 if let Some(pane) = self.companions.child_mut(id) {
                     pane.writing.set_text("");
                     pane.say(format!("The daemon no longer has this thread: {why}."));
-                    self.draw_companion(app, Companion::Child(id));
+                    self.marks.pane(app, Companion::Child(id));
                 }
             }
         }
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     /// The connection that ended answers nothing it was asked: an open waiting on it is refused, and what the daemon
@@ -5372,6 +5368,8 @@ impl Screen {
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.put_away(app);
         }
+        // The keys view lists the keys of what it goes over as they are drawn.
+        self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (offered, from) = match which {
             DialogKind::Keys => (Vec::new(), Some(self.keys_here())),
@@ -5398,7 +5396,7 @@ impl Screen {
                 None => search.show(self.shown_id().map(|shown| shown.id), offered, settings),
             }
         }
-        self.draw_over(app);
+        self.marks.over(app);
     }
 
     fn keys_here(&self) -> KeysOrigin {
@@ -5460,17 +5458,17 @@ impl Screen {
         if let Some(focused) = focused {
             app.focus(&focused);
         }
-        self.draw_over(app);
+        self.marks.over(app);
         // The page beside the threads gets back its room beside the details.
         if self.page_shows() {
-            self.refresh(app);
+            self.marks.page(app);
         }
     }
 
     fn search_due(&mut self, app: &App, typed: u64) {
         self.lend(app, DialogKind::Search, |dialogs, around| dialogs.search.due(typed, around));
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
-            self.draw_over(app);
+            self.marks.over(app);
         }
     }
 
@@ -5478,7 +5476,7 @@ impl Screen {
         self.find_after = None;
         if self.stack().dialog() == Some(DialogKind::Search) {
             self.dialogs.borrow_mut().search.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
-            self.draw_over(app);
+            self.marks.over(app);
         } else {
             self.list.refuse(app, reason);
         }
@@ -5489,7 +5487,7 @@ impl Screen {
         self.find.open(query);
         conversation.borrow_mut().find(app, &self.find.query(), from);
         self.find.ran();
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     /// A side chat's hit is lit in its pane, as the thread shown's is on the page.
@@ -5501,7 +5499,7 @@ impl Screen {
             _ if self.shown_id() == Some(thread) => return self.open_find(app, Some(&query), Some(item)),
             Some(conversation) => {
                 conversation.borrow_mut().find(app, &query, Some(item));
-                return self.draw_companion(app, Companion::Child(thread));
+                return self.marks.pane(app, Companion::Child(thread));
             }
             None => {}
         }
@@ -5519,7 +5517,7 @@ impl Screen {
             conversation.borrow_mut().find(app, &self.find.query(), None);
         }
         self.find.ran();
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     fn find_key(&mut self, app: &App, key: &KeyEvent) -> bool {
@@ -5530,13 +5528,13 @@ impl Screen {
                 self.find.close();
                 conversation.borrow_mut().end_find(app);
                 self.message_box.focus();
-                self.refresh(app);
+                self.marks.page(app);
                 return true;
             }
             () if key.matches("enter") => true,
             () if key.matches("shift+enter") => false,
             () if conversation.borrow().scroll_key(key) => {
-                self.refresh(app);
+                self.marks.page(app);
                 return true;
             }
             () => return false,
@@ -5546,7 +5544,7 @@ impl Screen {
         } else {
             self.find_due(app, self.find.latest());
         }
-        self.refresh(app);
+        self.marks.page(app);
         true
     }
 
@@ -5557,11 +5555,11 @@ impl Screen {
             (id, thread.title.as_str(), WatchedThread { state: thread.state, asks, unseen: thread.unseen })
         });
         self.notifications.watch(app, self.focused, rows);
-        self.draw_threads(app);
+        self.marks.list(app);
         if self.stack().dialog() == Some(DialogKind::Search) {
-            self.draw_over(app);
+            self.marks.over(app);
         }
-        self.refresh(app);
+        self.marks.page(app);
     }
 
     fn browse(&mut self) {
@@ -5615,16 +5613,36 @@ impl Screen {
 
     fn redraw(&mut self, app: &App) {
         self.frame(app);
-        self.draw(app);
+        self.marks.all(app);
     }
 
-    fn draw(&mut self, app: &App) {
-        if self.stack().column() != Some(Column::Threads) {
-            self.draw_threads(app);
+    /// The one place the screen draws: each part marked since the last flush, once.
+    fn flush(&mut self, app: &App) {
+        let Marked { list, panes, over, page } = self.marks.take();
+        if list || over && self.stack().column() == Some(Column::Threads) {
+            self.draw_list(app);
         }
-        self.draw_companions(app);
-        self.draw_over(app);
-        self.refresh(app);
+        match panes {
+            marks::Panes::None => {}
+            marks::Panes::Some(marked) => {
+                for companion in marked {
+                    self.draw_companion(app, companion);
+                }
+            }
+            marks::Panes::All => self.draw_companions(app),
+        }
+        if over {
+            self.draw_dialog(app);
+        }
+        if page {
+            let menu = self.message_box.menu_shown().is_some();
+            self.draw_page(app);
+            // The keys the page names leave out those the box's menu takes, and whether it shows is settled only as the
+            // page is laid out.
+            if self.message_box.menu_shown().is_some() != menu {
+                self.draw_page(app);
+            }
+        }
     }
 }
 
@@ -6132,6 +6150,8 @@ mod tests {
         }
         let reply = sent.borrow().last().cloned().unwrap();
         app.proxy().send(dropped()).unwrap();
+        // The drop shows before the link is back, as reaching the daemon again takes a while.
+        settled(&app);
         app.proxy().send(Reconnected).unwrap();
         app.proxy().send(DaemonMessage::Opened { thread: questioning(vec![library()], &[]) }).unwrap();
         let caught_up = settled(&app);
@@ -8704,5 +8724,33 @@ mod tests {
         let delete = ClientMessage::Delete { thread: ThreadId(2), remove_worktree: false };
         assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
         assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
+    }
+
+    /// The sidebar names its keys as it takes the keyboard, so a row right-clicked low in it is scrolled clear of them
+    /// before its menu opens, and nothing moves as the menu closes.
+    #[test]
+    fn a_row_right_clicked_low_in_the_sidebar_stays_put_as_its_menu_closes() {
+        let threads =
+            (1..=60).map(|id| summary(id, PROJECT, &format!("Thread {id} about the work"), ThreadState::Idle));
+        let (app, _) = listing(200, 50, threads.collect());
+        let row_of = |frame: &str, title: &str| {
+            frame.lines().position(|line| line.chars().take(36).collect::<String>().contains(title))
+        };
+        let title = settled(&app)
+            .lines()
+            .nth(46)
+            .map(|line| line.chars().take(36).collect::<String>().trim().to_owned())
+            .unwrap();
+        assert!(title.starts_with("Thread"), "{title}");
+
+        app.mouse(MouseEventKind::Down(MouseButton::Right), 10, 46);
+        app.mouse(MouseEventKind::Up(MouseButton::Right), 10, 46);
+        let open = settled(&app);
+        app.press("esc");
+        let closed = settled(&app);
+
+        assert!(open.contains("Delete thread"), "{open}");
+        assert!(!closed.contains("Delete thread"), "{closed}");
+        assert_eq!(row_of(&open, &title), row_of(&closed, &title), "{open}\n{closed}");
     }
 }
