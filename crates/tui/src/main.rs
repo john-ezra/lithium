@@ -38,6 +38,7 @@ mod links;
 mod list;
 mod machines;
 mod machines_page;
+mod marks;
 mod menu;
 mod message_box;
 mod not_loaded;
