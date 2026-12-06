@@ -2327,7 +2327,7 @@ impl Screen {
         let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
         // A pane with the keys answers for the commands it lists, and the page's conversation for the rest.
         let pane = || {
-            let pane = self.keys_in()?;
+            let pane = self.keyed_pane()?;
             let lists = self.companions.get(pane).is_some_and(|shown| shown.commands().contains(&command));
             lists.then(|| self.companions.opened(pane).map(Instance::Pane)).flatten()
         };
@@ -2380,7 +2380,7 @@ impl Screen {
             Instance::MessageBox => keys == Some(Pane::Thread),
             Instance::Dialog(kind) => self.over.dialog == Some(*kind),
         };
-        Keyed { here, pane: self.keys_in().is_some() }
+        Keyed { here, pane: self.keyed_pane().is_some() }
     }
 
     /// `None` where the owner is not there to answer: no conversation shown, or a pane without the keys.
@@ -4877,7 +4877,9 @@ impl Screen {
     fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
         for companion in companions {
-            self.panes.open(companion, middle, height);
+            if let Some(replaced) = self.panes.open(companion, middle, height) {
+                self.release_companion(app, replaced);
+            }
         }
         self.reveal(app);
     }
@@ -4918,7 +4920,10 @@ impl Screen {
             () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
             () if self.offers(app).is_empty() => "Everything the new pane could show shows already.".to_owned(),
             () => match self.panes.split(axis, Companion::Launcher, middle, height) {
-                Ok(()) => return self.reveal(app),
+                Ok(()) => {
+                    self.engage(app, Companion::Launcher);
+                    return self.reveal(app);
+                }
                 Err(Axis::Across) => {
                     format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
                 }
@@ -4994,6 +4999,17 @@ impl Screen {
             Some(LauncherChoice::Chose(Companion::PullRequest(id))) => self.open_pull_request(app, id),
             Some(LauncherChoice::Chose(Companion::File(id))) => self.open_file(app, id, None),
             Some(LauncherChoice::Chose(Companion::Launcher)) | None => self.draw_companions(app),
+        }
+    }
+
+    /// The pane with the keys, or, under the projects list, the one that has them again once the list goes: what a
+    /// command run from the list acts on.
+    fn keyed_pane(&self) -> Option<Companion> {
+        match self.panes.keys() {
+            Pane::Companion(companion) if self.over.is_none() || self.over.column() == Some(Column::Threads) => {
+                Some(companion)
+            }
+            _ => None,
         }
     }
 
