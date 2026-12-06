@@ -295,9 +295,8 @@ impl PaneDrawFacts {
     }
 }
 
-/// One pane from its opening to its going, so that what was asked of a pane since gone reaches no other in its place. A
-/// pull request's pane closed is kept, and is the same one when it opens again; the changes and the launcher are kept
-/// closed too, and each opening of theirs is another.
+/// One pane from its opening to its closing, so that what was asked of a pane since closed reaches no other in its
+/// place. A pane kept closed, as a pull request's is, keeps its opening, and is the same one when it opens again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
     pub companion: Companion,
@@ -305,8 +304,10 @@ pub struct Opened {
 }
 
 pub struct Companions {
-    /// The opening of each pane held, open or kept closed.
+    /// The opening of each pane among the panes.
     opened: HashMap<Companion, u64>,
+    /// The opening of each pane kept closed.
+    kept: HashMap<Companion, u64>,
     openings: u64,
     changes: Changes,
     launcher: Launcher,
@@ -330,10 +331,10 @@ impl Companions {
     pub fn new(app: &App, height: u16, keys: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
         let changes = Changes::new(app, &Room::new(0, height), KeysLine::new(keys, clicks), clicks);
         let launcher = Launcher::new(app, &Room::new(0, height), clicks);
-        let opened = HashMap::from([(Companion::Changes, 0), (Companion::Launcher, 1)]);
         Self {
-            opened,
-            openings: 2,
+            opened: HashMap::new(),
+            kept: HashMap::new(),
+            openings: 0,
             changes,
             launcher,
             terminals: BTreeMap::new(),
@@ -382,26 +383,36 @@ impl Companions {
     }
 
     /// The pane while it is still the one opened then, among the panes or kept closed.
-    pub fn there(&self, opened: Opened) -> Option<&dyn CompanionPane> {
-        match self.kept_closed(opened)? {
-            Some(id) => self.pull_requests_closed.get(&id).map(|pane| pane as &dyn CompanionPane),
-            None => self.get(opened.companion),
+    pub fn there(&self, Opened { companion, serial }: Opened) -> Option<&dyn CompanionPane> {
+        match () {
+            () if self.opened.get(&companion) == Some(&serial) => self.get(companion),
+            () if self.kept.get(&companion) == Some(&serial) => self.closed(companion),
+            () => None,
         }
     }
 
-    pub fn there_mut(&mut self, opened: Opened) -> Option<&mut dyn CompanionPane> {
-        match self.kept_closed(opened)? {
-            Some(id) => self.pull_requests_closed.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane),
-            None => self.get_mut(opened.companion),
+    pub fn there_mut(&mut self, Opened { companion, serial }: Opened) -> Option<&mut dyn CompanionPane> {
+        match () {
+            () if self.opened.get(&companion) == Some(&serial) => self.get_mut(companion),
+            () if self.kept.get(&companion) == Some(&serial) => self.closed_mut(companion),
+            () => None,
         }
     }
 
-    /// `None` once the opening is over, and else the pull request whose pane it is, where that is kept closed.
-    fn kept_closed(&self, opened: Opened) -> Option<Option<PullRequestId>> {
-        (self.opened(opened.companion) == Some(opened)).then_some(match opened.companion {
-            Companion::PullRequest(id) if !self.pull_requests.contains_key(&id) => Some(id),
+    fn closed(&self, companion: Companion) -> Option<&dyn CompanionPane> {
+        match companion {
+            Companion::PullRequest(id) => self.pull_requests_closed.get(&id).map(|pane| pane as &dyn CompanionPane),
             _ => None,
-        })
+        }
+    }
+
+    fn closed_mut(&mut self, companion: Companion) -> Option<&mut dyn CompanionPane> {
+        match companion {
+            Companion::PullRequest(id) => {
+                self.pull_requests_closed.get_mut(&id).map(|pane| pane as &mut dyn CompanionPane)
+            }
+            _ => None,
+        }
     }
 
     /// Lends the pane the surroundings, filing what it asks under its opening.
@@ -427,15 +438,15 @@ impl Companions {
         views.chain(terminals).chain(children).chain(pull_requests).chain(files).collect()
     }
 
-    /// What a companion needs, once among the panes, to show what it shows; [`Companions::release`] undoes it. A
-    /// terminal opens as it is drawn with room.
+    /// What a companion needs, once among the panes, to show what it shows; [`Companions::release`] undoes it. Every
+    /// opening of a pane begins here. A terminal opens as it is drawn with room.
     pub fn engage(&mut self, app: &App, companion: Companion, around: &mut PaneSurroundings) {
         let named = || KeysLine::new(&self.keys, &self.clicks);
-        let resumed = matches!(companion, Companion::PullRequest(id) if self.pull_requests_closed.contains_key(&id));
-        if !resumed {
+        let serial = self.kept.remove(&companion).unwrap_or_else(|| {
             self.openings += 1;
-            self.opened.insert(companion, self.openings);
-        }
+            self.openings
+        });
+        self.opened.insert(companion, serial);
         let view = match companion {
             Companion::Changes | Companion::Launcher => None,
             Companion::Child(id) => {
@@ -472,26 +483,29 @@ impl Companions {
         self.lend(companion, around, |pane, around| pane.engaged(app, around));
     }
 
-    /// Once it is no longer among the panes.
+    /// Once it is no longer among the panes. Every opening of a pane ends here, but that of one kept closed, which goes
+    /// on until it opens again.
     pub fn release(&mut self, companion: Companion, around: &mut PaneSurroundings) {
-        // Kept closed with its opening, so that the answer to what it asked still reaches it.
-        if let Companion::PullRequest(id) = companion {
-            if let Some(pane) = self.pull_requests.remove(&id) {
-                pane.view.detach();
-                self.pull_requests_closed.insert(id, pane);
-            }
-            return;
-        }
         self.lend(companion, around, |pane, around| pane.released(around));
         let gone = match companion {
             Companion::Terminal(number) => self.terminals.remove(&number).map(|page| page.view),
             Companion::Child(id) => self.children.remove(&id).map(|pane| pane.view),
             Companion::File(id) => self.files.remove(&id).map(|pane| pane.view),
-            Companion::Changes | Companion::Launcher | Companion::PullRequest(_) => None,
+            // Kept closed, so that what was written and the answer to what it asked outlive closing it.
+            Companion::PullRequest(id) => self.pull_requests.remove(&id).map(|pane| {
+                let view = pane.view.clone();
+                self.pull_requests_closed.insert(id, pane);
+                view
+            }),
+            Companion::Changes | Companion::Launcher => None,
         };
         if let Some(view) = gone {
             view.detach();
-            self.opened.remove(&companion);
+        }
+        if let Some(serial) = self.opened.remove(&companion)
+            && self.closed(companion).is_some()
+        {
+            self.kept.insert(companion, serial);
         }
     }
 
