@@ -7,9 +7,11 @@
 //! tells the app something was heard, and commands in.
 
 mod catch_up;
+pub mod change;
 pub mod commands;
 pub mod comments;
 pub mod daemons;
+pub mod data;
 pub mod drafts;
 pub mod files;
 pub mod group;
@@ -18,4 +20,5 @@ pub mod link;
 pub mod machine;
 pub mod models;
 pub mod new_thread;
+pub mod response;
 pub mod unsent;

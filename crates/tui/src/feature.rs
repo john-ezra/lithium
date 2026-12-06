@@ -16,6 +16,7 @@ use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
+use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{
@@ -68,6 +69,8 @@ pub trait Feature {
 
 pub enum Answer<'a> {
     Said(&'a DaemonMessage),
+    /// To a command whose answers are read.
+    Response(Response),
     /// Of the group, to a command about it.
     Machines(&'a Result<MachinesAnswer, String>),
     /// The link dropped before the daemon answered, or, of a request, before it answered again.

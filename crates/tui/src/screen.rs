@@ -50,6 +50,7 @@ use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
+use lithium_client::response::Response;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
@@ -524,6 +525,14 @@ fn after_pause(
 /// Sent once [`REWIND_WITHIN`] has passed since a rewind of a thread to before a message was asked.
 struct RewindLate(ThreadAt, ItemId);
 
+/// Of a response that reached no feature, which a feature that waits on a command's answers hears and one that no
+/// longer does stops hearing.
+fn unheard(ticket: Ticket) {
+    if cfg!(debug_assertions) {
+        panic!("nothing hears the answer under {ticket:?}");
+    }
+}
+
 /// Whether the answer is one the daemon also tells every other client, unasked, so that what it tells is taken as told
 /// before the feature that asked hears it.
 fn tells_every_client(message: &DaemonMessage) -> bool {
@@ -687,6 +696,8 @@ impl Screen {
                     self.apply_message(app, machine, &message, outcome);
                     self.ask_models();
                 }
+                Notice::Response { ticket, response } => self.respond(app, ticket, response),
+                Notice::Changed(change) => match change {},
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
@@ -697,6 +708,21 @@ impl Screen {
                     }
                 }
             }
+        }
+    }
+
+    /// To the feature that hears the ticket. An answer changes nothing the library holds, so nothing else on screen is
+    /// caught up with it. Only a feature heard a command whose answers are read, as only one hears them.
+    fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
+        let by = match self.asked.get(&ticket) {
+            Some(PendingRequest::Heard { by, .. }) => by.clone(),
+            _ => return unheard(ticket),
+        };
+        self.asked.remove(&ticket);
+        match self.heard_by(app, &by, ticket, ticket.machine(), feature::Answer::Response(response)) {
+            Reached::Acted => {}
+            Reached::Gone => self.daemons.stop_reading(ticket),
+            Reached::NotAFeature => unheard(ticket),
         }
     }
 
@@ -880,7 +906,7 @@ impl Screen {
                     self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
                 }
                 self.follow_edit(app);
-                self.answer_taken(ThreadAt::new(machine, *thread), event);
+                self.answer_taken(app, ThreadAt::new(machine, *thread), event);
                 self.marks.page(app);
                 let (took, _) = self.lend_panes(app, |companions, around| companions.event(app, event, around));
                 for companion in took {
@@ -896,7 +922,7 @@ impl Screen {
                 let id = ThreadAt::new(machine, *thread);
                 if let Some(conversation) = self.child(id) {
                     conversation.borrow_mut().apply(app, event);
-                    self.answer_taken(id, event);
+                    self.answer_taken(app, id, event);
                     self.show_typed(app);
                     self.marks.pane(app, Companion::Child(id));
                 }
@@ -1826,6 +1852,17 @@ impl Screen {
         Reached::Acted
     }
 
+    /// Lends the list a context and carries out what it asked of the screen.
+    fn list_acts<R>(&mut self, app: &App, act: impl FnOnce(&mut List, &mut dyn Context) -> R) -> R {
+        let (shown, has_keys, standing, alone) =
+            (self.shown_id(), self.has_keys(&Instance::List), self.standing(), self.alone());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone, &*self.now).standing(standing);
+        let made = act(&mut self.list, &mut cx);
+        let asks = cx.done();
+        self.carry_out(app, &Instance::List, asks);
+        made
+    }
+
     /// Lends the message box a context as it takes what is typed in it or what it asked for, and marks the page.
     fn box_acts(&mut self, app: &App, act: impl FnOnce(&mut MessageBox, &mut dyn Context)) {
         let (shown, has_keys, standing, alone) =
@@ -1924,6 +1961,7 @@ impl Screen {
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
                 Ask::StopHearing(ticket) => {
                     self.asked.remove(&ticket);
+                    self.daemons.stop_reading(ticket);
                 }
             }
         }
@@ -2002,19 +2040,17 @@ impl Screen {
     }
 
     fn typed(&mut self, app: &App) {
-        let (page, mut cx) = self.page_and_context();
-        page.typed(true, &mut cx);
+        self.page_acts(app, |page, around| page.typed(true, around));
         self.marks.page(app);
     }
 
     fn follow_box(&mut self, app: &App, edited: bool) {
-        self.follow_menu(edited);
+        self.follow_menu(app, edited);
         self.marks.page(app);
     }
 
-    fn follow_menu(&mut self, edited: bool) {
-        let (page, mut cx) = self.page_and_context();
-        page.follow_menu(edited, &mut cx);
+    fn follow_menu(&mut self, app: &App, edited: bool) {
+        self.page_acts(app, |page, around| page.follow_menu(edited, around));
     }
 
     /// Each conversation with a box on screen answers a request with its draft: the page's, and each side chat's
@@ -2372,7 +2408,7 @@ impl Screen {
             None => self.daemons.unsent().draft(DraftOf::New).text.clone(),
         };
         self.page.message_box.message.set_text(text);
-        self.follow_menu(false);
+        self.follow_menu(app, false);
         self.ask_head();
         self.reveal(app);
         if let Some(chat) = self.side_chat_wanted.take()
@@ -2674,7 +2710,7 @@ impl Screen {
             && let Some(text) = text
         {
             self.daemons.type_into(DraftOf::New, text);
-            self.show_page_draft();
+            self.show_page_draft(app);
             self.marks.page(app);
         }
     }
@@ -2978,7 +3014,7 @@ impl Screen {
                 let held = draft.shown();
                 let text = if held.is_empty() { prompt } else { format!("{held}\n\n{prompt}") };
                 self.daemons.type_into(of, text);
-                self.show_draft(of);
+                self.show_draft(app, of);
             }
         }
         self.marks.page(app);
@@ -3883,12 +3919,7 @@ impl Screen {
             KeyResolution::Runs(command) => Some(command),
             KeyResolution::Idle | KeyResolution::Unbound => None,
         };
-        let (shown, has_keys, standing, alone) =
-            (self.shown_id(), self.has_keys(&Instance::List), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone, &*self.now).standing(standing);
-        let chosen = self.list.key(app, key, elsewhere, &mut cx);
-        let asks = cx.done();
-        self.carry_out(app, &Instance::List, asks);
+        let chosen = self.list_acts(app, |list, cx| list.key(app, key, elsewhere, cx));
         self.list_chose(app, chosen);
         true
     }
@@ -4162,7 +4193,7 @@ impl Screen {
         if !self.daemons.not_kept(id, send_id) {
             return;
         }
-        self.show_draft(DraftOf::Thread(id));
+        self.show_draft(app, DraftOf::Thread(id));
         self.tell(
             id,
             &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
@@ -4177,7 +4208,7 @@ impl Screen {
                 // Its contexts went with the message as first sent.
                 let of = DraftOf::Thread(id);
                 self.daemons.put_back(of, comments::typed(text));
-                self.show_draft(of);
+                self.show_draft(app, of);
                 self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
             }
             None => self.tell(id, &format!("Not removed: {reason}.")),
@@ -4204,7 +4235,7 @@ impl Screen {
         if self.page.shown.end_start().is_none() {
             return;
         }
-        self.show_page_draft();
+        self.show_page_draft(app);
         self.note(note);
         self.marks.page(app);
     }
@@ -4212,7 +4243,7 @@ impl Screen {
     /// What the daemon had yet to show it took, which the library put back in the thread's box as the link dropped for
     /// good.
     fn given_back(&mut self, app: &App, id: ThreadAt) {
-        self.show_draft(DraftOf::Thread(id));
+        self.show_draft(app, DraftOf::Thread(id));
         self.tell(id, GAVE_UP);
         self.marks.page(app);
     }
@@ -4238,7 +4269,7 @@ impl Screen {
         match self.daemons.start(self.on, alone).map(|()| new.start(then_new)) {
             Ok(()) => {
                 self.use_project();
-                self.empty_box();
+                self.empty_box(app);
                 self.page.notes.clear();
                 self.marks.panes(app);
             }
@@ -4274,15 +4305,15 @@ impl Screen {
         }
     }
 
-    fn empty_box(&mut self) {
+    fn empty_box(&mut self, app: &App) {
         self.daemons.clear_draft(self.page.draft_of(self.on));
         self.page.message_box.message.set_text("");
-        self.follow_menu(false);
+        self.follow_menu(app, false);
     }
 
     /// Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an answer refused
     /// loses nothing typed. What is attached waits for a message, which an answer is not.
-    fn answer_taken(&mut self, id: ThreadAt, event: &ThreadEvent) {
+    fn answer_taken(&mut self, app: &App, id: ThreadAt, event: &ThreadEvent) {
         let (ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
         | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. }) = event
         else {
@@ -4291,7 +4322,7 @@ impl Screen {
         let of = DraftOf::Thread(id);
         if self.box_on_screen(id) && self.daemons.unsent().draft(of).shown() == *words {
             self.daemons.type_into(of, String::new());
-            self.show_draft(of);
+            self.show_draft(app, of);
         }
     }
 
@@ -4309,12 +4340,12 @@ impl Screen {
     }
 
     /// The box on screen that holds what is typed for `of` shows what the library holds of it.
-    fn show_draft(&mut self, of: DraftOf) {
+    fn show_draft(&mut self, app: &App, of: DraftOf) {
         let text = self.daemons.unsent().draft(of).shown();
         if of == self.page.draft_of(self.on) {
             if self.page.message_box.text() != text {
                 self.page.message_box.message.set_text(text);
-                self.follow_menu(false);
+                self.follow_menu(app, false);
             }
             return;
         }
@@ -4326,8 +4357,8 @@ impl Screen {
         }
     }
 
-    fn show_page_draft(&mut self) {
-        self.show_draft(self.page.draft_of(self.on));
+    fn show_page_draft(&mut self, app: &App) {
+        self.show_draft(app, self.page.draft_of(self.on));
     }
 
     fn note(&mut self, note: String) {
@@ -4350,7 +4381,7 @@ impl Screen {
                 let folder = project.map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
                 let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
                 self.replace_shown(app, leave, id.machine, new);
-                self.empty_box();
+                self.empty_box(app);
                 self.page.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
             }
@@ -4592,7 +4623,7 @@ impl Screen {
 
     fn list_changed(&mut self, app: &App) {
         self.find_home(app);
-        self.browse();
+        self.browse(app);
         let rows = self.list.row_threads().map(|(id, thread, asks)| {
             (id, thread.title.as_str(), WatchedThread { state: thread.state, asks, unseen: thread.unseen })
         });
@@ -4604,8 +4635,8 @@ impl Screen {
         self.marks.page(app);
     }
 
-    fn browse(&mut self) {
-        self.list.browse(&self.daemons);
+    fn browse(&mut self, app: &App) {
+        self.list_acts(app, |list, cx| list.browse(cx));
     }
 
     fn ask_repositories(&mut self, machine: Machine) {

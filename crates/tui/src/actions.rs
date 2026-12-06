@@ -201,7 +201,7 @@ impl Actions {
                 self.read = GitStatusRead::Unavailable(reason.clone());
             }
             Answer::Dropped if first => self.read = GitStatusRead::Unavailable(DROPPED.to_owned()),
-            Answer::Said(_) | Answer::Machines(_) | Answer::Dropped => {}
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) | Answer::Dropped => {}
         }
         self.asked = None;
     }
@@ -223,7 +223,7 @@ impl Actions {
                 (ActReport { title: title.clone(), description: Some(reason.clone()), failed: true }, true)
             }
             Answer::Dropped => (ActReport::failed(DROPPED), false),
-            Answer::Said(_) | Answer::Machines(_) => return false,
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return false,
         };
         (self.running, self.said) = (None, Some(said));
         told

@@ -1,0 +1,24 @@
+//! The plain data the daemons tell of, which passes through the library unchanged. Each is named here, so that what an
+//! app may name is decided in one place; the daemons' requests, messages, events, framing, and version are not among
+//! it, nor what only finds the daemon on this machine.
+
+pub use lithium_protocol::machines::{
+    AgentLink, AgentLinksState, MachineAgentLinks, Member, PairingCode, ReachableBy, TailnetDevice, UnknownLinksReason,
+    UnusedCode,
+};
+pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
+pub use lithium_protocol::{
+    Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
+    CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
+    DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing, FoundMessage, FoundThread,
+    GitAct, GitAction, GitStanding, GitStatus, Head, Hint, HintField, Input, IssueLink, IssueListState, IssueRow, Item,
+    ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer, LinearAsk, LinearStatus, MarkedSpan, MergeMethod,
+    Model, ModelList, ModelOption, Models, NewSchedule, NotLoadedReason, OptionValue, Options, OrganizeAction, Project,
+    ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress,
+    PullRequestBadge, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding,
+    PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree, Reply, RetitleOutcome, Reviewer,
+    RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, SignIn, Since, Skill,
+    Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId,
+    ThreadNotLoaded, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload, Verdict, Writer,
+    checks_standing, folded,
+};

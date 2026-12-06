@@ -5,6 +5,7 @@
 //! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
 
 use crate::catch_up::same;
+use crate::change::Change;
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
@@ -13,6 +14,7 @@ use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_re
 use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
+use crate::response::Response;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
@@ -145,6 +147,8 @@ impl Ticket {
 enum Awaited {
     /// By the app, which is told under its ticket if the connection ends first.
     Answer,
+    /// As [`Awaited::Answer`], by a command, whose answers are each told as a [`Response`] until the last.
+    Command,
     /// As [`Awaited::Answer`]; asked again, it is not asked twice.
     Opening(ThreadId),
     /// Of a thread followed when the link dropped.
@@ -368,6 +372,13 @@ pub enum Notice {
         message: Box<DaemonMessage>,
         outcome: ReceiveOutcome,
     },
+    /// What the daemon answered to the command that gave out `ticket`.
+    Response {
+        ticket: Ticket,
+        response: Response,
+    },
+    /// Something the library holds changed, which the app reads again.
+    Changed(Change),
     /// Whatever the connection was asked or sent and had yet to answer or take is in `dropped`.
     Dropped {
         machine: Machine,
@@ -423,11 +434,7 @@ impl Daemons {
                 continue;
             }
             return Some(match heard {
-                Heard::Said(line) => {
-                    let DaemonLine { request, message } = *line;
-                    let outcome = self.receive(machine, request, &message);
-                    Notice::Said { machine, message: Box::new(message), outcome }
-                }
+                Heard::Said(line) => self.said(machine, *line),
                 Heard::Dropped(disconnected) => {
                     let dropped = self.disconnected(machine, disconnected.clone());
                     Notice::Dropped { machine, disconnected, dropped }
@@ -445,9 +452,55 @@ impl Daemons {
         }
     }
 
-    /// Of a command the daemon answers, the ticket its answers come back under, once handed to the link.
+    /// Of a command the daemon answers, the ticket its answers come back under, each as a [`Notice::Said`], once handed
+    /// to the link.
     pub(crate) fn command(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
         self.request(machine, message).ok_or(NotSent::Down)
+    }
+
+    /// As [`Self::command`], and each answer is told as a [`Notice::Response`]. If the connection ends first, the ticket
+    /// is among those [`DroppedConnection`] says go unanswered.
+    pub(crate) fn command_read(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
+        let request = self.awaiting(machine, message, Awaited::Command).ok_or(NotSent::Down)?;
+        Ok(Ticket::of(machine, request))
+    }
+
+    /// Applied, and told as a [`Response`] where it answers a command whose answers are read.
+    fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Notice {
+        let read = request.filter(|request| self.reads(machine, *request));
+        let outcome = self.receive(machine, request, &message);
+        let message = Box::new(message);
+        let Some(request) = read else { return Notice::Said { machine, message, outcome } };
+        // Read, an answer the library folds would never reach what folds it again outside the library, such as an app's
+        // list.
+        let folded = !matches!(outcome, ReceiveOutcome::Requested(_) | ReceiveOutcome::Nothing)
+            && !matches!(*message, DaemonMessage::Refused { .. });
+        if cfg!(debug_assertions) && folded {
+            panic!("a command whose answer is folded was sent to be read: {message:?}");
+        }
+        match Response::read(message) {
+            Ok(response) => {
+                if response.last() {
+                    self.answered(machine, Some(request));
+                }
+                Notice::Response { ticket: Ticket::of(machine, request), response }
+            }
+            Err(message) => Notice::Said { machine, message, outcome },
+        }
+    }
+
+    /// Of a ticket whose answers are read, that they no longer are, as nothing waits on them. Any still to come is told
+    /// as [`Notice::Said`], as an answer to a command whose answers are not read is.
+    pub fn stop_reading(&mut self, ticket: Ticket) {
+        let Some(machine) = ticket.link() else { return };
+        self.answered_if(machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
+    }
+
+    /// Whether the request's answers are read into responses.
+    fn reads(&self, machine: Machine, request: RequestId) -> bool {
+        let asked = self.asked.borrow();
+        let awaited = asked.get(&machine).and_then(|asked| asked.get(&request));
+        matches!(awaited, Some(Awaited::Command))
     }
 
     /// Of a command the daemon does not answer, once handed to the link.
@@ -753,7 +806,7 @@ impl Daemons {
         let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
         for (id, awaited) in asked {
             match awaited {
-                Awaited::Answer | Awaited::Opening(_) | Awaited::Removing { .. } => {
+                Awaited::Answer | Awaited::Command | Awaited::Opening(_) | Awaited::Removing { .. } => {
                     unanswered.push(Ticket::of(machine, id))
                 }
                 Awaited::SideChat(parent, first) => {
