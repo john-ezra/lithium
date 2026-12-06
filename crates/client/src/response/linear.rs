@@ -1,4 +1,4 @@
-//! Answers to the commands of Linear's issues.
+//! Answers to [`crate::commands::linear`].
 
 use super::Response;
 use lithium_protocol::DaemonMessage;

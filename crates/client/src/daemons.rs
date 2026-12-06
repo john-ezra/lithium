@@ -441,7 +441,6 @@ impl Daemons {
 
     /// Of a command the daemon answers, the ticket its answers come back under, each as a [`Notice::Said`], once handed
     /// to the link.
-    #[expect(dead_code, reason = "each area's commands use it until their answers are read")]
     pub(crate) fn command(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
         self.request(machine, message).ok_or(NotSent::Down)
     }
