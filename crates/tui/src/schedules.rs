@@ -16,8 +16,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId,
-    ScheduledTask,
+    DaemonMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -782,7 +781,7 @@ impl Dialog for Schedules {
     /// The tasks are asked for the first time the view shows on a machine, and followed from then on.
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         let on = around.on();
-        if !self.machines.contains_key(&on) && around.reachable() && around.send(on, ClientMessage::Schedules) {
+        if !self.machines.contains_key(&on) && around.reachable() && around.daemons().follow_schedules(on).is_ok() {
             self.machines.insert(on, None);
         }
         if self.on != on {
@@ -820,7 +819,10 @@ impl Dialog for Schedules {
         match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
             Some(SchedulesChoice::Back) => return DialogOutcome::Settings(None),
             Some(SchedulesChoice::Act(act)) => {
-                let ticket = around.request(on, ClientMessage::Schedule { act: act.clone() });
+                let ticket = around.daemons().act_on_schedule(on, act.clone()).ok();
+                if let Some(ticket) = ticket {
+                    around.keep_hearing(ticket, on);
+                }
                 self.sent(&act, ticket);
             }
             None => {}

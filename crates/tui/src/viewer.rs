@@ -17,7 +17,7 @@ use crate::links::Target;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
-use lithium_protocol::{ClientMessage, DaemonMessage, folded};
+use lithium_protocol::{DaemonMessage, folded};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -796,8 +796,10 @@ impl FilePane {
         if let Some(replaced) = self.asked.take() {
             cx.stop_hearing(replaced);
         }
-        let asked = ClientMessage::File { thread: thread.id, path: self.id.path() };
-        self.asked = up.then(|| cx.request(thread.machine, asked)).flatten();
+        self.asked = up.then(|| cx.daemons().read_file(thread, self.id.path()).ok()).flatten();
+        if let Some(asked) = self.asked {
+            cx.keep_hearing(asked, thread.machine);
+        }
         if self.asked.is_none() {
             self.not_read(app, if up { DROPPED } else { UNREACHED });
         }

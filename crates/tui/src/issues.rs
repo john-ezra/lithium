@@ -15,8 +15,8 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus,
-    ProjectId, TeamIssues, ThreadId,
+    DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
+    ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
@@ -156,7 +156,10 @@ impl Issues {
 
     /// The ask it replaces as the latest of its kind is let go.
     fn send(&mut self, awaited: Awaited, ask: LinearAsk, cx: &mut dyn Context) {
-        let ticket = cx.request(self.on, ClientMessage::Linear { ask });
+        let ticket = cx.daemons().ask_linear(self.on, ask).ok();
+        if let Some(ticket) = ticket {
+            cx.keep_hearing(ticket, self.on);
+        }
         if let Some(replaced) = std::mem::replace(self.latest(awaited), ticket) {
             cx.stop_hearing(replaced);
         }
