@@ -19,13 +19,16 @@ use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{
+    Action, CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
+    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
+};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{
-    Action, CheckStatus, ChecksStanding, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
-};
+use lithium_client::response::Response;
+use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
+use lithium_protocol::ThreadEvent;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -314,7 +317,7 @@ impl PullRequestPane {
     /// Only the latest request's answer is taken, which then says whether to read the changes again: they have been
     /// read, and the pull request has changed since it was last read, as T3 Code reads its code tab again when the pull
     /// request's time of change moves. One that failed leaves an earlier read in place.
-    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&PullRequestDetail, &str>) -> bool {
+    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<PullRequestDetail, String>) -> bool {
         if self.asked != Some(ticket) {
             return false;
         }
@@ -322,7 +325,6 @@ impl PullRequestPane {
         match said {
             Ok(read) => {
                 let moved = self.read.as_ref().is_some_and(|was| was.updated != read.updated);
-                (self.read, self.failed) = (Some(read.clone()), None);
                 // A confirmation asked of how it stood no longer stands once it stands otherwise.
                 let open = read.state == PullRequestState::Open;
                 if matches!(self.asking, Some(PullRequestPrompt::Merge { .. }) if !open || read.is_draft)
@@ -330,10 +332,11 @@ impl PullRequestPane {
                 {
                     self.asking = None;
                 }
+                (self.read, self.failed) = (Some(read), None);
                 moved && self.reads_changes()
             }
             Err(why) => {
-                self.failed = Some(format!("Cannot read it: {}", shown_reason(app, why)));
+                self.failed = Some(format!("Cannot read it: {}", shown_reason(app, &why)));
                 false
             }
         }
@@ -1359,19 +1362,15 @@ impl CompanionPane for PullRequestPane {
 impl Feature for PullRequestPane {
     /// Each part takes only the answer to its own latest request.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        let message = match answer {
-            Answer::Said(message) => message,
-            Answer::Response(_) | Answer::Machines(_) => return,
+        let response = match answer {
+            Answer::Response(Response::PullRequest(response)) => response,
             Answer::Dropped => return self.dropped(app, ticket, cx),
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
         };
-        match message {
-            DaemonMessage::PullRequest { pull_request, .. } => self.read_answered(app, ticket, Ok(pull_request), cx),
-            DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), cx),
-            DaemonMessage::PullRequestDiff { diff, more, .. } => self.changes_read(app, ticket, Ok((diff, *more)), cx),
-            DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), cx),
-            DaemonMessage::PullRequestActed { acted, .. } => self.acted_heard(app, ticket, Ok(acted), cx),
-            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_heard(app, ticket, Err(reason), cx),
-            _ => {}
+        match response {
+            PullRequestResponse::Detail(said) => self.read_answered(app, ticket, said, cx),
+            PullRequestResponse::Diff(said) => self.changes_read(app, ticket, said, cx),
+            PullRequestResponse::Acted(said) => self.acted_heard(app, ticket, said, cx),
         }
     }
 }
@@ -1442,22 +1441,17 @@ impl PullRequestPane {
         &mut self,
         app: &App,
         ticket: Ticket,
-        said: Result<&PullRequestDetail, &String>,
+        said: Result<Box<PullRequestDetail>, String>,
         cx: &mut dyn Context,
     ) {
-        if self.answered(app, ticket, said.map_err(String::as_str)) {
+        if self.answered(app, ticket, said.map(|read| *read)) {
             self.read_changes(app, None, cx);
         }
     }
 
-    fn changes_read(
-        &mut self,
-        app: &App,
-        ticket: Ticket,
-        said: Result<(&Diff, Option<u32>), &String>,
-        cx: &mut dyn Context,
-    ) {
-        if self.changes_answered(app, ticket, said.map_err(String::as_str)) {
+    fn changes_read(&mut self, app: &App, ticket: Ticket, said: Result<DiffPage, String>, cx: &mut dyn Context) {
+        let said = said.as_ref().map(|page| (&page.diff, page.more)).map_err(String::as_str);
+        if self.changes_answered(app, ticket, said) {
             self.read_more(app, cx);
         }
     }
@@ -1494,10 +1488,10 @@ impl PullRequestPane {
         &mut self,
         app: &App,
         ticket: Ticket,
-        said: Result<&PullRequestActOutcome, &String>,
+        said: Result<PullRequestActOutcome, String>,
         cx: &mut dyn Context,
     ) {
-        if self.acted(app, ticket, said.map_err(String::as_str)) && self.among {
+        if self.acted(app, ticket, said.as_ref().map_err(String::as_str)) && self.among {
             self.read_again(app, cx);
             self.refocus(app, &cx.model());
         }
