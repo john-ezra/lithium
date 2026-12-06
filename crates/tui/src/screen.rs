@@ -2,7 +2,6 @@
 //! thread followed. While the link to a machine is down nothing is sent to it or kept to send later: what is typed
 //! stays in the box.
 
-use crate::actions::Actions;
 use crate::agents::{self, Agent, Lineage};
 use crate::asked::{Instance, PendingRequest, SideChatStart};
 use crate::attach;
@@ -1188,22 +1187,6 @@ impl Screen {
                     self.companion_done(app, companion, done);
                 }
             }
-            DaemonMessage::GitStatus { status, .. } => self.git_said(app, |actions| {
-                actions.status_read(ticket, Ok(status));
-                false
-            }),
-            DaemonMessage::NoGitStatus { reason, .. } => self.git_said(app, |actions| {
-                actions.status_read(ticket, Err(reason));
-                false
-            }),
-            DaemonMessage::GitProgress { step, .. } => self.git_said(app, |actions| {
-                actions.progressed(ticket, step);
-                false
-            }),
-            DaemonMessage::GitActed { done, .. } => self.git_said(app, |actions| actions.ended(ticket, Ok(done))),
-            DaemonMessage::GitFailed { title, reason, .. } => {
-                self.git_said(app, |actions| actions.ended(ticket, Err((title, reason))));
-            }
             DaemonMessage::Browsed { listed, .. } => {
                 if self.list.browsed(machine, ticket, listed.clone()) {
                     self.list_changed(app);
@@ -1213,7 +1196,6 @@ impl Screen {
                 self.message_box.menu.found(ticket, entries.clone());
                 self.refresh(app);
             }
-            DaemonMessage::Linear { answer, .. } => self.linear_said(app, ticket, answer),
             DaemonMessage::Found { threads, messages, .. } => {
                 let found = self.dialogs.borrow_mut().search.found(ticket, threads, messages);
                 if found {
@@ -4286,20 +4268,6 @@ impl Screen {
         UnstartedThread::carried(agent, carried, folder)
     }
 
-    fn linear_said(&mut self, app: &App, ticket: Ticket, answer: &lithium_protocol::LinearAnswer) {
-        self.drive(app, DialogKind::Issues, |dialogs, around| {
-            let asked = dialogs.issues.answered(ticket, answer);
-            dialogs.issues.asked(asked, around)
-        });
-    }
-
-    fn git_said(&mut self, app: &App, taking: impl FnOnce(&mut Actions) -> bool) {
-        self.drive(app, DialogKind::Actions, |dialogs, around| {
-            let taken = taking(&mut dialogs.actions);
-            dialogs.actions.act_finished(taken, around)
-        });
-    }
-
     fn agents_of(&self) -> Option<(String, Lineage)> {
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let conversation = conversation.borrow();
@@ -6070,11 +6038,7 @@ impl Screen {
         if self.on == machine {
             let (companions, around) = self.lend_panes();
             companions.disconnected(app, &around);
-            let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.actions.unanswered(DROPPED);
-            dialogs.issues.unanswered(DROPPED);
-            dialogs.search.unanswered(DROPPED);
-            drop(dialogs);
+            self.dialogs.borrow_mut().search.unanswered(DROPPED);
             if let PageContents::Thread(conversation) = &*self.shown {
                 conversation.borrow_mut().set_reachable(app, false);
             }

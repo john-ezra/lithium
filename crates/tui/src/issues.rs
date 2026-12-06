@@ -4,7 +4,7 @@ use crate::actions::Line;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -15,7 +15,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    ClientMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
+    ClientMessage, DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
     ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
@@ -166,9 +166,9 @@ impl Issues {
         }
     }
 
-    pub fn answered(&mut self, ticket: Ticket, answer: &LinearAnswer) -> Option<IssuesRequest> {
+    fn answered(&mut self, ticket: Ticket, answer: &LinearAnswer, cx: &mut dyn Context) {
         if ![self.asked, self.listing, self.linking].contains(&Some(ticket)) {
-            return None;
+            return;
         }
         self.waiting = false;
         match answer {
@@ -176,7 +176,7 @@ impl Issues {
                 self.said = Some(status.clone());
                 self.failed = None;
                 if status.account.is_some() && !status.bindings.is_empty() {
-                    return Some(self.ask(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }));
+                    return self.send(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }, cx);
                 }
                 self.listed = Some(Vec::new());
             }
@@ -187,10 +187,15 @@ impl Issues {
             LinearAnswer::Failed { reason } => self.failed = Some(reason.clone()),
             _ => {}
         }
-        None
     }
 
-    pub fn unanswered(&mut self, why: &str) {
+    fn send(&mut self, awaited: Awaited, ask: LinearAsk, cx: &mut dyn Context) {
+        self.waiting = true;
+        let ticket = cx.request(self.on, ClientMessage::Linear { ask });
+        self.sent(awaited, ticket);
+    }
+
+    fn unanswered(&mut self, why: &str) {
         if std::mem::take(&mut self.waiting) {
             self.failed = Some(why.to_owned());
         }
@@ -561,8 +566,7 @@ impl Issues {
             Some(IssuesRequest::Back) if self.shows_key() => DialogOutcome::Settings(None),
             Some(IssuesRequest::Back) => DialogOutcome::Close,
             Some(IssuesRequest::Ask(awaited, ask)) => {
-                let ticket = around.request(self.on, ClientMessage::Linear { ask });
-                self.sent(awaited, ticket);
+                self.send(awaited, ask, around);
                 DialogOutcome::Draw
             }
             Some(IssuesRequest::Start { project, text }) => {
@@ -603,8 +607,7 @@ impl Dialog for Issues {
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
-        let asked = self.status_ask(LinearAsk::Status);
-        self.asked(Some(asked), around);
+        self.send(Awaited::Status, LinearAsk::Status, around);
         Dialog::draw(self, app, around);
     }
 
@@ -668,6 +671,14 @@ impl Feature for Issues {
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         self.show(cx.model().on());
         cx.cover(DialogKind::Issues);
+    }
+
+    fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        match answer {
+            Answer::Said(DaemonMessage::Linear { answer, .. }) => self.answered(ticket, answer, cx),
+            Answer::Said(_) | Answer::Machines(_) => {}
+            Answer::Dropped => self.unanswered(DROPPED),
+        }
     }
 }
 

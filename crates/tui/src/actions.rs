@@ -3,7 +3,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -13,8 +13,8 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
-use lithium_client::machine::ThreadAt;
-use lithium_protocol::{ClientMessage, GitAct, GitAction, GitDone, GitStatus, PullRequestState};
+use lithium_client::machine::{Machine, ThreadAt};
+use lithium_protocol::{ClientMessage, DaemonMessage, GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -151,33 +151,22 @@ impl Actions {
         self.view.visible(true);
     }
 
-    /// Once the daemon has said how Git went, where it says what was done is taken, the folder is read again.
-    pub fn act_finished(&mut self, taken: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        if taken
-            && around.reachable()
-            && let Some(thread) = self.thread
-        {
-            self.read_status(thread, around);
-        }
-        DialogOutcome::Draw
-    }
-
-    fn read_status(&mut self, thread: ThreadAt, around: &mut dyn DialogSurroundings) {
+    fn read_status(&mut self, thread: ThreadAt, cx: &mut dyn Context) {
         self.reading = true;
-        self.asked = around.request(thread.machine, ClientMessage::GitStatus { thread: thread.id });
+        self.asked = cx.request(thread.machine, ClientMessage::GitStatus { thread: thread.id });
         if self.asked.is_none() {
             self.unanswered(DROPPED);
         }
     }
 
-    fn act(&mut self, thread: ThreadAt, act: GitAct, around: &mut dyn DialogSurroundings) {
-        match around.request(thread.machine, ClientMessage::GitAct { thread: thread.id, act }) {
+    fn act(&mut self, thread: ThreadAt, act: GitAct, cx: &mut dyn Context) {
+        match cx.request(thread.machine, ClientMessage::GitAct { thread: thread.id, act }) {
             Some(ticket) => self.running = Some((ticket, None)),
             None => self.said = Some(ActReport::failed(DROPPED)),
         }
     }
 
-    pub fn status_read(&mut self, ticket: Ticket, said: Result<&GitStatus, &str>) {
+    fn status_read(&mut self, ticket: Ticket, said: Result<&GitStatus, &str>) {
         if Some(ticket) == self.asked {
             self.reading = false;
             self.read = match said {
@@ -187,7 +176,7 @@ impl Actions {
         }
     }
 
-    pub fn progressed(&mut self, ticket: Ticket, step: &str) {
+    fn progressed(&mut self, ticket: Ticket, step: &str) {
         if let Some((running, at)) = &mut self.running
             && *running == ticket
         {
@@ -196,7 +185,7 @@ impl Actions {
     }
 
     /// `true` when it was the one running, after which the folder is to be read again.
-    pub fn ended(&mut self, ticket: Ticket, came_to: Result<&GitDone, (&str, &str)>) -> bool {
+    fn ended(&mut self, ticket: Ticket, came_to: Result<&GitDone, (&str, &str)>) -> bool {
         if self.running.as_ref().is_none_or(|(running, _)| *running != ticket) {
             return false;
         }
@@ -210,7 +199,7 @@ impl Actions {
         true
     }
 
-    pub fn unanswered(&mut self, why: &str) {
+    fn unanswered(&mut self, why: &str) {
         if self.running.take().is_some() {
             self.said = Some(ActReport::failed(why));
         }
@@ -904,6 +893,37 @@ impl Feature for Actions {
         let Some(thread) = model.shown().filter(|_| model.reachable()) else { return };
         self.show(thread);
         cx.cover(DialogKind::Actions);
+    }
+
+    /// Where what was done is taken, the folder is read again.
+    fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        let taken = match answer {
+            Answer::Said(DaemonMessage::GitStatus { status, .. }) => {
+                self.status_read(ticket, Ok(status));
+                false
+            }
+            Answer::Said(DaemonMessage::NoGitStatus { reason, .. }) => {
+                self.status_read(ticket, Err(reason));
+                false
+            }
+            Answer::Said(DaemonMessage::GitProgress { step, .. }) => {
+                self.progressed(ticket, step);
+                false
+            }
+            Answer::Said(DaemonMessage::GitActed { done, .. }) => self.ended(ticket, Ok(done)),
+            Answer::Said(DaemonMessage::GitFailed { title, reason, .. }) => self.ended(ticket, Err((title, reason))),
+            Answer::Said(_) | Answer::Machines(_) => false,
+            Answer::Dropped => {
+                self.unanswered(DROPPED);
+                false
+            }
+        };
+        if taken
+            && cx.model().reachable()
+            && let Some(thread) = self.thread
+        {
+            self.read_status(thread, cx);
+        }
     }
 }
 
