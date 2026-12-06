@@ -13,11 +13,11 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::ThreadStanding;
+use crate::message_box;
 use crate::page;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use lithium_client::machine::ThreadAt;
-use lithium_client::unsent::DraftOf;
 use lithium_protocol::{ClientMessage, ItemId, ItemKind, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -345,12 +345,8 @@ impl ChildPane {
             }
             return;
         }
-        match cx.daemons().submit(self.id, text, Vec::new(), Vec::new(), steer) {
-            Ok(()) => {
-                cx.daemons().unsent_mut().type_in(DraftOf::Thread(self.id), "");
-                self.writing.set_text("");
-            }
-            Err(error) => cx.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
+        if message_box::send_typed(self.id, text, steer, cx) {
+            self.writing.set_text("");
         }
         cx.queue(Ask::Refresh);
     }

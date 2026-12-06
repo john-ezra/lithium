@@ -18,7 +18,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage};
+use lithium_protocol::{Action, ClientMessage, DaemonMessage, ItemId};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
@@ -279,19 +279,14 @@ impl MessageBox {
             return self.side_chat(rest, cx);
         }
         let steer = thread.and_then(|thread| thread.running_turn).filter(|_| how != SendMode::Queued);
-        cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), &text);
-        // The library sends what is not taken, the connection having ended, again on the next.
-        match cx.daemons().send_draft(id, steer) {
-            Ok(()) => {
-                self.message.set_text("");
-                cx.queue(Ask::UseProject);
-                cx.queue(Ask::Typed);
-                cx.queue(Ask::ClearNotes);
-                if how == SendMode::ThenNew {
-                    cx.queue(Ask::NewHere);
-                }
+        if send_typed(id, &text, steer, cx) {
+            self.message.set_text("");
+            cx.queue(Ask::UseProject);
+            cx.queue(Ask::Typed);
+            cx.queue(Ask::ClearNotes);
+            if how == SendMode::ThenNew {
+                cx.queue(Ask::NewHere);
             }
-            Err(error) => cx.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
         }
     }
 
@@ -464,6 +459,20 @@ impl Feature for MessageBox {
 }
 
 /// Whether a side chat can start beside the thread shown.
+/// What is typed in a thread's box goes to it as the user's message, joining the turn `steer` while it runs, and the
+/// thread's draft empties. Whether it went; where it did not, the page says why.
+pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) -> bool {
+    cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), text);
+    // The library sends what is not taken, the connection having ended, again on the next.
+    match cx.daemons().send_draft(id, steer) {
+        Ok(()) => true,
+        Err(error) => {
+            cx.note(format!("Not sent, as the system gave nothing to name it by: {error}."));
+            false
+        }
+    }
+}
+
 pub fn side_chats(model: &Model) -> bool {
     model.reachable() && !model.unsent().starting() && model.allows(Action::SideChat)
 }
