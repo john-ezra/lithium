@@ -323,7 +323,7 @@ impl MessageBox {
     /// The box shows what the library holds for it.
     fn show_draft(&mut self, cx: &mut dyn Context) {
         let draft = cx.model().draft();
-        self.show(draft.shown());
+        self.show(&draft.shown());
         cx.queue(Ask::Typed);
     }
 

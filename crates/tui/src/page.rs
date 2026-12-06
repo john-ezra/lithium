@@ -25,7 +25,7 @@ use crate::shown::{PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
-use lithium_client::link::{Disconnected, down_word};
+use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
@@ -634,7 +634,7 @@ impl Page {
             _ => theme.muted,
         };
         let status = match &facts.down {
-            Some(disconnected) => down_word(disconnected).to_owned(),
+            Some(disconnected) => feature::down_word(disconnected).to_owned(),
             None => {
                 let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
                 let terminal = match terminals {

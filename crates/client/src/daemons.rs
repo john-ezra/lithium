@@ -10,7 +10,7 @@ use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_request};
-use crate::machine::{self, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
+use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread;
 use crate::unsent::{
@@ -24,6 +24,7 @@ use lithium_protocol::{
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -81,6 +82,29 @@ impl Daemon {
         }
     }
 }
+
+/// Why a message or a new thread was not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotSent {
+    /// The system gave nothing random to name it by. `reason` is in the system's own words.
+    Unnamed { reason: String },
+}
+
+impl From<io::Error> for NotSent {
+    fn from(error: io::Error) -> Self {
+        Self::Unnamed { reason: error.to_string() }
+    }
+}
+
+impl fmt::Display for NotSent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unnamed { reason } => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for NotSent {}
 
 /// Names one asking of a daemon, so that whoever asked can tell its answer from every other. It is the id the request
 /// and its every answer carry, and orders them as asked.
@@ -191,9 +215,16 @@ pub struct DaemonOffer {
     pub last_agent: Option<String>,
     pub default_mode: RuntimeMode,
     pub accounts: Vec<Account>,
-    pub writer: Option<(Writer, Vec<String>)>,
+    pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
     pub scratch: Option<String>,
+}
+
+/// The writer the daemon uses, and the agents it offers to write with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterOffer {
+    pub writer: Writer,
+    pub writers: Vec<String>,
 }
 
 impl DaemonOffer {
@@ -246,7 +277,7 @@ impl Offers {
     }
 
     /// Whether `folder` is the one the machine's daemon keeps threads without a project in.
-    pub fn scratch_is(&self, machine: Machine, folder: &str) -> bool {
+    pub(crate) fn scratch_is(&self, machine: Machine, folder: &str) -> bool {
         self.0.borrow().get(&machine).and_then(|offer| offer.scratch.as_deref()) == Some(folder)
     }
 
@@ -461,7 +492,9 @@ impl Daemons {
                 ReceiveOutcome::Facts
             }
             DaemonMessage::Writer { writer, writers } => {
-                self.offered_mut(machine, |offered| offered.writer = Some((writer.clone(), writers.clone())));
+                self.offered_mut(machine, |offered| {
+                    offered.writer = Some(WriterOffer { writer: writer.clone(), writers: writers.clone() })
+                });
                 ReceiveOutcome::Facts
             }
             DaemonMessage::Remembered { agent, remembered } => {
@@ -884,23 +917,9 @@ impl Daemons {
         self.daemon(id.machine).submitted.entry(id.id).or_default().push(submitted);
     }
 
-    /// A message the user sent, carrying the thread's choice, if one is held.
-    pub fn submit(
-        &mut self,
-        id: ThreadAt,
-        text: &str,
-        files: Vec<Upload>,
-        contexts: Vec<MessageContext>,
-        steer: Option<ItemId>,
-    ) -> io::Result<()> {
-        let send_id = SendId::new()?;
-        self.submit_as(id, send_id, text.to_owned(), files, contexts, steer);
-        Ok(())
-    }
-
     /// What the thread's box holds, sent as a message that joins `steer` while that turn runs, and otherwise waits
     /// for its own. The box keeps an edit of a waiting message under way.
-    pub fn send_draft(&mut self, id: ThreadAt, steer: Option<ItemId>) -> io::Result<()> {
+    pub fn send_draft(&mut self, id: ThreadAt, steer: Option<ItemId>) -> Result<(), NotSent> {
         let send_id = SendId::new()?;
         let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::Thread(id));
         self.submit_as(id, send_id, text, files, contexts, steer);
@@ -961,38 +980,38 @@ impl Daemons {
     /// Where the new thread on `machine` could run instead: each machine with a project of the same repository, or,
     /// out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s own
     /// among them, this machine first and the rest by name.
-    pub fn run_on(&self, machine: Machine) -> Vec<(Machine, String)> {
+    pub fn run_on(&self, machine: Machine) -> Vec<FolderAt> {
         let folder = self.unsent.new_thread().folder.clone();
         if folder.is_empty() {
             return Vec::new();
         }
-        let mut machines: Vec<(Machine, String)> = match self.offers.scratch_is(machine, &folder) {
+        let mut machines: Vec<FolderAt> = match self.offers.scratch_is(machine, &folder) {
             true => {
-                let scratch = |machine| Some((machine, self.offered(machine)?.scratch?));
+                let scratch = |machine| Some(FolderAt { machine, folder: self.offered(machine)?.scratch? });
                 self.machines.all().into_iter().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
             }
             false => self.group_folders(machine, &folder),
         };
-        machines.retain(|(other, _)| *other != machine);
-        machines.push((machine, folder));
+        machines.retain(|other| other.machine != machine);
+        machines.push(FolderAt { machine, folder });
         let name = |machine: Machine| self.machines.name(machine).to_lowercase();
-        machines.sort_by_key(|(machine, _)| (*machine != Machine::HERE, name(*machine)));
+        machines.sort_by_key(|at| (at.machine != Machine::HERE, name(at.machine)));
         machines
     }
 
     /// The folder of each machine's project in the group of the one in `folder` on `machine`, the first of each by
     /// where it is.
-    fn group_folders(&self, machine: Machine, folder: &str) -> Vec<(Machine, String)> {
+    fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
         let found = self.projects().find(|(at, project)| at.machine == machine && project.folder == folder);
         let Some((at, _)) = found else { return Vec::new() };
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> =
             self.projects().filter(|(at, project)| self.grouping.key_of(*at, &project.folder) == key).collect();
         members.sort_unstable_by_key(|(at, _)| *at);
-        let mut folders: Vec<(Machine, String)> = Vec::new();
+        let mut folders: Vec<FolderAt> = Vec::new();
         for (at, project) in members {
-            if folders.iter().all(|(listed, _)| *listed != at.machine) {
-                folders.push((at.machine, project.folder.clone()));
+            if folders.iter().all(|listed| listed.machine != at.machine) {
+                folders.push(FolderAt { machine: at.machine, folder: project.folder.clone() });
             }
         }
         folders
@@ -1039,7 +1058,7 @@ impl Daemons {
 
     /// A new thread on `machine` as the user chose it, with what its box holds as its first message, held until the
     /// daemon makes it and asked again of each new connection until then. `alone` says it is in no project.
-    pub fn start(&mut self, machine: Machine, alone: bool) -> io::Result<()> {
+    pub fn start(&mut self, machine: Machine, alone: bool) -> Result<(), NotSent> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
@@ -1076,7 +1095,7 @@ impl Daemons {
     /// A side chat beside `parent`, its first message `text` with what the parent's box carries, unless the box holds
     /// an edit of a waiting message. The box empties, as what it held was that message or the command that asked for
     /// the side chat. `None` where the daemon could not be asked.
-    pub fn side_chat(&mut self, parent: ThreadAt, text: &str) -> io::Result<Option<Ticket>> {
+    pub fn side_chat(&mut self, parent: ThreadAt, text: &str) -> Result<Option<Ticket>, NotSent> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let of = DraftOf::Thread(parent);
         let editing = self.unsent.edit(parent).is_some();
@@ -1160,7 +1179,7 @@ impl Daemons {
             self.unsent.set_edit(id, None);
             return Some(self.unsent.draft(DraftOf::Thread(id)).text.clone());
         };
-        let typed = comments::typed(&original).to_owned();
+        let typed = comments::typed(&original);
         self.unsent.set_edit(id, Some(Edit { message, original, typed: typed.clone() }));
         Some(typed)
     }
@@ -1198,7 +1217,7 @@ impl Daemons {
         }
         let Edit { original, typed, .. } = self.unsent.set_edit(id, None)?;
         let of = DraftOf::Thread(id);
-        if self.unsent.draft(of).text.is_empty() && typed != comments::typed(&original) {
+        if self.unsent.draft(of).text.is_empty() && typed != comments::split(&original).0 {
             self.unsent.type_in(of, &typed);
         }
         Some(self.unsent.draft(of).text.clone())

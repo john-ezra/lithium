@@ -24,7 +24,7 @@ impl Catalog {
     }
 
     /// Asked of a connection that ended, so to be asked again unless listed meanwhile.
-    pub fn unask(&self, machine: Machine, agent: &str) {
+    pub(crate) fn unask(&self, machine: Machine, agent: &str) {
         let mut lists = self.0.borrow_mut();
         if let Some(None) = lists.get(&(machine, agent.to_owned())) {
             lists.remove(&(machine, agent.to_owned()));

@@ -33,6 +33,7 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::{InlineSpan, MarkdownColors};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -547,7 +548,7 @@ impl Conversation {
         let (running, starting) = (thread.running_turn, thread.starting.as_deref());
         let given = thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let text = wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text).to_owned());
+            let text = wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text));
             let edited = editing == Some(row.id);
             let label = match (edited, message.held, starting) {
                 (true, ..) => "editing",
@@ -879,7 +880,7 @@ impl Conversation {
         self.redrawn.push(id);
         match body {
             Body::Plain(text) => {
-                text.set_text(shown_text(item));
+                text.set_text(shown_text(item).into_owned());
             }
             Body::Note(text) => {
                 text.set_text(printable(&item.text));
@@ -1876,7 +1877,7 @@ impl Conversation {
 
     fn copy(&mut self, app: &App, mark: Mark) -> Did {
         let text = match mark {
-            Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).to_owned()),
+            Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
             Mark::Code(id, at) => {
                 item(&self.thread.read(), id).and_then(|item| Some(code_blocks(&item.text).into_iter().nth(at)?.code))
             }
@@ -2104,7 +2105,7 @@ impl Conversation {
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
         for item in &self.thread.read().items {
             // Text holding no match holds none as it reads.
-            let ranges = find::occurrences(shown_text(item), &finding.marking.borrow().sought);
+            let ranges = find::occurrences(&shown_text(item), &finding.marking.borrow().sought);
             if ranges.is_empty() {
                 continue;
             }
@@ -2193,7 +2194,7 @@ impl Conversation {
             if let (Some(ItemDisplay::Own { body: Body::Plain(text), .. }), Some(item)) =
                 (self.items.get(&found), item(&self.thread.read(), found))
             {
-                text.set_text(shown_text(item));
+                text.set_text(shown_text(item).into_owned());
             }
         }
     }
@@ -2221,10 +2222,10 @@ impl Conversation {
         match self.items.get(&id) {
             Some(ItemDisplay::Own { body: Body::Plain(text), .. }) => {
                 let marking = finding.marking.borrow();
-                let ranges = find::occurrences(shown_text(item), &marking.sought);
+                let ranges = find::occurrences(&shown_text(item), &marking.sought);
                 let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
                 let pieces = find::marked(
-                    vec![Span::raw(shown_text(item).to_owned())],
+                    vec![Span::raw(shown_text(item).into_owned())],
                     |piece| piece,
                     &ranges,
                     active,
@@ -3247,10 +3248,10 @@ fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, S
 }
 
 /// A message the user sent shows without its comments' envelope; any other item's text shows as it is.
-fn shown_text(item: &Item) -> &str {
+fn shown_text(item: &Item) -> Cow<'_, str> {
     match item.kind {
-        ItemKind::UserMessage => comments::shown(&item.text),
-        _ => &item.text,
+        ItemKind::UserMessage => Cow::Owned(comments::shown(&item.text)),
+        _ => Cow::Borrowed(&item.text),
     }
 }
 

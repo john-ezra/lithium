@@ -37,8 +37,8 @@ impl Draft {
     }
 
     /// What the box shows: the edit while there is one.
-    pub fn shown(&self) -> &str {
-        self.edit.as_ref().map_or(&self.text, |edit| &edit.typed)
+    pub fn shown(&self) -> String {
+        self.edit.as_ref().map_or(&self.text, |edit| &edit.typed).clone()
     }
 
     /// Files attached or contexts, which go with the message as its text does.
@@ -69,7 +69,7 @@ pub struct Edit {
 impl Edit {
     /// Whether the box holds anything of it but its words as sent.
     pub(crate) fn changed(&self) -> bool {
-        self.typed != comments::typed(&self.original) && !self.typed.trim().is_empty()
+        self.typed != comments::split(&self.original).0 && !self.typed.trim().is_empty()
     }
 }
 
@@ -95,7 +95,7 @@ pub enum EditEnd {
 
 /// Oldest first, until the user takes each back into a box.
 #[derive(Clone, Debug, PartialEq)]
-pub struct KeptMessage {
+pub(crate) struct KeptMessage {
     pub text: String,
     pub files: Vec<Upload>,
     pub contexts: Vec<MessageContext>,
@@ -227,7 +227,7 @@ impl Unsent {
         });
     }
 
-    fn drafts_shown(&self, of: DraftOf) -> Option<&str> {
+    fn drafts_shown(&self, of: DraftOf) -> Option<String> {
         match of {
             DraftOf::Thread(id) => self.drafts.get(&id).map(|held| held.draft.shown()),
             DraftOf::New => Some(self.new.shown()),
@@ -253,7 +253,9 @@ impl Unsent {
 
     pub fn uncomment(&mut self, of: DraftOf, comment: &Comment) {
         self.change(of, |draft| {
-            if let Some(at) = draft.contexts.iter().rposition(|pending| pending.comment() == Some(comment)) {
+            let same =
+                |pending: &MessageContext| matches!(pending, MessageContext::Comment(pending) if pending == comment);
+            if let Some(at) = draft.contexts.iter().rposition(same) {
                 draft.contexts.remove(at);
             }
         });
@@ -403,6 +405,6 @@ impl Unsent {
     }
 }
 
-pub fn above(texts: Vec<String>, typed: &str) -> String {
+pub(crate) fn above(texts: Vec<String>, typed: &str) -> String {
     texts.into_iter().chain([typed.to_owned()]).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
 }

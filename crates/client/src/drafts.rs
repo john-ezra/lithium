@@ -27,7 +27,7 @@ const COMMENTS: &str = ".comments";
 
 /// What a thread's box holds that outlasts the app.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SavedDraft {
+pub(crate) struct SavedDraft {
     pub text: String,
     pub comments: Vec<Comment>,
 }
@@ -89,14 +89,14 @@ impl Drafts {
     }
 
     /// Comments that cannot be read are none.
-    pub fn read(&self, thread: SendId) -> SavedDraft {
+    pub(crate) fn read(&self, thread: SendId) -> SavedDraft {
         let typed = self.0.disk.read(thread);
         self.0.known.borrow_mut().insert(thread, typed.clone());
         typed
     }
 
     /// Of each change to the thread's box, which is written once typing pauses.
-    pub fn keep(&self, thread: SendId, text: &str, comments: &[Comment]) {
+    pub(crate) fn keep(&self, thread: SendId, text: &str, comments: &[Comment]) {
         let known =
             self.0.known.borrow().get(&thread).is_some_and(|known| known.text == text && known.comments == comments);
         if known {
@@ -107,17 +107,17 @@ impl Drafts {
         self.0.disk.keep(thread, typed);
     }
 
-    pub fn keep_now(&self, thread: SendId, typed: SavedDraft) {
+    pub(crate) fn keep_now(&self, thread: SendId, typed: SavedDraft) {
         self.0.disk.write_now(thread, &typed);
         self.0.known.borrow_mut().insert(thread, typed);
     }
 
     /// What is due is written now, for an app that ends without dropping the drafts.
-    pub fn flush(&self) {
+    pub(crate) fn flush(&self) {
         self.0.disk.write_due();
     }
 
-    pub fn forget(&self, thread: SendId) {
+    pub(crate) fn forget(&self, thread: SendId) {
         self.keep_now(thread, SavedDraft::default());
         self.0.known.borrow_mut().remove(&thread);
     }
