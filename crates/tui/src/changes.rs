@@ -378,9 +378,8 @@ impl CompanionPane for Changes {
     }
 
     /// As closing it with its own key does.
-    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
+    fn released(&mut self, _around: &PaneSurroundings) {
         self.stop_writing();
-        PaneOutcome::Nothing
     }
 
     fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
