@@ -5,7 +5,7 @@ use crate::companions::Opened;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
 use lithium_client::machine::Machine;
-use lithium_protocol::{ProjectId, ThreadId};
+use lithium_protocol::ThreadId;
 use std::cell::RefCell;
 use std::rc::Weak;
 
@@ -19,10 +19,7 @@ pub enum PendingRequest {
     },
     Delete(ThreadId),
     NoProject,
-    SetDefaults,
     SetActions,
-    RemoveProject(ProjectId),
-    ChangeAccount,
 }
 
 /// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.
