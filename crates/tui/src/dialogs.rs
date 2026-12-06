@@ -55,6 +55,29 @@ pub enum DialogKind {
     Settings,
 }
 
+impl DialogKind {
+    /// Each dialog once, the palette's keys view being the palette.
+    pub fn every() -> impl Iterator<Item = DialogKind> {
+        std::iter::successors(Some(Self::Chooser), |kind| match kind {
+            Self::Chooser => Some(Self::Branches),
+            Self::Branches => Some(Self::Projects),
+            Self::Projects => Some(Self::Agents),
+            Self::Agents => Some(Self::Actions),
+            Self::Actions => Some(Self::Rewind),
+            Self::Rewind => Some(Self::Fork),
+            Self::Fork => Some(Self::Issues),
+            Self::Issues => Some(Self::Search),
+            Self::Search | Self::Keys => Some(Self::Accounts),
+            Self::Accounts => Some(Self::Schedules),
+            Self::Schedules => Some(Self::Writer),
+            Self::Writer => Some(Self::Setup),
+            Self::Setup => Some(Self::Machines),
+            Self::Machines => Some(Self::Settings),
+            Self::Settings => None,
+        })
+    }
+}
+
 /// A dialog opened with something to show, as another feature asks: read only by the dialog it names.
 pub enum DialogOpen {
     /// At the section.
