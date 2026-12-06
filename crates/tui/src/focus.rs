@@ -1,4 +1,5 @@
-//! What has the keys: the layers over the page and on it, top down, and which commands reach each. The order of the
+//! What has the keys: the layers over the page and on it, top down, and which commands reach each. A key is offered
+//! down them once each, the table's commands a layer lets through running before it hears the key. The order of the
 //! layers is known here and nowhere else.
 
 use crate::companions::CompanionPane;
@@ -15,10 +16,62 @@ pub enum Layer {
     Column(Column),
     /// A pane beside the thread's, which takes every key it is offered.
     Pane(Companion),
-    /// Find, open on the thread's pane.
+    /// Find, open on the thread's pane, whose line takes what is typed.
     Find,
+    /// The message box's menu, while it shows.
+    Menu,
+    /// Choosing among the conversation's steps or links, which a key it does not use ends.
+    Choosing,
+    /// The box's own keys and commands, ahead of the conversation's, so that what the box does with enter wins over an
+    /// answer that would take its words.
     MessageBox,
+    /// The conversation shown, or the new thread's page.
     Page,
+    /// Recalling what was sent, below the conversation's keys. What no layer takes is typed into the box.
+    Typing,
+}
+
+impl Layer {
+    /// Which of the table's commands run before the layer hears the key. The details column lets none through: it
+    /// hears every key first, and goes on one it does not use.
+    fn lets_through(self) -> &'static [Ahead] {
+        match self {
+            Layer::Column(Column::Details) => &[],
+            Layer::Find | Layer::Choosing | Layer::MessageBox => &[Ahead::Anywhere, Ahead::First],
+            _ => &[Ahead::Anywhere],
+        }
+    }
+}
+
+/// Commands of the table that run before a layer hears the key, wherever a layer lets them through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ahead {
+    /// Everywhere but the terminal.
+    Anywhere,
+    /// The page's, before find and the message box.
+    First,
+}
+
+impl Ahead {
+    pub fn holds(self, entry: &CommandEntry) -> bool {
+        match self {
+            Ahead::Anywhere => entry.place == CommandPlace::Anywhere,
+            Ahead::First => entry.page_order == Some(PageOrder::First),
+        }
+    }
+
+    /// Whether a key bound to one that does nothing now still goes no further, so that it never reaches the box.
+    pub fn stops_idle(self) -> bool {
+        self == Ahead::First
+    }
+}
+
+/// What is open on the thread's own pane.
+#[derive(Clone, Copy, Default)]
+pub struct ThreadPane {
+    pub finding: bool,
+    pub menu: bool,
+    pub choosing: bool,
 }
 
 /// What covers the panes: a column with the keys, and a dialog that may show over that column or over the panes.
@@ -35,9 +88,9 @@ pub struct Cover {
 }
 
 impl Cover {
-    /// `pane` is the one the panes give the keys to, and `finding` whether find is open on the thread's.
-    pub fn stack(&self, pane: Pane, finding: bool) -> Stack {
-        Stack { dialog: self.dialog, column: self.column, pane, finding }
+    /// `pane` is the one the panes give the keys to.
+    pub fn stack(&self, pane: Pane, thread: ThreadPane) -> Stack {
+        Stack { dialog: self.dialog, column: self.column, pane, thread }
     }
 
     pub fn put_up(&mut self, kind: DialogKind) {
@@ -90,11 +143,12 @@ pub struct Stack {
     dialog: Option<DialogKind>,
     column: Option<Column>,
     pane: Pane,
-    finding: bool,
+    thread: ThreadPane,
 }
 
 impl Stack {
-    /// Top down. The thread's pane is the message box over the page, and find over both while it is open.
+    /// Top down. The thread's pane is the message box over the page, its menu and a choosing over the box while they
+    /// are open, and find over all of them while it is open.
     pub fn layers(self) -> impl Iterator<Item = Layer> {
         let thread = self.pane == Pane::Thread;
         let companion = match self.pane {
@@ -105,12 +159,28 @@ impl Stack {
             self.dialog.map(Layer::Dialog),
             self.column.map(Layer::Column),
             companion,
-            (thread && self.finding).then_some(Layer::Find),
+            (thread && self.thread.finding).then_some(Layer::Find),
+            (thread && self.thread.menu).then_some(Layer::Menu),
+            (thread && self.thread.choosing).then_some(Layer::Choosing),
             thread.then_some(Layer::MessageBox),
             thread.then_some(Layer::Page),
+            thread.then_some(Layer::Typing),
         ]
         .into_iter()
         .flatten()
+    }
+
+    /// The layers top down, each with the table's commands to run before it hears the key: each kind at the first layer
+    /// that lets it through.
+    pub fn walk(self) -> Vec<(Layer, Vec<Ahead>)> {
+        let mut tried = Vec::new();
+        let walk = self.layers().map(|layer| {
+            let ahead: Vec<Ahead> =
+                layer.lets_through().iter().copied().filter(|ahead| !tried.contains(ahead)).collect();
+            tried.extend(&ahead);
+            (layer, ahead)
+        });
+        walk.collect()
     }
 
     pub fn keys(self) -> Layer {
@@ -135,8 +205,8 @@ impl Stack {
     pub fn pane(self) -> Option<Pane> {
         match self.keys() {
             Layer::Pane(companion) => Some(Pane::Companion(companion)),
-            Layer::Find | Layer::MessageBox | Layer::Page => Some(Pane::Thread),
             Layer::Dialog(_) | Layer::Column(_) => None,
+            _ => Some(Pane::Thread),
         }
     }
 
@@ -146,6 +216,11 @@ impl Stack {
             Layer::Pane(companion) => Some(companion),
             _ => None,
         }
+    }
+
+    /// Whether the message box has the keyboard: the thread's pane has the keys, and find is not over it.
+    pub fn in_box(self) -> bool {
+        self.pane() == Some(Pane::Thread) && !self.thread.finding
     }
 
     pub fn in_terminal(self) -> bool {
@@ -189,15 +264,10 @@ pub fn runs_over_the_list(entry: &CommandEntry) -> bool {
     columns || entry.reach.holds(Reach::LIST)
 }
 
-/// Run before whatever has the keys hears the key, a pane included.
-pub fn runs_first(entry: &CommandEntry) -> bool {
-    entry.place == CommandPlace::Anywhere
-}
-
-/// Whether the command can take a key while a pane has the keys: one run first, or one whose key reaches a kind of
+/// Whether the command can take a key while a pane has the keys: one run anywhere, or one whose key reaches a kind of
 /// pane.
 pub fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
-    runs_first(entry) || entry.reach.meets(Reach::PANES)
+    Ahead::Anywhere.holds(entry) || entry.reach.meets(Reach::PANES)
 }
 
 /// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
