@@ -17,7 +17,9 @@ use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, SaidIn, Standing};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
-use crate::focus::{Cover, Layer, Reaches, Stack, keeps_the_list, runs_first, runs_over_the_list, takes_keys_in_panes};
+use crate::focus::{
+    Ahead, Cover, Layer, Reaches, Stack, ThreadPane, keeps_the_list, runs_over_the_list, takes_keys_in_panes,
+};
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
@@ -845,10 +847,6 @@ fn still_switching(branch: &str) -> String {
     format!("The folder is still switching to {branch}; send once it has.")
 }
 
-fn ordered(command: Command, order: PageOrder) -> bool {
-    keys::entry_of(command).page_order == Some(order)
-}
-
 /// As tmux's resize-pane keys with alt move an edge.
 const RESIZE_STEP: u16 = 5;
 
@@ -1327,7 +1325,8 @@ impl Screen {
         }
     }
 
-    /// Says whether it took the key, which the message box then does not see.
+    /// Offered down the stack of what has the keys, top first, each layer hearing it once after the table's commands
+    /// it lets through. Says whether it was taken, which the message box then does not see.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -1337,36 +1336,102 @@ impl Screen {
         if key.matches("ctrl+c") {
             self.daemons.unsent().flush();
         }
-        if self.stack().keys() == Layer::Column(Column::Details) {
-            if self.details_key(app, key) {
-                return true;
+        for (layer, ahead) in self.stack().walk() {
+            for ahead in ahead {
+                match self.command_key(app, key, |command| ahead.holds(keys::entry_of(command))) {
+                    KeyResolution::Runs(_) => return true,
+                    KeyResolution::Idle if ahead.stops_idle() => return true,
+                    _ => {}
+                }
             }
-            self.reveal(app);
-        }
-        if let KeyResolution::Runs(_) = self.command_key(app, key, |command| runs_first(keys::entry_of(command))) {
-            return true;
-        }
-        match self.stack().keys() {
-            Layer::Dialog(_) | Layer::Column(_) => return self.over_key(app, key),
-            Layer::Pane(companion) => return self.companion_key(app, companion, key),
-            Layer::Find | Layer::MessageBox | Layer::Page => {}
-        }
-        let menu = self.stack().keys() == Layer::MessageBox;
-        if let Some(chooser) = menu.then(|| self.message_box.menu_key(key)).flatten() {
-            self.take_box();
-            if chooser {
-                self.run(app, Command::Model);
+            if let Some(taken) = self.offer(app, key, layer) {
+                return taken;
             }
-            self.follow_box(app, false);
+        }
+        false
+    }
+
+    /// What the layer does with the key: whether it took it, or `None` where the key goes on to the layer beneath.
+    fn offer(&mut self, app: &App, key: &KeyEvent, layer: Layer) -> Option<bool> {
+        match layer {
+            Layer::Dialog(kind) => Some(self.dialog_key(app, kind, key)),
+            Layer::Column(Column::Threads) => Some(self.threads_key(app, key)),
+            Layer::Column(Column::Details) => {
+                if self.details_key(app, key) {
+                    return Some(true);
+                }
+                self.reveal(app);
+                None
+            }
+            Layer::Pane(companion) => Some(self.pane_key(app, companion, key)),
+            Layer::Find => Some(self.find_key(app, key)),
+            Layer::Menu => self.menu_key(app, key).then_some(true),
+            Layer::Choosing => self.choosing_key(app, key).then_some(true),
+            Layer::MessageBox => self.box_key(app, key).then_some(true),
+            Layer::Page => self.page_key(app, key),
+            Layer::Typing => self.typing_key(app, key).then_some(true),
+        }
+    }
+
+    fn dialog_key(&mut self, app: &App, kind: DialogKind, key: &KeyEvent) -> bool {
+        // The key that showed the dialog puts it away, as the dialog does that.
+        let shown_by = self.dialogs.borrow().get(kind).opened_by();
+        let back = shown_by.is_some_and(|shown_by| {
+            self.pressed(key, |command| (command == shown_by).then_some(true)) == KeyResolution::Runs(shown_by)
+        });
+        let took = self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around));
+        // The app's own keys, such as ctrl+c, still reach it.
+        took && !key.matches("ctrl+c")
+    }
+
+    fn threads_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        // A question the list asks takes every key itself.
+        let asks = self.list.asks_the_user();
+        // A key bound to one of the list's own commands after these is the list's.
+        let pressed =
+            self.pressed(key, |command| Some(self.works(app, command) && !(asks && self.leaves_the_list(command))));
+        // The list's own key that gives the page back is among its commands.
+        if let KeyResolution::Runs(command) = pressed
+            && (runs_over_the_list(keys::entry_of(command)) || self.leaves_the_list(command))
+        {
+            self.run(app, command);
             return true;
         }
-        // A key of these that runs nothing now is still not the message box's.
-        if self.command_key(app, key, |command| ordered(command, PageOrder::First)) != KeyResolution::Unbound {
+        let acting = self.cover.take_acting();
+        let took = self.list_key(app, key) && !key.matches("ctrl+c");
+        if acting && self.stack().keys() == Layer::Column(Column::Threads) {
+            match self.list.asks_the_user() {
+                true => self.cover.set_acting(true),
+                false => self.reveal(app),
+            }
+        }
+        took
+    }
+
+    fn menu_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Some(chooser) = self.message_box.menu_key(key) else { return false };
+        self.take_box();
+        if chooser {
+            self.run(app, Command::Model);
+        }
+        self.follow_box(app, false);
+        true
+    }
+
+    /// Choosing among the steps or the links takes every key until it ends, but the one that ends it.
+    fn choosing_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let PageContents::Thread(conversation) = &*self.shown else { return false };
+        let conversation = conversation.clone();
+        let ending = conversation.borrow().ending();
+        if let Some(ending) = ending
+            && let KeyResolution::Runs(_) = self.command_key(app, key, |command| command == ending)
+        {
             return true;
         }
-        if self.stack().keys() == Layer::Find {
-            return self.find_key(app, key);
-        }
+        self.page_acts(app, &conversation, |conversation, cx| conversation.choose(app, key, cx))
+    }
+
+    fn box_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         // The last chip shown goes, and the contexts show after the files.
         if self.unattaches() && key.matches("backspace") {
             self.daemons.unsent_mut().unattach(page_of(self.on, &self.shown));
@@ -1374,35 +1439,13 @@ impl Screen {
             self.marks.panes(app);
             return true;
         }
-        // Choosing among the steps or the links takes every key until it ends, but the one that ends it.
-        let ending = match &*self.shown {
-            PageContents::Thread(conversation) => conversation.borrow().ending(),
-            PageContents::New(_) => None,
-        };
-        let choosing = ending.is_some();
-        if !choosing && self.edit_key(app, key) {
+        if self.edit_key(app, key) {
             return true;
         }
-        let commands = |command| ending.map_or(ordered(command, PageOrder::AfterFind), |ending| command == ending);
-        if let KeyResolution::Runs(_) = self.command_key(app, key, commands) {
+        let after_find = |command| keys::entry_of(command).page_order == Some(PageOrder::AfterFind);
+        if let KeyResolution::Runs(_) = self.command_key(app, key, after_find) {
             return true;
         }
-        if let Some(parent) = self.subagent_parent().filter(|_| !choosing)
-            && key.matches("enter")
-        {
-            self.open(app, parent);
-            return true;
-        }
-        let conversation = match &*self.shown {
-            PageContents::Thread(conversation) => conversation,
-            PageContents::New(new) if new.starting() => return false,
-            PageContents::New(_) if self.wants_worktree() && key.matches("tab") => {
-                self.choice.switch(&self.message_box.message);
-                self.marks.page(app);
-                return true;
-            }
-            PageContents::New(_) => return false,
-        };
         // As T3 Code lets a side chat command win over a request that would take the words as its answer.
         let text = self.message_box.text();
         if key.matches("enter")
@@ -1413,21 +1456,56 @@ impl Screen {
             self.box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
             return true;
         }
-        let conversation = conversation.clone();
+        false
+    }
+
+    fn page_key(&mut self, app: &App, key: &KeyEvent) -> Option<bool> {
+        let conversation = match &*self.shown {
+            PageContents::Thread(conversation) => conversation.clone(),
+            PageContents::New(new) if new.starting() => return Some(false),
+            PageContents::New(_) if self.wants_worktree() && key.matches("tab") => {
+                self.choice.switch(&self.message_box.message);
+                self.marks.page(app);
+                return Some(true);
+            }
+            PageContents::New(_) => return Some(false),
+        };
+        if let Some(parent) = self.subagent_parent()
+            && key.matches("enter")
+        {
+            self.open(app, parent);
+            return Some(true);
+        }
+        self.page_acts(app, &conversation, |conversation, cx| conversation.key(app, key, cx)).then_some(true)
+    }
+
+    fn typing_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let direction = match () {
+            () if key.matches("up") => Direction::Back,
+            () if key.matches("down") => Direction::Forward,
+            () => return false,
+        };
+        let recalled = self.shown_allows(Action::Send) && self.recall(direction);
+        if recalled {
+            self.marks.page(app);
+        }
+        recalled
+    }
+
+    /// Lends the page's conversation, then carries out what it asked.
+    fn page_acts(
+        &mut self,
+        app: &App,
+        conversation: &Rc<RefCell<Conversation>>,
+        act: impl FnOnce(&mut Conversation, &mut Lent) -> bool,
+    ) -> bool {
         let (shown, standing, alone) = (self.shown_id(), self.standing(), self.alone());
         let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone, &*self.now).standing(standing);
-        let took = conversation.borrow_mut().key(app, key, &mut cx);
+        let took = act(&mut conversation.borrow_mut(), &mut cx);
         let asks = cx.done();
-        let direction = match () {
-            () if key.matches("up") => Some(Direction::Back),
-            () if key.matches("down") => Some(Direction::Forward),
-            () => None,
-        };
-        let recalls = !took && self.shown_allows(Action::Send);
-        let recalled = recalls && direction.is_some_and(|direction| self.recall(direction));
         self.marks.page(app);
-        self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
-        took || recalled
+        self.carry_out(app, &Instance::Conversation(Rc::downgrade(conversation)), asks);
+        took
     }
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
@@ -1624,7 +1702,7 @@ impl Screen {
                     companions.lend(companion, around, |pane, around| pane.point(app, row, around))
                 })
                 .flatten(),
-            Layer::Find | Layer::MessageBox | Layer::Page => self.point_page(app, row),
+            _ => self.point_page(app, row),
         }
     }
 
@@ -1642,49 +1720,7 @@ impl Screen {
         took.then_some(PointerAction::Marked)
     }
 
-    fn over_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let dialog = self.stack().dialog();
-        let listing = self.stack().keys() == Layer::Column(Column::Threads);
-        let shown_by = dialog.and_then(|kind| self.dialogs.borrow().get(kind).opened_by());
-        // The list's own key that gives the page back is among its commands.
-        let ours = |command| Some(command) == shown_by || (listing && runs_over_the_list(keys::entry_of(command)));
-        // A question the list asks takes every key itself.
-        let asks = self.list.asks_the_user();
-        let pressed = self.pressed(key, |command| match listing {
-            // A key bound to one of the list's own commands after these is the list's.
-            true => Some(self.works(app, command) && !(asks && self.leaves_the_list(command))),
-            false => ours(command).then_some(true),
-        });
-        let back = matches!(pressed, KeyResolution::Runs(command) if Some(command) == shown_by);
-        if let KeyResolution::Runs(command) = pressed
-            && !back
-            && (ours(command) || self.leaves_the_list(command))
-        {
-            self.run(app, command);
-            return true;
-        }
-        // The app's own keys, such as ctrl+c, still reach it.
-        match self.stack().keys() {
-            Layer::Dialog(kind) => {
-                let took = self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around));
-                took && !key.matches("ctrl+c")
-            }
-            Layer::Column(Column::Threads) => {
-                let acting = self.cover.take_acting();
-                let took = self.list_key(app, key) && !key.matches("ctrl+c");
-                if acting && self.stack().keys() == Layer::Column(Column::Threads) {
-                    match self.list.asks_the_user() {
-                        true => self.cover.set_acting(true),
-                        false => self.reveal(app),
-                    }
-                }
-                took
-            }
-            _ => self.details_key(app, key),
-        }
-    }
-
-    fn companion_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
+    fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
         let answered = self.with_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.answer(app, key, around))
         });
@@ -1751,7 +1787,7 @@ impl Screen {
     fn works(&self, app: &App, command: Command) -> bool {
         let entry = keys::entry_of(command);
         // The terminal's keys are its shell's, even those run before the pane with the keys hears them.
-        if runs_first(entry) && self.stack().in_terminal() && !entry.reach.holds(Reach::TERMINAL) {
+        if Ahead::Anywhere.holds(entry) && self.stack().in_terminal() && !entry.reach.holds(Reach::TERMINAL) {
             return false;
         }
         match entry.owner {
@@ -2588,7 +2624,7 @@ impl Screen {
             self.find.show_count(app, conversation.borrow().found());
         }
         let (hints, cue, aside) = match self.stack().keys() {
-            Layer::Find | Layer::MessageBox | Layer::Page => (hints, cue, aside),
+            _ if self.stack().pane() == Some(Pane::Thread) => (hints, cue, aside),
             Layer::Column(Column::Details) => (details::HINTS.to_vec(), details::HINTS.to_vec(), None),
             _ => (Vec::new(), Vec::new(), None),
         };
@@ -3090,7 +3126,7 @@ impl Screen {
         // A hidden widget loses the keyboard, so the message box is given it again whenever it should have it.
         let naming = self.choice.has_keyboard();
         let takes = !naming && !subagent && !unplaced;
-        let keys = self.stack().keys() == Layer::MessageBox;
+        let keys = self.stack().in_box();
         if given.message > 0 && keys && !self.message_box.is_focused() && takes {
             self.message_box.focus();
         }
@@ -4497,7 +4533,12 @@ impl Screen {
     }
 
     fn stack(&self) -> Stack {
-        self.cover.stack(self.panes.keys(), self.find.is_open())
+        let choosing = match &*self.shown {
+            PageContents::Thread(conversation) => conversation.borrow().ending().is_some(),
+            PageContents::New(_) => false,
+        };
+        let menu = self.message_box.menu_shown().is_some();
+        self.cover.stack(self.panes.keys(), ThreadPane { finding: self.find.is_open(), menu, choosing })
     }
 
     fn keys_to(&mut self, app: &App, pane: Pane) {
