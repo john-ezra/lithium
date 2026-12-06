@@ -6,7 +6,7 @@ use crate::accounts::Accounts;
 use crate::actions::Actions;
 use crate::agents::{Agents, Lineage};
 use crate::branches::BranchPicker;
-use crate::chooser::{Chooser, Part};
+use crate::chooser::Chooser;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
 use crate::feature::{Context, Feature};
@@ -26,7 +26,7 @@ use crate::writer::WriterPage;
 use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, Writer};
+use lithium_protocol::{ClientMessage, ItemId, Thread, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
@@ -123,8 +123,6 @@ pub trait DialogSurroundings: Context {
     /// The project the new thread shown is in.
     fn new_project(&self) -> Option<ProjectAt>;
     fn home(&self) -> Option<&str>;
-    /// Of the folder of the new thread shown.
-    fn branches(&self) -> Option<BranchList>;
     /// The title of the thread shown, and the agents related to it.
     fn agents(&self) -> Option<(String, Lineage)>;
     /// The writer the daemon uses, and those it offers.
@@ -175,31 +173,6 @@ pub enum DialogOutcome {
     /// The dialog goes, and the command runs where it was opened.
     Run(Command),
     OpenSettings(Section),
-    /// The thread shown, or the new one, takes the choice, and the chooser goes.
-    Take {
-        agent: String,
-        selection: Selection,
-        part: Part,
-    },
-    /// The model taken, while the chooser stays to choose its options.
-    Pick {
-        agent: String,
-        selection: Selection,
-    },
-    /// The new thread moves to the machine.
-    RunOn(Machine),
-    /// The new thread starts in a new worktree, or not.
-    Worktree(bool),
-    /// The new thread moves to the project.
-    MoveTo(ProjectAt),
-    /// The new worktree starts from the branch.
-    Base(String),
-    /// The folder shown switches to the branch, named `shown` until the daemon answers.
-    Switch {
-        branch: String,
-        shown: String,
-        create: bool,
-    },
     Act(Act),
     Apart(SeparatePage),
 }

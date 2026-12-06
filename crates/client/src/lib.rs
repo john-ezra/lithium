@@ -11,6 +11,7 @@ pub mod comments;
 pub mod daemons;
 pub mod drafts;
 pub mod files;
+pub mod group;
 pub mod inbox;
 pub mod link;
 pub mod machine;
