@@ -584,6 +584,10 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().follow_box(cx.app(), false)
     });
+    screen.borrow().choice.on_typed({
+        let screen = screen.clone();
+        move |_, branch| screen.borrow_mut().daemons.unsent_mut().name_branch(branch)
+    });
     // A change the screen makes itself, as it opens either, finds the screen borrowed and is skipped, waiting for
     // nothing.
     screen.borrow().dialogs.borrow().search.on_typed(after_pause(
@@ -2422,9 +2426,8 @@ impl Screen {
     fn follow_typed(&mut self, app: &App) {
         let typed = self.message_box.text();
         self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), &typed);
-        match &*self.shown {
-            PageContents::Thread(conversation) => conversation.borrow_mut().set_typed(app, typed),
-            PageContents::New(_) => self.daemons.unsent_mut().name_branch(&self.choice.branch()),
+        if let PageContents::Thread(conversation) = &*self.shown {
+            conversation.borrow_mut().set_typed(app, typed);
         }
         let panes = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
         let panes: Vec<_> =
@@ -5685,7 +5688,6 @@ impl Screen {
         // A thread without a project is in none to come back to.
         let used = (!alone)
             .then(|| LastProject { machine: self.machines.paired_name(self.on), folder: self.project_here().0 });
-        self.follow_typed(app);
         self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), text);
         let defaults = self.new_defaults();
         // The library sends what is not taken, the connection having ended, again on the next.

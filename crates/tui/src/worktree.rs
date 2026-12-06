@@ -49,9 +49,9 @@ impl WorktreeChoice {
         if self.has_keyboard() { message.focus() } else { self.branch.focus() }
     }
 
-    /// As typed.
-    pub fn branch(&self) -> String {
-        self.branch.value()
+    /// Of each change to the branch as typed, which a reset does not make.
+    pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>, &str) + 'static) {
+        self.branch.on_change(move |cx, branch| typed(cx, branch));
     }
 
     pub fn reset(&self) {
