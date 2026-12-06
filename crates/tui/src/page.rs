@@ -1237,7 +1237,8 @@ impl Page {
         let (context, on) = (self.menu_context(&cx.model()), cx.model().on());
         let daemons = &*cx.daemons();
         let list_commands = |agent, folder| daemons.list_commands(FolderAt { machine: on, folder }, agent).is_ok();
-        self.message_box.follow_menu(edited, context, list_commands, |ask| daemons.request(on, ask));
+        let find_files = |folder, query| daemons.find_files(FolderAt { machine: on, folder }, query).ok();
+        self.message_box.follow_menu(edited, context, list_commands, find_files);
     }
 
     fn menu_context(&self, model: &Model) -> Option<menu::MenuContext> {

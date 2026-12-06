@@ -6,7 +6,7 @@ use crate::keys::Hint;
 use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
+use lithium_protocol::{Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -163,14 +163,15 @@ impl Menu {
     }
 
     /// `cursor` is a byte offset. The agent and folder whose commands are to be asked for are returned, and the files are
-    /// asked for through `request`, which answers `None` where the daemon could not be asked.
+    /// asked for through `find_files`, given the folder and the query, which answers `None` where the daemon could not
+    /// be asked.
     pub fn follow(
         &mut self,
         text: &str,
         cursor: usize,
         edited: bool,
         context: MenuContext,
-        request: impl FnOnce(ClientMessage) -> Option<Ticket>,
+        find_files: impl FnOnce(String, String) -> Option<Ticket>,
     ) -> Option<(String, String)> {
         let at = Trigger::at(text, cursor);
         let dismissed =
@@ -189,7 +190,7 @@ impl Menu {
         }
         self.open = open;
         self.context = context;
-        let asks = self.asks(request);
+        let asks = self.asks(find_files);
         self.entries = self.worked_out();
         asks
     }
@@ -210,7 +211,7 @@ impl Menu {
         self.entries = self.worked_out();
     }
 
-    fn asks(&mut self, request: impl FnOnce(ClientMessage) -> Option<Ticket>) -> Option<(String, String)> {
+    fn asks(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) -> Option<(String, String)> {
         let Some(open) = &self.open else { return None };
         let MenuContext { agent, folder, .. } = &self.context;
         match open.kind {
@@ -227,7 +228,7 @@ impl Menu {
                 if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
                     return None;
                 }
-                let ticket = request(ClientMessage::Files { folder: folder.clone(), query: query.clone() });
+                let ticket = find_files(folder.clone(), query.clone());
                 self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
                 None
             }

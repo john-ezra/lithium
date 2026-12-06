@@ -4610,8 +4610,7 @@ impl Screen {
     }
 
     fn browse(&mut self) {
-        let daemons = &self.daemons;
-        self.list.browse(|machine, request| daemons.up(machine).then(|| daemons.request(machine, request)).flatten());
+        self.list.browse(&self.daemons);
     }
 
     fn ask_repositories(&mut self, machine: Machine) {
