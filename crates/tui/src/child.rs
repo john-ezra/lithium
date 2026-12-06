@@ -4,20 +4,21 @@
 //! never the thread shown.
 
 use crate::click::{PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::feature::{Ask, At, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of};
+use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::ThreadStanding;
+use crate::message_box;
 use crate::page;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::{ClientMessage, ItemKind, Thread};
+use lithium_protocol::{ClientMessage, ItemId, ItemKind, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -204,24 +205,12 @@ impl CompanionPane for ChildPane {
         ("Here, in the agent's pane", self.named.all())
     }
 
-    fn commands(&self) -> Vec<Command> {
-        // As on the page, choosing among the steps takes every key but the one that ends it.
-        if self.conversation().is_some_and(|conversation| conversation.borrow().chooses_steps()) {
-            return vec![Command::Steps];
-        }
-        let others: &[Command] = match self.side_chat {
-            true => &[
-                Command::Threads,
-                Command::Changes,
-                Command::Terminal,
-                Command::Steps,
-                Command::AddToChat,
-                Command::DeleteSideChat,
-                Command::Stop,
-            ],
-            false => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
-        };
-        companions::commands(None, others)
+    fn kind(&self) -> Reach {
+        if self.side_chat { Reach::SIDE_CHAT } else { Reach::CHILD }
+    }
+
+    fn ending(&self) -> Option<Command> {
+        self.conversation()?.borrow().ending()
     }
 
     fn focus(&self, _app: &App) {
@@ -230,12 +219,15 @@ impl CompanionPane for ChildPane {
         }
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Option<PaneOutcome> {
-        let deletes = ChildPane::answer(self, key)?;
-        Some(if deletes && self.delete(around) { PaneOutcome::Nothing } else { PaneOutcome::Draw })
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+        let Some(deletes) = ChildPane::answer(self, key) else { return false };
+        if !(deletes && self.delete(around)) {
+            around.draw();
+        }
+        true
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
         let mut cx = At::new(around, self.id.machine);
         match self.side_chat {
             true => self.side_chat_key(app, key, &mut cx),
@@ -243,17 +235,13 @@ impl CompanionPane for ChildPane {
         }
     }
 
-    fn point(
-        &mut self,
-        app: &App,
-        row: RowClick,
-        around: &mut PaneSurroundings,
-    ) -> (Option<PointerAction>, PaneOutcome) {
-        let Some(conversation) = self.conversation().cloned() else { return (None, PaneOutcome::Nothing) };
-        match conversation.borrow_mut().point(app, row, &mut At::new(around, self.id.machine)) {
-            true => (Some(PointerAction::Marked), PaneOutcome::DrawAll),
-            false => (None, PaneOutcome::Nothing),
-        }
+    fn point(&mut self, app: &App, row: RowClick, around: &mut PaneSurroundings) -> Option<PointerAction> {
+        let conversation = self.conversation().cloned()?;
+        let marked = conversation.borrow_mut().point(app, row, &mut At::new(around, self.id.machine));
+        marked.then(|| {
+            around.draw_panes();
+            PointerAction::Marked
+        })
     }
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
@@ -339,32 +327,58 @@ impl ChildPane {
         true
     }
 
+    /// As the page's message box sends: what is typed joins the turn running, and with nothing typed, a queue the thread
+    /// holds is let go.
+    fn send(&self, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) {
+        let (reachable, holds_queue) = {
+            let model = cx.model();
+            let holds_queue = model.thread(self.id).is_some_and(|thread| thread.holds_queue());
+            (model.up(self.id.machine) && model.follows(self.id), holds_queue)
+        };
+        if !reachable {
+            return;
+        }
+        if text.trim().is_empty() {
+            if holds_queue {
+                cx.send(self.id.machine, ClientMessage::Resume { thread: self.id.id });
+                cx.queue(Ask::Refresh);
+            }
+            return;
+        }
+        if message_box::send_typed(self.id, text, steer, cx) {
+            self.writing.set_text("");
+        }
+        cx.queue(Ask::Refresh);
+    }
+
     /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
-    fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> (bool, PaneOutcome) {
-        let typed = self.writing.text();
+    fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+        let text = self.writing.text();
         let conversation = self.conversation().cloned();
         let took = conversation.as_ref().is_some_and(|conversation| conversation.borrow_mut().key(app, key, cx));
-        let running = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
+        let steer = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
         let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         match () {
-            () if took => (true, PaneOutcome::DrawAll),
-            () if key.matches("enter") => (true, PaneOutcome::Send { thread: self.id, typed, running }),
+            () if took => {}
+            () if key.matches("enter") => self.send(&text, steer, cx),
             () if key.matches("escape") => match finding {
-                Some(finding) => {
-                    finding.borrow_mut().end_find(app);
-                    (true, PaneOutcome::DrawAll)
-                }
+                Some(finding) => finding.borrow_mut().end_find(app),
                 None => {
                     cx.close();
-                    (true, PaneOutcome::Nothing)
+                    return true;
                 }
             },
-            () => (false, PaneOutcome::DrawAll),
+            () => {
+                cx.draw_panes();
+                return false;
+            }
         }
+        cx.draw_panes();
+        true
     }
 
     /// It takes no message: Enter opens it as the thread shown, which does.
-    fn child_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> (bool, PaneOutcome) {
+    fn child_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         let conversation = self.conversation().cloned();
         let read = conversation.as_ref().is_some_and(|conversation| conversation.borrow_mut().read(app, key, cx));
         match () {
@@ -372,11 +386,12 @@ impl ChildPane {
             () if key.matches("enter") && conversation.is_some() => cx.open(self.id),
             () if key.matches("escape") => {
                 cx.close();
-                return (true, PaneOutcome::Nothing);
+                return true;
             }
             () => {}
         }
-        (!key.matches("ctrl+c"), PaneOutcome::DrawAll)
+        cx.draw_panes();
+        !key.matches("ctrl+c")
     }
 
     /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
@@ -411,7 +426,7 @@ impl ChildPane {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
                 let side_chat = self.side_chat;
-                let model = Model::new(around.daemons, self.id.machine, around.shown_id(), true);
+                let model = around.model().at(self.id.machine).keyed(true);
                 let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)

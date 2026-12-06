@@ -235,6 +235,11 @@ impl Offers {
         self.0.borrow().get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
     }
 
+    /// Whether `folder` is the machine's daemon's scratch folder, the project of threads without one.
+    pub fn is_scratch(&self, machine: Machine, folder: &str) -> bool {
+        self.0.borrow().get(&machine).is_some_and(|offer| offer.scratch.as_deref() == Some(folder))
+    }
+
     /// Whether the machine's daemon lets the user choose the agent's model and settings.
     pub fn chooses(&self, machine: Machine, agent: &str) -> bool {
         self.0.borrow().get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
@@ -1325,6 +1330,17 @@ impl Daemons {
     /// Shared with whatever names a machine.
     pub fn machines(&self) -> Machines {
         self.machines.clone()
+    }
+
+    /// The machine a thread without a project starts on, of those up that offer one: this one, else `on`, else the
+    /// only one.
+    pub fn starts_alone(&self, on: Machine) -> Option<Machine> {
+        let offers = |machine: &Machine| {
+            self.up(*machine) && self.offered(*machine).is_some_and(|offered| offered.scratch.is_some())
+        };
+        let offering: Vec<Machine> = self.machines.all().into_iter().filter(offers).collect();
+        let first = [Machine::HERE, on].into_iter().find(|machine| offering.contains(machine));
+        first.or(if let [only] = offering[..] { Some(only) } else { None })
     }
 
     /// Only an agent that takes the user's choice lists its models, and each is asked once.
