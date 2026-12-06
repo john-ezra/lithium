@@ -19,7 +19,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, ItemId};
+use lithium_protocol::{Action, DaemonMessage, ItemId};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
