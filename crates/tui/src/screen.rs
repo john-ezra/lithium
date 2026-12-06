@@ -15,7 +15,7 @@ use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrol
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner};
+use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, Standing};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -1511,8 +1511,8 @@ impl Screen {
             return true;
         }
         let conversation = conversation.clone();
-        let (shown, starting, listed) = (self.shown_id(), self.starting(), self.listed());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true).standing(starting, listed);
+        let (shown, standing) = (self.shown_id(), self.standing());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true).standing(standing);
         let took = conversation.borrow_mut().key(app, key, &mut cx);
         let asks = cx.done();
         let direction = match () {
@@ -1729,8 +1729,8 @@ impl Screen {
         }
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let conversation = conversation.clone();
-        let (shown, starting, listed) = (self.shown_id(), self.starting(), self.listed());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true).standing(starting, listed);
+        let (shown, standing) = (self.shown_id(), self.standing());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true).standing(standing);
         let took = conversation.borrow_mut().point(app, row, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
@@ -1923,8 +1923,9 @@ impl Screen {
             Owner::Shell => self.shell_works(app, command),
             _ if self.shows_list_first(command) => {
                 // As it will be once shown, with the keys and over the page.
-                let model = Model::new(&self.daemons, self.on, self.shown_id(), true)
-                    .standing(self.starting(), Some(Listed::Projects(self.list.chosen_project())));
+                let listed = Some(Listed::Projects(self.list.chosen_project()));
+                let standing = Standing { listed, over: None, ..self.standing() };
+                let model = Model::new(&self.daemons, self.on, self.shown_id(), true).standing(standing);
                 !self.starting() && self.list.available(app, command, &model)
             }
             owner => {
@@ -2245,7 +2246,11 @@ impl Screen {
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id(), true).standing(self.starting(), self.listed())
+        Model::new(&self.daemons, self.on, self.shown_id(), true).standing(self.standing())
+    }
+
+    fn standing(&self) -> Standing {
+        Standing { starting: self.starting(), listed: self.listed(), over: self.over.dialog }
     }
 
     fn listed(&self) -> Option<Listed> {
@@ -2334,8 +2339,7 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         let (on, _) = self.placing(&instance)?;
-        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance))
-            .standing(self.starting(), self.listed());
+        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance)).standing(self.standing());
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
             Instance::Pane(opened) => self.companions.there(*opened)?.feature().map(|feature| read(feature, &model)),
@@ -2353,9 +2357,8 @@ impl Screen {
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
         let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
-        let (shown, has_keys, starting, listed) =
-            (self.shown_id(), self.has_keys(instance), self.starting(), self.listed());
-        let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys).standing(starting, listed);
+        let (shown, has_keys, standing) = (self.shown_id(), self.has_keys(instance), self.standing());
+        let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys).standing(standing);
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -2388,9 +2391,8 @@ impl Screen {
 
     /// Lends the message box a context as it takes what is typed in it or what it asked for, and draws it again.
     fn box_acts(&mut self, app: &App, act: impl FnOnce(&mut MessageBox, &mut dyn Context)) {
-        let (shown, has_keys, starting, listed) =
-            (self.shown_id(), self.has_keys(&Instance::MessageBox), self.starting(), self.listed());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys).standing(starting, listed);
+        let (shown, has_keys, standing) = (self.shown_id(), self.has_keys(&Instance::MessageBox), self.standing());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys).standing(standing);
         act(&mut self.message_box, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::MessageBox, asks);
@@ -5033,9 +5035,8 @@ impl Screen {
             KeyResolution::Runs(command) => Some(command),
             KeyResolution::Idle | KeyResolution::Unbound => None,
         };
-        let (shown, has_keys, starting, listed) =
-            (self.shown_id(), self.has_keys(&Instance::List), self.starting(), self.listed());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys).standing(starting, listed);
+        let (shown, has_keys, standing) = (self.shown_id(), self.has_keys(&Instance::List), self.standing());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys).standing(standing);
         let chosen = self.list.key(app, key, &here, elsewhere, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::List, asks);

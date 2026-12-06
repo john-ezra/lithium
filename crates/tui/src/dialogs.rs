@@ -59,7 +59,7 @@ pub enum DialogKind {
 pub enum DialogOpen {
     /// At the section.
     Settings(Section),
-    /// Saying this.
+    /// Saying this, where it shows already.
     SettingsSays(String),
 }
 

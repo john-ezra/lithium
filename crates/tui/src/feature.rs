@@ -75,8 +75,18 @@ pub struct Model<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
-    starting: bool,
-    listed: Option<Listed>,
+    standing: Standing,
+}
+
+/// How the screen stands besides the thread shown.
+#[derive(Clone, Copy, Default)]
+pub struct Standing {
+    /// Whether the page's new thread is starting, holding its first message.
+    pub starting: bool,
+    /// What the projects list shows, where it has the keys.
+    pub listed: Option<Listed>,
+    /// The dialog over the page, where one shows.
+    pub over: Option<DialogKind>,
 }
 
 /// What the projects list shows, where it has the keys.
@@ -90,13 +100,11 @@ pub enum Listed {
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
     pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys, starting: false, listed: None }
+        Self { daemons, on, shown, has_keys, standing: Standing::default() }
     }
 
-    /// As the screen stands besides the thread shown: whether the page's new thread is starting, and what the list
-    /// shows where it has the keys.
-    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
-        Self { starting, listed, ..self }
+    pub fn standing(self, standing: Standing) -> Self {
+        Self { standing, ..self }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -120,11 +128,16 @@ impl<'a> Model<'a> {
 
     /// Whether the page's new thread is starting, holding its first message.
     pub fn starting(&self) -> bool {
-        self.starting
+        self.standing.starting
     }
 
     pub fn listed(&self) -> Option<Listed> {
-        self.listed
+        self.standing.listed
+    }
+
+    /// The dialog over the page, where one shows.
+    pub fn over(&self) -> Option<DialogKind> {
+        self.standing.over
     }
 
     /// Whether this client asked to remove the project, and the daemon has yet to answer.
@@ -415,20 +428,18 @@ pub struct Lent<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
-    starting: bool,
-    listed: Option<Listed>,
+    standing: Standing,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
     pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys, starting: false, listed: None, asks: Vec::new() }
+        Self { daemons, on, shown, has_keys, standing: Standing::default(), asks: Vec::new() }
     }
 
-    /// As [`Model::standing`].
-    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
-        Self { starting, listed, ..self }
+    pub fn standing(self, standing: Standing) -> Self {
+        Self { standing, ..self }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -438,7 +449,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.has_keys).standing(self.starting, self.listed)
+        Model::new(self.daemons, self.on, self.shown, self.has_keys).standing(self.standing)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
