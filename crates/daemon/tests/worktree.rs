@@ -87,7 +87,7 @@ async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<
         match tokio::time::timeout(Duration::from_secs(1), client.message()).await {
             Ok(Some(DaemonMessage::Event { thread: id, event })) if id == thread.id => thread.apply(&event),
             Ok(other) => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
-            Err(_) => client.send(ClientMessage::Look { thread: thread.id }).await,
+            Err(_) => _ = client.send(ClientMessage::Look { thread: thread.id }).await,
         }
     }
 }
