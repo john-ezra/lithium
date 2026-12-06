@@ -41,6 +41,7 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::waker::Wake;
+use lithium_client::change::Change;
 use lithium_client::comments;
 use lithium_client::daemons::{
     DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
@@ -694,10 +695,16 @@ impl Screen {
             match notice {
                 Notice::Said { machine, message, outcome } => {
                     self.apply_message(app, machine, &message, outcome);
-                    self.ask_models();
+                    let follow = !matches!(
+                        *message,
+                        DaemonMessage::Terminal { .. }
+                            | DaemonMessage::Diff { .. }
+                            | DaemonMessage::PullRequestDiff { .. }
+                    );
+                    self.catch_up(app, follow);
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
-                Notice::Changed(_) => {}
+                Notice::Changed(change) => self.changed(app, &change),
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
@@ -801,17 +808,6 @@ impl Screen {
                 }
             }
         }
-        if !matches!(
-            message,
-            DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. } | DaemonMessage::PullRequestDiff { .. }
-        ) {
-            self.follow_shown(app);
-        }
-        // Settings' choices may show anything a daemon tells.
-        if self.stack().dialog() == Some(DialogKind::Settings) {
-            self.marks.over(app);
-        }
-        self.visit();
     }
 
     /// Answers to what was asked, each under the ticket of what it answers.
@@ -1812,35 +1808,43 @@ impl Screen {
         instance: &Instance,
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
+        self.lend_to(app, instance, |feature, cx| {
+            act(feature, cx);
+            true
+        })
+    }
+
+    /// As [`Screen::act_in`], marking what the feature shows only where `act` says it changed.
+    fn lend_to(
+        &mut self,
+        app: &App,
+        instance: &Instance,
+        act: impl FnOnce(&mut dyn Feature, &mut dyn Context) -> bool,
+    ) -> Reached {
         let Some((on, _)) = self.placing(instance) else { return Reached::Gone };
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(instance), self.standing(), self.alone());
         let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone, &*self.now).standing(standing);
-        let acted = match instance {
+        let drew = match instance {
             Instance::Conversation(conversation) => {
-                conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
+                conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx))
             }
             Instance::Pane(opened) => {
                 let feature = self.companions.there_mut(*opened).and_then(|pane| pane.feature_mut());
-                feature.map(|feature| act(feature, &mut cx)).is_some()
+                feature.map(|feature| act(feature, &mut cx))
             }
-            Instance::List => {
-                act(&mut self.list, &mut cx);
-                true
-            }
-            Instance::MessageBox => {
-                act(&mut self.page.message_box, &mut cx);
-                true
-            }
+            Instance::List => Some(act(&mut self.list, &mut cx)),
+            Instance::MessageBox => Some(act(&mut self.page.message_box, &mut cx)),
             Instance::Dialog(kind) => {
                 let mut dialogs = self.dialogs.borrow_mut();
-                dialogs.get_mut(*kind).feature_mut().map(|feature| act(feature, &mut cx)).is_some()
+                dialogs.get_mut(*kind).feature_mut().map(|feature| act(feature, &mut cx))
             }
         };
         let asks = cx.done();
         self.carry_out(app, instance, asks);
-        if !acted {
-            return Reached::NotAFeature;
+        let Some(drew) = drew else { return Reached::NotAFeature };
+        if !drew {
+            return Reached::Acted;
         }
         match instance {
             Instance::List => self.list_changed(app),
@@ -1968,6 +1972,38 @@ impl Screen {
         if self.page.unmarked_changed(&self.model()) {
             self.marks.page(app);
         }
+    }
+
+    /// Offered to every feature there is: the page's conversation, its message box, the list, each pane open, then each
+    /// dialog. A side chat's or a child's conversation is reached through its pane.
+    fn changed(&mut self, app: &App, change: &Change) {
+        let page = self.page_conversation().map(|conversation| Instance::Conversation(Rc::downgrade(&conversation)));
+        let panes = self.companions.every().into_iter().filter_map(|companion| self.companions.opened(companion));
+        let every: Vec<Instance> = page
+            .into_iter()
+            .chain([Instance::MessageBox, Instance::List])
+            .chain(panes.map(Instance::Pane))
+            .chain(DialogKind::every().map(Instance::Dialog))
+            .collect();
+        for instance in every {
+            self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
+        }
+        self.catch_up(app, true);
+    }
+
+    /// What follows anything heard that may have changed the library's copy, a response to an asker aside: the shown
+    /// thread's children followed when `follow`, Settings drawn again, the shown thread marked seen, and models asked
+    /// for. Moving the asking for models into the library goes with the native entry point.
+    fn catch_up(&mut self, app: &App, follow: bool) {
+        if follow {
+            self.follow_shown(app);
+        }
+        // Settings' choices may show anything a daemon tells.
+        if self.stack().dialog() == Some(DialogKind::Settings) {
+            self.marks.over(app);
+        }
+        self.visit();
+        self.ask_models();
     }
 
     /// Gives what came back under `ticket` to the feature `by` that asked, wherever the keys are.
