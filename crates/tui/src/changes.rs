@@ -327,11 +327,11 @@ impl CompanionPane for Changes {
             // The thread shown is the one whose changes show.
             Some(ChangesRequest::Comment(comment)) => {
                 let page = around.model().page();
-                around.daemons().unsent_mut().comment(page, comment);
+                around.daemons().add_comment(page, comment);
             }
             Some(ChangesRequest::Uncomment(comment)) => {
                 let page = around.model().page();
-                around.daemons().unsent_mut().uncomment(page, &comment);
+                around.daemons().remove_comment(page, comment);
             }
             None => {}
         }

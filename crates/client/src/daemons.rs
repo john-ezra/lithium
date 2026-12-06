@@ -5,14 +5,14 @@
 //! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
 
 use crate::catch_up::same;
-use crate::comments::{self, MessageContext};
+use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_request};
 use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
-use crate::new_thread;
+use crate::new_thread::{self, NewThread};
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
@@ -1153,8 +1153,89 @@ impl Daemons {
         &self.unsent
     }
 
-    pub fn unsent_mut(&mut self) -> &mut Unsent {
-        &mut self.unsent
+    /// Of each change to the text of a box on screen: the draft holds it as typed.
+    pub fn type_into(&mut self, of: DraftOf, text: String) {
+        self.unsent.type_in(of, &text);
+    }
+
+    /// `text` goes to the thread as the user's message, joining the turn `steer` while it runs, with what the thread's
+    /// box carries; the box empties.
+    pub fn send_typed(&mut self, id: ThreadAt, text: String, steer: Option<ItemId>) -> Result<(), NotSent> {
+        self.unsent.type_in(DraftOf::Thread(id), &text);
+        self.send_draft(id, steer)
+    }
+
+    pub fn attach_files(&mut self, of: DraftOf, files: Vec<Upload>) {
+        self.unsent.attach(of, files);
+    }
+
+    /// The last chip shown goes, and the contexts show after the files.
+    pub fn remove_last_attachment(&mut self, of: DraftOf) {
+        self.unsent.unattach(of);
+    }
+
+    pub fn add_comment(&mut self, of: DraftOf, comment: Comment) {
+        self.unsent.comment(of, comment);
+    }
+
+    pub fn remove_comment(&mut self, of: DraftOf, comment: Comment) {
+        self.unsent.uncomment(of, &comment);
+    }
+
+    /// The thread goes with the next message for the agent to read.
+    pub fn refer_to_thread(&mut self, of: DraftOf, thread: ThreadId, title: String) {
+        self.unsent.add_thread(of, thread, title);
+    }
+
+    /// Words given back go into the box above what it holds.
+    pub fn put_back(&mut self, of: DraftOf, text: String) {
+        self.unsent.put(of, vec![text], Vec::new(), Vec::new());
+    }
+
+    /// Empties the box of its words, files, and contexts; an edit under way stays.
+    pub fn clear_draft(&mut self, of: DraftOf) {
+        self.unsent.clear(of);
+    }
+
+    /// The oldest message kept goes into the box, saying whose it was.
+    pub fn bring_back_kept(&mut self, into: DraftOf) -> Option<Whose> {
+        self.unsent.take_kept(into)
+    }
+
+    /// Of a thread deleted, whose draft goes too.
+    pub fn forget_draft(&mut self, saved_as: SendId) {
+        self.unsent.forget(saved_as);
+    }
+
+    /// The page shows a new thread starting with `new`, whose box holds what it held.
+    pub fn open_new_thread(&mut self, new: NewThread) {
+        self.unsent.open_new(new);
+    }
+
+    pub fn choose_new_model(&mut self, agent: String, selection: Selection) {
+        self.unsent.choose_model(agent, selection);
+    }
+
+    pub fn choose_new_mode(&mut self, mode: RuntimeMode) {
+        self.unsent.choose_mode(mode);
+    }
+
+    pub fn choose_new_plan(&mut self, plan: bool) {
+        self.unsent.choose_plan(plan);
+    }
+
+    /// The branch the new thread's worktree starts from.
+    pub fn choose_new_base(&mut self, branch: String) {
+        self.unsent.choose_base(branch);
+    }
+
+    pub fn want_new_worktree(&mut self, worktree: bool) {
+        self.unsent.want_worktree(worktree);
+    }
+
+    /// Of each change to the new worktree's branch as typed.
+    pub fn name_new_branch(&mut self, branch: String) {
+        self.unsent.name_branch(&branch);
     }
 
     /// The user's waiting messages, oldest first, each with its text as the daemon holds it.

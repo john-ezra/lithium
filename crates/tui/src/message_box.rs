@@ -260,7 +260,7 @@ impl MessageBox {
         }
         let Some(id) = model.shown() else {
             if !empty {
-                cx.daemons().unsent_mut().type_in(DraftOf::New, &text);
+                cx.daemons().type_into(DraftOf::New, text);
                 cx.queue(Ask::Start { then_new: how == SendMode::ThenNew });
             }
             return;
@@ -332,7 +332,7 @@ impl MessageBox {
         let model = cx.model();
         let page = model.page();
         match attach::clipboard_image(outcome, &model.draft().files) {
-            Ok(file) => cx.daemons().unsent_mut().attach(page, vec![file]),
+            Ok(file) => cx.daemons().attach_files(page, vec![file]),
             Err(why) => cx.note(why),
         }
     }
@@ -410,7 +410,7 @@ impl Feature for MessageBox {
         match command {
             Command::Kept => {
                 let page = cx.model().page();
-                let Some(whose) = cx.daemons().unsent_mut().take_kept(page) else { return };
+                let Some(whose) = cx.daemons().bring_back_kept(page) else { return };
                 self.show_draft(cx);
                 cx.note(format!("In the box: what you had typed for {}.", self.whose(app, &whose)));
             }
@@ -462,9 +462,8 @@ impl Feature for MessageBox {
 /// What is typed in a thread's box goes to it as the user's message, joining the turn `steer` while it runs, and the
 /// thread's draft empties. Whether it went; where it did not, the page says why.
 pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) -> bool {
-    cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), text);
     // The library sends what is not taken, the connection having ended, again on the next.
-    match cx.daemons().send_draft(id, steer) {
+    match cx.daemons().send_typed(id, text.to_owned(), steer) {
         Ok(()) => true,
         Err(error) => {
             cx.note(format!("Not sent, as the system gave nothing to name it by: {error}."));

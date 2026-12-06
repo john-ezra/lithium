@@ -300,7 +300,7 @@ fn listed(model: &Model) -> Option<BranchList> {
 fn start_from(cx: &mut dyn Context, branch: String) {
     cx.close();
     if cx.model().shown().is_none() {
-        cx.daemons().unsent_mut().choose_base(branch);
+        cx.daemons().choose_new_base(branch);
     }
 }
 

@@ -41,7 +41,7 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::waker::Wake;
-use lithium_client::comments::{self, MessageContext};
+use lithium_client::comments;
 use lithium_client::daemons::{
     DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
 };
@@ -54,7 +54,7 @@ use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Project, Reply, Selection,
-    SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload,
+    SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -150,11 +150,11 @@ pub fn build(
             ))
         }
         StartPage::New { agent, folder } => {
-            daemons.unsent_mut().open_new(NewThread::named(agent, folder));
+            daemons.open_new_thread(NewThread::named(agent, folder));
             PageContents::New(UnstartedThread::default())
         }
         StartPage::Home { agent } => {
-            daemons.unsent_mut().open_new(NewThread::named(agent, String::new()));
+            daemons.open_new_thread(NewThread::named(agent, String::new()));
             PageContents::New(UnstartedThread::default())
         }
     };
@@ -451,7 +451,7 @@ pub fn build(
     });
     screen.borrow().page.choice.on_typed({
         let screen = screen.clone();
-        move |_, branch| screen.borrow_mut().daemons.unsent_mut().name_branch(branch)
+        move |_, branch| screen.borrow_mut().daemons.name_new_branch(branch.to_owned())
     });
     // A change the screen makes itself, as it opens either, finds the screen borrowed and is skipped, waiting for
     // nothing.
@@ -1865,7 +1865,7 @@ impl Screen {
                 Ask::Follow { target, elsewhere } => self.follow(app, target, elsewhere),
                 Ask::Find => self.open_find(app, None, None),
                 Ask::Refer { thread, title } => {
-                    self.daemons.unsent_mut().add_thread(self.page.draft_of(self.on), thread.id, title);
+                    self.daemons.refer_to_thread(self.page.draft_of(self.on), thread.id, title);
                     self.keys_to(app, Pane::Thread);
                 }
                 Ask::Note(note) => {
@@ -2003,7 +2003,7 @@ impl Screen {
                     Vec::new()
                 }
             };
-        self.daemons.unsent_mut().attach(self.page.draft_of(self.on), files);
+        self.daemons.attach_files(self.page.draft_of(self.on), files);
         self.marks.page(app);
         true
     }
@@ -2680,7 +2680,7 @@ impl Screen {
         if self.show_page(app, machine, Showing::New(Box::new(new)))
             && let Some(text) = text
         {
-            self.daemons.unsent_mut().type_in(DraftOf::New, &text);
+            self.daemons.type_into(DraftOf::New, text);
             self.show_page_draft();
             self.marks.page(app);
         }
@@ -2982,7 +2982,7 @@ impl Screen {
                 let draft = self.daemons.unsent().draft(of);
                 let held = draft.shown();
                 let text = if held.is_empty() { prompt } else { format!("{held}\n\n{prompt}") };
-                self.daemons.unsent_mut().type_in(of, &text);
+                self.daemons.type_into(of, text);
                 self.show_draft(of);
             }
         }
@@ -3246,7 +3246,7 @@ impl Screen {
                 && let Ok(mut screen) = screen.try_borrow_mut()
             {
                 let Some(typed) = screen.companions.children().get(&id).map(|pane| pane.writing.text()) else { return };
-                screen.daemons.unsent_mut().type_in(DraftOf::Thread(id), &typed);
+                screen.daemons.type_into(DraftOf::Thread(id), typed);
                 screen.show_typed(cx.app());
                 screen.marks.pane(cx.app(), Companion::Child(id));
             }
@@ -3672,7 +3672,7 @@ impl Screen {
         let shown = match shown {
             Showing::Thread(conversation) => PageContents::Thread(conversation),
             Showing::New(new) => {
-                self.daemons.unsent_mut().open_new(*new);
+                self.daemons.open_new_thread(*new);
                 PageContents::New(UnstartedThread::default())
             }
         };
@@ -4180,7 +4180,9 @@ impl Screen {
         match text {
             Some(text) => {
                 // Its contexts went with the message as first sent.
-                self.put_in_box(DraftOf::Thread(id), vec![comments::typed(text)], Vec::new(), Vec::new());
+                let of = DraftOf::Thread(id);
+                self.daemons.put_back(of, comments::typed(text));
+                self.show_draft(of);
                 self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
             }
             None => self.tell(id, &format!("Not removed: {reason}.")),
@@ -4198,7 +4200,7 @@ impl Screen {
 
     /// Of a thread deleted.
     fn forget(&mut self, started_by: SendId) {
-        self.daemons.unsent_mut().forget(started_by);
+        self.daemons.forget_draft(started_by);
         self.interface.keep_panes(started_by, None);
     }
 
@@ -4278,7 +4280,7 @@ impl Screen {
     }
 
     fn empty_box(&mut self) {
-        self.daemons.unsent_mut().clear(self.page.draft_of(self.on));
+        self.daemons.clear_draft(self.page.draft_of(self.on));
         self.page.message_box.message.set_text("");
         self.follow_menu(false);
     }
@@ -4293,7 +4295,7 @@ impl Screen {
         };
         let of = DraftOf::Thread(id);
         if self.box_on_screen(id) && self.daemons.unsent().draft(of).shown() == *words {
-            self.daemons.unsent_mut().type_in(of, "");
+            self.daemons.type_into(of, String::new());
             self.show_draft(of);
         }
     }
@@ -4304,11 +4306,6 @@ impl Screen {
             true => self.note(note.to_owned()),
             false => self.page.message_box.park_note(id, note),
         }
-    }
-
-    fn put_in_box(&mut self, of: DraftOf, texts: Vec<String>, files: Vec<Upload>, contexts: Vec<MessageContext>) {
-        self.daemons.unsent_mut().put(of, texts, files, contexts);
-        self.show_draft(of);
     }
 
     /// Whether the thread's box is on screen: the page's, as it shows the thread, or its side chat's pane's.
@@ -4806,7 +4803,8 @@ mod tests {
     use lithium_protocol::{
         AcceptedAnswers, Answer, DaemonLine, FileEntry, ForkedFrom, Head, ItemId, ItemKind, Limit, LimitReading,
         Limits, ModelList, Models, NewWorktree, ProjectRepository, Question, RemoteChild, Reply, RequestId,
-        RuntimeMode, Setting, Settings, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, UsedPercent, Window,
+        RuntimeMode, Setting, Settings, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, Upload, UsedPercent,
+        Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;

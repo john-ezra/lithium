@@ -724,7 +724,7 @@ fn wants_worktree(model: &feature::Model) -> bool {
 }
 
 fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
-    cx.daemons().unsent_mut().want_worktree(wants);
+    cx.daemons().want_new_worktree(wants);
     cx.queue(Ask::ShowWorktree(wants));
 }
 
@@ -733,11 +733,11 @@ fn take(cx: &mut (impl Context + ?Sized), agent: String, selection: Selection, p
     if let Some(id) = cx.model().shown() {
         return cx.daemons().choose(id, selection);
     }
-    let unsent = cx.daemons().unsent_mut();
+    let daemons = cx.daemons();
     match part {
-        Part::Mode => unsent.choose_mode(selection.mode),
-        Part::Plan => unsent.choose_plan(selection.plan),
-        Part::Model => unsent.choose_model(agent, selection),
+        Part::Mode => daemons.choose_new_mode(selection.mode),
+        Part::Plan => daemons.choose_new_plan(selection.plan),
+        Part::Model => daemons.choose_new_model(agent, selection),
     }
 }
 
