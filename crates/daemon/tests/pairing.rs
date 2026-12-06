@@ -215,6 +215,7 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     let (target, caller) = paired(&target_path, &caller_path);
 
     let link = Client::join_on(&caller_path.0, "Mac mini").await;
+    until("heard the caller listens nowhere", || target.member("Framework").listens_nowhere);
     let connected = target.member("Framework");
     drop(link);
     target.stop();
@@ -229,8 +230,8 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     let paired_again = target.member("Framework");
 
     assert!(connected.connected && connected.last_connected.is_some(), "{connected:?}");
-    assert_eq!(started_again, Member { connected: false, ..connected });
-    assert_eq!(paired_again, member("Framework", &[]));
+    assert_eq!(started_again, Member { connected: false, ..connected.clone() });
+    assert_eq!(paired_again, Member { connected: false, last_connected: None, ..connected });
 }
 
 #[tokio::test]
