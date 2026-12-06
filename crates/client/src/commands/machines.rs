@@ -4,9 +4,12 @@
 //! made with [`Link::connect_for_machines`] returns it, for a program that asks once and ends.
 
 use crate::daemons::{Daemons, Ticket};
-use crate::link::Link;
-use crate::response::{Response, machines};
+use crate::link::{Link, answered_otherwise};
+use crate::machine;
+use crate::response::Response;
+use crate::response::machines::{self, MachinesResponse};
 use lithium_protocol::machines::{MachinesRequest, PairingCode, ReachableBy};
+use std::io;
 use std::net::SocketAddr;
 
 impl Daemons {
@@ -100,6 +103,15 @@ impl Link {
 
     pub async fn list_machines(&mut self) -> Response {
         self.ask_group(MachinesRequest::List).await
+    }
+
+    /// The members this machine links to, in the order the interface lists them.
+    pub async fn linked_machines(&mut self) -> io::Result<Vec<String>> {
+        match self.list_machines().await {
+            Response::Machines(MachinesResponse::Machines { members, .. }) => Ok(machine::linked_to(&members)),
+            Response::Machines(MachinesResponse::Unanswered(reason)) => Err(io::Error::other(reason)),
+            _ => Err(answered_otherwise()),
+        }
     }
 
     pub async fn forget_machine(&mut self, name: String) -> Response {
