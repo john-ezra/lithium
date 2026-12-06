@@ -26,7 +26,7 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use lithium_protocol::{
@@ -1236,7 +1236,8 @@ impl Page {
     pub fn follow_menu(&mut self, edited: bool, cx: &mut dyn Context) {
         let (context, on) = (self.menu_context(&cx.model()), cx.model().on());
         let daemons = &*cx.daemons();
-        self.message_box.follow_menu(edited, context, |ask| daemons.send(on, ask), |ask| daemons.request(on, ask));
+        let list_commands = |agent, folder| daemons.list_commands(FolderAt { machine: on, folder }, agent).is_ok();
+        self.message_box.follow_menu(edited, context, list_commands, |ask| daemons.request(on, ask));
     }
 
     fn menu_context(&self, model: &Model) -> Option<menu::MenuContext> {

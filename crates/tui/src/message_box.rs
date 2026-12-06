@@ -161,24 +161,25 @@ impl MessageBox {
         Some(chooser)
     }
 
-    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered.
+    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered. `list_commands` asks for an
+    /// agent's commands in a folder, saying whether the daemon could be asked.
     pub fn follow_menu(
         &mut self,
         edited: bool,
         context: Option<menu::MenuContext>,
-        mut send: impl FnMut(ClientMessage) -> bool,
+        list_commands: impl FnOnce(String, String) -> bool,
         request: impl FnOnce(ClientMessage) -> Option<Ticket>,
     ) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
-        let asks = match context {
+        let commands = match context {
             Some(context) => self.menu.follow(&text, cursor, edited, context, request),
             None => self.menu.follow("", 0, edited, menu::MenuContext::default(), request),
         };
-        for ask in asks {
-            if !send(ask) {
-                self.menu.unasked();
-            }
+        if let Some((agent, folder)) = commands
+            && !list_commands(agent, folder)
+        {
+            self.menu.unasked();
         }
     }
 
