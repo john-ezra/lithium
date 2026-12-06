@@ -144,7 +144,6 @@ pub trait DialogSurroundings: Context {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogRequest {
     SetActions,
-    ChangeAccount,
 }
 
 /// What the screen does once a dialog has taken a key or an answer.

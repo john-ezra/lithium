@@ -30,7 +30,6 @@ use crate::links::{self, Target};
 use crate::list::{
     List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, running_badge, standing_word,
 };
-use crate::machines_page;
 use crate::menu;
 use crate::message_box::MessageBox;
 use crate::notify::{Notifications, WatchedThread};
@@ -1216,10 +1215,6 @@ impl Screen {
                 if found {
                     self.draw_if(app, DialogKind::Search);
                 }
-            }
-            DaemonMessage::ScheduleActed { refused, .. } => {
-                self.dialogs.borrow_mut().schedules.acted(ticket, refused.as_deref());
-                self.draw_if(app, DialogKind::Schedules);
             }
             DaemonMessage::Repositories { projects, .. } => {
                 self.list.repositories(machine, ticket, projects.clone());
@@ -4041,15 +4036,10 @@ impl Screen {
         for (id, conversation) in self.children_shown() {
             conversation.borrow_mut().set_children(app, self.children_on(id.machine));
         }
-        let listed = self.dialogs.borrow_mut().machines.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
-        if let Some(machines_page::MachinesPageChoice::Ask(asks)) = listed {
-            for asked in asks {
-                let ticket = self.daemons.ask_machines(asked.clone());
-                let by = Instance::Dialog(DialogKind::Machines);
-                self.asked.insert(ticket, PendingRequest::Heard { by, from: None });
-                self.dialogs.borrow_mut().machines.sent(asked, ticket);
-            }
-        }
+        let (members, dialed_at, codes) = (members.to_vec(), dialed_at.to_vec(), codes.to_vec());
+        self.lend(app, DialogKind::Machines, |dialogs, around| {
+            dialogs.machines.listed(members, dialed_at, codes, around);
+        });
         self.redraw(app);
     }
 
@@ -5578,11 +5568,7 @@ impl Screen {
                 self.dialogs.borrow_mut().settings.tell(&said);
                 self.draw_over(app);
             }
-            PendingRequest::ChangeAccount if machine == self.dialogs.borrow().accounts.on() => {
-                self.dialogs.borrow_mut().accounts.tell(app, reason);
-                self.draw_over(app);
-            }
-            PendingRequest::ChangeAccount | PendingRequest::Heard { .. } => {}
+            PendingRequest::Heard { .. } => {}
         }
         self.list_changed(app);
     }
@@ -6415,7 +6401,6 @@ impl DialogSurroundings for Screen {
     fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool {
         let asked = match awaited {
             DialogRequest::SetActions => PendingRequest::SetActions,
-            DialogRequest::ChangeAccount => PendingRequest::ChangeAccount,
         };
         self.ask_daemon(machine, message, asked)
     }

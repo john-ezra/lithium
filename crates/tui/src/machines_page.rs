@@ -240,7 +240,8 @@ impl MachinesPage {
         members: Vec<Member>,
         dialed_at: Vec<SocketAddr>,
         codes: Vec<UnusedCode>,
-    ) -> Option<MachinesPageChoice> {
+        cx: &mut dyn Context,
+    ) {
         self.code.take_if(|made| !codes.iter().any(|code| code.id == made.id));
         if let Some(Row::Device(ip)) = self.cursor
             && let Some(member) = members.iter().find(|member| member_at(member, ip))
@@ -268,8 +269,17 @@ impl MachinesPage {
         });
         self.still_asked();
         (self.listed_since_asked, self.settling) = (true, false);
-        let asks = if changed { self.ask_agent_links() } else { Vec::new() };
-        (!asks.is_empty()).then_some(MachinesPageChoice::Ask(asks))
+        if changed {
+            let asks = self.ask_agent_links();
+            self.send_asks(asks, cx);
+        }
+    }
+
+    fn send_asks(&mut self, asks: Vec<MachinesRequest>, cx: &mut dyn Context) {
+        for asked in asks {
+            let ticket = cx.ask_machines(asked.clone());
+            self.sent(asked, ticket);
+        }
     }
 
     /// So that what is asked for is always the link as it shows.
@@ -353,7 +363,7 @@ impl MachinesPage {
     }
 
     /// Where its answer is awaited follows from what it asks.
-    pub fn sent(&mut self, asked: MachinesRequest, ticket: Ticket) {
+    fn sent(&mut self, asked: MachinesRequest, ticket: Ticket) {
         match asked {
             MachinesRequest::Refresh => self.listing = Some(ticket),
             MachinesRequest::AgentLinks { machine: Some(name) } => {
@@ -1627,10 +1637,7 @@ impl MachinesPage {
         match chosen {
             Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
             Some(MachinesPageChoice::Ask(asks)) => {
-                for asked in asks {
-                    let ticket = around.ask_machines(asked.clone());
-                    self.sent(asked, ticket);
-                }
+                self.send_asks(asks, around);
                 DialogOutcome::Draw
             }
             None => DialogOutcome::Draw,
