@@ -5,6 +5,7 @@ use crate::machine::ThreadAt;
 use lithium_protocol::{ItemId, ThreadEvent};
 
 /// Of the copy, by the part that changed.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// A thread followed, whose copy already holds the change.
     Thread { at: ThreadAt, change: ThreadChange },

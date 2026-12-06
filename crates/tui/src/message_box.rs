@@ -19,7 +19,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, ItemId};
+use lithium_protocol::{Action, DaemonMessage, ItemId};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
@@ -161,25 +161,26 @@ impl MessageBox {
         Some(chooser)
     }
 
-    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered. `find_files` asks for the
-    /// files in a folder that match a query, answering `None` where the daemon could not be asked.
+    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered. `list_commands` asks for an
+    /// agent's commands in a folder, saying whether the daemon could be asked, and `find_files` asks for the files in a
+    /// folder that match a query, answering `None` where the daemon could not be asked.
     pub fn follow_menu(
         &mut self,
         edited: bool,
         context: Option<menu::MenuContext>,
-        mut send: impl FnMut(ClientMessage) -> bool,
+        list_commands: impl FnOnce(String, String) -> bool,
         find_files: impl FnOnce(String, String) -> Option<Ticket>,
     ) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
-        let asks = match context {
+        let commands = match context {
             Some(context) => self.menu.follow(&text, cursor, edited, context, find_files),
             None => self.menu.follow("", 0, edited, menu::MenuContext::default(), find_files),
         };
-        for ask in asks {
-            if !send(ask) {
-                self.menu.unasked();
-            }
+        if let Some((agent, folder)) = commands
+            && !list_commands(agent, folder)
+        {
+            self.menu.unasked();
         }
     }
 
@@ -268,7 +269,7 @@ impl MessageBox {
         };
         let thread = model.thread(id);
         if empty && !editing && thread.as_ref().is_some_and(|thread| thread.holds_queue()) {
-            cx.send(id.machine, ClientMessage::Resume { thread: id.id });
+            _ = cx.daemons().resume_thread(id);
             return;
         }
         if empty {

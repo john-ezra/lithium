@@ -13,7 +13,7 @@ use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
-use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, SignIn};
+use lithium_protocol::{Account, AccountChange, DaemonMessage, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -483,8 +483,11 @@ impl Dialog for Accounts {
         match Accounts::key(self, app, key, back) {
             Some(AccountsChoice::Change(change)) => {
                 let on = self.on;
-                match around.up(on).then(|| around.ask(on, ClientMessage::ChangeAccount { change })).flatten() {
-                    Some(ticket) => self.changing.push(ticket),
+                match around.up(on).then(|| around.daemons().change_account(on, change).ok()).flatten() {
+                    Some(ticket) => {
+                        around.hear(ticket);
+                        self.changing.push(ticket);
+                    }
                     None => {
                         self.tell(app, DROPPED);
                         Accounts::draw(self, app);
