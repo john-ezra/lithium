@@ -110,12 +110,10 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     let mut first = opened();
     first.daemons.unsent_mut().type_in(DraftOf::Thread(id), "Half a thought");
     first.daemons.unsent_mut().comment(DraftOf::Thread(id), comment.clone());
-    first.daemons.unsent().flush();
     drop(first);
     let mut again = opened();
     let kept = again.daemons.unsent().draft(DraftOf::Thread(id)).clone();
     again.daemons.send_draft(id, None).unwrap();
-    again.daemons.unsent().flush();
     drop(again.daemons);
     let reopened = opened().daemons.unsent().draft(DraftOf::Thread(id)).clone();
 
