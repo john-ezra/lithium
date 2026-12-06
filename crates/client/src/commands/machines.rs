@@ -1,7 +1,11 @@
 //! The group of machines, asked of this machine's daemon on a connection of its own. Each command is always sent and
-//! answered once: where the daemon cannot be reached, the answer says so.
+//! answered once, with a [`MachinesResponse`](crate::response::machines::MachinesResponse) or a refusal: where the
+//! daemon cannot be reached, the answer says so. [`Daemons`] tells the answer under the command's ticket; a [`Link`]
+//! made with [`Link::connect_for_machines`] returns it, for a program that asks once and ends.
 
 use crate::daemons::{Daemons, Ticket};
+use crate::link::Link;
+use crate::response::{Response, machines};
 use lithium_protocol::machines::{MachinesRequest, PairingCode, ReachableBy};
 use std::net::SocketAddr;
 
@@ -81,5 +85,64 @@ impl Daemons {
     /// Refused where the code is used, revoked, run out, or unknown.
     pub fn revoke_pairing_code(&self, code: u64) -> Ticket {
         self.ask_group(MachinesRequest::Revoke { code })
+    }
+}
+
+/// As the commands of [`Daemons`] above.
+impl Link {
+    pub async fn make_pairing_code(&mut self, name: String) -> Response {
+        self.ask_group(MachinesRequest::Allow { name }).await
+    }
+
+    pub async fn pair_machine(&mut self, name: String, address: SocketAddr, code: PairingCode) -> Response {
+        self.ask_group(MachinesRequest::Pair { name, address, code }).await
+    }
+
+    pub async fn list_machines(&mut self) -> Response {
+        self.ask_group(MachinesRequest::List).await
+    }
+
+    pub async fn forget_machine(&mut self, name: String) -> Response {
+        self.ask_group(MachinesRequest::Forget { name }).await
+    }
+
+    pub async fn list_tailnet(&mut self) -> Response {
+        self.ask_group(MachinesRequest::Tailnet).await
+    }
+
+    pub async fn refresh_machines(&mut self) -> Response {
+        self.ask_group(MachinesRequest::Refresh).await
+    }
+
+    pub async fn pair_tailnet_device(&mut self, device: String, name: Option<String>, port: Option<u16>) -> Response {
+        self.ask_group(MachinesRequest::PairTailnet { device, name, port }).await
+    }
+
+    pub async fn read_reachability(&mut self) -> Response {
+        self.ask_group(MachinesRequest::Reachability).await
+    }
+
+    pub async fn set_reachability(&mut self, by: ReachableBy) -> Response {
+        self.ask_group(MachinesRequest::SetReachability { by }).await
+    }
+
+    pub async fn switch_machine(&mut self, name: String, on: bool) -> Response {
+        self.ask_group(MachinesRequest::Switch { name, on }).await
+    }
+
+    pub async fn read_agent_links(&mut self, machine: Option<String>) -> Response {
+        self.ask_group(MachinesRequest::AgentLinks { machine }).await
+    }
+
+    pub async fn set_agent_link(&mut self, from: Option<String>, to: Option<String>, on: bool) -> Response {
+        self.ask_group(MachinesRequest::SetAgentLink { from, to, on }).await
+    }
+
+    pub async fn revoke_pairing_code(&mut self, code: u64) -> Response {
+        self.ask_group(MachinesRequest::Revoke { code }).await
+    }
+
+    async fn ask_group(&mut self, asked: MachinesRequest) -> Response {
+        machines::read(self.ask(&asked).await.map_err(|error| error.to_string()))
     }
 }

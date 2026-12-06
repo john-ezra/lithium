@@ -712,7 +712,7 @@ impl Feature for FilePane {
         }
         let read = match answer {
             Answer::Response(Response::Files(FilesResponse::File(read))) => read,
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
         self.answered(app, ticket, read.as_deref().map_err(String::as_str), &self.id.path());

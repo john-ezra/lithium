@@ -155,8 +155,8 @@ fn main() -> ExitCode {
 }
 
 fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let request = match machines::request(args) {
-        Ok(request) => request,
+    let command = match machines::command(args) {
+        Ok(command) => command,
         Err(error) => {
             eprintln!("{}\n\n{}", failure(&error), usage());
             return ExitCode::FAILURE;
@@ -166,7 +166,7 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())
-        .and_then(|runtime| runtime.block_on(machines::run(request, &local_socket_path())));
+        .and_then(|runtime| runtime.block_on(machines::run(command, &local_socket_path())));
     match done {
         Ok(said) => {
             println!("{said}");
