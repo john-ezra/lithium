@@ -1152,7 +1152,7 @@ impl Page {
         let on = cx.model().on();
         // The last chip shown goes, and the contexts show after the files.
         if self.unattaches(cx.model().unsent(), on) && key.matches("backspace") {
-            cx.daemons().unsent_mut().unattach(self.draft_of(on));
+            cx.daemons().remove_last_attachment(self.draft_of(on));
             cx.queue(Ask::Typed);
             return feature::Keyed::Took;
         }
@@ -1228,7 +1228,7 @@ impl Page {
     /// the user typed, and its menu follows it.
     pub fn typed(&mut self, edited: bool, cx: &mut dyn Context) {
         let on = cx.model().on();
-        cx.daemons().unsent_mut().type_in(self.draft_of(on), &self.message_box.text());
+        cx.daemons().type_into(self.draft_of(on), self.message_box.text());
         self.follow_menu(edited, cx);
     }
 

@@ -74,8 +74,8 @@ impl Drop for Folder {
 #[test]
 fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_once_the_link_is_back() {
     let mut client = Client::new(Drafts::none());
-    client.daemons.unsent_mut().open_new(NewThread::named(Some("test".to_owned()), PROJECT.to_owned()));
-    client.daemons.unsent_mut().type_in(DraftOf::New, "Hello");
+    client.daemons.open_new_thread(NewThread::named(Some("test".to_owned()), PROJECT.to_owned()));
+    client.daemons.type_into(DraftOf::New, "Hello".to_owned());
     client.daemons.start(Machine::HERE, false).unwrap();
     client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
     client.hear(Heard::Reconnected);
@@ -108,8 +108,8 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     };
 
     let mut first = opened();
-    first.daemons.unsent_mut().type_in(DraftOf::Thread(id), "Half a thought");
-    first.daemons.unsent_mut().comment(DraftOf::Thread(id), comment.clone());
+    first.daemons.type_into(DraftOf::Thread(id), "Half a thought".to_owned());
+    first.daemons.add_comment(DraftOf::Thread(id), comment.clone());
     drop(first);
     let mut again = opened();
     let kept = again.daemons.unsent().draft(DraftOf::Thread(id)).clone();
