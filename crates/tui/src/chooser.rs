@@ -1,10 +1,10 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{self, Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -12,7 +12,7 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
+    Action, ClientMessage, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
     RememberedChoice, RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
@@ -179,6 +179,8 @@ pub struct Chooser {
     defaults: Option<ProjectAt>,
     /// The tickets that a project's defaults set come back under.
     setting: Vec<Ticket>,
+    /// The command that asked for the chooser, which lists what it chooses once it covers the page.
+    opening: Option<Command>,
 }
 
 impl Chooser {
@@ -212,6 +214,7 @@ impl Chooser {
             room: room.clone(),
             defaults: None,
             setting: Vec::new(),
+            opening: None,
         }
     }
 
@@ -563,16 +566,69 @@ impl Dialog for Chooser {
         true
     }
 
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
+        let Some(command) = self.opening.take() else { return };
+        let model = around.model();
+        let (on, offered) = (model.on(), model.offered(model.on()));
+        let subject = match (command, choosing(&model)) {
+            (Command::Host, _) => {
+                let machines = model.run_on().into_iter().map(|(machine, _)| (machine, model.machine_name(machine)));
+                let worktree = model.offers_worktree().then(|| wants_worktree(&model));
+                ChooserSubject::RunOn { machines: machines.collect(), on, worktree }
+            }
+            (_, None) => return,
+            (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
+            (_, Some((selection, agent))) => {
+                let (agents, reported) = match model.shown().and_then(|id| model.thread(id)) {
+                    Some(thread) => (vec![agent.clone()], thread.settings.model.as_deref().map(str::to_owned)),
+                    None => (
+                        offered.as_ref().map(|offered| offered.offered_to_choose(Some(&agent))).unwrap_or_default(),
+                        None,
+                    ),
+                };
+                ChooserSubject::Model { agents, agent, selection, reported, effort: command == Command::Effort }
+            }
+        };
+        let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
+        let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
+        self.show(app, on, None, subject, remembered, names);
+        for agent in self.agents.clone() {
+            around.send(on, ClientMessage::Models { agent });
+        }
+    }
+
     fn hide(&mut self) {
         self.view.visible(false);
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Chooser::key(self, app, key, back) {
-            Some(ChooserChoice::Took { agent, selection, part }) => DialogOutcome::Take { agent, selection, part },
-            Some(ChooserChoice::Picked { agent, selection }) => DialogOutcome::Pick { agent, selection },
-            Some(ChooserChoice::Machine(machine)) => DialogOutcome::RunOn(machine),
-            Some(ChooserChoice::Worktree(worktree)) => DialogOutcome::Worktree(worktree),
+            Some(ChooserChoice::Took { agent, selection, part }) => {
+                take(around, agent, selection, part);
+                around.close();
+                DialogOutcome::Took
+            }
+            Some(ChooserChoice::Picked { agent, selection }) => {
+                take(around, agent, selection, Part::Model);
+                around.queue(Ask::Refresh);
+                DialogOutcome::Took
+            }
+            Some(ChooserChoice::Machine(machine)) => {
+                around.close();
+                let run_on = around.model().run_on();
+                if let Some((machine, folder)) = run_on.into_iter().find(|(listed, _)| *listed == machine) {
+                    around.queue(Ask::MoveNew { machine, folder });
+                }
+                DialogOutcome::Took
+            }
+            Some(ChooserChoice::Worktree(worktree)) => {
+                around.close();
+                let model = around.model();
+                if wants_worktree(&model) != worktree && self.available(app, Command::Worktree, &model) {
+                    want_worktree(around, worktree);
+                }
+                DialogOutcome::Took
+            }
             Some(ChooserChoice::Back) if self.defaults.take().is_some() => DialogOutcome::Settings(None),
             Some(ChooserChoice::Back) => DialogOutcome::Close,
             Some(ChooserChoice::Defaults(defaults)) => {
@@ -594,6 +650,7 @@ impl Dialog for Chooser {
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Chooser::draw(self, app);
     }
+
     fn feature(&self) -> Option<&dyn Feature> {
         Some(self)
     }
@@ -603,8 +660,48 @@ impl Dialog for Chooser {
     }
 }
 
-/// It owns no command yet, but hears what it asked: a refusal to set a project's defaults is said in the projects list.
 impl Feature for Chooser {
+    fn available(&self, _: &App, command: Command, model: &feature::Model) -> bool {
+        match command {
+            Command::Model | Command::Effort | Command::Mode => {
+                choosing(model).is_some() && (model.shown().is_none() || model.allows(Action::Send))
+            }
+            Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
+            Command::Host | Command::CycleHost => !model.unsent().starting() && model.run_on().len() > 1,
+            _ => false,
+        }
+    }
+
+    fn title(&self, _: &App, command: Command, model: &feature::Model) -> &'static str {
+        match command {
+            Command::Worktree if wants_worktree(model) => "Start without a worktree",
+            command => entry_of(command).title,
+        }
+    }
+
+    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+        match command {
+            Command::Worktree => want_worktree(cx, !wants_worktree(&cx.model())),
+            Command::CycleHost => {
+                let model = cx.model();
+                let machines = model.run_on();
+                let at = machines.iter().position(|(machine, _)| *machine == model.on()).unwrap_or_default();
+                if let Some((machine, folder)) = machines.into_iter().cycle().nth(at + 1) {
+                    cx.queue(Ask::MoveNew { machine, folder });
+                }
+            }
+            Command::Host => {
+                self.opening = Some(command);
+                cx.cover(DialogKind::Chooser);
+            }
+            _ if choosing(&cx.model()).is_some() => {
+                self.opening = Some(command);
+                cx.cover(DialogKind::Chooser);
+            }
+            _ => {}
+        }
+    }
+
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.setting.iter().position(|asked| *asked == ticket) else { return };
         self.setting.remove(at);
@@ -614,6 +711,35 @@ impl Feature for Chooser {
             _ => return,
         };
         cx.queue(Ask::ListSays(format!("Cannot set its defaults: {}", shown_reason(app, reason))));
+    }
+}
+
+/// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.
+fn choosing(model: &feature::Model) -> Option<(Selection, String)> {
+    let chooses = model.reachable() && !model.unsent().starting();
+    Some((model.selection().filter(|_| chooses)?, model.agent()?))
+}
+
+fn wants_worktree(model: &feature::Model) -> bool {
+    model.shown().is_none() && model.unsent().new_thread().worktree
+}
+
+fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
+    cx.daemons().unsent_mut().want_worktree(wants);
+    cx.queue(Ask::ShowWorktree(wants));
+    cx.queue(Ask::Refresh);
+}
+
+/// The thread shown takes the choice from its next message, or the new thread takes the part chosen.
+fn take(cx: &mut (impl Context + ?Sized), agent: String, selection: Selection, part: Part) {
+    if let Some(id) = cx.model().shown() {
+        return cx.daemons().choose(id, selection);
+    }
+    let unsent = cx.daemons().unsent_mut();
+    match part {
+        Part::Mode => unsent.choose_mode(selection.mode),
+        Part::Plan => unsent.choose_plan(selection.plan),
+        Part::Model => unsent.choose_model(agent, selection),
     }
 }
 
