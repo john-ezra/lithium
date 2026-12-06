@@ -3,7 +3,7 @@ use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature, Listed, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -640,7 +640,7 @@ impl Feature for Settings {
         self.removals.remove(at);
         let reason = match answer {
             Answer::Said(DaemonMessage::Refused { reason }) => reason,
-            Answer::Dropped => return cx.queue(Ask::ListSays(REMOVE_DROPPED.to_owned())),
+            Answer::Dropped => return cx.queue(Ask::Say(SaidIn::List, REMOVE_DROPPED.to_owned())),
             // Removed, the shell has taken it as told and said so.
             _ => return,
         };
@@ -648,7 +648,7 @@ impl Feature for Settings {
         if cx.model().has_keys() {
             self.tell(&said);
         }
-        cx.queue(Ask::ListSays(said));
+        cx.queue(Ask::Say(SaidIn::List, said));
     }
 }
 
