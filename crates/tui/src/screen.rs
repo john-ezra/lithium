@@ -1973,7 +1973,7 @@ impl Screen {
             Command::Queue => reachable && takes && !editing,
             Command::SendNow | Command::EditQueued => reachable && takes,
             Command::SendInBackground => reachable && choosing && self.message_box.typed_any(),
-            Command::SendAndNew => reachable && thread.is_some() && !editing && self.message_box.typed_any(),
+            Command::SendAndNew => reachable && takes && !editing && self.message_box.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),

@@ -2319,10 +2319,10 @@ impl Feature for Conversation {
         }
     }
 
-    /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn runs.
+    /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn can be interrupted.
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         match command {
-            Command::Stop if !self.on_page(model) => self.thread.read().running_turn.map(|_| INTERRUPT),
+            Command::Stop if !self.on_page(model) => self.thread.read().allows(Action::Interrupt).then_some(INTERRUPT),
             Command::Stop if !model.reachable() || self.stopping(model).is_none() => None,
             Command::Stop if self.stops() => Some(entry_of(command).hint),
             Command::Stop => self.interrupts().then_some(INTERRUPT),
