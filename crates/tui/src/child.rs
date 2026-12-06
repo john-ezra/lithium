@@ -7,7 +7,7 @@ use crate::click::{PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
-use crate::feature::{Ask, At, Context, Feature, Keyed, Model};
+use crate::feature::{Answer, Ask, At, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, entry_of};
@@ -16,6 +16,7 @@ use crate::list::{List, ThreadStanding};
 use crate::message_box;
 use crate::page;
 use crate::theme::{self, Themed};
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ItemId, ItemKind, Thread};
 use opentui::input::KeyEvent;
@@ -348,6 +349,13 @@ impl Feature for ChildPane {
                     conversation.borrow_mut().run(app, command, &mut At::new(cx, self.id.machine));
                 }
             }
+        }
+    }
+
+    /// What the pane hears its conversation asked: the pane's own deletion closes it, so is heard by none.
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if let Some(conversation) = self.conversation().cloned() {
+            conversation.borrow_mut().heard(app, ticket, machine, answer, &mut At::new(cx, self.id.machine));
         }
     }
 }
