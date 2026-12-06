@@ -321,9 +321,6 @@ pub enum ReceiveOutcome {
     Nothing,
     /// What the page draws from: what a machine offers, the models an agent lists, a folder's Git standing.
     Facts,
-    /// As [`ReceiveOutcome::Facts`], and the switch of a folder's branch asked from here is over. `branch` is the name
-    /// it showed by meanwhile.
-    Switched(String),
     /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked. A thread the
     /// message opened is followed, with its copy held.
     Answered(Option<Ticket>),
@@ -503,11 +500,12 @@ impl Daemons {
         self.answered_if(machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
     }
 
-    /// Whether the request's answers are read into responses.
+    /// Whether the request's answers are read into responses: a command's, and, of the requests awaited for a state
+    /// of their own, those named here.
     fn reads(&self, machine: Machine, request: RequestId) -> bool {
         let asked = self.asked.borrow();
         let awaited = asked.get(&machine).and_then(|asked| asked.get(&request));
-        matches!(awaited, Some(Awaited::Command))
+        matches!(awaited, Some(Awaited::Command | Awaited::Switch { .. }))
     }
 
     /// Of a command the daemon does not answer, once handed to the link.
@@ -617,20 +615,25 @@ impl Daemons {
                 // A switch is answered by the folder's head and then by its end.
                 self.answered_if(machine, request, |asked| matches!(asked, Awaited::Head));
                 let heads = &mut self.daemon(machine).heads;
-                match heads.insert(folder.clone(), standing.clone()).as_ref() == Some(standing) {
-                    true => ReceiveOutcome::Nothing,
-                    false => ReceiveOutcome::Facts,
+                if heads.insert(folder.clone(), standing.clone()).as_ref() != Some(standing) {
+                    self.changed.push_back(Change::Head(FolderAt { machine, folder: folder.clone() }));
                 }
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Branches { folder, listed } => {
                 self.answered(machine, request);
-                self.daemon(machine).branches.insert(folder.clone(), listed.clone());
-                ReceiveOutcome::Facts
+                let branches = &mut self.daemon(machine).branches;
+                if branches.insert(folder.clone(), listed.clone()).as_ref() != Some(listed) {
+                    self.changed.push_back(Change::Branches(FolderAt { machine, folder: folder.clone() }));
+                }
+                ReceiveOutcome::Nothing
             }
-            DaemonMessage::Switched { .. } => match self.answered(machine, request) {
-                Some(Awaited::Switch { shown, .. }) => ReceiveOutcome::Switched(shown),
-                _ => ReceiveOutcome::Facts,
-            },
+            DaemonMessage::Switched { .. } => {
+                if let Some(Awaited::Switch { folder, .. }) = self.answered(machine, request) {
+                    self.changed.push_back(Change::Head(FolderAt { machine, folder }));
+                }
+                ReceiveOutcome::Nothing
+            }
             DaemonMessage::NotRewound { .. } => match self.answered(machine, request) {
                 Some(Awaited::Rewind(thread, message)) => {
                     ReceiveOutcome::NotRewound(ThreadAt::new(machine, thread), message)
@@ -857,6 +860,10 @@ impl Daemons {
                 Awaited::Answer | Awaited::Command | Awaited::Opening(_) | Awaited::Removing { .. } => {
                     unanswered.push(Ticket::of(machine, id))
                 }
+                Awaited::Switch { folder, .. } => {
+                    unanswered.push(Ticket::of(machine, id));
+                    self.changed.push_back(Change::Head(FolderAt { machine, folder }));
+                }
                 Awaited::SideChat(parent, first) => {
                     unanswered.push(Ticket::of(machine, id));
                     side_chats.push((parent, first));
@@ -868,7 +875,6 @@ impl Daemons {
                 | Awaited::Again(_)
                 | Awaited::Head
                 | Awaited::Branches(_)
-                | Awaited::Switch { .. }
                 | Awaited::Start => {}
             }
         }
@@ -1655,9 +1661,20 @@ impl Daemons {
         awaited.into_iter().any(|awaited| matches!(awaited, Awaited::Removing { project: id, .. } if *id == project.id))
     }
 
-    /// `shown` is the name the branch shows by until the daemon answers.
-    pub fn switch(&mut self, machine: Machine, folder: String, branch: String, shown: String, create: bool) {
+    /// Moves the folder's checkout to `branch`, or with `create` to a new branch of that name at its commit. The
+    /// folder shows as switching to `shown` until the daemon answers, which it does under the ticket once the switch is
+    /// done or refused, its head having changed with it. If the connection ends first, the folder no longer shows as
+    /// switching and the ticket is among those [`DroppedConnection`] says go unanswered.
+    pub fn switch(
+        &mut self,
+        machine: Machine,
+        folder: String,
+        branch: String,
+        shown: String,
+        create: bool,
+    ) -> Result<Ticket, NotSent> {
         let switch = ClientMessage::Switch { folder: folder.clone(), branch, create };
-        self.await_answer(machine, switch, Awaited::Switch { folder, shown });
+        let request = self.await_answer(machine, switch, Awaited::Switch { folder, shown }).ok_or(NotSent::Down)?;
+        Ok(Ticket::of(machine, request))
     }
 }

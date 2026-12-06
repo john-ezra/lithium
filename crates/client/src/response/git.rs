@@ -14,6 +14,9 @@ pub enum GitResponse {
     Acted(Result<GitDone, GitFailure>),
     /// What the thread changed, or why it could not be read.
     Diff(Result<Diff, String>),
+    /// The folder's switch to another branch was done, or why it was refused. Either way its head, read again, is the
+    /// library's.
+    Switched(Result<(), String>),
 }
 
 /// Why an action failed, under a title of its own.
@@ -32,6 +35,7 @@ pub(super) fn read(message: Box<DaemonMessage>) -> Result<Response, Box<DaemonMe
         DaemonMessage::GitFailed { title, reason, .. } => GitResponse::Acted(Err(GitFailure { title, reason })),
         DaemonMessage::Diff { diff, .. } => GitResponse::Diff(Ok(diff)),
         DaemonMessage::NoDiff { reason, .. } => GitResponse::Diff(Err(reason)),
+        DaemonMessage::Switched { refused, .. } => GitResponse::Switched(refused.map_or(Ok(()), Err)),
         _ => return Err(message),
     };
     Ok(Response::Git(read))
@@ -41,7 +45,7 @@ impl GitResponse {
     pub(super) fn last(&self) -> bool {
         match self {
             Self::Status(_) | Self::Progress(_) => false,
-            Self::Acted(_) | Self::Diff(_) => true,
+            Self::Acted(_) | Self::Diff(_) | Self::Switched(_) => true,
         }
     }
 }

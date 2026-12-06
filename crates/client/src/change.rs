@@ -1,7 +1,7 @@
 //! What changed of the copy the library holds, which an app reads again. A notice names what changed and carries none
 //! of it.
 
-use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_protocol::{ItemId, ThreadEvent};
 
 /// Of the copy, by the part that changed.
@@ -17,6 +17,10 @@ pub enum Change {
     Project(ProjectAt),
     /// What the machine's daemon has on disk and does not list.
     NotLoaded(Machine),
+    /// Where the folder's Git checkout stands, or the branch it is switching to, or that it no longer is.
+    Head(FolderAt),
+    /// The branches the folder's repository lists, or why it lists none.
+    Branches(FolderAt),
 }
 
 /// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as
