@@ -292,7 +292,7 @@ impl Settings {
             Some(SettingsChoice::Close) => DialogOutcome::Close,
             Some(SettingsChoice::Show(apart)) => DialogOutcome::Apart(apart),
             Some(SettingsChoice::Act(act)) => DialogOutcome::Act(act),
-            None => DialogOutcome::Draw,
+            None => DialogOutcome::Took,
         }
     }
 
@@ -568,7 +568,7 @@ impl Dialog for Settings {
             Some(SettingsChoice::Act(Act::Remove(project))) => {
                 let named = around.list().named(app, project);
                 self.remove(project, named, around);
-                DialogOutcome::Draw
+                DialogOutcome::Took
             }
             chosen => self.chose(chosen),
         }

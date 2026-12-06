@@ -5,7 +5,7 @@
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
-use crate::feature::{Answer, Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
@@ -558,16 +558,15 @@ impl CompanionPane for TerminalPage {
     fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
         let Some(closes) = TerminalPage::answer(self, key) else { return false };
         let close = self.close().filter(|_| closes);
-        match close.is_some_and(|close| around.send(around.model().on(), close)) {
-            true => around.close(),
-            false => around.draw(),
+        if close.is_some_and(|close| around.send(around.model().on(), close)) {
+            around.close();
         }
         true
     }
 
     /// The terminal's escape is its shell's.
-    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> bool {
-        TerminalPage::key(self, key)
+    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> Keyed {
+        Keyed::of(TerminalPage::key(self, key))
     }
 
     fn paste(&mut self, _app: &App, text: &str, _around: &mut PaneSurroundings) {
@@ -664,7 +663,6 @@ impl Feature for TerminalPage {
                 if cx.model().has_keys() {
                     TerminalPage::focus(self);
                 }
-                cx.draw_panes();
             }
             Answer::Dropped if self.following() == Some(ticket) => self.disconnected(),
             _ => {}

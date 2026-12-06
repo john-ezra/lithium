@@ -610,7 +610,6 @@ impl Dialog for Chooser {
             }
             Some(ChooserChoice::Picked { agent, selection }) => {
                 take(around, agent, selection, Part::Model);
-                around.queue(Ask::Refresh);
                 DialogOutcome::Took
             }
             Some(ChooserChoice::Machine(machine)) => {
@@ -727,7 +726,6 @@ fn wants_worktree(model: &feature::Model) -> bool {
 fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
     cx.daemons().unsent_mut().want_worktree(wants);
     cx.queue(Ask::ShowWorktree(wants));
-    cx.queue(Ask::Refresh);
 }
 
 /// The thread shown takes the choice from its next message, or the new thread takes the part chosen.
@@ -1014,6 +1012,20 @@ mod tests {
         let options = Options::from([("effort".to_owned(), reasoning("High", false))]);
         let chosen = Selection { model: Some("first".to_owned()), options, ..Selection::default() };
         assert_eq!(carried(&sent.borrow()), [Some(chosen)]);
+    }
+
+    /// The chooser stays open on the reasoning of a model chosen for the thread shown, and the page's strip under it
+    /// shows the model at once.
+    #[test]
+    fn a_model_chosen_for_the_thread_shown_shows_on_the_page_while_the_chooser_stays_open() {
+        let (app, _) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });
+        settled(&app);
+
+        choose_model(&app, "first");
+        let frame = settled(&app);
+
+        assert!(frame.contains("Reasoning"), "{frame}");
+        assert!(runs_on(&frame).contains("first · Default"), "{frame}");
     }
 
     #[test]

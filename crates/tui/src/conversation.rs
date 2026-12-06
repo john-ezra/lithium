@@ -5,7 +5,7 @@
 use crate::agents::elapsed;
 use crate::blocks::code_blocks;
 use crate::click::{Clicks, RowClick};
-use crate::feature::{Ask, Context, Feature, Model};
+use crate::feature::{Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
@@ -1400,14 +1400,19 @@ impl Conversation {
         panel.view.visible(true);
     }
 
-    /// The keys that answer what asks are never text, so the message box keeps every other key.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+    /// The keys that answer what asks are never text, so the message box keeps every other key. One that a choosing does
+    /// not use ends the choosing, and goes on.
+    pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
         let carries = {
             let model = cx.model();
             let own = ThreadAt::new(model.on(), self.thread.read().id);
             model.unsent().draft(DraftOf::Thread(own)).carries()
         };
-        self.did_key(app, key, carries).carried(cx)
+        let choosing = self.ending().is_some();
+        match self.did_key(app, key, carries).carried(cx) {
+            false if choosing => Keyed::Changed,
+            took => Keyed::of(took),
+        }
     }
 
     /// `carries` is whether this conversation's box holds files or contexts to go with what is typed.

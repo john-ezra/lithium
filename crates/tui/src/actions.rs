@@ -883,7 +883,7 @@ impl Dialog for Actions {
             None => {}
         }
         if took {
-            return DialogOutcome::Draw;
+            return DialogOutcome::Took;
         }
         Dialog::draw(self, app, around);
         DialogOutcome::Passed

@@ -157,9 +157,8 @@ pub trait DialogSurroundings: Context {
 pub enum DialogOutcome {
     /// The key is not the dialog's.
     Passed,
+    /// The dialog took it, and is drawn again where it still shows.
     Took,
-    /// What shows is drawn again, if the dialog still shows.
-    Draw,
     /// The dialog goes, and what it covered shows again.
     Close,
     /// Back to Settings, which opened the dialog, which then says this.
