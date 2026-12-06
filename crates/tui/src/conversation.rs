@@ -55,6 +55,8 @@ enum Did {
         target: Target,
         elsewhere: bool,
     },
+    /// Taken, with a note for the page.
+    Notes(String),
 }
 
 impl Did {
@@ -71,6 +73,7 @@ impl Did {
             Did::Opens(thread) => cx.open(thread),
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
+            Did::Notes(note) => cx.note(note),
         }
         true
     }
@@ -97,6 +100,8 @@ pub struct Conversation {
     /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<DelegatedRequest>,
     typed: String,
+    /// Whether the box's draft has files or contexts to go with what is typed.
+    carries: bool,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
     arming: u64,
     column: View,
@@ -208,6 +213,7 @@ impl Conversation {
                 asking: None,
                 delegated: Vec::new(),
                 typed: String::new(),
+                carries: false,
                 arming: 0,
                 column,
                 items: HashMap::new(),
@@ -274,7 +280,8 @@ impl Conversation {
         self.thread.read()
     }
 
-    pub fn set_typed(&mut self, app: &App, typed: String) {
+    pub fn set_typed(&mut self, app: &App, typed: String, carries: bool) {
+        self.carries = carries;
         if self.typed != typed {
             self.typed = typed;
             self.draw_panel(app);
@@ -1402,11 +1409,15 @@ impl Conversation {
     }
 
     fn did_key(&mut self, app: &App, key: &KeyEvent) -> Did {
-        if let Some(did) = self.links_key(app, key) {
+        // A reply's words are sent alone, so they are not sent while the box holds more to go with them.
+        if key.matches("enter") && !self.typed.trim().is_empty() && self.carries && self.takes_words() {
+            return Did::Notes(WORDS_ALONE.to_owned());
+        }
+        if let Some(did) = self.did_choose(app, key) {
             return did;
         }
-        if let Some(did) = self.did_read(app, key) {
-            return did;
+        if self.scroll_key(key) {
+            return Did::Taken;
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
             Some(RequestKind::Request) => self.request_key(app, key),
@@ -1520,6 +1531,19 @@ impl Conversation {
     /// Only the keys that move through the conversation, none that answers what it asks.
     pub fn read(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         self.did_read(app, key).is_some_and(|did| did.carried(cx))
+    }
+
+    /// While choosing among the steps or the links, what the key does to the choosing. `None` while not choosing, or
+    /// where the key ended it and goes on.
+    fn did_choose(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
+        if let Some(did) = self.links_key(app, key) {
+            return Some(did);
+        }
+        // The steps chosen among stay chosen as the conversation scrolls.
+        if self.chooses_steps() && self.scroll_key(key) {
+            return Some(Did::Taken);
+        }
+        self.steps_key(app, key)
     }
 
     fn did_read(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
@@ -2837,6 +2861,8 @@ const REQUEST_HINTS: &[Hint] =
 
 /// Never text, whether or not anything asks.
 const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
+
+const WORDS_ALONE: &str = "Send approval feedback without attachments or added context.";
 
 fn request_hints(request: &Item) -> &'static [Hint] {
     let session = request.request.as_ref().is_some_and(|request| request.takes.session);

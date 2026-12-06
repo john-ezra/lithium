@@ -1380,23 +1380,16 @@ impl Screen {
             self.draw_companions(app);
             return true;
         }
-        if self.edit_key(app, key) {
+        // Choosing among the steps or the links takes every key until it ends, but the one that ends it.
+        let ending = match &*self.shown {
+            PageContents::Thread(conversation) => conversation.borrow().ending(),
+            PageContents::New(_) => None,
+        };
+        let choosing = ending.is_some();
+        if !choosing && self.edit_key(app, key) {
             return true;
         }
-        // Choosing among the steps or the links takes every key until it ends, but the one that ends it.
-        let (steps, links) = match &*self.shown {
-            PageContents::Thread(conversation) => {
-                let conversation = conversation.borrow();
-                (conversation.chooses_steps(), conversation.chooses_links())
-            }
-            PageContents::New(_) => (false, false),
-        };
-        let choosing = steps || links;
-        let commands: fn(Command) -> bool = match (steps, links) {
-            (true, _) => |command| command == Command::Steps,
-            (_, true) => |command| command == Command::Links,
-            _ => |command| ordered(command, PageOrder::AfterFind),
-        };
+        let commands = |command| ending.map_or(ordered(command, PageOrder::AfterFind), |ending| command == ending);
         if let KeyResolution::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
@@ -1424,12 +1417,6 @@ impl Screen {
             && message_box::side_command(&text).is_some()
         {
             self.box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
-            return true;
-        }
-        let words = key.matches("enter") && !text.trim().is_empty();
-        if words && self.page().carries() && conversation.borrow().takes_words() {
-            self.note("Send approval feedback without attachments or added context.".to_owned());
-            self.refresh(app);
             return true;
         }
         let conversation = conversation.clone();
@@ -2425,14 +2412,18 @@ impl Screen {
     /// still hold the page it is leaving.
     fn show_typed(&mut self, app: &App) {
         let unsent = self.daemons.unsent();
-        let typed = |of| unsent.draft(of).shown().to_owned();
-        let page = typed(self.page_draft());
+        let typed = |of| {
+            let draft = unsent.draft(of);
+            (draft.shown().to_owned(), draft.carries())
+        };
+        let (page, carries) = typed(self.page_draft());
         if let PageContents::Thread(conversation) = &*self.shown {
-            conversation.borrow_mut().set_typed(app, page);
+            conversation.borrow_mut().set_typed(app, page, carries);
         }
         for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
             if let Some(conversation) = pane.conversation() {
-                conversation.borrow_mut().set_typed(app, typed(DraftOf::Thread(*id)));
+                let (typed, carries) = typed(DraftOf::Thread(*id));
+                conversation.borrow_mut().set_typed(app, typed, carries);
             }
         }
     }
@@ -5188,9 +5179,7 @@ impl Screen {
     }
 
     fn edit_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let PageContents::Thread(conversation) = &*self.shown else { return false };
-        let choosing = conversation.borrow().chooses_steps() || conversation.borrow().chooses_links();
-        if !self.reachable() || choosing || self.editing().is_none() {
+        if !self.reachable() || self.editing().is_none() {
             return false;
         }
         let how = match () {
