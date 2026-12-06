@@ -1,12 +1,15 @@
 //! Against the daemon itself, through the library's surface alone, as any client meets it: the faults these catch show
 //! nothing wrong until a person reads a thread that is not what the daemon holds.
 
+use lithium_client::change::Change;
 use lithium_client::daemons::{Daemons, Notice, ReceiveOutcome, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
-use lithium_client::machine::{Machine, Machines, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
+use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
+use lithium_protocol::{
+    ClientMessage, DaemonMessage, ItemKind, OrganizeAction, Project, SendId, Thread, ThreadId, ThreadSummary,
+};
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
 use std::collections::HashMap;
@@ -89,6 +92,8 @@ struct Client {
     daemons: Daemons,
     woken: Receiver<()>,
     socket: PathBuf,
+    /// Every change noticed, in the order noticed.
+    changes: Vec<Change>,
 }
 
 impl Client {
@@ -100,12 +105,15 @@ impl Client {
         let mut links = Links::new(runtime, places.socket(), Arc::new(inbox.clone()));
         links.carry(Machine::HERE, link);
         let daemons = Daemons::new(Box::new(links), inbox, Machines::here_only(), Drafts::none());
-        Self { daemons, woken, socket: places.socket() }
+        Self { daemons, woken, socket: places.socket(), changes: Vec::new() }
     }
 
     fn notice(&mut self) -> Notice {
         loop {
             if let Some(notice) = self.daemons.next(None) {
+                if let Notice::Changed(change) = &notice {
+                    self.changes.push(*change);
+                }
                 return notice;
             }
             self.woken.recv_timeout(WAIT).expect("the daemon went quiet");
@@ -124,6 +132,30 @@ impl Client {
 
     fn wait_down(&mut self) {
         while !matches!(self.notice(), Notice::Dropped { .. }) {}
+    }
+
+    /// As the daemon lists them, asked on a connection of its own, each in increasing order of id.
+    fn daemons_list(&self) -> (Vec<Project>, Vec<ThreadSummary>) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async { Link::connect(&self.socket).await?.list().await }).unwrap()
+    }
+
+    /// What the library lists of this machine, in increasing order of id.
+    fn held_list(&self) -> (Vec<Project>, Vec<ThreadSummary>) {
+        let list = self.daemons.thread_list().read();
+        let mut projects: Vec<Project> = list.projects.values().cloned().collect();
+        let mut threads: Vec<ThreadSummary> = list.threads.values().cloned().collect();
+        projects.sort_by_key(|project| project.id);
+        threads.sort_by_key(|thread| thread.id.0);
+        (projects, threads)
+    }
+
+    /// Takes what is heard until the library lists what the daemon lists now.
+    fn listed_as_the_daemon_lists(&mut self) {
+        let listed = self.daemons_list();
+        while self.held_list() != listed {
+            self.notice();
+        }
     }
 
     /// As the daemon holds it, asked on a connection of its own.
@@ -233,5 +265,60 @@ fn a_followed_thread_and_a_message_sent_while_the_daemon_is_down_carry_over_to_t
     assert_eq!(messages, ["first", "second"]);
     assert!(!client.daemons.unsettled(id));
     assert_eq!(*held, client.daemons_copy(id));
+    daemon.stop();
+}
+
+/// The list a person reads is the library's: a thread or project it missed, or kept after the daemon dropped it, shows
+/// nothing wrong until someone looks for it.
+#[test]
+fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_comes_back() {
+    let places = Places::new("list");
+    std::fs::create_dir_all(places.folder.path().join("gamma")).unwrap();
+    let daemon = Daemon::start(&places);
+    let mut client = Client::new(&places);
+    let ask = |client: &mut Client, message| client.daemons.ask(Machine::HERE, message).unwrap();
+    client.start(&places, "alpha").unwrap();
+    client.start(&places, "beta").unwrap();
+    let mut started = Vec::new();
+    while started.len() < 2 {
+        started.push(client.until(|_, message, _| match message {
+            DaemonMessage::Opened { thread } => Some(thread.id),
+            _ => None,
+        }));
+    }
+    let (alpha, beta) = (started[0], started[1]);
+    let organize = |thread, change| ClientMessage::Organize { thread, change };
+    ask(&mut client, organize(alpha, OrganizeAction::Pin));
+    ask(&mut client, organize(beta, OrganizeAction::Rename("Renamed".to_owned())));
+    ask(&mut client, organize(beta, OrganizeAction::Archive));
+    ask(&mut client, ClientMessage::AddProject { folder: places.work("gamma") });
+    let gamma = client.until(|_, message, _| match message {
+        DaemonMessage::Project { project } if project.folder.ends_with("gamma") => Some(project.id),
+        _ => None,
+    });
+    ask(&mut client, ClientMessage::RenameProject { project: gamma, title: "Gamma".to_owned() });
+    ask(&mut client, ClientMessage::RemoveProject { project: gamma });
+    ask(&mut client, ClientMessage::Delete { thread: beta, remove_worktree: false });
+    client.until(|_, message, _| matches!(message, DaemonMessage::Deleted { .. }).then_some(()));
+
+    client.listed_as_the_daemon_lists();
+    let changes = std::mem::take(&mut client.changes);
+    assert!(changes.contains(&Change::Summary(ThreadAt::new(Machine::HERE, beta))), "{changes:?}");
+    assert!(changes.contains(&Change::Project(ProjectAt::new(Machine::HERE, gamma))), "{changes:?}");
+    let held = client.held_list();
+    assert!(held.1.iter().any(|thread| thread.id == alpha) && held.1.iter().all(|thread| thread.id != beta));
+    assert!(client.daemons.thread_list().read().listed.contains(&Machine::HERE));
+
+    daemon.stop();
+    client.wait_down();
+    let dropped = client.daemons.thread_list().read();
+    assert!(!dropped.listed.contains(&Machine::HERE), "listed on no connection");
+    assert_eq!(client.held_list(), held, "drawn as last listed until listed anew");
+    let daemon = Daemon::start(&places);
+    while !client.changes.contains(&Change::List(Machine::HERE)) {
+        client.notice();
+    }
+    assert!(client.daemons.thread_list().read().listed.contains(&Machine::HERE));
+    assert_eq!(client.held_list(), client.daemons_list());
     daemon.stop();
 }
