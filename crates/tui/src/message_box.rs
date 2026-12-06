@@ -267,7 +267,7 @@ impl MessageBox {
         };
         let thread = model.thread(id);
         if empty && !editing && thread.as_ref().is_some_and(|thread| thread.holds_queue()) {
-            cx.send(id.machine, ClientMessage::Resume { thread: id.id });
+            _ = cx.daemons().resume_thread(id);
             return;
         }
         if empty {
