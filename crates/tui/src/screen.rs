@@ -4783,7 +4783,9 @@ impl Screen {
     fn open_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
         let (middle, height) = self.panes_room(app);
         for companion in companions {
-            self.panes.open(companion, middle, height);
+            if let Some(replaced) = self.panes.open(companion, middle, height) {
+                self.release_companion(app, replaced);
+            }
         }
         self.reveal(app);
     }
@@ -4824,7 +4826,10 @@ impl Screen {
             () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
             () if self.offers(app).is_empty() => "Everything the new pane could show shows already.".to_owned(),
             () => match self.panes.split(axis, Companion::Launcher, middle, height) {
-                Ok(()) => return self.reveal(app),
+                Ok(()) => {
+                    self.engage(app, Companion::Launcher);
+                    return self.reveal(app);
+                }
                 Err(Axis::Across) => {
                     format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
                 }
