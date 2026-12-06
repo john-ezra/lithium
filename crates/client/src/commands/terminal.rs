@@ -1,7 +1,7 @@
 //! A thread's terminals.
 
 use crate::daemons::{Daemons, NotSent, Ticket};
-use crate::machine::{Machine, ThreadAt};
+use crate::machine::ThreadAt;
 use lithium_protocol::{Bytes, ClientMessage, TerminalId, TerminalNumber, TerminalSize};
 
 /// One of a thread's terminals, by its number in the thread.
@@ -23,8 +23,7 @@ impl Daemons {
     /// its way. Ends this client's earlier following of the same terminal.
     pub fn open_terminal(&self, at: TerminalAt, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
-        self.request(thread.machine, ClientMessage::OpenTerminal { thread: thread.id, number, size })
-            .ok_or(NotSent::Down)
+        self.command(thread.machine, ClientMessage::OpenTerminal { thread: thread.id, number, size })
     }
 
     /// As [`Self::open_terminal`], but starts none: answered that the terminal ended if `terminal` no longer runs,
@@ -32,7 +31,7 @@ impl Daemons {
     pub fn follow_terminal(&self, at: TerminalAt, terminal: TerminalId, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
         let message = ClientMessage::FollowTerminal { thread: thread.id, number, terminal, size };
-        self.request(thread.machine, message).ok_or(NotSent::Down)
+        self.command(thread.machine, message)
     }
 
     /// It goes on in the daemon, which sends this client nothing more of it.
@@ -71,9 +70,5 @@ impl Daemons {
             thread.machine,
             ClientMessage::TerminalInput { thread: thread.id, number, bytes: Bytes(bytes), reply },
         )
-    }
-
-    fn tell(&self, machine: Machine, message: ClientMessage) -> Result<(), NotSent> {
-        self.send(machine, message).then_some(()).ok_or(NotSent::Down)
     }
 }

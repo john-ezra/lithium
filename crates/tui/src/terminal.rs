@@ -205,7 +205,7 @@ impl TerminalPage {
         let at = TerminalAt::new(ThreadAt::new(on, thread), self.number);
         let following = cx.daemons().open_terminal(at, room).ok();
         if let Some(following) = following {
-            cx.keep_hearing(following, on);
+            cx.hear(following);
         }
         let stage = match following {
             Some(_) => Stage::Opening(PendingInput::default()),
@@ -269,7 +269,7 @@ impl TerminalPage {
         let at = TerminalAt::new(ThreadAt::new(on, thread), number);
         let following = cx.daemons().follow_terminal(at, terminal, size).ok();
         if let Some(following) = following {
-            cx.keep_hearing(following, on);
+            cx.hear(following);
         }
         (shown.stage, shown.following, shown.room) = (Stage::Following, following, size);
     }
