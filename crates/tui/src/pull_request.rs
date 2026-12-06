@@ -1248,12 +1248,7 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::focus(self, app);
     }
 
-    fn key(
-        &mut self,
-        app: &App,
-        key: &KeyEvent,
-        around: &mut companions::PaneSurroundings,
-    ) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> (bool, PaneOutcome) {
         let watch = self.watch(around);
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
