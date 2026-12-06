@@ -163,12 +163,19 @@ pub struct Unsent {
     kept: Vec<KeptMessage>,
     pub(crate) starting: Option<Start>,
     saved: Drafts,
+    changes: u64,
 }
 
 impl Unsent {
     pub(crate) fn new(saved: Drafts) -> Self {
         let (new, new_thread) = (Arc::default(), Arc::default());
-        Self { drafts: HashMap::new(), new, new_thread, kept: Vec::new(), starting: None, saved }
+        Self { drafts: HashMap::new(), new, new_thread, kept: Vec::new(), starting: None, saved, changes: 0 }
+    }
+
+    /// How many times a draft, the new thread's choices, or the messages kept have changed, so that the app can tell
+    /// whether they changed since it last showed them.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// The draft as it stands, which no later change alters; empty for a thread no copy is held of. A change made
@@ -197,10 +204,12 @@ impl Unsent {
             }
             None => Draft::default(),
         };
+        self.changes += 1;
         self.drafts.insert(id, Held { draft: Arc::new(draft), saved_as });
     }
 
     fn change<T>(&mut self, of: DraftOf, change: impl FnOnce(&mut Draft) -> T) -> T {
+        self.changes += 1;
         match of {
             DraftOf::Thread(id) => {
                 let held = self.drafts.entry(id).or_insert_with(|| Held { draft: Arc::default(), saved_as: None });
@@ -298,6 +307,7 @@ impl Unsent {
 
     /// What was typed for a thread the daemon no longer has, which no page can come back to.
     pub(crate) fn remove(&mut self, id: ThreadAt) -> Draft {
+        self.changes += 1;
         self.drafts.remove(&id).map(|held| Arc::unwrap_or_clone(held.draft)).unwrap_or_default()
     }
 
@@ -313,10 +323,12 @@ impl Unsent {
 
     /// The page shows a new thread starting with `new`, whose box holds what it held.
     pub fn open_new(&mut self, new: NewThread) {
+        self.changes += 1;
         self.new_thread = Arc::new(new);
     }
 
     pub(crate) fn change_new(&mut self, change: impl FnOnce(&mut NewThread)) {
+        self.changes += 1;
         change(Arc::make_mut(&mut self.new_thread));
     }
 
@@ -350,6 +362,7 @@ impl Unsent {
     /// What was typed and attached for the new thread while it started is the started thread's, and the new thread's
     /// box is empty for the next.
     pub(crate) fn carry_new(&mut self, id: ThreadAt) {
+        self.changes += 1;
         let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
         if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
             self.put(DraftOf::Thread(id), vec![text], files, contexts);
@@ -358,6 +371,7 @@ impl Unsent {
 
     /// A new thread's page is left before the thread started, and what was typed on it is kept.
     pub(crate) fn leave_new(&mut self, machine: Machine, on: Option<String>, agent: Option<String>) {
+        self.changes += 1;
         let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
         if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
             let whose = Whose::Unstarted { machine, on, folder: self.new_thread.folder.clone(), agent };
@@ -366,6 +380,7 @@ impl Unsent {
     }
 
     pub(crate) fn keep(&mut self, kept: KeptMessage) {
+        self.changes += 1;
         self.kept.push(kept);
     }
 
@@ -399,6 +414,7 @@ impl Unsent {
     }
 
     pub fn forget_machine(&mut self, machine: Machine) {
+        self.changes += 1;
         self.drafts.retain(|id, _| id.machine != machine);
     }
 }

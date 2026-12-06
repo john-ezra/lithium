@@ -65,8 +65,10 @@ pub trait CompanionPane {
 
     fn paste(&mut self, _app: &App, _text: &str, _around: &mut PaneSurroundings) {}
 
-    /// What happened to the thread shown.
-    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &mut PaneSurroundings) {}
+    /// What happened to the thread shown, and whether the pane took it, as a key: where it changes what the pane shows.
+    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &mut PaneSurroundings) -> bool {
+        false
+    }
 
     /// Before it is drawn among the panes, which may have given it another room.
     fn placed(&mut self, _around: &mut PaneSurroundings) {}
@@ -104,11 +106,11 @@ pub struct PaneSurroundings<'a> {
     asked: PaneAsks,
 }
 
-/// What the panes lent the surroundings asked, each under the opening of the pane that asked it.
+/// Each pane lent the surroundings, in the order first lent, with what it asked.
 #[derive(Default)]
 struct PaneAsks {
     by: Option<Opened>,
-    asks: Vec<(Opened, Ask)>,
+    lent: Vec<(Opened, Vec<Ask>)>,
 }
 
 impl Context for PaneSurroundings<'_> {
@@ -128,8 +130,9 @@ impl Context for PaneSurroundings<'_> {
     }
 
     fn queue(&mut self, ask: Ask) {
-        if let Some(by) = self.asked.by {
-            self.asked.asks.push((by, ask));
+        let by = self.asked.by;
+        if let Some((_, asks)) = self.asked.lent.iter_mut().find(|(lent, _)| Some(*lent) == by) {
+            asks.push(ask);
         }
     }
 }
@@ -146,13 +149,16 @@ impl<'a> PaneSurroundings<'a> {
         Self { on, shown, daemons, list, keys_in, now, asked: PaneAsks::default() }
     }
 
-    /// What the panes asked, each under the opening of the pane that asked it.
-    pub fn done(self) -> Vec<(Opened, Ask)> {
-        self.asked.asks
+    /// Each pane they were lent to, in the order first lent, with what it asked.
+    pub fn done(self) -> Vec<(Opened, Vec<Ask>)> {
+        self.asked.lent
     }
 
     /// What the pane asks meanwhile is filed under `by`.
     fn lent_to<R>(&mut self, by: Opened, lent: impl FnOnce(&mut Self) -> R) -> R {
+        if !self.asked.lent.iter().any(|(lent, _)| *lent == by) {
+            self.asked.lent.push((by, Vec::new()));
+        }
         let was = self.asked.by.replace(by);
         let made = lent(self);
         self.asked.by = was;
@@ -413,11 +419,14 @@ impl Companions {
         }
     }
 
-    /// What happened to the thread shown, for each pane it concerns.
-    pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut PaneSurroundings) {
-        for companion in self.every() {
-            self.lend(companion, around, |pane, around| pane.event(app, event, around));
-        }
+    /// What happened to the thread shown, for each pane, and those that took it.
+    pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut PaneSurroundings) -> Vec<Companion> {
+        let every = self.every().into_iter();
+        every
+            .filter(|companion| {
+                self.lend(*companion, around, |pane, around| pane.event(app, event, around)) == Some(true)
+            })
+            .collect()
     }
 
     pub fn reconnected(&mut self, app: &App, around: &mut PaneSurroundings) {

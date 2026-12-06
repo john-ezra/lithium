@@ -558,9 +558,8 @@ impl CompanionPane for TerminalPage {
     fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
         let Some(closes) = TerminalPage::answer(self, key) else { return false };
         let close = self.close().filter(|_| closes);
-        match close.is_some_and(|close| around.send(around.model().on(), close)) {
-            true => around.close(),
-            false => around.draw(),
+        if close.is_some_and(|close| around.send(around.model().on(), close)) {
+            around.close();
         }
         true
     }
@@ -664,7 +663,6 @@ impl Feature for TerminalPage {
                 if cx.model().has_keys() {
                     TerminalPage::focus(self);
                 }
-                cx.draw_panes();
             }
             Answer::Dropped if self.following() == Some(ticket) => self.disconnected(),
             _ => {}

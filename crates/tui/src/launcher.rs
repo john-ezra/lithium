@@ -142,7 +142,7 @@ impl CompanionPane for Launcher {
             Some(LauncherChoice::Chose(chosen)) if chosen != Companion::Launcher => {
                 around.queue(Ask::OpenPane(chosen));
             }
-            _ => around.draw_panes(),
+            _ => {}
         }
         !key.matches("ctrl+c")
     }

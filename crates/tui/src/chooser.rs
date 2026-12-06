@@ -610,7 +610,6 @@ impl Dialog for Chooser {
             }
             Some(ChooserChoice::Picked { agent, selection }) => {
                 take(around, agent, selection, Part::Model);
-                around.queue(Ask::Refresh);
                 DialogOutcome::Took
             }
             Some(ChooserChoice::Machine(machine)) => {
@@ -727,7 +726,6 @@ fn wants_worktree(model: &feature::Model) -> bool {
 fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
     cx.daemons().unsent_mut().want_worktree(wants);
     cx.queue(Ask::ShowWorktree(wants));
-    cx.queue(Ask::Refresh);
 }
 
 /// The thread shown takes the choice from its next message, or the new thread takes the part chosen.

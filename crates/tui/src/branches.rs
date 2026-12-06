@@ -1,7 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{Ask, Context, Feature, Model};
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -311,5 +311,4 @@ fn switch(cx: &mut dyn Context, branch: String, shown: String, create: bool) {
     let Some(folder) = folder(&model) else { return };
     let on = model.on();
     cx.daemons().switch(on, folder, branch, shown, create);
-    cx.queue(Ask::Refresh);
 }

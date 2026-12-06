@@ -282,6 +282,7 @@ pub fn build(
         RefCell::new(Screen {
             this: this.clone(),
             marks,
+            drafts_drawn: 0,
             side_chat_wanted: None,
             shown: Page::new(shown),
             homing,
@@ -390,7 +391,9 @@ pub fn build(
         move |cx| {
             if let Some(screen) = screen.upgrade() {
                 let mut screen = screen.borrow_mut();
-                screen.draw_if(cx.app(), DialogKind::Machines);
+                if screen.over.dialog == Some(DialogKind::Machines) {
+                    screen.marks.over(cx.app());
+                }
                 screen.count_running(cx.app());
             }
         }
@@ -893,6 +896,8 @@ struct Screen {
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
     this: Weak<RefCell<Screen>>,
     marks: Marks,
+    /// The count of changes to the drafts as the page last drew them.
+    drafts_drawn: u64,
     /// A side chat asked for while its thread was not shown, which opens beside that thread once it shows.
     side_chat_wanted: Option<ThreadAt>,
 }
@@ -1156,7 +1161,9 @@ impl Screen {
             self.follow_shown(app);
         }
         // Settings' choices may show anything a daemon tells.
-        self.draw_if(app, DialogKind::Settings);
+        if self.over.dialog == Some(DialogKind::Settings) {
+            self.marks.over(app);
+        }
         self.visit();
     }
 
@@ -1254,9 +1261,14 @@ impl Screen {
                 self.follow_edit(app);
                 self.answer_taken(ThreadAt::new(machine, *thread), event);
                 self.marks.page(app);
-                self.with_panes(app, |companions, around| companions.event(app, event, around));
-                if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event {
-                    self.draw_if(app, DialogKind::Issues);
+                let (took, _) = self.lend_panes(app, |companions, around| companions.event(app, event, around));
+                for companion in took {
+                    self.marks.pane(app, companion);
+                }
+                if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event
+                    && self.over.dialog == Some(DialogKind::Issues)
+                {
+                    self.marks.over(app);
                 }
             }
             DaemonMessage::Event { thread, event } => {
@@ -1313,7 +1325,7 @@ impl Screen {
                 if machine == dialogs.writer.on() {
                     dialogs.writer.set_writer(writer.clone(), writers.clone());
                     if shows {
-                        dialogs.writer.draw(app);
+                        self.marks.over(app);
                     }
                 }
             }
@@ -1350,7 +1362,7 @@ impl Screen {
                 }
                 if machine == dialogs.writer.on() && self.over.dialog == Some(DialogKind::Writer) {
                     dialogs.writer.listed(agent);
-                    dialogs.writer.draw(app);
+                    self.marks.over(app);
                 }
             }
             DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
@@ -1366,8 +1378,11 @@ impl Screen {
             }
             DaemonMessage::Branches { folder, .. } => {
                 self.notes.retain(|note| note != BRANCHES_LOADING);
-                if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
-                    self.draw_if(app, DialogKind::Branches);
+                if machine == self.on
+                    && self.shown_folder().as_ref() == Some(folder)
+                    && self.over.dialog == Some(DialogKind::Branches)
+                {
+                    self.marks.over(app);
                 }
             }
             DaemonMessage::Switched { folder, refused, .. } => {
@@ -2193,23 +2208,8 @@ impl Screen {
         }
     }
 
-    /// Lends the feature a context, carries out what it asked of the screen, and draws it again.
+    /// Lends the feature a context, carries out what it asked of the screen, and marks what it shows to be drawn again.
     fn act_in(
-        &mut self,
-        app: &App,
-        instance: &Instance,
-        act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
-    ) -> Reached {
-        let pane = self.placing(instance).and_then(|(_, pane)| pane);
-        let reached = self.hand(app, instance, act);
-        if reached == Reached::Acted {
-            self.draw_again(app, instance, pane);
-        }
-        reached
-    }
-
-    /// Lends the feature a context and carries out what it asked of the screen.
-    fn hand(
         &mut self,
         app: &App,
         instance: &Instance,
@@ -2242,10 +2242,20 @@ impl Screen {
         };
         let asks = cx.done();
         self.carry_out(app, instance, asks);
-        if acted { Reached::Acted } else { Reached::NotAFeature }
+        if !acted {
+            return Reached::NotAFeature;
+        }
+        match instance {
+            Instance::List => self.list_changed(app),
+            Instance::Dialog(kind) if self.over.dialog == Some(*kind) => self.marks.over(app),
+            Instance::Dialog(_) => {}
+            Instance::Pane(opened) => self.marks.pane(app, opened.companion),
+            Instance::Conversation(_) | Instance::MessageBox => self.marks.page(app),
+        }
+        Reached::Acted
     }
 
-    /// Lends the message box a context as it takes what is typed in it or what it asked for, and draws it again.
+    /// Lends the message box a context as it takes what is typed in it or what it asked for, and marks the page.
     fn box_acts(&mut self, app: &App, act: impl FnOnce(&mut MessageBox, &mut dyn Context)) {
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(&Instance::MessageBox), self.standing(), self.alone());
@@ -2253,25 +2263,15 @@ impl Screen {
         act(&mut self.message_box, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::MessageBox, asks);
-        self.draw_again(app, &Instance::MessageBox, None);
-    }
-
-    /// What the feature itself shows, and the page's bar and keys, which name what it can do.
-    fn draw_again(&mut self, app: &App, instance: &Instance, pane: Option<Companion>) {
-        match instance {
-            Instance::List => self.list_changed(app),
-            Instance::Dialog(kind) => self.draw_if(app, *kind),
-            Instance::Conversation(_) | Instance::Pane(_) | Instance::MessageBox => {
-                self.marks.page(app);
-                if let Some(pane) = pane {
-                    self.marks.pane(app, pane);
-                }
-            }
-        }
+        self.marks.page(app);
     }
 
     /// `from` is the feature that asked.
     fn carry_out(&mut self, app: &App, from: &Instance, asks: Vec<Ask>) {
+        // The page shows the drafts, which a feature changes without a word.
+        if self.daemons.unsent().changes() != self.drafts_drawn {
+            self.marks.page(app);
+        }
         for ask in asks {
             match ask {
                 Ask::Close => match from {
@@ -2352,14 +2352,8 @@ impl Screen {
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.notes.clear(),
                 Ask::NewHere => self.new_in_project(app),
-                Ask::Refresh => self.marks.page(app),
                 Ask::ShowWorktree(on) => self.choice.show(on, &self.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
-                Ask::Draw => match from {
-                    Instance::Pane(opened) => self.marks.pane(app, opened.companion),
-                    instance => self.draw_again(app, instance, None),
-                },
-                Ask::DrawPanes => self.marks.panes(app),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
                 Ask::StopHearing(ticket) => {
                     self.asked.remove(&ticket);
@@ -2378,12 +2372,7 @@ impl Screen {
         answer: feature::Answer,
     ) -> Reached {
         let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
-        match by {
-            // A pane asks to draw what its answer changed, as drawing the page for each would put a redraw of it in
-            // every terminal's output.
-            Instance::Pane(_) => self.hand(app, by, hear),
-            by => self.act_in(app, by, hear),
-        }
+        self.act_in(app, by, hear)
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
@@ -2738,7 +2727,7 @@ impl Screen {
         self.lay_out(app, about.as_deref(), notice, cued, session);
         if !self.companions.terminals().is_empty() {
             let drawing = self.drawing(app);
-            self.with_panes(app, |companions, around| companions.draw_terminals(app, around, &drawing));
+            self.lend_panes(app, |companions, around| companions.draw_terminals(app, around, &drawing));
         }
     }
 
@@ -3604,14 +3593,16 @@ impl Screen {
     ) -> bool {
         let done = self.lend(app, kind, made);
         let took = !matches!(done, DialogOutcome::Passed);
+        if took && self.over.dialog == Some(kind) {
+            self.marks.over(app);
+        }
         self.done(app, kind, done);
         took
     }
 
     fn done(&mut self, app: &App, kind: DialogKind, done: DialogOutcome) {
         match done {
-            DialogOutcome::Passed | DialogOutcome::Took => {}
-            DialogOutcome::Draw => self.draw_if(app, kind),
+            DialogOutcome::Passed | DialogOutcome::Took | DialogOutcome::Draw => {}
             DialogOutcome::Close => self.put_away(app),
             DialogOutcome::Settings(said) => {
                 self.back_to_settings(app);
@@ -3887,7 +3878,7 @@ impl Screen {
             dialogs.accounts.listed(app);
         }
         if machine == dialogs.writer.on() && writes {
-            dialogs.writer.draw(app);
+            self.marks.over(app);
         }
     }
 
@@ -4101,7 +4092,9 @@ impl Screen {
         if conversation.borrow_mut().set_delegated(app, delegated) {
             self.marks.page(app);
         }
-        self.draw_if(app, DialogKind::Agents);
+        if self.over.dialog == Some(DialogKind::Agents) {
+            self.marks.over(app);
+        }
     }
 
     /// As T3 Code's drawer shows every terminal the thread has, or else starts its first.
@@ -4220,12 +4213,7 @@ impl Screen {
                 let Some(typed) = screen.companions.children().get(&id).map(|pane| pane.writing.text()) else { return };
                 screen.daemons.unsent_mut().type_in(DraftOf::Thread(id), &typed);
                 screen.show_typed(cx.app());
-                let drawing = screen.drawing(cx.app());
-                screen.with_panes(cx.app(), |companions, around| {
-                    companions.lend(Companion::Child(id), around, |pane, around| {
-                        pane.draw(cx.app(), &around.model(), &drawing);
-                    });
-                });
+                screen.marks.pane(cx.app(), Companion::Child(id));
             }
         });
     }
@@ -4711,19 +4699,13 @@ impl Screen {
         }
     }
 
-    fn draw_if(&mut self, app: &App, kind: DialogKind) {
-        if self.over.dialog == Some(kind) {
-            self.marks.over(app);
-        }
-    }
-
     fn draw_companions(&mut self, app: &App) {
         let shown = self.panes.companions();
         if shown.is_empty() {
             return;
         }
         let drawing = self.drawing(app);
-        self.with_panes(app, |companions, around| {
+        self.lend_panes(app, |companions, around| {
             for companion in shown {
                 companions.lend(companion, around, |pane, around| {
                     pane.placed(around);
@@ -4735,23 +4717,39 @@ impl Screen {
 
     fn draw_companion(&mut self, app: &App, companion: Companion) {
         let drawing = self.drawing(app);
-        self.with_panes(app, |companions, around| {
+        self.lend_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.draw(app, &around.model(), &drawing));
         });
     }
 
-    /// Lends the panes, with what each reaches of the screen around them, then carries out what each asked.
+    /// Lends the panes, with what each reaches of the screen around them, carries out what each asked, and marks each
+    /// pane lent to be drawn again.
     fn with_panes<R>(
         &mut self,
         app: &App,
         lent: impl FnOnce(&mut Companions, &mut companions::PaneSurroundings) -> R,
     ) -> R {
-        let mut around = around!(self);
-        let made = lent(&mut self.companions, &mut around);
-        for (by, ask) in around.done() {
-            self.carry_out(app, &Instance::Pane(by), vec![ask]);
+        let (made, lent) = self.lend_panes(app, lent);
+        for by in lent {
+            self.marks.pane(app, by.companion);
         }
         made
+    }
+
+    /// As [`Screen::with_panes`], to draw them, and so with nothing marked: what the panes were lent, then each pane lent.
+    fn lend_panes<R>(
+        &mut self,
+        app: &App,
+        lent: impl FnOnce(&mut Companions, &mut companions::PaneSurroundings) -> R,
+    ) -> (R, Vec<companions::Opened>) {
+        let mut around = around!(self);
+        let made = lent(&mut self.companions, &mut around);
+        let lent = around.done();
+        let panes = lent.iter().map(|(by, _)| *by).collect();
+        for (by, asks) in lent {
+            self.carry_out(app, &Instance::Pane(by), asks);
+        }
+        (made, panes)
     }
 
     /// Which commands work, for the keys the panes' bars name, what the launcher offers where it shows, and how the
@@ -5728,6 +5726,9 @@ impl Screen {
     /// The one place the screen draws: each part marked since the last flush, once.
     fn flush(&mut self, app: &App) {
         let Marked { list, panes, over, page } = self.marks.take();
+        if page {
+            self.drafts_drawn = self.daemons.unsent().changes();
+        }
         if list || over && self.over.beneath == Some(Column::Threads) {
             self.draw_list(app);
         }

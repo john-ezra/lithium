@@ -220,8 +220,8 @@ impl CompanionPane for ChildPane {
 
     fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
         let Some(deletes) = ChildPane::answer(self, key) else { return false };
-        if !(deletes && self.delete(around)) {
-            around.draw();
+        if deletes {
+            self.delete(around);
         }
         true
     }
@@ -237,10 +237,7 @@ impl CompanionPane for ChildPane {
     fn point(&mut self, app: &App, row: RowClick, around: &mut PaneSurroundings) -> Option<PointerAction> {
         let conversation = self.conversation().cloned()?;
         let marked = conversation.borrow_mut().point(app, row, &mut At::new(around, self.id.machine));
-        marked.then(|| {
-            around.draw_panes();
-            PointerAction::Marked
-        })
+        marked.then_some(PointerAction::Marked)
     }
 
     /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
@@ -365,15 +362,13 @@ impl ChildPane {
         (self.side_chat && said && parent == model.shown()).then(|| thread.title().into_owned())
     }
 
-    /// Whether its pane closes, as the daemon is asked. Its answer comes to a pane gone, so is heard by none.
-    fn delete(&self, cx: &mut dyn Context) -> bool {
+    /// Its pane closes once the daemon is asked. Its answer comes to a pane gone, so is heard by none.
+    fn delete(&self, cx: &mut dyn Context) {
         let message = ClientMessage::Delete { thread: self.id.id, remove_worktree: false };
         if !cx.model().up(self.id.machine) || cx.request(self.id.machine, message).is_none() {
-            cx.note("Not deleted, as the daemon could not be reached.".to_owned());
-            return false;
+            return cx.note("Not deleted, as the daemon could not be reached.".to_owned());
         }
         cx.close();
-        true
     }
 
     /// As the page's message box sends: what is typed joins the turn running, and with nothing typed, a queue the thread
@@ -390,14 +385,12 @@ impl ChildPane {
         if text.trim().is_empty() {
             if holds_queue {
                 cx.send(self.id.machine, ClientMessage::Resume { thread: self.id.id });
-                cx.queue(Ask::Refresh);
             }
             return;
         }
         if message_box::send_typed(self.id, text, steer, cx) {
             self.writing.set_text("");
         }
-        cx.queue(Ask::Refresh);
     }
 
     /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
@@ -417,12 +410,8 @@ impl ChildPane {
                     return true;
                 }
             },
-            () => {
-                cx.draw_panes();
-                return false;
-            }
+            () => return false,
         }
-        cx.draw_panes();
         true
     }
 
@@ -439,7 +428,6 @@ impl ChildPane {
             }
             () => {}
         }
-        cx.draw_panes();
         !key.matches("ctrl+c")
     }
 

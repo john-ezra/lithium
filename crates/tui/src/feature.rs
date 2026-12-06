@@ -317,8 +317,8 @@ pub enum Ask {
     },
     /// Said on the page, under its bar.
     Note(String),
-    /// What the page's message box holds changed, as though typed, and what shows what goes with it, the conversation's
-    /// mark of a message edited and the panes, is drawn again.
+    /// What the page's message box holds changed, as though typed: the conversation marks the message edited, the box's
+    /// menu follows what it holds, and the panes show what goes with it.
     Typed,
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.
@@ -350,8 +350,6 @@ pub enum Ask {
     ClearNotes,
     /// A new thread's page, in the project of the page shown.
     NewHere,
-    /// The page is drawn again, as something it shows changed.
-    Refresh,
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
@@ -377,10 +375,6 @@ pub enum Ask {
     },
     /// The dialog the opening names shows what it says, covering the page first where it does not show.
     OpenDialog(DialogOpen),
-    /// What the feature asking shows is drawn again: only its pane, where it is one.
-    Draw,
-    /// Every pane beside the page is placed and drawn again.
-    DrawPanes,
     /// The pane shows beside the page, opening it.
     OpenPane(Companion),
     /// Whatever more comes back under the ticket is no longer heard.
@@ -472,14 +466,6 @@ pub trait Context {
 
     fn note(&mut self, note: String) {
         self.queue(Ask::Note(note));
-    }
-
-    fn draw(&mut self) {
-        self.queue(Ask::Draw);
-    }
-
-    fn draw_panes(&mut self) {
-        self.queue(Ask::DrawPanes);
     }
 }
 
