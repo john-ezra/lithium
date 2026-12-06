@@ -14,7 +14,7 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, Project, ProjectAction};
+use lithium_protocol::{DaemonMessage, Project, ProjectAction};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -203,13 +203,13 @@ impl Dialog for SetupPage {
             Some(SetupChoice::Back) => DialogOutcome::Settings(None),
             Some(SetupChoice::Actions(actions)) => {
                 let project = self.project.expect("the setup command shows only of a project");
-                let set = ClientMessage::SetProjectActions { project: project.id, actions };
-                match around.ask(project.machine, set) {
-                    Some(ticket) => {
+                match around.daemons().set_project_actions(project, actions) {
+                    Ok(ticket) => {
+                        around.hear(ticket);
                         self.saving.push(ticket);
                         DialogOutcome::Settings(None)
                     }
-                    None => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
+                    Err(_) => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
                 }
             }
             None => DialogOutcome::Took,

@@ -48,6 +48,19 @@ enum Did {
     Passed,
     Taken,
     Sends(Vec<ClientMessage>),
+    /// The permission request `item` of `thread` answered.
+    Answers {
+        thread: ThreadId,
+        item: ItemId,
+        answer: Answer,
+    },
+    /// The `question` of `item` of `thread` replied to.
+    Replies {
+        thread: ThreadId,
+        item: ItemId,
+        question: u32,
+        reply: Reply,
+    },
     /// As the thread shown.
     Opens(ThreadAt),
     OpensBeside(ThreadAt),
@@ -72,6 +85,14 @@ impl Did {
                     cx.send(cx.model().on(), message);
                 }
             }
+            Did::Answers { thread, item, answer } => {
+                let at = ThreadAt::new(cx.model().on(), thread);
+                _ = cx.daemons().answer_request(at, item, answer);
+            }
+            Did::Replies { thread, item, question, reply } => {
+                let at = ThreadAt::new(cx.model().on(), thread);
+                _ = cx.daemons().reply_to_question(at, item, question, reply);
+            }
             Did::Opens(thread) => cx.open(thread),
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
@@ -79,6 +100,12 @@ impl Did {
         }
         true
     }
+}
+
+/// What stopping does from here: interrupt the turn it names, or stop the thread.
+enum Stopping {
+    Interrupt(ThreadId, ItemId),
+    Stop(ThreadId),
 }
 
 /// Sent when the conversation is scrolled away from its end or back to it, or comes to be longer than its rows or no
@@ -1460,7 +1487,7 @@ impl Conversation {
         if key.kind == KeyEventKind::Repeat {
             return Did::Taken;
         }
-        Did::Sends(vec![ClientMessage::Answer { thread, item: request, answer }])
+        Did::Answers { thread, item: request, answer }
     }
 
     /// A reply is sent at once and changes nothing here: the next question shows once the thread holds the reply, and
@@ -1512,7 +1539,7 @@ impl Conversation {
             self.draw_panel(app);
             return Did::Taken;
         };
-        Did::Sends(vec![ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply }])
+        Did::Replies { thread: asking.thread, item: asking.item, question: at, reply }
     }
 
     /// Whether the click was the conversation's.
@@ -2278,16 +2305,16 @@ impl Conversation {
 
     /// A side chat's pane interrupts its turn. The page's thread is not stopped while a waiting message is being
     /// edited.
-    fn stopping(&self, model: &Model) -> Option<ClientMessage> {
+    fn stopping(&self, model: &Model) -> Option<Stopping> {
         let thread = self.thread.read();
         let interrupt = || {
             let turn = thread.interrupting().filter(|_| thread.allows(Action::Interrupt))?;
-            Some(ClientMessage::Interrupt { thread: thread.id, turn })
+            Some(Stopping::Interrupt(thread.id, turn))
         };
         match thread.id {
             _ if !self.on_page(model) => interrupt(),
             _ if !self.reachable || self.editing.is_some() => None,
-            id if thread.allows(Action::Stop) => Some(ClientMessage::Stop { thread: id }),
+            id if thread.allows(Action::Stop) => Some(Stopping::Stop(id)),
             _ => interrupt(),
         }
     }
@@ -2337,7 +2364,13 @@ impl Feature for Conversation {
         match command {
             Command::Stop => {
                 if let Some(stopping) = self.stopping(&cx.model()) {
-                    cx.send(cx.model().on(), stopping);
+                    let on = cx.model().on();
+                    _ = match stopping {
+                        Stopping::Interrupt(thread, turn) => {
+                            cx.daemons().interrupt_turn(ThreadAt::new(on, thread), turn)
+                        }
+                        Stopping::Stop(thread) => cx.daemons().stop_thread(ThreadAt::new(on, thread)),
+                    };
                 }
             }
             Command::Steps => self.choose_steps(app),

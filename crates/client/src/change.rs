@@ -4,7 +4,7 @@
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 
 /// Of the copy, by the part that changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// The machine's daemon listed its threads and projects anew, in place of all that was held of them.
     List(Machine),
@@ -17,4 +17,5 @@ pub enum Change {
 }
 
 /// What changed of a thread followed.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ThreadChange {}
