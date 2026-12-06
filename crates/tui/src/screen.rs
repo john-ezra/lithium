@@ -2412,18 +2412,14 @@ impl Screen {
     /// still hold the page it is leaving.
     fn show_typed(&mut self, app: &App) {
         let unsent = self.daemons.unsent();
-        let typed = |of| {
-            let draft = unsent.draft(of);
-            (draft.shown().to_owned(), draft.carries())
-        };
-        let (page, carries) = typed(self.page_draft());
+        let typed = |of| unsent.draft(of).shown().to_owned();
+        let page = typed(self.page_draft());
         if let PageContents::Thread(conversation) = &*self.shown {
-            conversation.borrow_mut().set_typed(app, page, carries);
+            conversation.borrow_mut().set_typed(app, page);
         }
         for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
             if let Some(conversation) = pane.conversation() {
-                let (typed, carries) = typed(DraftOf::Thread(*id));
-                conversation.borrow_mut().set_typed(app, typed, carries);
+                conversation.borrow_mut().set_typed(app, typed(DraftOf::Thread(*id)));
             }
         }
     }

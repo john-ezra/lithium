@@ -23,6 +23,7 @@ use crate::{attach, input, page, todos};
 use lithium_client::comments;
 use lithium_client::daemons::ThreadCopy;
 use lithium_client::machine::{ChildLocator, ThreadAt};
+use lithium_client::unsent::DraftOf;
 use lithium_protocol::{
     Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
     Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
@@ -100,8 +101,6 @@ pub struct Conversation {
     /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<DelegatedRequest>,
     typed: String,
-    /// Whether the box's draft has files or contexts to go with what is typed.
-    carries: bool,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
     arming: u64,
     column: View,
@@ -213,7 +212,6 @@ impl Conversation {
                 asking: None,
                 delegated: Vec::new(),
                 typed: String::new(),
-                carries: false,
                 arming: 0,
                 column,
                 items: HashMap::new(),
@@ -280,8 +278,7 @@ impl Conversation {
         self.thread.read()
     }
 
-    pub fn set_typed(&mut self, app: &App, typed: String, carries: bool) {
-        self.carries = carries;
+    pub fn set_typed(&mut self, app: &App, typed: String) {
         if self.typed != typed {
             self.typed = typed;
             self.draw_panel(app);
@@ -1405,12 +1402,18 @@ impl Conversation {
 
     /// The keys that answer what asks are never text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        self.did_key(app, key).carried(cx)
+        let carries = {
+            let model = cx.model();
+            let own = ThreadAt::new(model.on(), self.thread.read().id);
+            model.unsent().draft(DraftOf::Thread(own)).carries()
+        };
+        self.did_key(app, key, carries).carried(cx)
     }
 
-    fn did_key(&mut self, app: &App, key: &KeyEvent) -> Did {
+    /// `carries` is whether this conversation's box holds files or contexts to go with what is typed.
+    fn did_key(&mut self, app: &App, key: &KeyEvent, carries: bool) -> Did {
         // A reply's words are sent alone, so they are not sent while the box holds more to go with them.
-        if key.matches("enter") && !self.typed.trim().is_empty() && self.carries && self.takes_words() {
+        if key.matches("enter") && !self.typed.trim().is_empty() && carries && self.takes_words() {
             return Did::Notes(WORDS_ALONE.to_owned());
         }
         if let Some(did) = self.did_choose(app, key) {
