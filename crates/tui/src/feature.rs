@@ -72,22 +72,13 @@ pub struct Model<'a> {
     daemons: &'a Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    keys: Keyed,
-}
-
-/// Where the keys are, as told to the feature asked.
-#[derive(Clone, Copy, Default)]
-pub struct Keyed {
-    /// The feature asked has them, and nothing covers it.
-    pub here: bool,
-    /// A pane beside the page has them, or has them again once the projects list goes; none does under a dialog.
-    pub pane: bool,
+    has_keys: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
-        Self { daemons, on, shown, keys }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
+        Self { daemons, on, shown, has_keys }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -106,11 +97,7 @@ impl<'a> Model<'a> {
 
     /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
-        self.keys.here
-    }
-
-    pub fn pane_has_keys(&self) -> bool {
-        self.keys.pane
+        self.has_keys
     }
 
     /// Whether the daemon of the page can be told of the thread shown.

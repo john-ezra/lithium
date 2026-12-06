@@ -15,7 +15,7 @@ use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrol
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Keyed, Lent, Model, Owner};
+use crate::feature::{self, Ask, Context, Feature, Lent, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -2298,7 +2298,7 @@ impl Screen {
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: self.keys_in().is_some() })
+        Model::new(&self.daemons, self.on, self.shown_id(), true)
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -2319,7 +2319,11 @@ impl Screen {
         };
         match (owner, seat) {
             (Owner::Screen | Owner::Shell, _) => None,
-            (Owner::Conversation, Seat::Keys) => pane().or_else(page),
+            // The page's conversation takes one that takes the keyboard only where the page will have the keys.
+            (Owner::Conversation, Seat::Keys) => {
+                let page_keyed = self.keyed_pane().is_none() || !keys::entry_of(command).takes_keys;
+                pane().or_else(|| page().filter(|_| page_keyed))
+            }
             (Owner::Conversation, Seat::Page) => page(),
             (Owner::Pane, _) => pane(),
             (Owner::List, _) => Some(Instance::List),
@@ -2346,10 +2350,10 @@ impl Screen {
         }
     }
 
-    /// Where the keys are, told to the feature `instance` names.
-    fn keyed(&self, instance: &Instance) -> Keyed {
+    /// Whether the feature `instance` names has the keys, with nothing covering it.
+    fn has_keys(&self, instance: &Instance) -> bool {
         let keys = self.over.is_none().then(|| self.panes.keys());
-        let here = match instance {
+        match instance {
             Instance::Conversation(conversation) => {
                 let keyed = match keys {
                     Some(Pane::Thread) => self.page_conversation(),
@@ -2365,8 +2369,7 @@ impl Screen {
             Instance::List => self.place() == CommandPlace::List,
             Instance::MessageBox => keys == Some(Pane::Thread),
             Instance::Dialog(kind) => self.over.dialog == Some(*kind),
-        };
-        Keyed { here, pane: self.keyed_pane().is_some() }
+        }
     }
 
     /// `None` where the owner is not there to answer: no conversation shown, or a pane without the keys.
@@ -2379,7 +2382,7 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         let (on, _) = self.placing(&instance)?;
-        let model = Model::new(&self.daemons, on, self.shown_id(), self.keyed(&instance));
+        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance));
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
             Instance::Pane(opened) => self.companions.there(*opened)?.feature().map(|feature| read(feature, &model)),
@@ -2397,8 +2400,8 @@ impl Screen {
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
         let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
-        let (shown, keyed) = (self.shown_id(), self.keyed(instance));
-        let mut cx = Lent::new(Model::new(&self.daemons, on, shown, keyed));
+        let (shown, has_keys) = (self.shown_id(), self.has_keys(instance));
+        let mut cx = Lent::new(Model::new(&self.daemons, on, shown, has_keys));
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()

@@ -7,7 +7,7 @@ use crate::click::{PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
-use crate::feature::{Ask, At, Context, Feature, Keyed, Model};
+use crate::feature::{Ask, At, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
@@ -411,8 +411,7 @@ impl ChildPane {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
                 let side_chat = self.side_chat;
-                let model =
-                    Model::new(around.daemons, self.id.machine, around.shown_id(), Keyed { here: true, pane: true });
+                let model = Model::new(around.daemons, self.id.machine, around.shown_id(), true);
                 let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)

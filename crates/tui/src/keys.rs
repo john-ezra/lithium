@@ -137,6 +137,8 @@ pub struct CommandEntry {
     /// `None` for those the page's own keys do not reach in turn: those that work anywhere, the list's, and the panes'.
     pub page_order: Option<PageOrder>,
     pub placed: Placed,
+    /// Running it gives its owner the keyboard, as a find bar or a choosing does.
+    pub takes_keys: bool,
 }
 
 impl CommandEntry {
@@ -167,6 +169,7 @@ const fn entry(
         owner: Owner::Screen,
         page_order: None,
         placed: Placed::Nowhere,
+        takes_keys: false,
     }
 }
 
@@ -176,6 +179,10 @@ const fn unlisted(entry: CommandEntry) -> CommandEntry {
 
 const fn from_page(entry: CommandEntry) -> CommandEntry {
     CommandEntry { from_page: true, ..entry }
+}
+
+const fn takes_keys(entry: CommandEntry) -> CommandEntry {
+    CommandEntry { takes_keys: true, ..entry }
 }
 
 const fn owned(owner: Owner, entry: CommandEntry) -> CommandEntry {
@@ -248,12 +255,12 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::Focus(PaneDirection::Down), "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"])),
     owned(Owner::Shell, first(entry(Command::NextPane, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
     owned(Owner::Shell, first(entry(Command::PreviousPane, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
-    owned(Owner::Conversation, after_find(entry(Command::Steps, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages and steps", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard"]))),
-    owned(Owner::Conversation, after_find(entry(Command::Links, "thread.links", &["alt+u"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]))),
+    owned(Owner::Conversation, takes_keys(after_find(entry(Command::Steps, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages and steps", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard"])))),
+    owned(Owner::Conversation, takes_keys(after_find(entry(Command::Links, "thread.links", &["alt+u"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"])))),
     first(entry(Command::Git, "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),
     first(entry(Command::Issues, "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     after_find(entry(Command::Image, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])),
-    owned(Owner::Conversation, first(entry(Command::Find, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]))),
+    owned(Owner::Conversation, takes_keys(first(entry(Command::Find, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"])))),
     first(entry(Command::SettleCurrent, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"])),
     owned(Owner::Shell, first(entry(Command::Back, "navigation.back", &["alt+-"], CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"]))),
     owned(Owner::Shell, first(entry(Command::Forward, "navigation.forward", &["alt+="], CommandPlace::PageOrList, "forward", "Go forward", &["forward", "next", "history"]))),
