@@ -25,8 +25,6 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// Not yet moved to the feature it belongs to, so the screen answers for it as it always has.
-    Screen,
     /// The layout of the page and its panes, which is the shell's own.
     Shell,
     /// The pane with the keys, where it lists the command, and else the page's conversation.

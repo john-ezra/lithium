@@ -1868,7 +1868,6 @@ impl Screen {
             return false;
         }
         match entry.owner {
-            Owner::Screen => false,
             Owner::Shell => self.shell_works(app, command),
             _ if self.shows_list_first(command) => {
                 // As it will be once shown, with the keys and over the page.
@@ -2138,7 +2137,7 @@ impl Screen {
             reaches.then(|| self.companions.opened(pane).map(Instance::Pane)).flatten()
         };
         match (owner, seat) {
-            (Owner::Screen | Owner::Shell, _) => None,
+            (Owner::Shell, _) => None,
             // The page's conversation takes one that takes the keyboard only where the page will have the keys.
             (Owner::Conversation, Seat::Keys) => {
                 let page_keyed = self.keyed_pane().is_none() || !keys::entry_of(command).takes_keys;
@@ -4849,7 +4848,7 @@ impl Screen {
         }
         let theirs = |command| {
             let owner = keys::entry_of(command).owner;
-            (!matches!(owner, Owner::List | Owner::Screen)).then(|| self.works(app, command))
+            (owner != Owner::List).then(|| self.works(app, command))
         };
         let elsewhere = match self.pressed(key, theirs) {
             KeyResolution::Runs(command) => Some(command),
@@ -5546,12 +5545,8 @@ impl Screen {
         if entry.owner == Owner::Shell {
             return self.shell_title(command);
         }
-        if entry.owner != Owner::Screen {
-            let title =
-                self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
-            return title.unwrap_or(entry.title);
-        }
-        entry.title
+        let title = self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+        title.unwrap_or(entry.title)
     }
 
     /// The palette or the keys view goes, and what it went over shows again as it was.
