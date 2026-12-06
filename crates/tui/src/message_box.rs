@@ -161,19 +161,20 @@ impl MessageBox {
         Some(chooser)
     }
 
-    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered.
+    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered. `find_files` asks for the
+    /// files in a folder that match a query, answering `None` where the daemon could not be asked.
     pub fn follow_menu(
         &mut self,
         edited: bool,
         context: Option<menu::MenuContext>,
         mut send: impl FnMut(ClientMessage) -> bool,
-        request: impl FnOnce(ClientMessage) -> Option<Ticket>,
+        find_files: impl FnOnce(String, String) -> Option<Ticket>,
     ) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
         let asks = match context {
-            Some(context) => self.menu.follow(&text, cursor, edited, context, request),
-            None => self.menu.follow("", 0, edited, menu::MenuContext::default(), request),
+            Some(context) => self.menu.follow(&text, cursor, edited, context, find_files),
+            None => self.menu.follow("", 0, edited, menu::MenuContext::default(), find_files),
         };
         for ask in asks {
             if !send(ask) {

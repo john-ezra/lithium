@@ -1,4 +1,4 @@
-//! Projects: adding, renaming, and making one of a thread's folder.
+//! Projects: adding, browsing for, renaming, and making one of a thread's folder.
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
@@ -26,5 +26,13 @@ impl Daemons {
     /// other thread without a project in that folder. Refused while any of them runs a turn or has a message waiting.
     pub fn make_project_from(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
         self.command(at.machine, ClientMessage::ProjectFromThread { thread: at.id })
+    }
+
+    /// The folders `path` names on the machine. `~` names the home directory, a path from `.` or `..` starts from
+    /// `from`, and any other is absolute. A path ending in `/`, or `~` alone, lists that folder; any other lists the
+    /// names in its parent that begin with its last part, ignoring case. Names beginning with a dot appear only where
+    /// the path ends in `/` or its last part begins with a dot.
+    pub fn browse_folders(&self, machine: Machine, path: String, from: Option<String>) -> Result<Ticket, NotSent> {
+        self.command(machine, ClientMessage::Browse { path, from })
     }
 }

@@ -23,7 +23,7 @@ use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    Action, ClientMessage, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
+    Action, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
     PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
     ThreadSummary, UncommittedCounts,
 };
@@ -1625,10 +1625,9 @@ impl List {
         self.ask(ListPrompt::Folder(Browser::new(machine, from)), value);
     }
 
-    /// `request` answers `None` where the daemon could not be asked.
-    pub fn browse(&mut self, request: impl FnOnce(Machine, ClientMessage) -> Option<Ticket>) {
+    pub fn browse(&mut self, daemons: &Daemons) {
         if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.ask(&self.input.value(), request);
+            browser.ask(&self.input.value(), daemons);
         }
     }
 
