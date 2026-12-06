@@ -28,7 +28,7 @@ use crate::launcher::{Aside, LauncherChoice, Offer};
 use crate::limits::{self, Form, LimitsText};
 use crate::links::{self, Target};
 use crate::list::{
-    List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, organizing, running_badge, standing_word,
+    List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, running_badge, standing_word,
 };
 use crate::machines_page;
 use crate::menu;
@@ -55,15 +55,15 @@ use lithium_client::daemons::{
 };
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
+use lithium_client::link::{DROPPED, Disconnected, Transport, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp, Whose};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, Defaults, GitStanding, Head, ItemId,
-    ItemKind, ModelList, OptionValue, OrganizeAction, Project, PullRequestLink, Reply, Selection, SendId, Task,
-    TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
+    ItemKind, ModelList, OptionValue, Project, PullRequestLink, Reply, Selection, SendId, Task, TaskStatus,
+    TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, WrapMode};
@@ -686,16 +686,22 @@ impl Overlay {
     }
 }
 
-/// As T3 Code's does, the page leaves a thread settled or archived while it shows, for the first open thread of `then`
-/// or, when none is, a new thread in its project.
-#[derive(PartialEq, Eq)]
-enum PageMoveOn {
-    /// For a thread settled, the threads listed after it as they stood when it was asked, since it then leaves its row.
-    /// For a thread archived, none.
-    Leaving { from: ThreadAt, then: Vec<ThreadAt> },
-    /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
-    Listed(Option<ThreadAt>),
+/// Whether the answer is one the daemon also tells every other client, unasked, so that what it tells is taken as told
+/// before the feature that asked hears it.
+fn tells_every_client(message: &DaemonMessage) -> bool {
+    matches!(
+        message,
+        DaemonMessage::Project { .. }
+            | DaemonMessage::ProjectRemoved { .. }
+            | DaemonMessage::Organized { .. }
+            | DaemonMessage::Deleted { .. }
+            | DaemonMessage::AccountChanged { .. }
+    )
 }
+
+/// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
+#[derive(PartialEq, Eq)]
+struct Onward(Option<ThreadAt>);
 
 /// What came of lending a feature a context.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -763,7 +769,7 @@ struct Screen {
     /// The list has the keys only for the actions of the thread shown, and gives them back once it asks nothing more.
     acting: bool,
     wanted: Option<ThreadAt>,
-    onward: Option<PageMoveOn>,
+    onward: Option<Onward>,
     notes: Vec<String>,
     daemons: Daemons,
     list: List,
@@ -1065,9 +1071,12 @@ impl Screen {
             ReceiveOutcome::Answered(ticket) => {
                 match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
                     Some((ticket, PendingRequest::Heard { by, .. })) => {
-                        if self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message))
-                            == Reached::NotAFeature
-                        {
+                        let told = tells_every_client(message);
+                        if told {
+                            self.answer_to(app, machine, None, message);
+                        }
+                        let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
+                        if reached == Reached::NotAFeature && !told {
                             self.answer_to(app, machine, None, message);
                         }
                     }
@@ -1132,6 +1141,7 @@ impl Screen {
             DaemonMessage::Project { project } => self.project_answered(app, machine, asked, project.clone()),
             DaemonMessage::ProjectRemoved { project } => {
                 self.project_gone(app, ProjectAt::new(machine, *project));
+                self.list.remove_project(ProjectAt::new(machine, *project));
                 match asked {
                     Some(PendingRequest::RemoveProject(asked)) if asked == *project => {
                         self.list.removed(ProjectAt::new(machine, asked));
@@ -1141,17 +1151,7 @@ impl Screen {
                 }
                 self.list_changed(app);
             }
-            DaemonMessage::Organized { thread } => {
-                if let Some(PendingRequest::Organize(asked, change)) = asked
-                    && asked == *thread
-                {
-                    self.list.organized(app, ThreadAt::new(machine, asked), &change);
-                    if matches!(change, OrganizeAction::Settle | OrganizeAction::Archive) {
-                        self.go_on(app, ThreadAt::new(machine, asked));
-                    }
-                }
-                self.list_changed(app);
-            }
+            DaemonMessage::Organized { .. } => self.list_changed(app),
             DaemonMessage::Deleted { thread, not_removed } => {
                 match asked {
                     Some(PendingRequest::Delete(asked)) if asked == *thread => {
@@ -1928,6 +1928,11 @@ impl Screen {
         match keys::entry_of(command).owner {
             Owner::Screen => self.works_unmoved(app, command),
             Owner::Shell => self.shell_works(app, command),
+            _ if self.shows_list_first(command) => {
+                // As it will be once shown, with the keys and over the page.
+                let model = Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: false });
+                !self.starting() && self.list.available(app, command, &model)
+            }
             owner => {
                 let available = |feature: &dyn Feature, model: &Model| feature.available(app, command, model);
                 self.reading(owner, command, Seat::Keys, available) == Some(true)
@@ -1953,10 +1958,9 @@ impl Screen {
         match command {
             Command::Palette => !in_terminal && self.over.dialog != Some(DialogKind::Search),
             Command::Keys => !in_terminal && self.over.dialog != Some(DialogKind::Keys),
-            Command::Threads | Command::AddProject | Command::Settings => !self.starting(),
+            Command::Settings => !self.starting(),
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
-            Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Kept => self.daemons.unsent().kept_count() > 0,
             Command::Changes => self.has_changes(),
             Command::PullRequest => views && self.current_pull_request().is_some(),
@@ -1984,12 +1988,6 @@ impl Screen {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && (thread.is_none() || takes)
             }
-            Command::SettleCurrent => {
-                self.shown_summary().is_some_and(|thread| thread.allows(crate::list::settling(thread)))
-            }
-            Command::ThreadActionsCurrent => {
-                !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
-            }
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
             Command::Project => matches!(&*self.shown, PageContents::New(new) if !new.starting()),
@@ -2003,7 +2001,6 @@ impl Screen {
             Command::SendAndNew => reachable && takes && !editing && self.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
-            Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),
             // The list's own, which [`List::works`] answers for.
             _ => false,
         }
@@ -2020,15 +2017,20 @@ impl Screen {
 
     /// Whether the list answers for the command and runs it: its own commands, while it has the keys.
     fn lists(&self, command: Command) -> bool {
-        let own = keys::entry_of(command).place == CommandPlace::List
-            || matches!(command, Command::Threads | Command::Jump(_));
-        self.place() == CommandPlace::List && own
+        keys::entry_of(command).place == CommandPlace::List && self.place() == CommandPlace::List
     }
 
     /// Whether a command of the page gives the page the keys back before it runs from the list.
     fn leaves_the_list(&self, command: Command) -> bool {
-        let stays =
-            matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings | Command::Focus(_));
+        let stays = matches!(
+            command,
+            Command::Threads
+                | Command::Jump(_)
+                | Command::ThreadsColumn
+                | Command::DetailsColumn
+                | Command::Settings
+                | Command::Focus(_)
+        );
         let either = keys::entry_of(command).place == CommandPlace::PageOrList;
         self.over.column() == Some(Column::Threads) && either && !self.lists(command) && !stays
     }
@@ -2095,6 +2097,9 @@ impl Screen {
         if self.leaves_the_list(command) {
             self.reveal(app);
         }
+        if self.shows_list_first(command) {
+            self.show_list(app);
+        }
         match (owner, instance) {
             (Owner::Shell, _) => self.shell_run(app, command),
             (_, Some(instance)) => {
@@ -2117,24 +2122,7 @@ impl Screen {
         match command {
             Command::Palette => self.show_search(app, DialogKind::Search),
             Command::Keys => self.show_search(app, DialogKind::Keys),
-            Command::Threads => self.show_list(app),
-            Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
-            Command::DetailsColumn => self.toggle_column(app, Column::Details),
             Command::Settings => self.open_settings(app, None),
-            // The list's own, run from the palette on a page: the list shows, and runs it.
-            Command::AddProject => {
-                self.show_list(app);
-                self.run(app, command);
-            }
-            Command::ThreadActionsCurrent => {
-                if let Some(thread) = self.shown_id() {
-                    self.show_list(app);
-                    if self.list.mark(thread) {
-                        self.run(app, Command::ThreadActions);
-                        self.acting = self.list.asks_the_user();
-                    }
-                }
-            }
             Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone() {
@@ -2203,10 +2191,6 @@ impl Screen {
             Command::Model => self.show_models(app, false),
             Command::Effort => self.show_models(app, true),
             Command::Mode => self.show_modes(app),
-            Command::SettleCurrent => {
-                let chosen = self.shown_id().and_then(|id| self.list.settle(id));
-                self.list_chose(app, chosen);
-            }
             Command::Git => self.show_actions(app),
             Command::Worktree => {
                 let wants = !self.wants_worktree();
@@ -2248,11 +2232,6 @@ impl Screen {
                     self.open(app, self.history[to]);
                 }
             }
-            Command::Jump(row) => {
-                if let Some(thread) = self.list.nth_thread(row, self.shown_id()) {
-                    self.open(app, thread);
-                }
-            }
             // The list's own, which it runs while it shows.
             _ => {}
         }
@@ -2264,6 +2243,10 @@ impl Screen {
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
+            Command::ThreadActionsCurrent => self.shown_id().is_some_and(|thread| self.list.has_row(thread)),
+            Command::Threads => self.place() == CommandPlace::List || !self.starting(),
+            Command::ThreadsColumn | Command::DetailsColumn => true,
+            Command::Jump(row) => !self.starting() && self.list.has_nth_thread(row, self.jumps_from()),
             _ => false,
         }
     }
@@ -2279,8 +2262,46 @@ impl Screen {
                 self.panes.zoom();
                 self.reveal(app);
             }
+            Command::Threads if self.place() == CommandPlace::List => self.reveal(app),
+            Command::Threads => self.show_list(app),
+            Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
+            Command::DetailsColumn => self.toggle_column(app, Column::Details),
+            Command::Jump(row) => {
+                if let Some(thread) = self.list.nth_thread(row, self.jumps_from()) {
+                    self.open(app, thread);
+                }
+            }
+            Command::ThreadActionsCurrent => {
+                if let Some(thread) = self.shown_id() {
+                    self.show_list(app);
+                    if self.list.mark(thread) {
+                        self.run(app, Command::ThreadActions);
+                        self.acting = self.list.asks_the_user();
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    fn shell_title(&self, command: Command) -> &'static str {
+        match command {
+            Command::Threads if self.place() == CommandPlace::List => "Hide projects",
+            Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
+            Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
+            command => keys::entry_of(command).title,
+        }
+    }
+
+    /// The row a thread is jumped to by counts from: the list's, where it has the keys, and else the page's.
+    fn jumps_from(&self) -> Option<ThreadAt> {
+        if self.place() == CommandPlace::List { self.list.here() } else { self.shown_id() }
+    }
+
+    /// Whether the command is the list's and offered over the page, where the list shows first and then runs it.
+    fn shows_list_first(&self, command: Command) -> bool {
+        let entry = keys::entry_of(command);
+        entry.owner == Owner::List && entry.from_page && self.place() == CommandPlace::Page
     }
 
     /// The word the page names the command's key by, as what the page shows of the command's owner says.
@@ -2469,6 +2490,13 @@ impl Screen {
                 Ask::Hear(ticket, machine) => {
                     self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
                 }
+                Ask::Leave { thread, to } => self.go_on(app, thread, to),
+                Ask::Tell(thread, said) => {
+                    self.tell(thread, &said);
+                    self.refresh(app);
+                }
+                Ask::Forget(started_by) => self.forget(started_by),
+                Ask::Enter(project) => self.enter(app, project),
             }
         }
     }
@@ -3393,10 +3421,6 @@ impl Screen {
         self.previous_agents.is_some_and(|thread| Some(thread) == self.shown_id())
     }
 
-    fn shown_summary(&self) -> Option<&ThreadSummary> {
-        self.list.summary(self.shown_id()?)
-    }
-
     /// `None` until its pane has its thread, and once its thread is gone.
     fn child(&self, id: ThreadAt) -> Option<&Rc<RefCell<Conversation>>> {
         self.companions.children().get(&id).and_then(ChildPane::conversation)
@@ -3537,8 +3561,8 @@ impl Screen {
         }
         self.follow_shown(app);
         self.find_waiting(app);
-        let went_on = self.onward.take_if(|onward| matches!(onward, PageMoveOn::Listed(_)));
-        if listed && went_on == Some(PageMoveOn::Listed(self.shown_id())) {
+        let went_on = self.onward.take();
+        if listed && went_on == Some(Onward(self.shown_id())) {
             self.cover_column(app, Column::Threads);
         }
     }
@@ -3686,7 +3710,34 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = self.list_here(&folder, agent.as_deref(), project);
-        self.list.draw(app, &here);
+        self.list.ready(app, &here);
+        let named = if self.place() == CommandPlace::List { self.list_names(app, &here) } else { Vec::new() };
+        self.list.draw(app, &here, &named);
+    }
+
+    /// What the list's keys line names, as each command's owner names it while the list has the keys.
+    fn list_names(&self, app: &App, here: &PageContext) -> Vec<(Command, &'static str)> {
+        let in_list = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
+        let named = in_list.filter_map(|entry| {
+            let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, entry.command, model);
+            let word = match entry.owner {
+                Owner::Screen => self.list_names_unmoved(app, entry.command, here),
+                owner => self.reading(owner, entry.command, Seat::Keys, hint).flatten(),
+            };
+            word.map(|word| (entry.command, word))
+        });
+        named.collect()
+    }
+
+    /// Named where the list lets the key through, and of the two ways to start, only the one its rows lead to: in a
+    /// project where it lists one, and else without.
+    fn list_names_unmoved(&self, app: &App, command: Command, here: &PageContext) -> Option<&'static str> {
+        let leads = match command {
+            Command::NewThread => self.list.lists_projects(),
+            Command::NewWithoutProject => !self.list.lists_projects(),
+            _ => true,
+        };
+        (leads && self.list.works(app, command, here)).then(|| keys::entry_of(command).hint)
     }
 
     /// Only the conversation whose pane has the keys shows, and none under a dialog, so that the answer keys act only on
@@ -5221,7 +5272,15 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = self.list_here(&folder, agent.as_deref(), project);
-        let chosen = self.list.key(app, key, &here);
+        let shell = |command| (keys::entry_of(command).owner == Owner::Shell).then(|| self.works(app, command));
+        let elsewhere = match self.pressed(key, shell) {
+            KeyResolution::Runs(command) => Some(command),
+            KeyResolution::Idle | KeyResolution::Unbound => None,
+        };
+        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id(), self.keyed(&Instance::List)));
+        let chosen = self.list.key(app, key, &here, elsewhere, &mut cx);
+        let asks = cx.done();
+        self.carry_out(app, &Instance::List, asks);
         self.list_chose(app, chosen);
         true
     }
@@ -5244,79 +5303,8 @@ impl Screen {
                 _ = self.show_page(app, machine, Showing::New(Box::new(new)));
             }
             Some(ListChoice::Defaults(project)) => return self.project_settings(app, project),
-            Some(ListChoice::Back) => self.reveal(app),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
-            Some(ListChoice::Add { machine, folder }) => {
-                if self.ask_daemon(
-                    machine,
-                    ClientMessage::AddProject { folder: folder.clone() },
-                    PendingRequest::AddProject(folder),
-                ) {
-                } else {
-                    self.list.tell("Not added, as the daemon could not be reached.".to_owned());
-                }
-            }
-            Some(ListChoice::Rename { project, title }) => {
-                if self.ask_daemon(
-                    project.machine,
-                    ClientMessage::RenameProject { project: project.id, title },
-                    PendingRequest::RenameProject,
-                ) {
-                } else {
-                    self.list.tell("Not renamed, as the daemon could not be reached.".to_owned());
-                }
-            }
-            Some(ListChoice::Remove(project)) => {
-                if !self.remove_project(app, project) {
-                    self.list.tell("Not removed, as the daemon could not be reached.".to_owned());
-                }
-            }
-            Some(ListChoice::Organize { thread, change }) => {
-                let organize = ClientMessage::Organize { thread: thread.id, change: change.clone() };
-                if self.ask_daemon(thread.machine, organize, PendingRequest::Organize(thread.id, change.clone())) {
-                    self.leave(thread, &change);
-                } else {
-                    let (_, done) = organizing(&change);
-                    self.tell_organizing(thread, format!("Not {done}, as the daemon could not be reached."));
-                }
-            }
-            Some(ListChoice::ArchiveSettled(threads)) => {
-                for thread in threads {
-                    let archive = ClientMessage::Organize { thread: thread.id, change: OrganizeAction::Archive };
-                    if self.ask_daemon(
-                        thread.machine,
-                        archive,
-                        PendingRequest::Organize(thread.id, OrganizeAction::Archive),
-                    ) {
-                        self.leave(thread, &OrganizeAction::Archive);
-                    } else {
-                        self.not_organized(app, thread, &OrganizeAction::Archive, UNREACHED);
-                    }
-                }
-            }
-            Some(ListChoice::TurnIntoProject(thread, title)) => {
-                let asked = ClientMessage::ProjectFromThread { thread: thread.id };
-                if !self.ask_daemon(thread.machine, asked, PendingRequest::ProjectFromThread(title)) {
-                    self.list.tell("Not turned into a project, as the daemon could not be reached.".to_owned());
-                }
-            }
             Some(ListChoice::Run(command)) => return self.run(app, command),
-            Some(ListChoice::Ask(id)) => {
-                if !self.daemons.send(id.machine, ClientMessage::Worktree { thread: id.id }) {
-                    self.list.unasked();
-                }
-            }
-            Some(ListChoice::Delete { thread: id, remove_worktree }) => {
-                if self.ask_daemon(
-                    id.machine,
-                    ClientMessage::Delete { thread: id.id, remove_worktree },
-                    PendingRequest::Delete(id.id),
-                ) {
-                    self.list.deleting(id, remove_worktree);
-                } else {
-                    self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
-                }
-            }
             None => {}
         }
         self.list_changed(app);
@@ -5464,36 +5452,38 @@ impl Screen {
     fn project_answered(&mut self, app: &App, machine: Machine, asked: Option<PendingRequest>, project: Project) {
         let (id, folder) = (ProjectAt::new(machine, project.id), project.folder.clone());
         self.list.update_project(machine, project);
-        let (_, agent, _) = self.here();
-        let drafted = matches!(&*self.shown, PageContents::New(new) if !new.starting()) && self.typed_any();
-        match asked {
-            // As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
-            Some(PendingRequest::AddProject(_)) if self.over.column() == Some(Column::Threads) && drafted => {
-                self.reveal(app);
-                self.move_new(app, machine, folder);
+        if let Some(PendingRequest::NoProject) = asked {
+            let (_, agent, _) = self.here();
+            let new = self.new_from_here(machine, agent, folder);
+            if self.show_page(app, machine, Showing::New(Box::new(new))) {
                 self.list.choose_project(id);
             }
-            Some(PendingRequest::AddProject(_)) if self.over.column() == Some(Column::Threads) => {
-                match self.list.newest_in(id) {
-                    Some(thread) => self.open(app, thread),
-                    None => {
-                        if self.show_page(app, machine, Showing::New(Box::new(NewThread::carried(agent, None, folder))))
-                        {
-                            self.list.choose_project(id);
-                        }
-                    }
-                }
-            }
-            Some(PendingRequest::NoProject) => {
-                let new = self.new_from_here(machine, agent, folder);
-                if self.show_page(app, machine, Showing::New(Box::new(new))) {
+        }
+        self.list_changed(app);
+    }
+
+    /// As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
+    fn enter(&mut self, app: &App, id: ProjectAt) {
+        let Some(folder) = self.list.on(id.machine).project(id.id).map(|project| project.folder.clone()) else {
+            return;
+        };
+        let (_, agent, _) = self.here();
+        let drafted = matches!(&*self.shown, PageContents::New(new) if !new.starting()) && self.typed_any();
+        if drafted {
+            self.reveal(app);
+            self.move_new(app, id.machine, folder);
+            self.list.choose_project(id);
+            return;
+        }
+        match self.list.newest_in(id) {
+            Some(thread) => self.open(app, thread),
+            None => {
+                let new = Showing::New(Box::new(NewThread::carried(agent, None, folder)));
+                if self.show_page(app, id.machine, new) {
                     self.list.choose_project(id);
                 }
             }
-            Some(PendingRequest::ProjectFromThread(title)) => self.list.turned(app, &title),
-            _ => {}
         }
-        self.list_changed(app);
     }
 
     fn project_gone(&mut self, app: &App, id: ProjectAt) {
@@ -5593,14 +5583,6 @@ impl Screen {
                 self.list.not_deleted(ThreadAt::new(machine, id));
                 self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
             }
-            PendingRequest::AddProject(folder) => {
-                self.list.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
-                if self.over.column() == Some(Column::Threads) {
-                    let (here_folder, agent, project) = self.here();
-                    let here = self.list_here(&here_folder, agent.as_deref(), project);
-                    self.list.add_again(machine, &folder, &here);
-                }
-            }
             PendingRequest::NoProject => {
                 let said = format!("Could not start without a project: {}", shown_reason(app, reason));
                 match (self.over.column(), self.over.dialog) {
@@ -5608,12 +5590,6 @@ impl Screen {
                     (_, Some(DialogKind::Search)) => self.dialogs.borrow_mut().search.tell(said),
                     _ => self.note(said),
                 }
-            }
-            PendingRequest::RenameProject => {
-                self.list.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
-            }
-            PendingRequest::ProjectFromThread(_) => {
-                self.list.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));
             }
             PendingRequest::SetDefaults => {
                 self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
@@ -5631,9 +5607,6 @@ impl Screen {
                     self.draw_over(app);
                 }
                 self.list.tell(said);
-            }
-            PendingRequest::Organize(id, change) => {
-                self.not_organized(app, ThreadAt::new(machine, id), &change, reason)
             }
             PendingRequest::ChangeAccount if machine == self.dialogs.borrow().accounts.on() => {
                 self.dialogs.borrow_mut().accounts.tell(app, reason);
@@ -5765,30 +5738,13 @@ impl Screen {
         self.refresh(app);
     }
 
-    fn leave(&mut self, thread: ThreadAt, change: &OrganizeAction) {
-        if self.shown_id() != Some(thread) {
-            return;
-        }
-        let then = match change {
-            OrganizeAction::Settle => self.list.after(thread),
-            OrganizeAction::Archive => Vec::new(),
-            _ => return,
-        };
-        self.onward = Some(PageMoveOn::Leaving { from: thread, then });
-    }
-
-    fn go_on(&mut self, app: &App, left: ThreadAt) {
-        let Some(PageMoveOn::Leaving { then, .. }) =
-            self.onward.take_if(|onward| matches!(onward, PageMoveOn::Leaving { from, .. } if *from == left))
-        else {
-            return;
-        };
+    /// As T3 Code's does, for a thread settled or archived while it shows.
+    fn go_on(&mut self, app: &App, left: ThreadAt, next: Option<ThreadAt>) {
         if self.shown_id() != Some(left) {
             return;
         }
-        let next = self.list.first_open(&then);
         if self.over.column() == Some(Column::Threads) {
-            self.onward = Some(PageMoveOn::Listed(next));
+            self.onward = Some(Onward(next));
         }
         match next {
             Some(next) => self.open(app, next),
@@ -5984,21 +5940,6 @@ impl Screen {
         }
     }
 
-    fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction, reason: &str) {
-        self.onward.take_if(|onward| matches!(onward, PageMoveOn::Leaving { from, .. } if *from == thread));
-        if let Some(said) = self.list.not_organized(app, thread, change, reason) {
-            self.tell_organizing(thread, said);
-        }
-    }
-
-    /// Said where the user is, since a thread is settled from its page as well as from the list.
-    fn tell_organizing(&mut self, thread: ThreadAt, said: String) {
-        match self.over.column() {
-            Some(Column::Threads) => self.list.tell(said),
-            _ => self.tell(thread, &said),
-        }
-    }
-
     fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
@@ -6069,10 +6010,7 @@ impl Screen {
         for asked in unanswered {
             if let PendingRequest::Thread(_)
             | PendingRequest::SideChat(_)
-            | PendingRequest::AddProject(_)
             | PendingRequest::NoProject
-            | PendingRequest::RenameProject
-            | PendingRequest::ProjectFromThread(_)
             | PendingRequest::SetDefaults
             | PendingRequest::SetActions = asked
             {
@@ -6193,20 +6131,18 @@ impl Screen {
 
     fn command_title(&self, app: &App, command: Command) -> &'static str {
         let entry = keys::entry_of(command);
-        if !matches!(entry.owner, Owner::Screen | Owner::Shell) {
+        if entry.owner == Owner::Shell {
+            return self.shell_title(command);
+        }
+        if entry.owner != Owner::Screen {
             let title =
                 self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
             return title.unwrap_or(entry.title);
         }
         match command {
-            Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
-            Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             Command::PreviousAgents if self.previous_open() => "Hide previous agents",
             _ if self.lists(command) => self.list.title(app, command),
             Command::Worktree if self.wants_worktree() => "Start without a worktree",
-            Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {
-                "Un-settle thread"
-            }
             command => keys::entry_of(command).title,
         }
     }
@@ -8869,6 +8805,33 @@ mod tests {
     }
 
     #[test]
+    fn a_project_removed_from_the_list_while_the_page_drafts_in_it_leaves_the_page_out_of_it() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+        let projects = vec![project(PROJECT)];
+        let listed =
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: vec![] };
+        app.proxy().send(listed).unwrap();
+        settled(&app);
+        app.press("alt+l");
+        app.press("d");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("escape");
+        let id = project_of(PROJECT);
+        app.proxy().send(DaemonMessage::ProjectRemoved { project: id }).unwrap();
+        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        let shown = settled(&app);
+        app.type_text("hello");
+        app.press("enter");
+
+        assert!(sent.borrow().contains(&ClientMessage::RemoveProject { project: id }), "{shown}");
+        let starts_in =
+            |message: &ClientMessage| matches!(message, ClientMessage::Start { folder, .. } if folder == PROJECT);
+        assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
+    }
+
+    #[test]
     fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or_of_the_page_shown() {
         const SCRATCH: &str = "/home/someone/.lithium/scratch";
         let alone = Thread { folder: format!("{SCRATCH}/sort"), project: project_of(SCRATCH), ..earlier() };
@@ -9247,6 +9210,8 @@ mod tests {
         app.type_text(" two");
         app.press("enter");
         let renamed = sent.borrow().last().cloned();
+        let web = Project { title: "web two".to_owned(), ..project("/Users/b/web") };
+        app.proxy().send(FromMachine { machine: b, said: DaemonMessage::Project { project: web } }).unwrap();
         choose(&app, "Fix the site");
         app.press("enter");
         let far = Thread { folder: "/Users/b/web".to_owned(), project: project_of("/Users/b/web"), ..earlier() };
