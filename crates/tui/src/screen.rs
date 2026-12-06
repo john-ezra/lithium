@@ -725,11 +725,15 @@ enum Seat {
 
 /// Whether a command of the page runs from the list without the page taking the keys back first.
 fn keeps_the_list(entry: &CommandEntry) -> bool {
-    let stays = matches!(
-        entry.command,
-        Command::Threads | Command::Jump(_) | Command::ThreadsColumn | Command::DetailsColumn | Command::Settings
-    );
-    stays || entry.reach.holds(Reach::LIST)
+    // The list hears these keys first, so that a question it asks keeps them.
+    let through_the_list = matches!(entry.command, Command::Threads | Command::Jump(_));
+    through_the_list || runs_over_the_list(entry)
+}
+
+/// Whether a command of the page runs ahead of the list hearing its key, even while the list asks a question.
+fn runs_over_the_list(entry: &CommandEntry) -> bool {
+    let columns = matches!(entry.command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+    columns || entry.reach.holds(Reach::LIST)
 }
 
 /// Run by [`Screen::key`] before whatever has the keys hears the key, a pane included.
@@ -1752,7 +1756,7 @@ impl Screen {
         let listing = self.over.column() == Some(Column::Threads);
         let shown_by = dialog.and_then(|kind| self.dialogs.borrow().get(kind).opened_by());
         // The list's own key that gives the page back is among its commands.
-        let ours = |command| Some(command) == shown_by || (listing && keeps_the_list(keys::entry_of(command)));
+        let ours = |command| Some(command) == shown_by || (listing && runs_over_the_list(keys::entry_of(command)));
         // A question the list asks takes every key itself.
         let asks = self.list.asks_the_user();
         let pressed = self.pressed(key, |command| match listing {

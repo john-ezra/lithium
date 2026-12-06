@@ -459,7 +459,6 @@ impl Feature for MessageBox {
     }
 }
 
-/// Whether a side chat can start beside the thread shown.
 /// What is typed in a thread's box goes to it as the user's message, joining the turn `steer` while it runs, and the
 /// thread's draft empties. Whether it went; where it did not, the page says why.
 pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) -> bool {
@@ -474,6 +473,7 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
     }
 }
 
+/// Whether a side chat can start beside the thread shown.
 pub fn side_chats(model: &Model) -> bool {
     model.reachable() && !model.unsent().starting() && model.allows(Action::SideChat)
 }
