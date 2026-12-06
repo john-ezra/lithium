@@ -702,6 +702,8 @@ impl Screen {
                     self.ask_models();
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
+                // The views still take what changed of a thread from the messages, heard as said.
+                Notice::Changed(Change::Thread { .. }) => {}
                 Notice::Changed(change) => self.list_change(app, &change),
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
@@ -4099,8 +4101,8 @@ impl Screen {
         }
         self.list.changed(change, self.shown_id());
         match change {
-            Change::NotLoaded(_) => self.marks.page(app),
             Change::List(_) | Change::Summary(_) | Change::Project(_) => self.list_changed(app),
+            Change::NotLoaded(_) | Change::Thread { .. } => self.marks.page(app),
         }
         self.new_in = self.new_project();
     }

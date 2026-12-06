@@ -18,6 +18,8 @@ use lithium_client::comments::MessageContext;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::files::FilesResponse;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
 use lithium_protocol::{Action, DaemonMessage, ItemId};
 use opentui::input::KeyEvent;
@@ -440,7 +442,12 @@ impl Feature for MessageBox {
 
     /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else { return };
+        let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
+            if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {
+                self.menu.found(ticket, entries);
+            }
+            return;
+        };
         let (_, parent) = self.side_chats.remove(at);
         let refused = match answer {
             Answer::Said(DaemonMessage::Opened { thread }) => {

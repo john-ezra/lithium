@@ -55,7 +55,7 @@ impl Daemons {
 
     /// Whether deleting the thread could remove a worktree the daemon made for it.
     pub fn find_removable_worktree(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
-        self.command(at.machine, ClientMessage::Worktree { thread: at.id })
+        self.command_read(at.machine, ClientMessage::Worktree { thread: at.id })
     }
 
     /// Once the thread shows to the user. Takes effect only if `turn` opened the thread's last ended turn.

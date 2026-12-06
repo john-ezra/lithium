@@ -6,8 +6,8 @@ use crate::fit::one_line;
 use crate::keys::Hint;
 use crate::menu::matching;
 use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::data::{Folder, FolderListing};
 use lithium_client::machine::Machine;
-use lithium_protocol::{Folder, FolderListing};
 use opentui::input::KeyEvent;
 use opentui::prelude::App;
 use unicode_normalization::UnicodeNormalization;
@@ -65,10 +65,11 @@ impl Browser {
         ["up", "down", "tab", "alt+enter"].into_iter().any(|named| key.matches(named))
     }
 
-    pub fn ask(&mut self, value: &str, daemons: &Daemons) {
-        let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return };
+    /// The ticket it asked under, where it asked.
+    pub fn ask(&mut self, value: &str, daemons: &Daemons) -> Option<Ticket> {
+        let typed = typed(value).filter(|_| self.can_list(value))?;
         if self.asked.as_ref().is_some_and(|(_, folder)| folder == typed.folder) {
-            return;
+            return None;
         }
         let from = relative(value).then(|| self.from.clone()).flatten();
         let path = typed.folder.to_owned();
@@ -76,6 +77,7 @@ impl Browser {
         self.asked = ticket.map(|ticket| (ticket, typed.folder.to_owned()));
         self.listed = None;
         self.highlighted = None;
+        ticket
     }
 
     pub fn unasked(&mut self) {

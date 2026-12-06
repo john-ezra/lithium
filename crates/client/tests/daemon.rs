@@ -1,14 +1,15 @@
 //! Against the daemon itself, through the library's surface alone, as any client meets it: the faults these catch show
 //! nothing wrong until a person reads a thread that is not what the daemon holds.
 
-use lithium_client::change::Change;
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::{Daemons, Notice, ReceiveOutcome, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, ItemKind, OrganizeAction, Project, SendId, Thread, ThreadId, ThreadSummary,
+    ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, OrganizeAction, Project, SendId, Thread, ThreadId,
+    ThreadSummary,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
@@ -335,5 +336,58 @@ fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_com
     }
     assert!(client.daemons.thread_list().read().listed.contains(&Machine::HERE));
     assert_eq!(client.held_list(), client.daemons_list());
+    daemon.stop();
+}
+
+/// Drawn as an app draws a thread: each item once it begins, and again only where a change names it.
+struct Drawn(Vec<(ItemId, ItemState, String)>);
+
+impl Drawn {
+    fn of(thread: &Thread) -> Self {
+        Self(thread.items.iter().map(drawn).collect())
+    }
+
+    fn redraw(&mut self, thread: &Thread, change: ThreadChange) {
+        match change {
+            ThreadChange::Item(id) | ThreadChange::Answered(id) => {
+                let item = thread.items.iter().find(|item| item.id == id).expect("a change names an item held");
+                let at = self.0.iter().position(|(drawn, ..)| *drawn == id).expect("a change names an item drawn");
+                self.0[at] = drawn(item);
+            }
+            ThreadChange::Rewound(_) => *self = Self::of(thread),
+            _ => {
+                self.0.extend(thread.items[self.0.len()..].iter().map(drawn));
+            }
+        }
+    }
+}
+
+fn drawn(item: &Item) -> (ItemId, ItemState, String) {
+    (item.id, item.state, item.text.clone())
+}
+
+#[test]
+fn a_streamed_reply_drawn_only_where_each_change_names_it_shows_what_the_thread_holds_after_each() {
+    let places = Places::new("changes");
+    let daemon = Daemon::start(&places);
+    let mut client = Client::new(&places);
+    let id = client.begun(&places);
+    let mut drawn = Drawn::of(&client.daemons.thread(id).unwrap());
+    client.send(id, "second");
+
+    let mut changes = 0;
+    loop {
+        let Notice::Changed(Change::Thread { at, change }) = client.notice() else { continue };
+        assert_eq!(at, id);
+        let thread = client.daemons.thread(id).unwrap();
+        drawn.redraw(&thread, change);
+        changes += 1;
+        assert_eq!(drawn.0, Drawn::of(&thread).0, "drawn apart from the thread after {change:?}");
+        if thread.running_turn.is_none() && thread.items.len() == 4 && thread.items.last().is_some_and(replied) {
+            break;
+        }
+    }
+
+    assert!(changes > lithiumd::REPLY.split_inclusive(' ').count(), "the reply did not come a piece at a time");
     daemon.stop();
 }

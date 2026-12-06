@@ -12,12 +12,14 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::link::DROPPED;
-use lithium_client::machine::Machine;
-use lithium_protocol::{
-    DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
+use lithium_client::data::{
+    Binding, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
     ThreadId,
 };
+use lithium_client::link::DROPPED;
+use lithium_client::machine::Machine;
+use lithium_client::response::Response;
+use lithium_client::response::linear::LinearResponse;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -268,7 +270,7 @@ impl Issues {
         if let Some(said) = &mut self.said {
             said.bindings.retain(|binding| binding.project != project);
             if !bound.is_empty() {
-                said.bindings.push(lithium_protocol::Binding { project, teams: bound.clone() });
+                said.bindings.push(Binding { project, teams: bound.clone() });
             }
         }
         Some(status_ask(LinearAsk::Bind { project, teams: bound }))
@@ -678,7 +680,7 @@ impl Feature for Issues {
         let Some(awaited) = self.awaited(ticket) else { return };
         *self.latest(awaited) = None;
         match answer {
-            Answer::Said(DaemonMessage::Linear { answer, .. }) => self.answered(awaited, answer, cx),
+            Answer::Response(Response::Linear(LinearResponse::Answered(answer))) => self.answered(awaited, &answer, cx),
             Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => {}
             Answer::Dropped => self.failed = Some(DROPPED.to_owned()),
         }

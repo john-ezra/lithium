@@ -5,7 +5,7 @@
 //! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
 
 use crate::catch_up::same;
-use crate::change::Change;
+use crate::change::{Change, ThreadChange};
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
@@ -646,6 +646,8 @@ impl Daemons {
                 }
                 if let Some(held) = daemon.followed.get(thread) {
                     held.change(|held| held.apply(event));
+                    let at = ThreadAt::new(machine, *thread);
+                    self.changed.push_back(Change::Thread { at, change: ThreadChange::of(event) });
                 }
                 ReceiveOutcome::Nothing
             }
