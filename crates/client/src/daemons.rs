@@ -724,21 +724,17 @@ impl Daemons {
                         self.unsent.read(id, thread.started_by);
                     }
                 }
-                match asked {
-                    Some(Awaited::Start) => {
-                        self.unsent.carry_new(id);
-                        self.started(id);
-                        self.changed.push_back(Change::Started(id));
-                    }
-                    Some(Awaited::SideChat(_, first)) => {
-                        if let Some(first) = first {
-                            self.hand(id, first);
-                        }
-                        self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held });
-                    }
-                    _ => self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held }),
+                if let Some(Awaited::Start) = asked {
+                    self.unsent.carry_new(id);
+                    self.started(id);
+                    self.changed.push_back(Change::Started(id));
+                    return ReceiveOutcome::Nothing;
                 }
-                ReceiveOutcome::Nothing
+                if let Some(Awaited::SideChat(_, Some(first))) = asked {
+                    self.hand(id, first);
+                }
+                self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held });
+                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
             DaemonMessage::Refused { reason } => match self.answered(machine, request) {
                 Some(Awaited::Again(thread)) => {
@@ -754,7 +750,7 @@ impl Daemons {
                 }
                 Some(Awaited::SideChat(parent, first)) => {
                     self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
-                    ReceiveOutcome::Nothing
+                    ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
                 }
                 _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
             },
