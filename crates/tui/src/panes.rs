@@ -316,16 +316,18 @@ impl Panes {
     }
 
     /// In the new pane that offers what to show, if one is open; else beside the pane that has the keys, in a middle
-    /// `width` by `height`, whatever room it has.
-    pub fn open(&mut self, companion: Companion, width: u16, height: u16) {
+    /// `width` by `height`, whatever room it has. The pane it takes the place of, if any.
+    pub fn open(&mut self, companion: Companion, width: u16, height: u16) -> Option<Companion> {
         if self.shows(companion) {
-            return;
+            return None;
         }
         let with = Pane::Companion(companion);
-        if !self.tree.replace(Pane::Companion(Companion::Launcher), with) {
+        let replaced = self.tree.replace(Pane::Companion(Companion::Launcher), with);
+        if !replaced {
             self.tree.split(self.keys, self.axis_of_split(Axis::Across), with, width, height);
         }
         (self.keys, self.zoomed) = (with, false);
+        replaced.then_some(Companion::Launcher)
     }
 
     /// In a middle `width` by `height`, none zoomed.
