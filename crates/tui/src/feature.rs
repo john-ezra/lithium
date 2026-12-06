@@ -174,6 +174,8 @@ pub enum Ask {
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.
     Hear(Ticket, Option<Machine>),
+    /// Whatever more comes back under the ticket is no longer heard.
+    StopHearing(Ticket),
 }
 
 /// Lent to a feature for one call.
@@ -208,6 +210,12 @@ pub trait Context {
     /// drop first, [`Answer::Dropped`].
     fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
         self.queue(Ask::Hear(ticket, Some(machine)));
+    }
+
+    /// Of a request still heard that the feature no longer waits on, so that nothing more reaches it, the link dropping
+    /// included.
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.queue(Ask::StopHearing(ticket));
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.
