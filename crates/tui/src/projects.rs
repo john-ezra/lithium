@@ -1,6 +1,5 @@
 //! A new thread's project picker, as T3 Code's headline drops one down from the project it names.
 
-use crate::chooser;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
@@ -207,7 +206,7 @@ impl Dialog for ProjectPicker {
             Some(ProjectChoice::Project(project)) => {
                 around.close();
                 if let Some(found) = around.model().project(project) {
-                    chooser::move_new(around, project.machine, found.folder);
+                    around.queue(Ask::MoveNew { machine: project.machine, folder: found.folder });
                 }
                 DialogOutcome::Took
             }

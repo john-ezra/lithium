@@ -2398,7 +2398,7 @@ impl Screen {
                 Ask::NewHere => self.new_in_project(app),
                 Ask::Refresh => self.refresh(app),
                 Ask::ShowWorktree(on) => self.choice.show(on, &self.message_box.message),
-                Ask::NewMoved(machine) => self.new_moved(app, machine),
+                Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
                 Ask::Run(command) => {
                     if self.works(app, command) {
                         self.run(app, command);
@@ -3087,11 +3087,6 @@ impl Screen {
             return;
         }
         self.daemons.move_new(machine, folder);
-        self.new_moved(app, machine);
-    }
-
-    /// The page follows the new thread it shows to the machine it moved to.
-    fn new_moved(&mut self, app: &App, machine: Machine) {
         // A place chosen by hand no longer follows the default one.
         self.homing = false;
         // The menu's commands are the old daemon's, offered in its folder.

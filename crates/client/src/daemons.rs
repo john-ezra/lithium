@@ -1300,7 +1300,6 @@ impl Daemons {
         self.models.clone()
     }
 
-    /// Shared with whatever names a machine.
     /// Which projects are one, as the daemons last said.
     pub fn grouping(&self) -> Grouping {
         self.grouping.clone()
@@ -1311,6 +1310,7 @@ impl Daemons {
         self.grouping.asking(machine, self.request(machine, ClientMessage::Repositories));
     }
 
+    /// Shared with whatever names a machine.
     pub fn machines(&self) -> Machines {
         self.machines.clone()
     }
