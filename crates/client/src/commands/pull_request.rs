@@ -19,7 +19,7 @@ impl Daemons {
     /// Answered once, with the pull request or why GitHub did not give it.
     pub fn read_pull_request(&self, at: PullRequestAt) -> Result<Ticket, NotSent> {
         let PullRequestAt { thread, host, repository, number } = at;
-        self.command(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number })
+        self.command_read(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number })
     }
 
     /// GitHub's own patch, which needs no branch checked out, answered once. One too large for GitHub to give whole
@@ -27,7 +27,7 @@ impl Daemons {
     /// holding more, those that follow it.
     pub fn read_pull_request_diff(&self, at: PullRequestAt, page: Option<u32>) -> Result<Ticket, NotSent> {
         let PullRequestAt { thread, host, repository, number } = at;
-        self.command(
+        self.command_read(
             thread.machine,
             ClientMessage::PullRequestDiff { thread: thread.id, host, repository, number, page },
         )
@@ -37,6 +37,9 @@ impl Daemons {
     /// link drops.
     pub fn act_on_pull_request(&self, at: PullRequestAt, act: PullRequestAct) -> Result<Ticket, NotSent> {
         let PullRequestAt { thread, host, repository, number } = at;
-        self.command(thread.machine, ClientMessage::PullRequestAct { thread: thread.id, host, repository, number, act })
+        self.command_read(
+            thread.machine,
+            ClientMessage::PullRequestAct { thread: thread.id, host, repository, number, act },
+        )
     }
 }
