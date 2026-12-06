@@ -896,9 +896,13 @@ impl Feature for Actions {
     }
 
     /// Where what was done is taken, the folder is read again.
-    fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, _: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let taken = match answer {
             Answer::Said(DaemonMessage::GitStatus { status, .. }) => {
+                // A fetch that ends within seconds of the reading answers it again.
+                if Some(ticket) == self.asked {
+                    cx.keep_hearing(ticket, machine);
+                }
                 self.status_read(ticket, Ok(status));
                 false
             }
@@ -908,6 +912,7 @@ impl Feature for Actions {
             }
             Answer::Said(DaemonMessage::GitProgress { step, .. }) => {
                 self.progressed(ticket, step);
+                cx.keep_hearing(ticket, machine);
                 false
             }
             Answer::Said(DaemonMessage::GitActed { done, .. }) => self.ended(ticket, Ok(done)),
@@ -1031,5 +1036,29 @@ mod tests {
             let act = GitAct::Run { action: GitAction::CommitPush, message: None, feature_branch, files: None };
             assert!(matches!(last(&sent), ClientMessage::GitAct { act: sent, .. } if sent == act), "{:?}", last(&sent));
         }
+    }
+
+    #[test]
+    fn a_reading_or_an_action_is_heard_through_every_answer_it_gives() {
+        let (app, sent) = showing(100, 24, earlier());
+        app.press("alt+g");
+        let ClientMessage::GitStatus { thread } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let read = request_of(|asked| matches!(asked, ClientMessage::GitStatus { .. }));
+        let tracked = |ahead| GitStatus { upstream: Some("origin/work".to_owned()), ahead, ..status() };
+        for status in [tracked(0), tracked(2)] {
+            app.proxy().send(DaemonLine::answer(read, DaemonMessage::GitStatus { thread, status })).unwrap();
+        }
+        settled(&app);
+        app.press("p");
+        settled(&app);
+        assert!(matches!(last(&sent), ClientMessage::GitAct { .. }), "the second reading went unheard");
+        let acting = request_of(|asked| matches!(asked, ClientMessage::GitAct { .. }));
+        let done = GitDone { title: "Pushed".to_owned(), description: None, branch: None, pull_request: None };
+        let progress = DaemonMessage::GitProgress { thread, step: "Pushing".to_owned() };
+        for answer in [progress, DaemonMessage::GitActed { thread, done }] {
+            app.proxy().send(DaemonLine::answer(acting, answer)).unwrap();
+        }
+        settled(&app);
+        assert!(matches!(last(&sent), ClientMessage::GitStatus { .. }), "the end went unheard: {:?}", last(&sent));
     }
 }

@@ -206,7 +206,6 @@ pub trait Context {
 
     /// Asked in [`Feature::heard`] of a request that has more to answer: its next answer comes too, or, should the link
     /// drop first, [`Answer::Dropped`].
-    #[expect(dead_code, reason = "for the terminal's output and Git's progress, as their panes move onto features")]
     fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
         self.queue(Ask::Hear(ticket, Some(machine)));
     }
