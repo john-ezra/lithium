@@ -1014,6 +1014,20 @@ mod tests {
         assert_eq!(carried(&sent.borrow()), [Some(chosen)]);
     }
 
+    /// The chooser stays open on the reasoning of a model chosen for the thread shown, and the page's strip under it
+    /// shows the model at once.
+    #[test]
+    fn a_model_chosen_for_the_thread_shown_shows_on_the_page_while_the_chooser_stays_open() {
+        let (app, _) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });
+        settled(&app);
+
+        choose_model(&app, "first");
+        let frame = settled(&app);
+
+        assert!(frame.contains("Reasoning"), "{frame}");
+        assert!(runs_on(&frame).contains("first · Default"), "{frame}");
+    }
+
     #[test]
     fn the_chooser_opens_on_the_model_the_thread_runs_on_with_its_options_and_only_its_own_agents_models() {
         let (app, sent) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });

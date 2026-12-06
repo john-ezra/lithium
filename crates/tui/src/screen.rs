@@ -283,7 +283,7 @@ pub fn build(
         RefCell::new(Screen {
             this: this.clone(),
             marks,
-            drafts_drawn: 0,
+            page_unsent: PageUnsent::default(),
             side_chat_wanted: None,
             shown: Page::new(shown),
             homing,
@@ -827,10 +827,20 @@ struct Screen {
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
     this: Weak<RefCell<Screen>>,
     marks: Marks,
-    /// The count of changes to the drafts as the page last drew them.
-    drafts_drawn: u64,
+    /// As the page last drew it.
+    page_unsent: PageUnsent,
     /// A side chat asked for while its thread was not shown, which opens beside that thread once it shows.
     side_chat_wanted: Option<ThreadAt>,
+}
+
+/// What the page shows of what is not yet sent, which features change without a word: its own draft, the new thread's
+/// choices where it starts one, the model chosen for the thread shown, and how many messages are kept.
+#[derive(Default, PartialEq)]
+struct PageUnsent {
+    draft: Arc<Draft>,
+    new: Option<Arc<NewThread>>,
+    selection: Option<Selection>,
+    kept: usize,
 }
 
 fn column_said(column: Column, shows: bool) -> String {
@@ -1699,13 +1709,17 @@ impl Screen {
         }
     }
 
+    /// The pane is drawn again only where it took the key, since a running terminal leaves its keys to its emulator.
     fn companion_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
-        let answered = self.with_panes(app, |companions, around| {
+        let (answered, _) = self.lend_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.answer(app, key, around))
         });
         match answered {
             None => return false,
-            Some(true) => return true,
+            Some(true) => {
+                self.marks.pane(app, companion);
+                return true;
+            }
             Some(false) => {}
         }
         let Some(pane) = self.companions.get(companion) else { return false };
@@ -1720,9 +1734,12 @@ impl Screen {
             KeyResolution::Idle if self.moves(key) => return true,
             _ => {}
         }
-        let taken = self.with_panes(app, |companions, around| {
+        let (taken, _) = self.lend_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.key(app, key, around))
         });
+        if taken == Some(true) {
+            self.marks.pane(app, companion);
+        }
         taken.unwrap_or(false)
     }
 
@@ -2176,8 +2193,7 @@ impl Screen {
 
     /// `from` is the feature that asked.
     fn carry_out(&mut self, app: &App, from: &Instance, asks: Vec<Ask>) {
-        // The page shows the drafts, which a feature changes without a word.
-        if self.daemons.unsent().changes() != self.drafts_drawn {
+        if self.page_unsent() != self.page_unsent {
             self.marks.page(app);
         }
         for ask in asks {
@@ -5143,6 +5159,16 @@ impl Screen {
         conversation.editing().map(|editing| (conversation.thread().id, editing))
     }
 
+    fn page_unsent(&self) -> PageUnsent {
+        let unsent = self.daemons.unsent();
+        PageUnsent {
+            draft: unsent.draft(self.page_draft()),
+            new: self.new_shown(),
+            selection: self.shown_id().and_then(|id| self.daemons.selection(id)),
+            kept: unsent.kept_count(),
+        }
+    }
+
     /// Whose draft the page's box holds.
     fn page_draft(&self) -> DraftOf {
         page_of(self.on, &self.shown)
@@ -5618,7 +5644,7 @@ impl Screen {
     fn flush(&mut self, app: &App) {
         let Marked { list, panes, over, page } = self.marks.take();
         if page {
-            self.drafts_drawn = self.daemons.unsent().changes();
+            self.page_unsent = self.page_unsent();
         }
         if list || over && self.stack().column() == Some(Column::Threads) {
             self.draw_list(app);
