@@ -6,7 +6,7 @@ use crate::keys::Hint;
 use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
+use lithium_protocol::{Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -162,8 +162,9 @@ impl Menu {
         self.open.is_some()
     }
 
-    /// `cursor` is a byte offset. What is to be sent is returned, and the files are asked for through `find_files`, given
-    /// the folder and the query, which answers `None` where the daemon could not be asked.
+    /// `cursor` is a byte offset. The agent and folder whose commands are to be asked for are returned, and the files are
+    /// asked for through `find_files`, given the folder and the query, which answers `None` where the daemon could not
+    /// be asked.
     pub fn follow(
         &mut self,
         text: &str,
@@ -171,7 +172,7 @@ impl Menu {
         edited: bool,
         context: MenuContext,
         find_files: impl FnOnce(String, String) -> Option<Ticket>,
-    ) -> Vec<ClientMessage> {
+    ) -> Option<(String, String)> {
         let at = Trigger::at(text, cursor);
         let dismissed =
             self.dismissed.as_ref().is_some_and(|dismissed| at.as_ref().is_some_and(|at| dismissed.same(at)));
@@ -210,27 +211,26 @@ impl Menu {
         self.entries = self.worked_out();
     }
 
-    fn asks(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) -> Vec<ClientMessage> {
-        let Some(open) = &self.open else { return Vec::new() };
+    fn asks(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) -> Option<(String, String)> {
+        let Some(open) = &self.open else { return None };
         let MenuContext { agent, folder, .. } = &self.context;
         match open.kind {
             Kind::Command | Kind::Skill => {
-                let Some(agent) = agent else { return Vec::new() };
-                let key = (agent.clone(), folder.clone());
+                let key = (agent.clone()?, folder.clone());
                 let fresh = self.commands.get(&key).is_some_and(|(said, _)| said.elapsed() < KEPT_FOR);
-                if fresh || !self.asking.insert(key) {
-                    return Vec::new();
+                if fresh || !self.asking.insert(key.clone()) {
+                    return None;
                 }
-                vec![ClientMessage::Commands { agent: agent.clone(), folder: folder.clone() }]
+                Some(key)
             }
             Kind::Path => {
                 let query = open.query.trim().to_owned();
                 if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
-                    return Vec::new();
+                    return None;
                 }
                 let ticket = find_files(folder.clone(), query.clone());
                 self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
-                Vec::new()
+                None
             }
         }
     }
