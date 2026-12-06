@@ -9,7 +9,6 @@ use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::window::Window;
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::ClientMessage;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -464,13 +463,13 @@ impl Dialog for Agents {
                 DialogOutcome::Took
             }
             Some(AgentsChoice::Stop(thread)) if around.up(thread.machine) => {
-                around.send(thread.machine, ClientMessage::Stop { thread: thread.id });
+                _ = around.daemons().stop_thread(thread);
                 DialogOutcome::Took
             }
             Some(AgentsChoice::StopSubagent(task)) => {
                 let (on, shown) = (around.on(), around.thread().map(|thread| thread.id));
                 let sent = shown.is_some_and(|thread| {
-                    around.up(on) && around.send(on, ClientMessage::StopSubagent { thread, task })
+                    around.up(on) && around.daemons().stop_subagent(ThreadAt::new(on, thread), task).is_ok()
                 });
                 if !sent {
                     self.not_stopped(task, "The daemon cannot be reached.");

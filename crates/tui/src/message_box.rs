@@ -19,7 +19,7 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, ItemId};
+use lithium_protocol::{Action, DaemonMessage, ItemId};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
@@ -269,7 +269,7 @@ impl MessageBox {
         };
         let thread = model.thread(id);
         if empty && !editing && thread.as_ref().is_some_and(|thread| thread.holds_queue()) {
-            cx.send(id.machine, ClientMessage::Resume { thread: id.id });
+            _ = cx.daemons().resume_thread(id);
             return;
         }
         if empty {
