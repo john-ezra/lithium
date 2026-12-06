@@ -15,7 +15,6 @@ use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::limits::duration;
 use crate::list::standing_word;
-use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -1301,12 +1300,12 @@ impl CompanionPane for PullRequestPane {
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
-    fn draw(&mut self, app: &App, around: &companions::PaneSurroundings, drawing: &PaneDrawFacts) {
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let theme = app.theme();
-        let lit = around.has_keys(Companion::PullRequest(self.id));
+        let lit = model.has_keys();
         let others = [drawing.key(Command::Threads), drawing.key(Command::NextPane)];
         // Until it is read, what the daemon last synced of it stands in.
-        let thread = around.thread();
+        let thread = model.thread_shown();
         let linked = thread.as_ref().and_then(|thread| self.id.in_thread(thread));
         let synced = linked.and_then(|link| link.snapshot.as_ref()).map(|snapshot| snapshot.title.as_str());
         let number = self.id.number();
@@ -1316,13 +1315,13 @@ impl CompanionPane for PullRequestPane {
         };
         let standing = self.standing().or(linked.and_then(PullRequestLink::standing));
         drop(thread);
-        let status = match (around.down(around.on), self.changes_status(), standing) {
+        let status = match (model.down(model.on()), self.changes_status(), standing) {
             (Some(down), ..) => down.to_owned(),
             (None, Some(changes), _) => changes,
             (None, None, Some(standing)) => standing_word(standing, &theme).0.to_owned(),
             (None, None, None) => "reading".to_owned(),
         };
-        let (now, watch) = (around.now(), self.watch(&around.model()));
+        let (now, watch) = (model.now(), self.watch(model));
         PullRequestPane::draw(
             self,
             app,

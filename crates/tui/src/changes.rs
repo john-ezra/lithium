@@ -4,12 +4,11 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
-use crate::feature::{Answer, Ask, Context, Feature};
+use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
-use crate::panes::Companion;
 use crate::theme::Themed;
 use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
@@ -310,7 +309,7 @@ impl CompanionPane for Changes {
     }
 
     fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
-        if let Some(thread) = around.shown_id() {
+        if let Some(thread) = around.model().shown() {
             self.read(app, thread, around);
         }
     }
@@ -323,7 +322,8 @@ impl CompanionPane for Changes {
                 return took && !key.matches("ctrl+c");
             }
             Some(ChangesRequest::Read) => {
-                if let Some(thread) = around.shown_id().filter(|_| around.reachable()) {
+                let model = around.model();
+                if let Some(thread) = model.shown().filter(|_| model.reachable()) {
                     self.read(app, thread, around);
                 }
             }
@@ -348,11 +348,11 @@ impl CompanionPane for Changes {
         Changes::point(self, row)
     }
 
-    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        let down = around.down(around.on);
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+        let down = model.down(model.on());
         let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
-        let lit = around.has_keys(Companion::Changes);
-        Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(&around.page.contexts));
+        let comments = comments::of(&model.draft().contexts);
+        Changes::draw(self, app, down, model.reachable(), model.has_keys(), others, &comments);
     }
 
     /// As closing it with its own key does; it reads again once it opens.

@@ -2,7 +2,7 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::feature::{Ask, Context};
+use crate::feature::{Ask, Context, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Hint, Reach};
@@ -151,7 +151,7 @@ impl CompanionPane for Launcher {
         Launcher::point(self, row)
     }
 
-    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        Launcher::draw(self, app, drawing.offers.clone(), around.has_keys(Companion::Launcher));
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+        Launcher::draw(self, app, drawing.offers.clone(), model.has_keys());
     }
 }
