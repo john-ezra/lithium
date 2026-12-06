@@ -3,7 +3,7 @@
 //! that they are on screen.
 
 use crate::chooser;
-use crate::click::Clicks;
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
 use crate::conversation;
 use crate::feature::{self, Ask, Context, Lent, Model};
@@ -1208,6 +1208,20 @@ impl Page {
         }
         self.typed(false, cx);
         feature::Keyed::Took
+    }
+
+    /// What the layer does with a click on a row, or `None` where the click goes on to the layer beneath: the menu
+    /// takes its own rows, and the page shown takes the conversation's.
+    pub fn point(&mut self, app: &App, layer: PageLayer, row: RowClick, around: &mut Around) -> Option<PointerAction> {
+        match layer {
+            PageLayer::Menu => self.message_box.menu.point(row),
+            PageLayer::Shown => {
+                let PageContents::Thread(conversation) = &*self.shown else { return None };
+                let took = conversation.borrow_mut().point(app, row, around.by(Part::Conversation));
+                took.then_some(PointerAction::Marked)
+            }
+            _ => None,
+        }
     }
 
     /// What the box holds is taken as the draft of what the page shows, as the box's change handler reports only what

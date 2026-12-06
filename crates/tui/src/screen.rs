@@ -1338,33 +1338,27 @@ impl Screen {
         self.run(app, Command::ThreadActions);
     }
 
-    /// Every view with rows but the threads, which [`Self::mouse`] takes, has the keyboard, so the key that chooses
-    /// reaches it.
+    /// Offered down the stack of what has the keys, top first, to the layer whose row it is. The threads and the
+    /// details, whose rows a click reaches whatever has the keys, are [`Self::mouse`]'s.
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
-        match self.stack().keys() {
-            Layer::Dialog(kind) => self.dialogs.borrow_mut().get_mut(kind).point(app, row),
-            Layer::Column(_) => None,
-            Layer::Pane(companion) => self
-                .with_panes(app, |companions, around| {
+        self.stack().layers().find_map(|layer| self.point_at(app, layer, row)).flatten()
+    }
+
+    /// What the layer does with a click on a row, or `None` where the click goes on to the layer beneath. Only the
+    /// thread's pane's layers let one go on: a dialog dims what is beneath it, the press gave the keys to the pane it
+    /// landed on, and nothing beneath the threads answers while they ask something.
+    fn point_at(&mut self, app: &App, layer: Layer, row: RowClick) -> Option<Option<PointerAction>> {
+        match layer {
+            Layer::Dialog(kind) => Some(self.dialogs.borrow_mut().get_mut(kind).point(app, row)),
+            Layer::Column(_) => Some(None),
+            Layer::Pane(companion) => Some(
+                self.with_panes(app, |companions, around| {
                     companions.lend(companion, around, |pane, around| pane.point(app, row, around))
                 })
                 .flatten(),
-            _ => self.point_page(app, row),
+            ),
+            Layer::Page(layer) => self.page_acts(app, |page, around| page.point(app, layer, row, around)).map(Some),
         }
-    }
-
-    fn point_page(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
-        if let Some(pointed) = self.page.message_box.menu.point(row) {
-            return Some(pointed);
-        }
-        let PageContents::Thread(conversation) = &*self.page.shown else { return None };
-        let conversation = conversation.clone();
-        let (shown, standing, alone) = (self.shown_id(), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone, &*self.now).standing(standing);
-        let took = conversation.borrow_mut().point(app, row, &mut cx);
-        let asks = cx.done();
-        self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
-        took.then_some(PointerAction::Marked)
     }
 
     /// The pane is drawn again only where the key changed it, since a running terminal leaves its keys to its emulator.
