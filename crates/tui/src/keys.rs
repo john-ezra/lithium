@@ -119,6 +119,8 @@ pub enum Placed {
     /// The message box's button, in place of sending, while the command's owner names its key and nothing is typed.
     /// The button says the command's hint.
     Button,
+    /// The list's keys line, while the list has the keys and the command's owner names its key, in the table's order.
+    List,
 }
 
 pub struct CommandEntry {
@@ -194,14 +196,18 @@ const fn on_button(entry: CommandEntry) -> CommandEntry {
     CommandEntry { placed: Placed::Button, ..entry }
 }
 
+const fn in_list(entry: CommandEntry) -> CommandEntry {
+    CommandEntry { placed: Placed::List, ..entry }
+}
+
 /// In the order the palette lists them.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
     unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
     owned(Owner::Shell, first(entry(Command::Threads, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
-    entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
+    in_list(entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
     first(entry(Command::NewLocal, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
-    entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
+    in_list(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
     owned(Owner::Conversation, on_button(after_find(entry(Command::Stop, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
     owned(Owner::MessageBox, first(entry(Command::Kept, "composer.restoreKept", &["alt+r"], CommandPlace::PageOrList, "kept", "Put back what was kept", &["kept", "draft", "restore"]))),
     after_find(unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], CommandPlace::Page, "queue", "Queue message", &["queue", "send later"]))),
@@ -266,23 +272,23 @@ pub const COMMANDS: &[CommandEntry] = &[
     owned(Owner::Shell, first(unlisted(entry(Command::Jump(7), "thread.jump.7", &["ctrl+7"], CommandPlace::PageOrList, "jump", "Jump to thread 7", &[])))),
     owned(Owner::Shell, first(unlisted(entry(Command::Jump(8), "thread.jump.8", &["ctrl+8"], CommandPlace::PageOrList, "jump", "Jump to thread 8", &[])))),
     owned(Owner::Shell, first(unlisted(entry(Command::Jump(9), "thread.jump.9", &["ctrl+9"], CommandPlace::PageOrList, "jump", "Jump to thread 9", &[])))),
-    owned(Owner::List, entry(Command::ThreadActions, "thread.actions", &["."], CommandPlace::List, "actions", "Thread actions", &["actions", "menu"])),
+    in_list(owned(Owner::List, entry(Command::ThreadActions, "thread.actions", &["."], CommandPlace::List, "actions", "Thread actions", &["actions", "menu"]))),
     owned(Owner::Shell, first(entry(Command::ThreadActionsCurrent, "thread.actionsCurrent", &["alt+."], CommandPlace::Page, "actions", "Thread actions", &["actions", "menu", "rename", "pin", "archive", "delete"]))),
-    owned(Owner::List, entry(Command::Delete, "thread.delete", &["d"], CommandPlace::List, "delete", "Delete thread", &["delete", "remove"])),
-    owned(Owner::List, entry(Command::Rename, "thread.rename", &["r"], CommandPlace::List, "rename", "Rename", &["rename", "title"])),
-    owned(Owner::List, entry(Command::Retitle, "thread.regenerateTitle", &["g"], CommandPlace::List, "regenerate title", "Regenerate title", &["regenerate", "title"])),
-    owned(Owner::List, entry(Command::Pin, "thread.pin", &["p"], CommandPlace::List, "pin", "Pin thread", &["pin", "unpin", "favorite"])),
-    owned(Owner::List, entry(Command::Settle, "thread.settle", &["s"], CommandPlace::List, "settle", "Settle thread", &["settle", "done"])),
-    entry(Command::Defaults, "project.defaults", &["s"], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]),
-    owned(Owner::List, entry(Command::Archive, "thread.archive", &["e"], CommandPlace::List, "archive", "Archive thread", &["archive", "settled"])),
-    owned(Owner::List, entry(Command::ArchiveSettled, "thread.archiveSettled", &["shift+e"], CommandPlace::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"])),
-    owned(Owner::List, entry(Command::Unread, "thread.markUnread", &["u"], CommandPlace::List, "mark unread", "Mark unread", &["unread"])),
-    owned(Owner::List, entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], CommandPlace::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"])),
-    owned(Owner::List, entry(Command::Unarchive, "thread.unarchive", &["u"], CommandPlace::List, "unarchive", "Unarchive thread", &["unarchive", "restore"])),
-    owned(Owner::List, from_page(entry(Command::AddProject, "project.add", &["a"], CommandPlace::List, "add project", "Add project", &["add project", "folder", "directory", "browse"]))),
+    in_list(owned(Owner::List, entry(Command::Delete, "thread.delete", &["d"], CommandPlace::List, "delete", "Delete thread", &["delete", "remove"]))),
+    in_list(owned(Owner::List, entry(Command::Rename, "thread.rename", &["r"], CommandPlace::List, "rename", "Rename", &["rename", "title"]))),
+    in_list(owned(Owner::List, entry(Command::Retitle, "thread.regenerateTitle", &["g"], CommandPlace::List, "regenerate title", "Regenerate title", &["regenerate", "title"]))),
+    in_list(owned(Owner::List, entry(Command::Pin, "thread.pin", &["p"], CommandPlace::List, "pin", "Pin thread", &["pin", "unpin", "favorite"]))),
+    in_list(owned(Owner::List, entry(Command::Settle, "thread.settle", &["s"], CommandPlace::List, "settle", "Settle thread", &["settle", "done"]))),
+    in_list(entry(Command::Defaults, "project.defaults", &["s"], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"])),
+    in_list(owned(Owner::List, entry(Command::Archive, "thread.archive", &["e"], CommandPlace::List, "archive", "Archive thread", &["archive", "settled"]))),
+    in_list(owned(Owner::List, entry(Command::ArchiveSettled, "thread.archiveSettled", &["shift+e"], CommandPlace::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"]))),
+    in_list(owned(Owner::List, entry(Command::Unread, "thread.markUnread", &["u"], CommandPlace::List, "mark unread", "Mark unread", &["unread"]))),
+    in_list(owned(Owner::List, entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], CommandPlace::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]))),
+    in_list(owned(Owner::List, entry(Command::Unarchive, "thread.unarchive", &["u"], CommandPlace::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]))),
+    in_list(owned(Owner::List, from_page(entry(Command::AddProject, "project.add", &["a"], CommandPlace::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])))),
     owned(Owner::Shell, first(entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
     owned(Owner::Shell, first(entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
-    first(entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"])),
+    in_list(first(entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]))),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 

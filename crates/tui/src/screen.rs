@@ -3670,7 +3670,34 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = self.list_here(&folder, agent.as_deref(), project);
-        self.list.draw(app, &here);
+        self.list.ready(app, &here);
+        let named = if self.place() == CommandPlace::List { self.list_names(app, &here) } else { Vec::new() };
+        self.list.draw(app, &here, &named);
+    }
+
+    /// What the list's keys line names, as each command's owner names it while the list has the keys.
+    fn list_names(&self, app: &App, here: &PageContext) -> Vec<(Command, &'static str)> {
+        let in_list = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
+        let named = in_list.filter_map(|entry| {
+            let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, entry.command, model);
+            let word = match entry.owner {
+                Owner::Screen => self.list_names_unmoved(app, entry.command, here),
+                owner => self.reading(owner, entry.command, Seat::Keys, hint).flatten(),
+            };
+            word.map(|word| (entry.command, word))
+        });
+        named.collect()
+    }
+
+    /// Named where the list lets the key through, and of the two ways to start, only the one its rows lead to: in a
+    /// project where it lists one, and else without.
+    fn list_names_unmoved(&self, app: &App, command: Command, here: &PageContext) -> Option<&'static str> {
+        let leads = match command {
+            Command::NewThread => self.list.lists_projects(),
+            Command::NewWithoutProject => !self.list.lists_projects(),
+            _ => true,
+        };
+        (leads && self.list.works(app, command, here)).then(|| keys::entry_of(command).hint)
     }
 
     /// Only the conversation whose pane has the keys shows, and none under a dialog, so that the answer keys act only on

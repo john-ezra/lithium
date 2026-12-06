@@ -393,78 +393,6 @@ const TITLE_LEAST: usize = 12;
 /// The menu's padding at each side, and the mark before each entry.
 const MENU_SIDES: usize = 4;
 
-#[derive(Clone, Copy)]
-enum EntryName {
-    Own(&'static str, &'static str),
-    Command(Command),
-}
-
-use EntryName::{Command as Run, Own};
-
-const PROJECT_KEYS: &[EntryName] = &[
-    Own("enter", "new thread"),
-    Own("esc", "back"),
-    Run(Command::AddProject),
-    Run(Command::Rename),
-    Run(Command::Delete),
-    Run(Command::Defaults),
-    Run(Command::Settings),
-    Own("↑↓", "choose"),
-    Own("ctrl+c", "quit"),
-];
-const NO_PROJECT_KEYS: &[EntryName] = &[
-    Run(Command::AddProject),
-    Run(Command::NewWithoutProject),
-    Own("esc", "back"),
-    Run(Command::Settings),
-    Own("ctrl+c", "quit"),
-];
-const SHUT_KEYS: &[EntryName] = &[
-    Own("enter", "show settled"),
-    Own("esc", "back"),
-    Run(Command::ArchiveSettled),
-    Run(Command::AddProject),
-    Run(Command::Settings),
-    Own("↑↓", "choose"),
-    Own("ctrl+c", "quit"),
-];
-const OPEN_KEYS: &[EntryName] = &[
-    Own("enter", "hide settled"),
-    Own("esc", "back"),
-    Run(Command::ArchiveSettled),
-    Run(Command::AddProject),
-    Run(Command::Settings),
-    Own("↑↓", "choose"),
-    Own("ctrl+c", "quit"),
-];
-const THREAD_KEYS: &[EntryName] = &[
-    Run(Command::NewThread),
-    Own("enter", "open"),
-    Own("esc", "back"),
-    Run(Command::ThreadActions),
-    Run(Command::Delete),
-    Run(Command::Rename),
-    Run(Command::Retitle),
-    Run(Command::Pin),
-    Run(Command::Settle),
-    Run(Command::Archive),
-    Run(Command::ArchiveSettled),
-    Run(Command::Unread),
-    Run(Command::TurnIntoProject),
-    Run(Command::AddProject),
-    Run(Command::Settings),
-    Own("↑↓", "choose"),
-    Own("ctrl+c", "quit"),
-];
-const ARCHIVED_KEYS: &[EntryName] = &[
-    Run(Command::ThreadActions),
-    Run(Command::Unarchive),
-    Run(Command::Delete),
-    Own("esc", "back"),
-    Own("↑↓", "choose"),
-    Own("ctrl+c", "quit"),
-];
-const ARCHIVE_KEYS: &[EntryName] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
 /// In T3 Code's order; the menu offers those that work.
 const ACTIONS: &[Command] = &[
     Command::Pin,
@@ -1069,6 +997,10 @@ impl List {
             child.machine != id.machine && self.threads.get(child).is_some_and(|child| runs(child.state))
         };
         self.family().children(id).iter().filter(running).count()
+    }
+
+    pub fn lists_projects(&self) -> bool {
+        !self.projects.is_empty()
     }
 
     pub fn show(&mut self, here: &PageContext) {
@@ -1968,20 +1900,32 @@ impl List {
         self.confirmation(app, confirming).filter(|asked| named && asked.rows() + shown.len() <= rows)
     }
 
-    pub fn draw(&mut self, app: &App, here: &PageContext) {
+    /// Settles what it shows for the page and the row chosen, before what its keys line names is asked and it is drawn.
+    pub fn ready(&mut self, app: &App, here: &PageContext) {
         self.take_here(here);
+        let order = self.order();
+        if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
+            self.cursor = first(&self.rows());
+        }
         if !self.covered {
-            return self.draw_now(app, here);
+            self.end_unaskable(app);
+        }
+    }
+
+    /// `named` holds the commands its keys line names, in the table's order, with the word for each.
+    pub fn draw(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) {
+        if !self.covered {
+            return self.draw_now(app, here, named);
         }
         // Out of this drawing alone, which would end or show it; whatever else reaches it under the palette still does.
         let asked = (self.confirming.take(), self.asking.take());
         self.keyboard = false;
-        self.draw_now(app, here);
+        self.draw_now(app, here, named);
         self.keyboard = true;
         (self.confirming, self.asking) = asked;
     }
 
-    fn draw_now(&mut self, app: &App, here: &PageContext) {
+    fn draw_now(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) {
         let theme = app.theme();
         let fill = if self.column { theme.surface } else { theme.background };
         self.view.bg(fill);
@@ -1991,12 +1935,7 @@ impl List {
         self.says.fg(theme.foreground);
         self.input.in_theme(&theme);
         dialog::apply_theme(app, &self.heading, Some(&self.aside), &self.answers);
-        let order = self.order();
-        if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
-            self.cursor = first(&self.rows());
-        }
-        self.end_unaskable(app);
-        let keys = self.draw_foot(app, here);
+        let keys = self.draw_foot(app, here, named);
         self.draw_question(app);
         self.menu.view.visible(false);
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
@@ -2399,41 +2338,44 @@ impl List {
         self.folders.visible(rows > 0);
     }
 
-    fn keys_now(&self, app: &App, here: &PageContext) -> Vec<Hint> {
-        let named = match self.cursor {
-            Some(Spot::Thread(_)) if self.archive => ARCHIVED_KEYS,
-            _ if self.archive => ARCHIVE_KEYS,
-            _ if self.projects.is_empty() => NO_PROJECT_KEYS,
-            Some(Spot::Project(_)) => PROJECT_KEYS,
-            Some(Spot::Settled) if self.settled_open => OPEN_KEYS,
-            Some(Spot::Settled) => SHUT_KEYS,
-            _ => THREAD_KEYS,
+    /// The row's own keys, around the commands their owners name: one the row's enter does is named by enter alone.
+    fn keys_now(&self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) -> Vec<Hint> {
+        let enter = match self.cursor {
+            _ if self.archive || self.projects.is_empty() => None,
+            Some(Spot::Project(_)) => Some("new thread"),
+            Some(Spot::Settled) if self.settled_open => Some("hide settled"),
+            Some(Spot::Settled) => Some("show settled"),
+            _ => Some("open"),
         };
-        let place = self.chosen_thread(app).map(|(_, thread)| thread.place).unwrap_or_default();
-        let titling = self.chosen_thread(app).is_some_and(|(_, thread)| thread.titling);
-        let project = matches!(self.cursor, Some(Spot::Project(_)));
-        let word = |command: Command| match command {
-            Command::Pin if place.pinned.is_some() => "unpin",
-            Command::Settle if place.settled.is_some() => "un-settle",
-            Command::Retitle if titling => "regenerating…",
-            Command::Delete if project => "remove",
-            command => entry_of(command).hint,
-        };
+        let rows = self.archive || !self.projects.is_empty();
         let bindings = self.bindings.borrow();
         let works = |command: Command| self.works(app, command, here);
-        let named = named.iter().filter_map(|named| match *named {
-            Own(key, does) => Some(Hint::own(key, does)),
-            // One that would work but for a title being written still names its key, for what it waits on.
-            Run(command) if works(command) || (command == Command::Retitle && titling) => {
-                bindings.hint(command, word(command), works)
-            }
-            Run(_) => None,
-        });
-        named.collect()
+        let commands = named.iter().filter(|(_, does)| enter != Some(*does));
+        let commands = commands.filter_map(|(command, does)| bindings.hint(*command, does, works));
+        let before = enter.map(|does| Hint::own("enter", does)).into_iter().chain([Hint::own("esc", "back")]);
+        let after = rows.then(|| Hint::own("↑↓", "choose")).into_iter().chain([Hint::own("ctrl+c", "quit")]);
+        before.chain(commands).chain(after).collect()
+    }
+
+    /// The word its keys line names one of its own commands by, where it would act on the row chosen.
+    fn word(&self, app: &App, command: Command) -> Option<&'static str> {
+        let thread = self.chosen_thread(app).map(|(_, thread)| thread);
+        let place = thread.map(|thread| thread.place).unwrap_or_default();
+        let project = matches!(self.cursor, Some(Spot::Project(_)));
+        match command {
+            // Named among the threads and on the shelf it archives, not on a project's row.
+            Command::ArchiveSettled if project => None,
+            _ if !self.offers(app, command) => None,
+            Command::Pin if place.pinned.is_some() => Some("unpin"),
+            Command::Settle if place.settled.is_some() => Some("un-settle"),
+            Command::Retitle if thread.is_some_and(|thread| thread.titling) => Some("regenerating…"),
+            Command::Delete if project => Some("remove"),
+            command => Some(entry_of(command).hint),
+        }
     }
 
     /// While the list asks, its rows of keys stay, empty, so nothing under the dialog moves.
-    fn draw_foot(&mut self, app: &App, here: &PageContext) -> usize {
+    fn draw_foot(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) -> usize {
         let theme = app.theme();
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
@@ -2442,7 +2384,7 @@ impl List {
         let named = match asks {
             true => Vec::new(),
             false => {
-                let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
+                let keys = if self.keyboard { self.keys_now(app, here, named) } else { Vec::new() };
                 let named = self.named.row(app, keys, usize::from(self.room.width().saturating_sub(self.margin() - 1)));
                 self.foot_rows = self.named.rows();
                 named
@@ -2791,6 +2733,13 @@ impl Feature for List {
                 shown.is_some_and(|thread| thread.allows(settling(thread)))
             }
             command => model.has_keys() && self.offers(app, command),
+        }
+    }
+
+    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
+        match command {
+            Command::SettleCurrent => self.available(app, command, model).then(|| entry_of(command).hint),
+            command => model.has_keys().then(|| self.word(app, command)).flatten(),
         }
     }
 
