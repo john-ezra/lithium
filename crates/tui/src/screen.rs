@@ -8,20 +8,21 @@ use crate::attach::{self, PasteOutcome};
 use crate::child::ChildPane;
 use crate::chooser::{self, ChooserSubject};
 use crate::click::{Click, Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, Companions, PaneDrawFacts};
+use crate::companions::{self, Companions, PaneDrawFacts};
 use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
-use crate::dialog::{self, Layer};
+use crate::dialog;
 use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, SaidIn, Standing};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
+use crate::focus::{Cover, Layer, Reaches, Stack, keeps_the_list, runs_first, runs_over_the_list, takes_keys_in_panes};
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
 use crate::issues;
-use crate::keys::{self, Command, CommandEntry, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
+use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
 use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, Offer};
 use crate::limits::{self, Form, LimitsText};
@@ -78,7 +79,7 @@ use std::time::Duration;
 /// What a pane reaches of the screen: the screen's parts but the panes, so that the panes can be lent out beside it.
 macro_rules! around {
     ($screen:ident) => {{
-        let keys_in = $screen.keys_in();
+        let keys_in = $screen.stack().companion();
         let (on, now) = ($screen.on, &*$screen.now);
         companions::PaneSurroundings::new(on, &$screen.shown, &mut $screen.daemons, &$screen.list, keys_in, now)
     }};
@@ -213,7 +214,7 @@ pub fn build(
     list.list_every_project(interface.lists_every_project());
     let named = || KeysLine::new(&keys, &clicks);
     let mut companions = Companions::new(app, height, &keys, &clicks, home.clone());
-    let popup = Layer::new(app, &clicks, dialog::VIEW);
+    let popup = dialog::Layer::new(app, &clicks, dialog::VIEW);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
     let page_keys = named();
@@ -277,8 +278,7 @@ pub fn build(
             side_chat_wanted: None,
             shown: Page::new(shown),
             homing,
-            over: Overlay::default(),
-            acting: false,
+            cover: Cover::default(),
             wanted: None,
             onward: None,
             notes: Vec::new(),
@@ -368,7 +368,7 @@ pub fn build(
         move |cx| {
             if let Some(screen) = screen.upgrade() {
                 let mut screen = screen.borrow_mut();
-                if screen.over.dialog == Some(DialogKind::Schedules) {
+                if screen.stack().dialog() == Some(DialogKind::Schedules) {
                     screen.draw_over(cx.app());
                 } else {
                     screen.age(cx.app());
@@ -517,13 +517,16 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
-            if let Some(companion) = screen.keys_in() {
-                screen.with_panes(cx.app(), |companions, around| {
-                    companions.lend(companion, around, |pane, around| pane.paste(cx.app(), text, around))
-                });
-            }
-            if let Some(kind) = screen.over.dialog {
-                screen.drive(cx.app(), kind, |dialogs, _| dialogs.get_mut(kind).paste(cx.app(), text));
+            match screen.stack().keys() {
+                Layer::Pane(companion) => {
+                    screen.with_panes(cx.app(), |companions, around| {
+                        companions.lend(companion, around, |pane, around| pane.paste(cx.app(), text, around))
+                    });
+                }
+                Layer::Dialog(kind) => {
+                    screen.drive(cx.app(), kind, |dialogs, _| dialogs.get_mut(kind).paste(cx.app(), text));
+                }
+                _ => {}
             }
         }
     });
@@ -652,33 +655,6 @@ enum FollowUp {
 /// Sent once [`REWIND_WITHIN`] has passed since a rewind of a thread to before a message was asked.
 struct RewindLate(ThreadAt, ItemId);
 
-/// What covers the page: a column with the keys, and a dialog that may show over that column or over the page.
-#[derive(Default)]
-struct Overlay {
-    /// The column a dialog shows over, which has the keys again once it goes.
-    beneath: Option<Column>,
-    dialog: Option<DialogKind>,
-    /// While the palette or the keys view shows, the dialog it went over, if it went over one, with what had the
-    /// keyboard in it, for escape to give back.
-    searched_from: Option<(Option<DialogKind>, Option<AnyWidget>)>,
-}
-
-impl Overlay {
-    fn is_none(&self) -> bool {
-        self.beneath.is_none() && self.dialog.is_none()
-    }
-
-    /// The column that has the keys, which it has while no dialog shows.
-    fn column(&self) -> Option<Column> {
-        self.beneath.filter(|_| self.dialog.is_none())
-    }
-
-    /// Whether something but the list shows over the page.
-    fn past_the_list(&self) -> bool {
-        !self.is_none() && self.column() != Some(Column::Threads)
-    }
-}
-
 /// Whether the answer is one the daemon also tells every other client, unasked, so that what it tells is taken as told
 /// before the feature that asked hears it.
 fn tells_every_client(message: &DaemonMessage) -> bool {
@@ -711,49 +687,6 @@ enum Reached {
 enum Seat {
     Keys,
     Page,
-}
-
-/// Whether a command of the page runs from the list without the page taking the keys back first.
-fn keeps_the_list(entry: &CommandEntry) -> bool {
-    // The list hears these keys first, so that a question it asks keeps them.
-    let through_the_list = matches!(entry.command, Command::Threads | Command::Jump(_));
-    through_the_list || runs_over_the_list(entry)
-}
-
-/// Whether a command of the page runs ahead of the list hearing its key, even while the list asks a question.
-fn runs_over_the_list(entry: &CommandEntry) -> bool {
-    let columns = matches!(entry.command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
-    columns || entry.reach.holds(Reach::LIST)
-}
-
-/// Run by [`Screen::key`] before whatever has the keys hears the key, a pane included.
-fn runs_first(entry: &CommandEntry) -> bool {
-    entry.place == CommandPlace::Anywhere
-}
-
-/// Whether the command can take a key while a pane has the keys: one run first, or one whose key reaches a kind of
-/// pane.
-fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
-    runs_first(entry) || entry.reach.meets(Reach::PANES)
-}
-
-/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
-/// choosing, as on the page, only the one that ends the choosing and those the page runs before it.
-struct Reaches {
-    kind: Reach,
-    ending: Option<Command>,
-}
-
-impl Reaches {
-    fn of(pane: &dyn CompanionPane) -> Self {
-        Self { kind: pane.kind(), ending: pane.ending() }
-    }
-
-    fn pane(&self, command: Command) -> bool {
-        let entry = keys::entry_of(command);
-        let held = self.ending.is_some_and(|ending| command != ending && entry.page_order != Some(PageOrder::First));
-        !held && entry.reach.holds(self.kind)
-    }
 }
 
 /// Where the keys go from what has them.
@@ -801,9 +734,7 @@ fn around_box(rows: u16) -> (u16, u16) {
 struct Screen {
     shown: Page,
     homing: bool,
-    over: Overlay,
-    /// The list has the keys only for the actions of the thread shown, and gives them back once it asks nothing more.
-    acting: bool,
+    cover: Cover,
     wanted: Option<ThreadAt>,
     onward: Option<Onward>,
     notes: Vec<String>,
@@ -863,7 +794,7 @@ struct Screen {
     body: View,
     page: View,
     main: View,
-    popup: Layer,
+    popup: dialog::Layer,
     room: Room,
     lane: Room,
     foot: View,
@@ -1314,7 +1245,7 @@ impl Screen {
                 self.list_changed(app);
             }
             DaemonMessage::Writer { writer, writers } => {
-                let shows = self.over.dialog == Some(DialogKind::Writer);
+                let shows = self.stack().dialog() == Some(DialogKind::Writer);
                 let mut dialogs = self.dialogs.borrow_mut();
                 if machine == dialogs.writer.on() {
                     dialogs.writer.set_writer(writer.clone(), writers.clone());
@@ -1351,10 +1282,10 @@ impl Screen {
             DaemonMessage::Models { agent, .. } => {
                 self.name_models(app);
                 let mut dialogs = self.dialogs.borrow_mut();
-                if machine == dialogs.chooser.on() && self.over.dialog == Some(DialogKind::Chooser) {
+                if machine == dialogs.chooser.on() && self.stack().dialog() == Some(DialogKind::Chooser) {
                     dialogs.chooser.listed(app, agent);
                 }
-                if machine == dialogs.writer.on() && self.over.dialog == Some(DialogKind::Writer) {
+                if machine == dialogs.writer.on() && self.stack().dialog() == Some(DialogKind::Writer) {
                     dialogs.writer.listed(agent);
                     dialogs.writer.draw(app);
                 }
@@ -1412,7 +1343,7 @@ impl Screen {
         if key.matches("ctrl+c") {
             self.daemons.unsent().flush();
         }
-        if self.over.column() == Some(Column::Details) {
+        if self.stack().keys() == Layer::Column(Column::Details) {
             if self.details_key(app, key) {
                 return true;
             }
@@ -1421,13 +1352,13 @@ impl Screen {
         if let KeyResolution::Runs(_) = self.command_key(app, key, |command| runs_first(keys::entry_of(command))) {
             return true;
         }
-        if !self.over.is_none() {
-            return self.over_key(app, key);
+        match self.stack().keys() {
+            Layer::Dialog(_) | Layer::Column(_) => return self.over_key(app, key),
+            Layer::Pane(companion) => return self.companion_key(app, companion, key),
+            Layer::Find | Layer::MessageBox | Layer::Page => {}
         }
-        if let Some(companion) = self.keys_in() {
-            return self.companion_key(app, companion, key);
-        }
-        if let Some(chooser) = (!self.find.is_open()).then(|| self.message_box.menu_key(key)).flatten() {
+        let menu = self.stack().keys() == Layer::MessageBox;
+        if let Some(chooser) = menu.then(|| self.message_box.menu_key(key)).flatten() {
             self.take_box();
             if chooser {
                 self.run(app, Command::Model);
@@ -1439,7 +1370,7 @@ impl Screen {
         if self.command_key(app, key, |command| ordered(command, PageOrder::First)) != KeyResolution::Unbound {
             return true;
         }
-        if self.find.is_open() {
+        if self.stack().keys() == Layer::Find {
             return self.find_key(app, key);
         }
         // The last chip shown goes, and the contexts show after the files.
@@ -1523,7 +1454,7 @@ impl Screen {
     /// text, which is the left button's to select.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<FollowUp> {
         self.touch(app);
-        if self.over.column() == Some(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
+        if self.stack().keys() == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
         let right =
@@ -1581,10 +1512,10 @@ impl Screen {
             _ => None,
         };
         // A click on what the list asks, which shows over the page, answers there.
-        let listing = self.over.column() == Some(Column::Threads);
+        let listing = self.stack().keys() == Layer::Column(Column::Threads);
         if beside && listing && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
-        } else if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
+        } else if event.x < self.columns.threads && !self.stack().covered() && self.works(app, Command::Threads) {
             match listed {
                 Some(_) => self.cover_column(app, Column::Threads),
                 None => self.show_list(app),
@@ -1639,7 +1570,7 @@ impl Screen {
         match press {
             details::DetailsAction::Run(command) => {
                 // The threads may have the keys, and a pane's command works only on the page.
-                if !self.over.is_none() {
+                if self.stack().covered() {
                     self.reveal(app);
                 }
                 if self.works(app, command) {
@@ -1692,7 +1623,7 @@ impl Screen {
         if !self.list.mark_thread(row) {
             return;
         }
-        if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
+        if event.x < self.columns.threads && !self.stack().covered() && self.works(app, Command::Threads) {
             self.cover_column(app, Column::Threads);
         }
         self.run(app, Command::ThreadActions);
@@ -1701,16 +1632,16 @@ impl Screen {
     /// Every view with rows but the threads, which [`Self::mouse`] takes, has the keyboard, so the key that chooses
     /// reaches it.
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
-        if let Some(kind) = self.over.dialog {
-            return self.dialogs.borrow_mut().get_mut(kind).point(app, row);
+        match self.stack().keys() {
+            Layer::Dialog(kind) => self.dialogs.borrow_mut().get_mut(kind).point(app, row),
+            Layer::Column(_) => None,
+            Layer::Pane(companion) => self
+                .with_panes(app, |companions, around| {
+                    companions.lend(companion, around, |pane, around| pane.point(app, row, around))
+                })
+                .flatten(),
+            Layer::Find | Layer::MessageBox | Layer::Page => self.point_page(app, row),
         }
-        if !self.over.is_none() {
-            return None;
-        }
-        let Some(companion) = self.keys_in() else { return self.point_page(app, row) };
-        self.with_panes(app, |companions, around| {
-            companions.lend(companion, around, |pane, around| pane.point(app, row, around))
-        })?
     }
 
     fn point_page(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
@@ -1728,8 +1659,8 @@ impl Screen {
     }
 
     fn over_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let dialog = self.over.dialog;
-        let listing = self.over.column() == Some(Column::Threads);
+        let dialog = self.stack().dialog();
+        let listing = self.stack().keys() == Layer::Column(Column::Threads);
         let shown_by = dialog.and_then(|kind| self.dialogs.borrow().get(kind).opened_by());
         // The list's own key that gives the page back is among its commands.
         let ours = |command| Some(command) == shown_by || (listing && runs_over_the_list(keys::entry_of(command)));
@@ -1749,23 +1680,23 @@ impl Screen {
             return true;
         }
         // The app's own keys, such as ctrl+c, still reach it.
-        match dialog {
-            Some(kind) => {
+        match self.stack().keys() {
+            Layer::Dialog(kind) => {
                 let took = self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, back, around));
                 took && !key.matches("ctrl+c")
             }
-            None if listing => {
-                let acting = std::mem::take(&mut self.acting);
+            Layer::Column(Column::Threads) => {
+                let acting = self.cover.take_acting();
                 let took = self.list_key(app, key) && !key.matches("ctrl+c");
-                if acting && self.over.column() == Some(Column::Threads) {
+                if acting && self.stack().keys() == Layer::Column(Column::Threads) {
                     match self.list.asks_the_user() {
-                        true => self.acting = true,
+                        true => self.cover.set_acting(true),
                         false => self.reveal(app),
                     }
                 }
                 took
             }
-            None => self.details_key(app, key),
+            _ => self.details_key(app, key),
         }
     }
 
@@ -1798,7 +1729,7 @@ impl Screen {
 
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> KeyResolution {
         let context = self.context();
-        self.keys.borrow().pressed(key, self.place(), works, |name| context.holds(name))
+        self.keys.borrow().pressed(key, self.stack().place(), works, |name| context.holds(name))
     }
 
     /// Whether the key is bound to a move, wherever the move would go.
@@ -1814,10 +1745,6 @@ impl Screen {
         pressed
     }
 
-    fn place(&self) -> CommandPlace {
-        if self.over.column() == Some(Column::Threads) { CommandPlace::List } else { CommandPlace::Page }
-    }
-
     fn context(&self) -> keys::KeyContext {
         let thread = match &*self.shown {
             PageContents::Thread(conversation) => Some(conversation.borrow()),
@@ -1826,9 +1753,9 @@ impl Screen {
         let terminal_open = thread.as_ref().is_some_and(|conversation| !conversation.thread().terminals.is_empty());
         let turn = thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
-        let composer = self.over.is_none() && self.keys_in().is_none() && self.message_box.is_focused();
+        let composer = self.stack().pane() == Some(Pane::Thread) && self.message_box.is_focused();
         keys::KeyContext {
-            terminal_focus: matches!(self.keys_in(), Some(Companion::Terminal(_))),
+            terminal_focus: self.stack().in_terminal(),
             terminal_open,
             composer,
             turn,
@@ -1840,7 +1767,7 @@ impl Screen {
     fn works(&self, app: &App, command: Command) -> bool {
         let entry = keys::entry_of(command);
         // The terminal's keys are its shell's, even those run before the pane with the keys hears them.
-        if runs_first(entry) && self.in_terminal() && !entry.reach.holds(Reach::TERMINAL) {
+        if runs_first(entry) && self.stack().in_terminal() && !entry.reach.holds(Reach::TERMINAL) {
             return false;
         }
         match entry.owner {
@@ -1872,27 +1799,19 @@ impl Screen {
     /// Whether a command of the page gives the page the keys back before it runs from the list.
     fn leaves_the_list(&self, command: Command) -> bool {
         let either = keys::entry_of(command).place == CommandPlace::PageOrList;
-        self.over.column() == Some(Column::Threads) && either && !keeps_the_list(keys::entry_of(command))
-    }
-
-    fn in_terminal(&self) -> bool {
-        matches!(self.keys_in(), Some(Companion::Terminal(_)))
-    }
-
-    fn panes_have_the_screen(&self) -> bool {
-        self.over.is_none() || self.over.column() == Some(Column::Threads)
+        self.stack().keys() == Layer::Column(Column::Threads) && either && !keeps_the_list(keys::entry_of(command))
     }
 
     /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
     /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
     /// something.
     fn focus_to(&self, toward: PaneDirection) -> Option<Focus> {
-        if !self.over.is_none() {
-            return match (self.over.column(), toward) {
-                (Some(Column::Threads), PaneDirection::Right) if !self.list.asks_the_user() => {
+        if self.stack().covered() {
+            return match (self.stack().keys(), toward) {
+                (Layer::Column(Column::Threads), PaneDirection::Right) if !self.list.asks_the_user() => {
                     Some(Focus::Panes(PaneDirection::Left))
                 }
-                (Some(Column::Details), PaneDirection::Left) => Some(Focus::Panes(PaneDirection::Right)),
+                (Layer::Column(Column::Details), PaneDirection::Left) => Some(Focus::Panes(PaneDirection::Right)),
                 _ => None,
             };
         }
@@ -1915,7 +1834,7 @@ impl Screen {
         let owner = keys::entry_of(command).owner;
         // Found before the list goes, where [`Screen::works`] found it available.
         let instance = self.instance(owner, command, Seat::Keys);
-        let had_keys = self.keys_in();
+        let had_keys = self.stack().companion();
         if self.leaves_the_list(command) {
             self.reveal(app);
         }
@@ -1933,12 +1852,12 @@ impl Screen {
 
     /// The layout's, which is the shell's own.
     fn shell_works(&self, app: &App, command: Command) -> bool {
-        let in_terminal = self.in_terminal();
+        let in_terminal = self.stack().in_terminal();
         match command {
-            Command::Palette => self.over.dialog != Some(DialogKind::Search),
-            Command::Keys => self.over.dialog != Some(DialogKind::Keys),
+            Command::Palette => self.stack().dialog() != Some(DialogKind::Search),
+            Command::Keys => self.stack().dialog() != Some(DialogKind::Keys),
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
-                self.panes_have_the_screen() && !self.panes.companions().is_empty()
+                self.stack().panes_have_the_screen() && !self.panes.companions().is_empty()
             }
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
@@ -1947,23 +1866,25 @@ impl Screen {
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::ThreadActionsCurrent => self.shown_id().is_some_and(|thread| self.list.has_row(thread)),
-            Command::Threads => self.place() == CommandPlace::List || !self.starting(),
+            Command::Threads => self.stack().place() == CommandPlace::List || !self.starting(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Jump(row) => !self.starting() && self.list.has_nth_thread(row, self.jumps_from()),
-            Command::SplitRight | Command::SplitDown => self.panes_have_the_screen() && self.has_views(),
+            Command::SplitRight | Command::SplitDown => self.stack().panes_have_the_screen() && self.has_views(),
             // In the terminal its key closes the shell, and the thread's pane is never closed.
-            Command::ClosePane => self.keys_in().is_some_and(|companion| !matches!(companion, Companion::Terminal(_))),
+            Command::ClosePane => {
+                self.stack().companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_)))
+            }
             // Only where the panes show side by side, zoomed or not.
             Command::ResizePane(_) => {
                 let (middle, height) = self.panes_room(app);
                 let fits = frame::fits(self.panes.tree(), middle, height);
-                self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
+                self.stack().panes_have_the_screen() && !self.panes.companions().is_empty() && fits
             }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
             // A pane's own key closes it whether the daemon can be reached or not.
-            Command::Changes => self.keys_in() == Some(Companion::Changes) || self.has_changes(),
+            Command::Changes => self.stack().companion() == Some(Companion::Changes) || self.has_changes(),
             Command::PullRequest => {
-                let in_one = matches!(self.keys_in(), Some(Companion::PullRequest(_)));
+                let in_one = matches!(self.stack().companion(), Some(Companion::PullRequest(_)));
                 in_one || (self.has_views() && self.current_pull_request().is_some())
             }
             Command::Terminal => in_terminal || self.has_views(),
@@ -1996,7 +1917,7 @@ impl Screen {
                     self.open(app, self.history[to]);
                 }
             }
-            Command::Threads if self.place() == CommandPlace::List => self.reveal(app),
+            Command::Threads if self.stack().place() == CommandPlace::List => self.reveal(app),
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
@@ -2010,14 +1931,14 @@ impl Screen {
                     self.show_list(app);
                     if self.list.mark(thread) {
                         self.run(app, Command::ThreadActions);
-                        self.acting = self.list.asks_the_user();
+                        self.cover.set_acting(self.list.asks_the_user());
                     }
                 }
             }
             Command::SplitRight => self.split(app, Axis::Across),
             Command::SplitDown => self.split(app, Axis::Down),
             Command::ClosePane => {
-                if let Some(companion) = self.keys_in() {
+                if let Some(companion) = self.stack().companion() {
                     self.close_companion(app, companion);
                 }
             }
@@ -2064,7 +1985,7 @@ impl Screen {
     fn shell_title(&self, command: Command) -> &'static str {
         match command {
             Command::PreviousAgents if self.previous_open() => "Hide previous agents",
-            Command::Threads if self.place() == CommandPlace::List => "Hide projects",
+            Command::Threads if self.stack().place() == CommandPlace::List => "Hide projects",
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             command => keys::entry_of(command).title,
@@ -2073,13 +1994,13 @@ impl Screen {
 
     /// The row a thread is jumped to by counts from: the list's, where it has the keys, and else the page's.
     fn jumps_from(&self) -> Option<ThreadAt> {
-        if self.place() == CommandPlace::List { self.list.here() } else { self.shown_id() }
+        if self.stack().place() == CommandPlace::List { self.list.here() } else { self.shown_id() }
     }
 
     /// Whether the command is the list's and offered over the page, where the list shows first and then runs it.
     fn shows_list_first(&self, command: Command) -> bool {
         let entry = keys::entry_of(command);
-        entry.owner == Owner::List && entry.from_page && self.place() == CommandPlace::Page
+        entry.owner == Owner::List && entry.from_page && self.stack().place() == CommandPlace::Page
     }
 
     /// The word the page names the command's key by, as what the page shows of the command's owner says.
@@ -2099,7 +2020,7 @@ impl Screen {
 
     fn listed(&self) -> Option<Listed> {
         let shows = |archive| if archive { Listed::Archive } else { Listed::Projects(self.list.chosen_project()) };
-        (self.place() == CommandPlace::List).then(|| shows(self.list.shows_archive()))
+        (self.stack().place() == CommandPlace::List).then(|| shows(self.list.shows_archive()))
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -2114,7 +2035,7 @@ impl Screen {
         let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
         // A pane answers only for the commands whose keys reach it, which the page otherwise answers for.
         let pane = || {
-            let pane = self.keyed_pane()?;
+            let pane = self.stack().keyed_companion()?;
             let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(shown).pane(command));
             reaches.then(|| self.companions.opened(pane).map(Instance::Pane)).flatten()
         };
@@ -2122,7 +2043,7 @@ impl Screen {
             (Owner::Shell, _) => None,
             // The page's conversation takes one that takes the keyboard only where the page will have the keys.
             (Owner::Conversation, Seat::Keys) => {
-                let page_keyed = self.keyed_pane().is_none() || !keys::entry_of(command).takes_keys;
+                let page_keyed = self.stack().keyed_companion().is_none() || !keys::entry_of(command).takes_keys;
                 pane().or_else(|| page().filter(|_| page_keyed))
             }
             (Owner::Conversation, Seat::Page) => page(),
@@ -2153,7 +2074,7 @@ impl Screen {
 
     /// Whether the feature `instance` names has the keys, with nothing covering it.
     fn has_keys(&self, instance: &Instance) -> bool {
-        let keys = self.over.is_none().then(|| self.panes.keys());
+        let keys = self.stack().pane();
         match instance {
             Instance::Conversation(conversation) => {
                 let keyed = match keys {
@@ -2167,9 +2088,9 @@ impl Screen {
                 keys == Some(Pane::Companion(opened.companion))
                     && self.companions.opened(opened.companion) == Some(*opened)
             }
-            Instance::List => self.place() == CommandPlace::List,
+            Instance::List => self.stack().place() == CommandPlace::List,
             Instance::MessageBox => keys == Some(Pane::Thread),
-            Instance::Dialog(kind) => self.over.dialog == Some(*kind),
+            Instance::Dialog(kind) => self.stack().keys() == Layer::Dialog(*kind),
         }
     }
 
@@ -2276,7 +2197,7 @@ impl Screen {
         for ask in asks {
             match ask {
                 Ask::Close => match from {
-                    Instance::Dialog(kind) if self.over.dialog == Some(*kind) => self.put_away(app),
+                    Instance::Dialog(kind) if self.stack().dialog() == Some(*kind) => self.put_away(app),
                     Instance::Pane(opened) if self.companions.opened(opened.companion) == Some(*opened) => {
                         self.close_itself(app, opened.companion);
                     }
@@ -2309,7 +2230,7 @@ impl Screen {
                 }
                 Ask::Run(command) => {
                     let anywhere = keys::entry_of(command).place == CommandPlace::Anywhere;
-                    if self.over.past_the_list() && !anywhere {
+                    if !self.stack().panes_have_the_screen() && !anywhere {
                         self.reveal(app);
                     }
                     if self.works(app, command) {
@@ -2324,7 +2245,7 @@ impl Screen {
                 Ask::New { machine, folder, text } => self.new_with(app, machine, folder, text),
                 Ask::OpenDialog(open) => {
                     let kind = open.kind();
-                    if self.over.dialog != Some(kind) {
+                    if self.stack().dialog() != Some(kind) {
                         self.cover(app, kind);
                     }
                     self.drive(app, kind, |dialogs, _| dialogs.open(open));
@@ -2341,7 +2262,7 @@ impl Screen {
                     self.list.tell(said);
                     self.list_changed(app);
                 }
-                Ask::Say(SaidIn::Settings, said) if self.over.dialog == Some(DialogKind::Settings) => {
+                Ask::Say(SaidIn::Settings, said) if self.stack().dialog() == Some(DialogKind::Settings) => {
                     self.dialogs.borrow_mut().settings.tell(&said);
                     self.draw_over(app);
                 }
@@ -2680,9 +2601,9 @@ impl Screen {
         if let PageContents::Thread(conversation) = &*self.shown {
             self.find.show_count(app, conversation.borrow().found());
         }
-        let (hints, cue, aside) = match self.over.column() {
-            _ if self.over.is_none() && self.keys_in().is_none() => (hints, cue, aside),
-            Some(Column::Details) => (details::HINTS.to_vec(), details::HINTS.to_vec(), None),
+        let (hints, cue, aside) = match self.stack().keys() {
+            Layer::Find | Layer::MessageBox | Layer::Page => (hints, cue, aside),
+            Layer::Column(Column::Details) => (details::HINTS.to_vec(), details::HINTS.to_vec(), None),
             _ => (Vec::new(), Vec::new(), None),
         };
         let width = usize::from(self.lane.width());
@@ -2720,7 +2641,7 @@ impl Screen {
         let side_chats = side_chats.iter().filter(|chat| asking(chat)).count();
         // Under a dialog, the key reaches no page.
         let reached = |key: Option<String>| {
-            let key = key.filter(|_| self.over.dialog.is_none());
+            let key = key.filter(|_| self.stack().dialog().is_none());
             key.map(|key| format!(" · {key}")).unwrap_or_default()
         };
         let (threads_key, agents_key) = (reached(threads_key), reached(agents_key));
@@ -3044,7 +2965,7 @@ impl Screen {
         }
         conversation.tick(app);
         drop(conversation);
-        if self.over.dialog == Some(DialogKind::Agents) {
+        if self.stack().dialog() == Some(DialogKind::Agents) {
             self.draw_over(app);
         } else if self.page_shows() && self.say_details(app) != self.detailed.get() {
             self.refresh(app);
@@ -3182,8 +3103,8 @@ impl Screen {
         self.composer.visible(given.message > 0 && !unplaced);
         // A hidden widget loses the keyboard, so the message box is given it again whenever it should have it.
         let naming = self.choice.has_keyboard();
-        let takes = !naming && !self.find.is_open() && !subagent && !unplaced;
-        let keys = self.over.is_none() && self.keys_in().is_none();
+        let takes = !naming && !subagent && !unplaced;
+        let keys = self.stack().keys() == Layer::MessageBox;
         if given.message > 0 && keys && !self.message_box.is_focused() && takes {
             self.message_box.focus();
         }
@@ -3293,7 +3214,7 @@ impl Screen {
 
     fn leave_for(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         self.homing = false;
-        let listed = self.over.column() == Some(Column::Threads);
+        let listed = self.stack().keys() == Layer::Column(Column::Threads);
         let left = self.shown_id();
         self.body.clear();
         let showing = match &shown {
@@ -3380,9 +3301,9 @@ impl Screen {
 
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
-        let listing = self.over.beneath == Some(Column::Threads);
+        let listing = self.stack().column() == Some(Column::Threads);
         self.columns = self.share(app, self.panes.zoomed());
-        if self.over.column() == Some(Column::Details) && self.columns.details == 0 {
+        if self.stack().keys() == Layer::Column(Column::Details) && self.columns.details == 0 {
             return self.reveal(app);
         }
         self.laid = frame::lay_out(&self.panes, self.columns.middle, height);
@@ -3416,7 +3337,7 @@ impl Screen {
         self.list.view.width(self.threads.width()).visible(beside || listing);
         self.main.visible(beside || !listing);
         self.popup.fit(app, width, height);
-        self.popup.view.visible(self.over.dialog.is_some());
+        self.popup.view.visible(self.stack().dialog().is_some());
         self.list.popup.fit(app, width, height);
         // Every change to the panes is laid out here, so each is kept as it is made.
         self.keep_panes();
@@ -3429,7 +3350,7 @@ impl Screen {
         let wants = frame::WantedColumns {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),
-            listing: self.over.beneath == Some(Column::Threads),
+            listing: self.stack().column() == Some(Column::Threads),
             panes: together.then_some(columns),
         };
         frame::share(width, wants)
@@ -3463,9 +3384,9 @@ impl Screen {
         self.frame(app);
         let said = (columns(self.columns) == were).then(|| column_said(column, shows));
         self.notes.retain(|note| *note != column_said(column, !shows));
-        match (self.over.column(), said) {
-            (Some(Column::Threads), Some(said)) => self.list.say(said),
-            (Some(Column::Threads), None) => self.list.unsay(),
+        match (self.stack().keys(), said) {
+            (Layer::Column(Column::Threads), Some(said)) => self.list.say(said),
+            (Layer::Column(Column::Threads), None) => self.list.unsay(),
             (_, Some(said)) => self.note(said),
             (_, None) => {}
         }
@@ -3473,14 +3394,14 @@ impl Screen {
     }
 
     fn page_shows(&self) -> bool {
-        match self.over.beneath {
+        match self.stack().column() {
             None | Some(Column::Details) => true,
             Some(Column::Threads) => self.columns.threads > 0,
         }
     }
 
     fn threads_show(&self) -> bool {
-        self.columns.threads > 0 || self.over.beneath == Some(Column::Threads)
+        self.columns.threads > 0 || self.stack().column() == Some(Column::Threads)
     }
 
     fn draw_threads(&mut self, app: &App) {
@@ -3490,7 +3411,7 @@ impl Screen {
         let (folder, _, project) = self.here();
         let here = self.list_here(&folder, project);
         self.list.ready(app, &here);
-        let named = if self.place() == CommandPlace::List { self.list_names(app) } else { Vec::new() };
+        let named = if self.stack().place() == CommandPlace::List { self.list_names(app) } else { Vec::new() };
         let model = Model::new(
             &self.daemons,
             self.on,
@@ -3517,7 +3438,7 @@ impl Screen {
     /// Only the conversation whose pane has the keys shows, and none under a dialog, so that the answer keys act only on
     /// a request seen where they are pressed.
     fn tell_showing(&self, app: &App) {
-        let keys = self.over.is_none().then(|| self.panes.keys());
+        let keys = self.stack().pane();
         if let PageContents::Thread(conversation) = &*self.shown {
             conversation.borrow_mut().set_showing(app, keys == Some(Pane::Thread));
         }
@@ -3530,17 +3451,19 @@ impl Screen {
 
     /// The dialog shows over what showed, the column with the keys staying beneath it.
     fn cover(&mut self, app: &App, kind: DialogKind) {
-        match self.over.dialog.take() {
-            Some(shown) => self.hide(app, shown),
-            None if self.over.beneath == Some(Column::Threads) => self.list.hide(),
-            None => {}
+        match self.stack().keys() {
+            Layer::Dialog(shown) => {
+                self.cover.take_dialog();
+                self.hide(app, shown);
+            }
+            Layer::Column(Column::Threads) => self.list.hide(),
+            _ => {}
         }
         self.put_up(app, kind);
     }
 
     fn put_up(&mut self, app: &App, kind: DialogKind) {
-        self.acting = false;
-        self.over.dialog = Some(kind);
+        self.cover.put_up(kind);
         self.tell_showing(app);
         app.blur();
         self.ask_models();
@@ -3554,16 +3477,13 @@ impl Screen {
 
     /// The column has the keys, and whatever showed over the page goes.
     fn cover_column(&mut self, app: &App, column: Column) {
-        self.acting = false;
-        let dialog = self.over.dialog.take();
-        let beneath = self.over.beneath.replace(column);
+        let (dialog, replaced) = self.cover.cover_column(column);
         self.tell_showing(app);
         if let Some(dialog) = dialog {
             self.hide(app, dialog);
         }
-        // A column a dialog showed over keeps its place as it gets the keys back.
-        if let Some(beneath) = beneath.filter(|beneath| dialog.is_none() || *beneath != column) {
-            self.hide_column(beneath);
+        if let Some(replaced) = replaced {
+            self.hide_column(replaced);
         }
         app.blur();
         if column == Column::Threads {
@@ -3644,7 +3564,7 @@ impl Screen {
     }
 
     fn back_to_settings(&mut self, app: &App) {
-        if self.over.column() == Some(Column::Threads) && !self.dialogs.borrow().settings.opened_from_list() {
+        if self.stack().keys() == Layer::Column(Column::Threads) && !self.dialogs.borrow().settings.opened_from_list() {
             self.reveal(app);
         }
         self.cover(app, DialogKind::Settings);
@@ -3755,8 +3675,10 @@ impl Screen {
         }
         self.list.forget(app, machine, self.shown_id());
         if self.on == machine {
-            let (listing, machines) =
-                (self.over.column() == Some(Column::Threads), self.over.dialog == Some(DialogKind::Machines));
+            let (listing, machines) = (
+                self.stack().keys() == Layer::Column(Column::Threads),
+                self.stack().dialog() == Some(DialogKind::Machines),
+            );
             let (named, carried) = match self.new_shown() {
                 Some(new) => (new.named.clone(), new.carried.clone()),
                 None => (None, None),
@@ -3855,7 +3777,7 @@ impl Screen {
             let tasks = thread.tasks.iter().filter(chose);
             named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
         }
-        if self.over.dialog == Some(DialogKind::Settings) {
+        if self.stack().dialog() == Some(DialogKind::Settings) {
             let writer = self.offered(self.on).and_then(|offered| Some(offered.writer.as_ref()?.0.agent.clone()));
             named.extend(writer.map(|agent| (self.on, agent)));
             let projects = self.machines.all().into_iter().flat_map(|machine| {
@@ -3882,7 +3804,7 @@ impl Screen {
     }
 
     fn accounts_listed(&mut self, app: &App, machine: Machine) {
-        let writes = self.over.dialog == Some(DialogKind::Writer);
+        let writes = self.stack().dialog() == Some(DialogKind::Writer);
         let mut dialogs = self.dialogs.borrow_mut();
         if machine == dialogs.accounts.on() {
             dialogs.accounts.listed(app);
@@ -3931,7 +3853,7 @@ impl Screen {
     }
 
     fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
-        if self.over.dialog == Some(DialogKind::Agents) && self.shown_id() == Some(id) {
+        if self.stack().dialog() == Some(DialogKind::Agents) && self.shown_id() == Some(id) {
             self.dialogs.borrow_mut().agents.not_stopped(task, reason);
             self.draw_over(app);
         } else {
@@ -4410,7 +4332,7 @@ impl Screen {
 
     fn show_child(&mut self, app: &App, id: ThreadAt) {
         let reachable = self.up(id.machine) && self.daemons.follows(id);
-        let has_keys = self.keys_in() == Some(Companion::Child(id));
+        let has_keys = self.stack().companion() == Some(Companion::Child(id));
         let Some(thread) = self.daemons.copy(id) else { return };
         let side_chat = thread.read().side_chat_of().is_some();
         let takes = side_chat && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
@@ -4588,33 +4510,19 @@ impl Screen {
         views.chain(others).filter(|offer| !self.panes.shows(offer.companion)).collect()
     }
 
-    /// The pane with the keys, or, under the projects list, the one that has them again once the list goes: what a
-    /// command run from the list acts on.
-    fn keyed_pane(&self) -> Option<Companion> {
-        match self.panes.keys() {
-            Pane::Companion(companion) if self.over.is_none() || self.over.column() == Some(Column::Threads) => {
-                Some(companion)
-            }
-            _ => None,
-        }
-    }
-
-    fn keys_in(&self) -> Option<Companion> {
-        match self.panes.keys() {
-            Pane::Companion(companion) if self.over.is_none() => Some(companion),
-            _ => None,
-        }
+    fn stack(&self) -> Stack {
+        self.cover.stack(self.panes.keys(), self.find.is_open())
     }
 
     fn keys_to(&mut self, app: &App, pane: Pane) {
-        if self.panes.give(pane) && self.over.is_none() {
+        if self.panes.give(pane) && !self.stack().covered() {
             self.reveal(app);
         }
     }
 
     fn pane_at(&self, event: &MouseEvent) -> Option<Pane> {
-        let listed_over = self.over.beneath == Some(Column::Threads) && self.columns.threads == 0;
-        if self.over.dialog.is_some() || listed_over {
+        let listed_over = self.stack().column() == Some(Column::Threads) && self.columns.threads == 0;
+        if self.stack().dialog().is_some() || listed_over {
             return None;
         }
         let (x, y) = (f64::from(event.x), f64::from(event.y));
@@ -4636,12 +4544,12 @@ impl Screen {
 
     fn replace_shown(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         // Hidden first, so that what it tells the daemon as it goes reaches the daemon of its own thread.
-        let dialog = self.over.dialog;
-        let about = match dialog {
-            Some(kind) => self.dialogs.borrow().get(kind).about_the_thread(),
-            None => self.over.beneath == Some(Column::Details),
+        let dialog = self.stack().dialog();
+        let about = match self.stack().keys() {
+            Layer::Dialog(kind) => self.dialogs.borrow().get(kind).about_the_thread(),
+            over => over == Layer::Column(Column::Details),
         };
-        if about && let Some(kind) = self.over.dialog.take() {
+        if about && let Some(kind) = self.cover.take_dialog() {
             self.hide(app, kind);
         }
         let companions = self.panes.close_all();
@@ -4649,9 +4557,10 @@ impl Screen {
             self.release_companion(app, *companion);
         }
         // The details are the thread's, and the list goes with the dialog it showed under.
-        let goes = |beneath: &Column| *beneath == Column::Details || (dialog.is_some() && self.over.dialog.is_none());
-        if let Some(beneath) = self.over.beneath.filter(goes) {
-            self.over.beneath = None;
+        let goes =
+            |beneath: &Column| *beneath == Column::Details || (dialog.is_some() && self.stack().dialog().is_none());
+        if let Some(beneath) = self.stack().column().filter(goes) {
+            self.cover.take_column();
             self.hide_column(beneath);
         }
         let shown = match shown {
@@ -4674,7 +4583,7 @@ impl Screen {
         self.moved_to_page();
         self.restore_panes(app);
         let changed = !companions.is_empty() || !self.panes.companions().is_empty();
-        if about || (changed && self.over.is_none()) {
+        if about || (changed && !self.stack().covered()) {
             self.reveal(app);
         } else {
             if changed {
@@ -4693,7 +4602,7 @@ impl Screen {
             dialog.hidden(app, around);
         });
         if matches!(kind, DialogKind::Search | DialogKind::Keys)
-            && let Some((Some(from), _)) = self.over.searched_from.take()
+            && let Some((Some(from), _)) = self.cover.take_searched_from()
         {
             self.hide(app, from);
         }
@@ -4707,16 +4616,16 @@ impl Screen {
     }
 
     fn draw_over(&mut self, app: &App) {
-        if self.over.beneath == Some(Column::Threads) {
+        if self.stack().column() == Some(Column::Threads) {
             self.draw_threads(app);
         }
-        if let Some(kind) = self.over.dialog {
+        if let Some(kind) = self.stack().dialog() {
             self.lend(app, kind, |dialogs, around| dialogs.get_mut(kind).draw(app, around));
         }
     }
 
     fn draw_if(&mut self, app: &App, kind: DialogKind) {
-        if self.over.dialog == Some(kind) {
+        if self.stack().dialog() == Some(kind) {
             self.draw_over(app);
         }
     }
@@ -4775,21 +4684,20 @@ impl Screen {
 
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
-        self.acting = false;
-        if let Some(dialog) = self.over.dialog.take() {
+        self.cover.set_acting(false);
+        if let Some(dialog) = self.cover.take_dialog() {
             self.hide(app, dialog);
         }
-        if let Some(column) = self.over.beneath.take() {
+        if let Some(column) = self.cover.take_column() {
             self.hide_column(column);
         }
         self.frame(app);
         self.draw_threads(app);
-        let keys = self.keys_in();
+        let keys = self.stack().keys();
         self.tell_showing(app);
         match keys {
-            None if self.find.is_open() => self.find.focus(),
-            None => self.message_box.focus(),
-            Some(companion) => {
+            Layer::Find => self.find.focus(),
+            Layer::Pane(companion) => {
                 // A pane with a box of its own gives it the keyboard. While it opens a terminal has no widget to take
                 // the keyboard, so the screen keeps its keys.
                 app.blur();
@@ -4797,6 +4705,7 @@ impl Screen {
                     pane.focus(app);
                 }
             }
+            _ => self.message_box.focus(),
         }
         self.message_box.view.border_color(self.box_edge(&app.theme()));
         self.draw_companions(app);
@@ -4809,7 +4718,7 @@ impl Screen {
     /// turn ends.
     fn visit(&mut self) {
         let PageContents::Thread(conversation) = &*self.shown else { return };
-        let covered = self.over.beneath == Some(Column::Threads) && self.columns.threads == 0;
+        let covered = self.stack().column() == Some(Column::Threads) && self.columns.threads == 0;
         if !self.focused || covered || !self.reachable() {
             return;
         }
@@ -5052,7 +4961,7 @@ impl Screen {
             return;
         }
         let (named, carried) = (new.named.clone(), new.carried.clone());
-        let listed = self.over.column() == Some(Column::Threads);
+        let listed = self.stack().keys() == Layer::Column(Column::Threads);
         if self.show_home(app, Some(id), named, carried) && listed {
             self.show_list(app);
         }
@@ -5078,7 +4987,7 @@ impl Screen {
     fn find_home(&mut self, app: &App) {
         let Some(new) = self.new_shown() else { return };
         let NewThread { named, carried, folder, .. } = &*new;
-        if !self.homing || !self.over.is_none() || !self.box_empty() {
+        if !self.homing || self.stack().covered() || !self.box_empty() {
             return;
         }
         let alone = || {
@@ -5232,7 +5141,7 @@ impl Screen {
         if self.shown_id() != Some(left) {
             return;
         }
-        if self.over.column() == Some(Column::Threads) {
+        if self.stack().keys() == Layer::Column(Column::Threads) {
             self.onward = Some(Onward(next));
         }
         match next {
@@ -5475,7 +5384,7 @@ impl Screen {
 
     /// The other of the palette and the keys view goes first, so that this one shows over what that one covered.
     fn show_search(&mut self, app: &App, which: DialogKind) {
-        if matches!(self.over.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.put_away(app);
         }
         // Asked before the view covers it, since what works depends on what has the keyboard.
@@ -5485,16 +5394,16 @@ impl Screen {
         };
         let settings = self.works(app, Command::Settings);
         let focused = app.focused();
-        if !self.over.is_none() {
-            let dialog = self.over.dialog.take();
-            match dialog {
-                Some(dialog) => {
+        if self.stack().covered() {
+            match self.stack().keys() {
+                Layer::Dialog(dialog) => {
                     self.dialogs.borrow().get(dialog).view().visible(false);
                 }
-                None if self.over.beneath == Some(Column::Threads) => self.list.covered(),
-                None => {}
+                Layer::Column(Column::Threads) => self.list.covered(),
+                _ => {}
             }
-            self.over.searched_from = Some((dialog, focused));
+            let dialog = self.cover.take_dialog();
+            self.cover.remember_search(dialog, focused);
         }
         self.put_up(app, which);
         {
@@ -5508,17 +5417,14 @@ impl Screen {
     }
 
     fn keys_here(&self) -> KeysOrigin {
-        // While find is open its keys take the place of those that answer what the thread asks.
-        let finding = self.over.is_none() && self.keys_in().is_none() && self.find.is_open();
-        let (heading, hints) = match (self.over.dialog, self.over.beneath) {
-            (Some(kind), _) => self.dialogs.borrow().get(kind).keys(),
-            (None, Some(Column::Threads)) => ("Here, in the projects list", self.list.named.all()),
-            (None, Some(Column::Details)) => ("Here, in the details", details::HINTS.to_vec()),
-            (None, None) if let Some(pane) = self.keys_in().and_then(|companion| self.companions.get(companion)) => {
-                pane.keys()
-            }
-            (None, None) if finding => ("Here, on the page", self.named.all()),
-            (None, None) => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
+        let (heading, hints) = match self.stack().keys() {
+            Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
+            Layer::Column(Column::Threads) => ("Here, in the projects list", self.list.named.all()),
+            Layer::Column(Column::Details) => ("Here, in the details", details::HINTS.to_vec()),
+            Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
+            // Its keys take the place of those that answer what the thread asks.
+            Layer::Find => ("Here, on the page", self.named.all()),
+            _ => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
         };
         KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
@@ -5531,7 +5437,7 @@ impl Screen {
     }
 
     fn palette_commands(&self, app: &App) -> Vec<search::OfferedCommand> {
-        let place = self.place();
+        let place = self.stack().place();
         let works = |command| self.works(app, command);
         let bindings = self.keys.borrow();
         let offered = keys::COMMANDS.iter().filter(|entry| entry.offered(place) && works(entry.command));
@@ -5554,17 +5460,17 @@ impl Screen {
 
     /// The palette or the keys view goes, and what it went over shows again as it was.
     fn put_away(&mut self, app: &App) {
-        let Some((dialog, focused)) = self.over.searched_from.take() else { return self.reveal(app) };
+        let Some((dialog, focused)) = self.cover.take_searched_from() else { return self.reveal(app) };
         self.hide(app, DialogKind::Search);
-        self.over.dialog = dialog;
+        self.cover.restore_dialog(dialog);
         if let Some(dialog) = dialog {
             self.dialogs.borrow().get(dialog).view().visible(true);
         }
         self.frame(app);
-        match dialog {
-            Some(dialog) => self.dialogs.borrow_mut().get_mut(dialog).shown_again(app),
-            None if self.over.beneath == Some(Column::Threads) => self.list.shown_again(),
-            None => {}
+        match self.stack().keys() {
+            Layer::Dialog(dialog) => self.dialogs.borrow_mut().get_mut(dialog).shown_again(app),
+            Layer::Column(Column::Threads) => self.list.shown_again(),
+            _ => {}
         }
         if let Some(focused) = focused {
             app.focus(&focused);
@@ -5578,14 +5484,14 @@ impl Screen {
 
     fn search_due(&mut self, app: &App, typed: u64) {
         self.lend(app, DialogKind::Search, |dialogs, around| dialogs.search.due(typed, around));
-        if matches!(self.over.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.draw_over(app);
         }
     }
 
     fn refuse_open(&mut self, app: &App, reason: &str) {
         self.find_after = None;
-        if self.over.dialog == Some(DialogKind::Search) {
+        if self.stack().dialog() == Some(DialogKind::Search) {
             self.dialogs.borrow_mut().search.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
             self.draw_over(app);
         } else {
@@ -5606,7 +5512,7 @@ impl Screen {
         let Some((thread, query, item)) = self.find_after.take() else { return };
         let beside = self.child(thread).filter(|_| self.is_side_chat_pane(thread)).cloned();
         match beside {
-            _ if !self.over.is_none() => {}
+            _ if self.stack().covered() => {}
             _ if self.shown_id() == Some(thread) => return self.open_find(app, Some(&query), Some(item)),
             Some(conversation) => {
                 conversation.borrow_mut().find(app, &query, Some(item));
@@ -5667,7 +5573,7 @@ impl Screen {
         });
         self.notifications.watch(app, self.focused, rows);
         self.draw_threads(app);
-        if self.over.dialog == Some(DialogKind::Search) {
+        if self.stack().dialog() == Some(DialogKind::Search) {
             self.draw_over(app);
         }
         self.refresh(app);
@@ -5728,7 +5634,7 @@ impl Screen {
     }
 
     fn draw(&mut self, app: &App) {
-        if self.over.beneath != Some(Column::Threads) {
+        if self.stack().column() != Some(Column::Threads) {
             self.draw_threads(app);
         }
         self.draw_companions(app);
