@@ -2046,11 +2046,12 @@ impl Screen {
         if owner == Owner::Screen {
             return self.run_unmoved(app, command);
         }
+        let had_keys = self.keys_in();
         if self.leaves_the_list(command) {
             self.reveal(app);
         }
         match owner {
-            Owner::Shell => self.shell_run(app, command),
+            Owner::Shell => self.shell_run(app, command, had_keys),
             owner => self.act(app, owner, command, |feature, cx| feature.run(app, command, cx)),
         }
     }
@@ -2189,7 +2190,8 @@ impl Screen {
         }
     }
 
-    fn shell_run(&mut self, app: &App, command: Command) {
+    /// `had_keys` is the pane that had the keys when it was run, before the list gave them back.
+    fn shell_run(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
         match command {
             Command::NextPane | Command::PreviousPane => {
                 if self.panes.step(command == Command::PreviousPane) {
@@ -2233,8 +2235,8 @@ impl Screen {
                     self.open_companion(app, Companion::Changes);
                 }
             }
-            Command::PullRequest => match self.keys_in() {
-                // The one that has the keys, which may not be the thread's latest.
+            Command::PullRequest => match had_keys {
+                // The one that had the keys, which may not be the thread's latest.
                 Some(pane @ Companion::PullRequest(_)) => self.close_companion(app, pane),
                 _ => {
                     if let Some(id) = self.current_pull_request() {
