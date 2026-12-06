@@ -5,7 +5,7 @@ use crate::companions::Opened;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
 use lithium_client::machine::Machine;
-use lithium_protocol::{OrganizeAction, ProjectId, ThreadId};
+use lithium_protocol::{ProjectId, ThreadId};
 use std::cell::RefCell;
 use std::rc::Weak;
 
@@ -18,14 +18,10 @@ pub enum PendingRequest {
         from: Option<Machine>,
     },
     Delete(ThreadId),
-    AddProject(String),
     NoProject,
-    RenameProject,
     SetDefaults,
     SetActions,
     RemoveProject(ProjectId),
-    Organize(ThreadId, OrganizeAction),
-    ProjectFromThread(String),
     ChangeAccount,
 }
 
