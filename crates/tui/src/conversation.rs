@@ -14,6 +14,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
+use crate::panes::Companion;
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::visibility::Visibility;
@@ -68,7 +69,7 @@ impl Did {
                 }
             }
             Did::Opens(thread) => cx.open(thread),
-            Did::OpensBeside(thread) => cx.queue(Ask::OpenBeside(thread)),
+            Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
         }
         true
@@ -1935,6 +1936,15 @@ impl Conversation {
 
     pub fn chooses_links(&self) -> bool {
         self.links.is_some()
+    }
+
+    /// While choosing among the steps or the links, the command whose key ends it.
+    pub fn ending(&self) -> Option<Command> {
+        match () {
+            () if self.chooses_steps() => Some(Command::Steps),
+            () if self.chooses_links() => Some(Command::Links),
+            () => None,
+        }
     }
 
     /// `None` while not choosing.

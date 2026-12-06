@@ -3,7 +3,8 @@
 use crate::actions::Line;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -14,8 +15,8 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    ClientMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
-    ThreadId,
+    ClientMessage, DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus,
+    ProjectId, TeamIssues, ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
@@ -69,12 +70,11 @@ pub struct Issues {
     window: Window<usize>,
     /// Nothing draws it but as dots, and it goes once it is sent.
     typed: String,
-    /// The latest ask whose answer says how the connection stands, the latest for the issues, and the latest link; an
-    /// answer to any other is ignored.
+    /// The latest ask whose answer says how the connection stands, the latest for the issues, and the latest link, each
+    /// until it is answered or let go; an answer to any other is ignored.
     asked: Option<Ticket>,
     listing: Option<Ticket>,
     linking: Option<Ticket>,
-    waiting: bool,
     /// Until the next ask.
     failed: Option<String>,
     /// Whose daemon holds the connection to Linear shown.
@@ -107,93 +107,81 @@ impl Issues {
             asked: None,
             listing: None,
             linking: None,
-            waiting: false,
             failed: None,
             on: Machine::HERE,
         }
     }
 
-    /// Of the daemon on `on`, forgetting what another said.
-    pub fn open_on(&mut self, on: Machine) {
+    /// Of the daemon on `on`, whom it asks how the connection stands once it shows.
+    pub fn show(&mut self, on: Machine) {
+        self.open(on, Stage::Issues);
+    }
+
+    /// At the key that connects Linear, of the daemon on `on`.
+    pub fn show_key(&mut self, on: Machine) {
+        self.open(on, Stage::Key);
+    }
+
+    /// Forgetting what another daemon said.
+    fn open(&mut self, on: Machine, stage: Stage) {
         if std::mem::replace(&mut self.on, on) != on {
-            self.forget();
+            (self.said, self.listed, self.cursor) = (None, None, 0);
         }
-    }
-
-    pub fn show(&mut self) -> IssuesRequest {
-        self.shown(Stage::Issues)
-    }
-
-    pub fn show_key(&mut self) -> IssuesRequest {
-        self.shown(Stage::Key)
-    }
-
-    fn shown(&mut self, stage: Stage) -> IssuesRequest {
         self.view.visible(true);
         self.stage = stage;
         self.failed = None;
-        self.status_ask(LinearAsk::Status)
     }
 
     pub fn shows_key(&self) -> bool {
         self.stage == Stage::Key
     }
 
-    /// Every ask yet to be answered is forgotten too, for another daemon's connection, yet to be told.
-    fn forget(&mut self) {
-        (self.said, self.listed, self.cursor) = (None, None, 0);
-        (self.asked, self.listing, self.linking, self.waiting) = (None, None, None, false);
+    fn waiting(&self) -> bool {
+        [self.asked, self.listing, self.linking].iter().any(Option::is_some)
     }
 
-    fn ask(&mut self, awaited: Awaited, ask: LinearAsk) -> IssuesRequest {
-        self.waiting = true;
-        IssuesRequest::Ask(awaited, ask)
-    }
-
-    fn status_ask(&mut self, ask: LinearAsk) -> IssuesRequest {
-        self.ask(Awaited::Status, ask)
-    }
-
-    /// `None` for an ask the daemon could not be sent.
-    fn sent(&mut self, awaited: Awaited, ticket: Option<Ticket>) {
-        let latest = match awaited {
+    fn latest(&mut self, awaited: Awaited) -> &mut Option<Ticket> {
+        match awaited {
             Awaited::Status => &mut self.asked,
             Awaited::Issues => &mut self.listing,
             Awaited::Link => &mut self.linking,
-        };
-        *latest = ticket;
-        if ticket.is_none() {
-            self.unanswered(DROPPED);
         }
     }
 
-    pub fn answered(&mut self, ticket: Ticket, answer: &LinearAnswer) -> Option<IssuesRequest> {
-        if ![self.asked, self.listing, self.linking].contains(&Some(ticket)) {
-            return None;
+    /// Which of the asks still waited on the ticket is of.
+    fn awaited(&self, ticket: Ticket) -> Option<Awaited> {
+        let latest = [(Awaited::Status, self.asked), (Awaited::Issues, self.listing), (Awaited::Link, self.linking)];
+        latest.into_iter().find_map(|(awaited, latest)| (latest == Some(ticket)).then_some(awaited))
+    }
+
+    /// The ask it replaces as the latest of its kind is let go.
+    fn send(&mut self, awaited: Awaited, ask: LinearAsk, cx: &mut dyn Context) {
+        let ticket = cx.request(self.on, ClientMessage::Linear { ask });
+        if let Some(replaced) = std::mem::replace(self.latest(awaited), ticket) {
+            cx.stop_hearing(replaced);
         }
-        self.waiting = false;
+        if ticket.is_none() {
+            self.failed = Some(DROPPED.to_owned());
+        }
+    }
+
+    fn answered(&mut self, awaited: Awaited, answer: &LinearAnswer, cx: &mut dyn Context) {
         match answer {
-            LinearAnswer::Status { status } if Some(ticket) == self.asked => {
+            LinearAnswer::Status { status } if awaited == Awaited::Status => {
                 self.said = Some(status.clone());
                 self.failed = None;
                 if status.account.is_some() && !status.bindings.is_empty() {
-                    return Some(self.ask(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }));
+                    self.send(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }, cx);
+                    return;
                 }
                 self.listed = Some(Vec::new());
             }
-            LinearAnswer::Issues { teams } if Some(ticket) == self.listing => {
+            LinearAnswer::Issues { teams } if awaited == Awaited::Issues => {
                 self.listed = Some(teams.clone());
                 self.cursor = self.cursor.min(self.rows_listed().len().saturating_sub(1));
             }
             LinearAnswer::Failed { reason } => self.failed = Some(reason.clone()),
             _ => {}
-        }
-        None
-    }
-
-    pub fn unanswered(&mut self, why: &str) {
-        if std::mem::take(&mut self.waiting) {
-            self.failed = Some(why.to_owned());
         }
     }
 
@@ -230,7 +218,7 @@ impl Issues {
                 return None;
             }
             let key = std::mem::take(&mut self.typed).trim().to_owned();
-            return Some(self.status_ask(LinearAsk::Connect { key }));
+            return Some(status_ask(LinearAsk::Connect { key }));
         }
         match key.code {
             KeyCode::Backspace => {
@@ -280,7 +268,7 @@ impl Issues {
                 said.bindings.push(lithium_protocol::Binding { project, teams: bound.clone() });
             }
         }
-        Some(self.status_ask(LinearAsk::Bind { project, teams: bound }))
+        Some(status_ask(LinearAsk::Bind { project, teams: bound }))
     }
 
     fn issue_key(
@@ -305,8 +293,8 @@ impl Issues {
         }
         let connected = self.said.as_ref().is_some_and(|said| said.connected);
         match () {
-            () if key.matches("r") => return Some(self.status_ask(LinearAsk::Status)),
-            () if key.matches("x") && connected => return Some(self.status_ask(LinearAsk::Disconnect)),
+            () if key.matches("r") => return Some(status_ask(LinearAsk::Status)),
+            () if key.matches("x") && connected => return Some(status_ask(LinearAsk::Disconnect)),
             () if key.matches("t") && self.connected() && here.project.is_some() => {
                 self.stage = Stage::Teams { cursor: 0 };
                 self.window.to_first();
@@ -330,7 +318,7 @@ impl Issues {
             Some(link) => LinearAsk::Unlink { thread, team: link.team.clone(), key: link.key.clone() },
             None => LinearAsk::Link { thread, project: team.project, team: team.team, issue },
         };
-        Some(self.ask(Awaited::Link, ask))
+        Some(IssuesRequest::Ask(Awaited::Link, ask))
     }
 
     pub fn draw(
@@ -357,7 +345,7 @@ impl Issues {
             Some(machine) => format!("{heading} on {machine}"),
             None => heading,
         };
-        let state = cut_end(app, down.unwrap_or(if self.waiting { "asking" } else { "" }), inside);
+        let state = cut_end(app, down.unwrap_or(if self.waiting() { "asking" } else { "" }), inside);
         let room = inside.saturating_sub(columns(app, &state) + usize::from(!state.is_empty()));
         self.title.set_text(cut_end(app, &heading, room));
         self.status.set_text(state);
@@ -547,6 +535,10 @@ impl Issues {
     }
 }
 
+fn status_ask(ask: LinearAsk) -> IssuesRequest {
+    IssuesRequest::Ask(Awaited::Status, ask)
+}
+
 pub fn badge(links: &[IssueLink]) -> String {
     match links {
         [] => String::new(),
@@ -557,13 +549,12 @@ pub fn badge(links: &[IssueLink]) -> String {
 
 impl Issues {
     /// What the screen does once the dialog has asked something, of the user's key or the daemon's answer.
-    pub fn asked(&mut self, asked: Option<IssuesRequest>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn asked(&mut self, asked: Option<IssuesRequest>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match asked {
             Some(IssuesRequest::Back) if self.shows_key() => DialogOutcome::Settings(None),
             Some(IssuesRequest::Back) => DialogOutcome::Close,
             Some(IssuesRequest::Ask(awaited, ask)) => {
-                let ticket = around.request(self.on, ClientMessage::Linear { ask });
-                self.sent(awaited, ticket);
+                self.send(awaited, ask, around);
                 DialogOutcome::Draw
             }
             Some(IssuesRequest::Start { project, text }) => {
@@ -604,12 +595,29 @@ impl Dialog for Issues {
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
+        self.send(Awaited::Status, LinearAsk::Status, around);
         Dialog::draw(self, app, around);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
     }
 
     fn hide(&mut self) {
         self.view.visible(false);
         self.typed.clear();
+    }
+
+    fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        for latest in [&mut self.asked, &mut self.listing, &mut self.linking] {
+            if let Some(ticket) = latest.take() {
+                around.stop_hearing(ticket);
+            }
+        }
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
@@ -648,6 +656,28 @@ impl Dialog for Issues {
         let here = IssuesContext { thread, linked: &linked, project, starts: !around.starting() };
         let machine = around.machine_named(app, self.on);
         Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
+    }
+}
+
+impl Feature for Issues {
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        model.reachable()
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        self.show(cx.model().on());
+        cx.cover(DialogKind::Issues);
+    }
+
+    /// Only an answer to an ask still waited on is heard.
+    fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(awaited) = self.awaited(ticket) else { return };
+        *self.latest(awaited) = None;
+        match answer {
+            Answer::Said(DaemonMessage::Linear { answer, .. }) => self.answered(awaited, answer, cx),
+            Answer::Said(_) | Answer::Machines(_) => {}
+            Answer::Dropped => self.failed = Some(DROPPED.to_owned()),
+        }
     }
 }
 
