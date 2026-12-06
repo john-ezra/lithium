@@ -17,24 +17,22 @@ use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, Sa
 use crate::find;
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::focus::{
-    Ahead, Cover, Layer, Reaches, Stack, ThreadPane, keeps_the_list, runs_over_the_list, takes_keys_in_panes,
+    Ahead, Cover, Layer, PageLayer, Reaches, Stack, ThreadPane, keeps_the_list, runs_over_the_list, takes_keys_in_panes,
 };
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::interface::{Interface, LastProject};
-use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
+use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, Placed, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Aside, Offer};
 use crate::links::{self, Target};
 use crate::list::{List, ListChoice, PageContext, SPIN_EVERY};
 use crate::marks::{self, Marked, Marks};
-use crate::menu;
-use crate::message_box::{self, MessageBox, SendMode};
+use crate::message_box::{MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
-use crate::page::{Asking, Keyed, Page, PageFacts};
+use crate::page::{Around, Asking, Keyed, Page, PageFacts, Part};
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::pull_request::{self, PullRequestId};
-use crate::recall::Direction;
 use crate::search::{self, KeysOrigin};
 use crate::settings::{self, Act, SeparatePage};
 use crate::shown::{EndedStart, LeavePermit, PageContents, Showing, UnstartedThread};
@@ -52,11 +50,11 @@ use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
-use lithium_client::unsent::{DraftOf, EditEnd, EditTakenUp};
+use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
-    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Project, Reply,
-    Selection, SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
+    Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Project, Reply, Selection,
+    SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -1080,12 +1078,7 @@ impl Screen {
                 None
             }
             Layer::Pane(companion) => Some(self.pane_key(app, companion, key)),
-            Layer::Find => Some(self.find_key(app, key)),
-            Layer::Menu => self.menu_key(app, key).then_some(true),
-            Layer::Choosing => self.choosing_key(app, key).then_some(true),
-            Layer::MessageBox => self.box_key(app, key).then_some(true),
-            Layer::Page => self.page_key(app, key),
-            Layer::Typing => self.typing_key(app, key).then_some(true),
+            Layer::Page(layer) => self.page_key(app, layer, key),
         }
     }
 
@@ -1124,104 +1117,42 @@ impl Screen {
         took
     }
 
-    fn menu_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let Some(chooser) = self.page.message_box.menu_key(key) else { return false };
-        self.take_box();
-        if chooser {
-            self.run(app, Command::Model);
-        }
-        self.follow_box(app, false);
-        true
-    }
-
-    /// Choosing among the steps or the links takes every key until it ends, but the one that ends it.
-    fn choosing_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let PageContents::Thread(conversation) = &*self.page.shown else { return false };
-        let conversation = conversation.clone();
-        let ending = conversation.borrow().ending();
-        if let Some(ending) = ending
-            && let KeyResolution::Runs(_) = self.command_key(app, key, |command| command == ending)
-        {
-            return true;
-        }
-        self.page_acts(app, &conversation, |conversation, cx| conversation.choose(app, key, cx))
-    }
-
-    fn box_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        // The last chip shown goes, and the contexts show after the files.
-        if self.page.unattaches(self.daemons.unsent(), self.on) && key.matches("backspace") {
-            self.daemons.unsent_mut().unattach(self.page.draft_of(self.on));
+    fn page_key(&mut self, app: &App, layer: PageLayer, key: &KeyEvent) -> Option<bool> {
+        let keyed = self.page_acts(app, |page, around| page.key(app, layer, key, around));
+        if keyed.changed() {
             self.marks.page(app);
-            self.marks.panes(app);
-            return true;
         }
-        if self.edit_key(app, key) {
-            return true;
+        match keyed {
+            feature::Keyed::Took => Some(true),
+            _ => layer.holds_keys().then_some(false),
         }
-        let after_find = |command| keys::entry_of(command).page_order == Some(PageOrder::AfterFind);
-        if let KeyResolution::Runs(_) = self.command_key(app, key, after_find) {
-            return true;
-        }
-        // As T3 Code lets a side chat command win over a request that would take the words as its answer.
-        let text = self.page.message_box.text();
-        if key.matches("enter")
-            && self.page.editing().is_none()
-            && self.side_chats()
-            && message_box::side_command(&text).is_some()
-        {
-            self.box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
-            return true;
-        }
-        false
     }
 
-    fn page_key(&mut self, app: &App, key: &KeyEvent) -> Option<bool> {
-        let conversation = match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation.clone(),
-            PageContents::New(new) if new.starting() => return Some(false),
-            PageContents::New(_) if self.page.wants_worktree(self.daemons.unsent()) && key.matches("tab") => {
-                self.page.choice.switch(&self.page.message_box.message);
-                self.marks.page(app);
-                return Some(true);
+    /// Lends the page its surroundings, then carries out what each of its features asked as that feature's.
+    fn page_acts<R>(&mut self, app: &App, act: impl FnOnce(&mut Page, &mut Around) -> R) -> R {
+        let conversation =
+            self.page_conversation().map(|conversation| Instance::Conversation(Rc::downgrade(&conversation)));
+        let (page, lent) = self.page_and_context();
+        let mut around = Around::new(lent);
+        let acted = act(page, &mut around);
+        for (part, asks) in around.done() {
+            let by = match part {
+                Part::Conversation => conversation.clone(),
+                Part::MessageBox => Some(Instance::MessageBox),
+            };
+            if let Some(by) = by {
+                self.carry_out(app, &by, asks);
             }
-            PageContents::New(_) => return Some(false),
-        };
-        if let Some(parent) = self.page.subagent_parent(self.on)
-            && key.matches("enter")
-        {
-            self.open(app, parent);
-            return Some(true);
         }
-        self.page_acts(app, &conversation, |conversation, cx| conversation.key(app, key, cx).took()).then_some(true)
+        acted
     }
 
-    fn typing_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let direction = match () {
-            () if key.matches("up") => Direction::Back,
-            () if key.matches("down") => Direction::Forward,
-            () => return false,
-        };
-        let recalled = self.page.shown_allows(Action::Send) && self.recall(direction);
-        if recalled {
-            self.marks.page(app);
-        }
-        recalled
-    }
-
-    /// Lends the page's conversation, then carries out what it asked.
-    fn page_acts(
-        &mut self,
-        app: &App,
-        conversation: &Rc<RefCell<Conversation>>,
-        act: impl FnOnce(&mut Conversation, &mut Lent) -> bool,
-    ) -> bool {
+    /// The page apart from the rest of the screen, with a context to act through.
+    fn page_and_context(&mut self) -> (&mut Page, Lent<'_>) {
         let (shown, standing, alone) = (self.shown_id(), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone, &*self.now).standing(standing);
-        let took = act(&mut conversation.borrow_mut(), &mut cx);
-        let asks = cx.done();
-        self.marks.page(app);
-        self.carry_out(app, &Instance::Conversation(Rc::downgrade(conversation)), asks);
-        took
+        let has_keys = self.stack().pane() == Some(Pane::Thread);
+        let lent = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone, &*self.now).standing(standing);
+        (&mut self.page, lent)
     }
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
@@ -1407,33 +1338,27 @@ impl Screen {
         self.run(app, Command::ThreadActions);
     }
 
-    /// Every view with rows but the threads, which [`Self::mouse`] takes, has the keyboard, so the key that chooses
-    /// reaches it.
+    /// Offered down the stack of what has the keys, top first, to the layer whose row it is. The threads and the
+    /// details, whose rows a click reaches whatever has the keys, are [`Self::mouse`]'s.
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
-        match self.stack().keys() {
-            Layer::Dialog(kind) => self.dialogs.borrow_mut().get_mut(kind).point(app, row),
-            Layer::Column(_) => None,
-            Layer::Pane(companion) => self
-                .with_panes(app, |companions, around| {
+        self.stack().layers().find_map(|layer| self.point_at(app, layer, row)).flatten()
+    }
+
+    /// What the layer does with a click on a row, or `None` where the click goes on to the layer beneath. Only the
+    /// thread's pane's layers let one go on: a dialog dims what is beneath it, the press gave the keys to the pane it
+    /// landed on, and nothing beneath the threads answers while they ask something.
+    fn point_at(&mut self, app: &App, layer: Layer, row: RowClick) -> Option<Option<PointerAction>> {
+        match layer {
+            Layer::Dialog(kind) => Some(self.dialogs.borrow_mut().get_mut(kind).point(app, row)),
+            Layer::Column(_) => Some(None),
+            Layer::Pane(companion) => Some(
+                self.with_panes(app, |companions, around| {
                     companions.lend(companion, around, |pane, around| pane.point(app, row, around))
                 })
                 .flatten(),
-            _ => self.point_page(app, row),
+            ),
+            Layer::Page(layer) => self.page_acts(app, |page, around| page.point(app, layer, row, around)).map(Some),
         }
-    }
-
-    fn point_page(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
-        if let Some(pointed) = self.page.message_box.menu.point(row) {
-            return Some(pointed);
-        }
-        let PageContents::Thread(conversation) = &*self.page.shown else { return None };
-        let conversation = conversation.clone();
-        let (shown, standing, alone) = (self.shown_id(), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone, &*self.now).standing(standing);
-        let took = conversation.borrow_mut().point(app, row, &mut cx);
-        let asks = cx.done();
-        self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
-        took.then_some(PointerAction::Marked)
     }
 
     /// The pane is drawn again only where the key changed it, since a running terminal leaves its keys to its emulator.
@@ -2083,27 +2008,10 @@ impl Screen {
         true
     }
 
-    fn recall(&mut self, direction: Direction) -> bool {
-        let Some(id) = self.shown_id() else { return false };
-        let PageContents::Thread(conversation) = &*self.page.shown else { return false };
-        if !self.page.message_box.recall(id, conversation, direction) {
-            return false;
-        }
-        self.take_box();
-        self.follow_menu(false);
-        true
-    }
-
-    /// The user changed the page's box, which holds the draft of the page shown.
     fn typed(&mut self, app: &App) {
-        self.take_box();
-        self.follow_box(app, true);
-    }
-
-    /// Of a change to the page's box that no change handler reports: one a key the screen handles made.
-    fn take_box(&mut self) {
-        let (of, typed) = (self.page.draft_of(self.on), self.page.message_box.text());
-        self.daemons.unsent_mut().type_in(of, &typed);
+        let (page, mut cx) = self.page_and_context();
+        page.typed(true, &mut cx);
+        self.marks.page(app);
     }
 
     fn follow_box(&mut self, app: &App, edited: bool) {
@@ -2112,32 +2020,8 @@ impl Screen {
     }
 
     fn follow_menu(&mut self, edited: bool) {
-        let context = self.menu_context();
-        let (daemons, on) = (&self.daemons, self.on);
-        self.page.message_box.follow_menu(edited, context, |ask| daemons.send(on, ask), |ask| daemons.request(on, ask));
-    }
-
-    fn menu_context(&self) -> Option<menu::MenuContext> {
-        if !self.reachable() || self.starting() {
-            return None;
-        }
-        let chooses = self.selection().is_some();
-        Some(match &*self.page.shown {
-            PageContents::Thread(conversation) => {
-                let conversation = conversation.borrow();
-                let thread = conversation.thread();
-                let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
-                let compacts = at_rest && !thread.items.is_empty();
-                let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                drop(thread);
-                drop(conversation);
-                menu::MenuContext { agent, folder, chooses, compacts, side_chats: self.side_chats() }
-            }
-            PageContents::New(_) => {
-                let (agent, folder) = (self.shown_agent(), self.daemons.unsent().new_thread().folder.clone());
-                menu::MenuContext { agent, folder, chooses, compacts: false, side_chats: false }
-            }
-        })
+        let (page, mut cx) = self.page_and_context();
+        page.follow_menu(edited, &mut cx);
     }
 
     /// Each conversation with a box on screen answers a request with its draft: the page's, and each side chat's
@@ -2219,7 +2103,7 @@ impl Screen {
                 threads_key: reached(Command::Threads),
                 side_chats_key: reached(Command::Agents),
             },
-            down: self.daemons.down(self.on).clone(),
+            down: self.daemons.down(self.on),
             not_listed: self.list.not_listed(app),
             detailed,
         }
@@ -3053,10 +2937,6 @@ impl Screen {
         }
     }
 
-    fn side_chats(&self) -> bool {
-        message_box::side_chats(&self.model())
-    }
-
     /// The thread `id` is a side chat beside, as its summary or its copy here says.
     fn side_chat_parent(&self, id: ThreadAt) -> Option<ThreadAt> {
         let listed = self.list.summary(id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
@@ -3733,8 +3613,8 @@ impl Screen {
 
     fn stack(&self) -> Stack {
         let choosing = match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation.borrow().ending().is_some(),
-            PageContents::New(_) => false,
+            PageContents::Thread(conversation) => conversation.borrow().ending(),
+            PageContents::New(_) => None,
         };
         let menu = self.page.message_box.menu_shown().is_some();
         self.cover.stack(self.panes.keys(), ThreadPane { finding: self.page.find.is_open(), menu, choosing })
@@ -3929,7 +3809,7 @@ impl Screen {
         let keys = self.stack().keys();
         self.tell_showing(app);
         match keys {
-            Layer::Find => self.page.find.focus(),
+            Layer::Page(PageLayer::Find) => self.page.find.focus(),
             Layer::Pane(companion) => {
                 // A pane with a box of its own gives it the keyboard. While it opens a terminal has no widget to take
                 // the keyboard, so the screen keeps its keys.
@@ -4390,23 +4270,6 @@ impl Screen {
         _ = self.show_page(app, self.on, Showing::New(Box::new(new)));
     }
 
-    fn edit_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        if !self.reachable() || self.page.editing().is_none() {
-            return false;
-        }
-        let how = match () {
-            () if key.matches("enter") => None,
-            () if key.matches("escape") => Some(EditEnd::Cancelled),
-            () if key.matches("ctrl+x") => Some(EditEnd::Removed),
-            () => return false,
-        };
-        self.box_acts(app, |message_box, cx| match how {
-            Some(how) => message_box.end_edit(how, cx),
-            None => message_box.send(SendMode::Queued, cx),
-        });
-        true
-    }
-
     fn follow_edit(&mut self, app: &App) {
         let Some(id) = self.shown_id() else { return };
         if let Some(text) = self.daemons.edit_gone(id) {
@@ -4626,7 +4489,7 @@ impl Screen {
             Layer::Column(Column::Details) => ("Here, in the details", details::HINTS.to_vec()),
             Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
             // Its keys take the place of those that answer what the thread asks.
-            Layer::Find => ("Here, on the page", self.page.named.all()),
+            Layer::Page(PageLayer::Find) => ("Here, on the page", self.page.named.all()),
             _ => ("Here, on the page", self.answer_hints().into_iter().chain(self.page.named.all()).collect()),
         };
         KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
@@ -4730,42 +4593,9 @@ impl Screen {
     }
 
     fn find_due(&mut self, app: &App, typed: u64) {
-        if !self.page.find.due(typed) {
-            return;
+        if self.page.find_due(app, typed) {
+            self.marks.page(app);
         }
-        if let PageContents::Thread(conversation) = &*self.page.shown {
-            conversation.borrow_mut().find(app, &self.page.find.query(), None);
-        }
-        self.page.find.ran();
-        self.marks.page(app);
-    }
-
-    fn find_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let PageContents::Thread(conversation) = &*self.page.shown else { return false };
-        let conversation = conversation.clone();
-        let forward = match () {
-            () if key.matches("escape") => {
-                self.page.find.close();
-                conversation.borrow_mut().end_find(app);
-                self.page.message_box.focus();
-                self.marks.page(app);
-                return true;
-            }
-            () if key.matches("enter") => true,
-            () if key.matches("shift+enter") => false,
-            () if conversation.borrow().scroll_key(key) => {
-                self.marks.page(app);
-                return true;
-            }
-            () => return false,
-        };
-        if self.page.find.looked() {
-            conversation.borrow_mut().find_step(app, forward);
-        } else {
-            self.find_due(app, self.page.find.latest());
-        }
-        self.marks.page(app);
-        true
     }
 
     fn list_changed(&mut self, app: &App) {
