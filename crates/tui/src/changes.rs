@@ -4,7 +4,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
-use crate::feature::{Ask, Context};
+use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -15,7 +15,7 @@ use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, Since};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -46,6 +46,7 @@ pub struct Changes {
     /// By the item that opened each, the oldest first.
     turns: Vec<ItemId>,
     turn: Option<ItemId>,
+    /// The latest read.
     asked: Option<Ticket>,
     room: Room,
 }
@@ -89,7 +90,7 @@ impl Changes {
         }
     }
 
-    /// Returns the turn chosen if it is still in the thread; what is asked is then [`Changes::asking`].
+    /// Returns the turn chosen if it is still in the thread, which is then asked for.
     pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> Option<ItemId> {
         let same = self.thread == Some(thread);
         if !same {
@@ -102,16 +103,6 @@ impl Changes {
         self.turns = turns;
         self.thread = Some(thread);
         self.turn
-    }
-
-    /// `None` for a read the daemon could not be sent.
-    pub fn asking(&mut self, ticket: Option<Ticket>) {
-        self.asked = ticket;
-    }
-
-    /// Returns whether it was taken: only the latest request's first answer is.
-    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&Diff, &str>) -> bool {
-        Some(ticket) == self.asked && self.diff.answered(app, said)
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
@@ -357,25 +348,6 @@ impl CompanionPane for Changes {
         Changes::point(self, row)
     }
 
-    fn receive(
-        &mut self,
-        app: &App,
-        _machine: Machine,
-        ticket: Ticket,
-        message: &DaemonMessage,
-        around: &mut PaneSurroundings,
-    ) -> bool {
-        let said = match message {
-            DaemonMessage::Diff { diff, .. } => Ok(diff),
-            DaemonMessage::NoDiff { reason, .. } => Err(reason.as_str()),
-            _ => return false,
-        };
-        if self.answered(app, ticket, said) && around.panes.shows(Companion::Changes) {
-            around.draw_panes();
-        }
-        true
-    }
-
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         let down = around.down(around.on);
         let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
@@ -383,26 +355,57 @@ impl CompanionPane for Changes {
         Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(&around.page.contexts));
     }
 
-    /// As closing it with its own key does.
-    fn released(&mut self, _around: &mut PaneSurroundings) {
+    /// As closing it with its own key does; it reads again once it opens.
+    fn released(&mut self, around: &mut PaneSurroundings) {
         self.stop_writing();
+        if let Some(asked) = self.asked.take() {
+            around.stop_hearing(asked);
+        }
     }
 
-    fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {
-        self.unanswered(app, DROPPED);
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for Changes {
+    /// Only the latest read's answer is taken.
+    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if self.asked != Some(ticket) {
+            return;
+        }
+        let taken = match answer {
+            Answer::Said(DaemonMessage::Diff { diff, .. }) => self.diff.answered(app, Ok(diff)),
+            Answer::Said(DaemonMessage::NoDiff { reason, .. }) => self.diff.answered(app, Err(reason)),
+            Answer::Said(_) | Answer::Machines(_) => false,
+            Answer::Dropped => {
+                self.unanswered(app, DROPPED);
+                false
+            }
+        };
+        if taken {
+            cx.draw_panes();
+        }
     }
 }
 
 impl Changes {
-    fn read(&mut self, app: &App, thread: ThreadAt, around: &PaneSurroundings) {
-        let turns = match around.thread() {
+    fn read(&mut self, app: &App, thread: ThreadAt, cx: &mut dyn Context) {
+        let turns = match cx.model().thread(thread) {
             Some(shown) => shown.turns.iter().copied().filter(|turn| Some(*turn) != shown.running_turn).collect(),
             None => Vec::new(),
         };
         let turn = self.reading(thread, turns);
-        let ticket = around.daemons.request(thread.machine, ClientMessage::Diff { thread: thread.id, turn });
-        self.asking(ticket);
-        if ticket.is_none() {
+        // The daemon answers only the latest, so an earlier read is no longer waited on.
+        if let Some(replaced) = self.asked.take() {
+            cx.stop_hearing(replaced);
+        }
+        self.asked = cx.request(thread.machine, ClientMessage::Diff { thread: thread.id, turn });
+        if self.asked.is_none() {
             self.unanswered(app, DROPPED);
         }
     }
@@ -413,7 +416,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::{
-        Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, FileDiff, Lines, RequestId, ThreadId,
+        Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, Diff, FileDiff, Lines, RequestId, ThreadId,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
