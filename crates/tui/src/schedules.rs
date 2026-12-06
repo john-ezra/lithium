@@ -821,7 +821,7 @@ impl Dialog for Schedules {
             Some(SchedulesChoice::Act(act)) => {
                 let ticket = around.daemons().act_on_schedule(on, act.clone()).ok();
                 if let Some(ticket) = ticket {
-                    around.keep_hearing(ticket, on);
+                    around.hear(ticket);
                 }
                 self.sent(&act, ticket);
             }

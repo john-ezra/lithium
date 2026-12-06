@@ -158,7 +158,7 @@ impl Issues {
     fn send(&mut self, awaited: Awaited, ask: LinearAsk, cx: &mut dyn Context) {
         let ticket = cx.daemons().ask_linear(self.on, ask).ok();
         if let Some(ticket) = ticket {
-            cx.keep_hearing(ticket, self.on);
+            cx.hear(ticket);
         }
         if let Some(replaced) = std::mem::replace(self.latest(awaited), ticket) {
             cx.stop_hearing(replaced);

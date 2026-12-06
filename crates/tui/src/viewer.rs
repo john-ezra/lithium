@@ -798,7 +798,7 @@ impl FilePane {
         }
         self.asked = up.then(|| cx.daemons().read_file(thread, self.id.path()).ok()).flatten();
         if let Some(asked) = self.asked {
-            cx.keep_hearing(asked, thread.machine);
+            cx.hear(asked);
         }
         if self.asked.is_none() {
             self.not_read(app, if up { DROPPED } else { UNREACHED });
