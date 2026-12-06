@@ -165,6 +165,13 @@ pub enum Ask {
     /// What comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with none,
     /// from the group.
     Hear(Ticket, Option<Machine>),
+    /// The page leaves the thread, where it still shows it, for `to` or, with none, a new thread in its project.
+    Leave {
+        thread: ThreadAt,
+        to: Option<ThreadAt>,
+    },
+    /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
+    Tell(ThreadAt, String),
 }
 
 /// Lent to a feature for one call.

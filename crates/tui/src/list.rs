@@ -8,7 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::family::Family;
-use crate::feature::{Context, Feature, Model, Owner};
+use crate::feature::{Answer, Ask, Context, Feature, Model, Owner};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group, GroupKey, Grouping};
@@ -19,9 +19,10 @@ use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
+use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    Action, ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository,
+    Action, ClientMessage, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository,
     PullRequestBadge, PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId,
     ThreadNotLoaded, ThreadState, ThreadSummary, UncommittedCounts,
 };
@@ -53,17 +54,8 @@ pub enum ListChoice {
         machine: Machine,
         folder: String,
     },
-    Rename {
-        project: ProjectAt,
-        title: String,
-    },
     Remove(ProjectAt),
     Defaults(ProjectAt),
-    Organize {
-        thread: ThreadAt,
-        change: OrganizeAction,
-    },
-    ArchiveSettled(Vec<ThreadAt>),
     LeftArchive,
     /// The command is the list's, and runs as every feature's does, through the shell.
     Run(Command),
@@ -83,6 +75,19 @@ enum ListPrompt {
     Folder(Browser),
     Name(Target),
     Actions(ThreadActionsMenu),
+}
+
+/// What the list asked of a daemon, kept by the ticket its answer comes back under.
+enum Awaiting {
+    Organize {
+        thread: ThreadAt,
+        change: OrganizeAction,
+        /// As T3 Code's does, the page leaves a thread settled or archived while it shows: for a thread settled, for
+        /// the first open thread of those listed after it as they stood when it was asked, since it then leaves its
+        /// row, and for a thread archived, for none.
+        leaving: Option<Vec<ThreadAt>>,
+    },
+    RenameProject,
 }
 
 /// What can be done to the thread under the mark, which goes when the mark leaves it.
@@ -109,6 +114,7 @@ pub struct List {
     /// Each named as when its removal was confirmed.
     removing: HashMap<ProjectAt, String>,
     shelving: Option<Shelving>,
+    awaiting: HashMap<Ticket, Awaiting>,
     asking: Option<ListPrompt>,
     pub popup: Layer,
     pub menu: AnchoredPopup,
@@ -632,6 +638,7 @@ impl List {
             deleting: HashMap::new(),
             removing: HashMap::new(),
             shelving: None,
+            awaiting: HashMap::new(),
             asking: None,
             popup,
             menu,
@@ -735,12 +742,6 @@ impl List {
         self.removing.retain(|at, _| at.machine != machine);
         if self.removing.len() < before {
             self.tell(REMOVE_DROPPED.to_owned());
-        }
-        if let Some(shelving) = &mut self.shelving {
-            let before = shelving.left.len();
-            shelving.left.retain(|at, _| at.machine != machine);
-            shelving.dropped += before - shelving.left.len();
-            self.shelved();
         }
     }
 
@@ -910,12 +911,6 @@ impl List {
             self.threads.iter().filter(beside).map(|(at, summary)| (*at, summary)).collect();
         chats.sort_by_key(|(at, _)| std::cmp::Reverse(at.id.0));
         chats
-    }
-
-    pub fn settle(&self, thread: ThreadAt) -> Option<ListChoice> {
-        let settled = self.threads.get(&thread)?.place.settled.is_some();
-        let change = if settled { OrganizeAction::Unsettle } else { OrganizeAction::Settle };
-        Some(ListChoice::Organize { thread, change })
     }
 
     pub fn on(&self, machine: Machine) -> OnMachine<'_> {
@@ -1172,7 +1167,7 @@ impl List {
         self.removing.remove(&id);
     }
 
-    pub fn organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction) {
+    fn organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction) {
         if self.answered_on_shelf(app, thread, change, None) {
             return;
         }
@@ -1187,13 +1182,7 @@ impl List {
 
     /// `reason` comes from outside, so it goes through [`shown_reason`] and nothing in it reaches past it.
     /// What is left to say of a refusal once the Settled shelf has taken its own.
-    pub fn not_organized(
-        &mut self,
-        app: &App,
-        thread: ThreadAt,
-        change: &OrganizeAction,
-        reason: &str,
-    ) -> Option<String> {
+    fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction, reason: &str) -> Option<String> {
         if self.answered_on_shelf(app, thread, change, Some(reason)) {
             return None;
         }
@@ -1381,12 +1370,12 @@ impl List {
         matches!(self.asking, Some(ListPrompt::Folder(_) | ListPrompt::Name(_)))
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, here: &PageContext) -> Option<ListChoice> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, here: &PageContext, cx: &mut dyn Context) -> Option<ListChoice> {
         if self.confirming.is_some() {
             return self.confirm(key);
         }
         if let Some(asking) = self.asking.take() {
-            return self.answered(app, key, asking, here);
+            return self.answered(app, key, asking, here, cx);
         }
         self.said = None;
         let page = isize::try_from(self.window.count()).unwrap_or(1).max(1);
@@ -1494,18 +1483,12 @@ impl List {
             Command::NewThread => {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
-            Command::Rename => shown && (thread.is_some() || project),
-            Command::Pin => shown && thread.is_some_and(|thread| thread.allows(Action::Pin)),
-            Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(thread))),
             Command::Defaults => shown && project,
-            Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
-            Command::Archive => shown && thread.is_some_and(|thread| thread.allows(Action::Archive)),
             Command::TurnIntoProject => {
                 let moves =
                     |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
                 shown && self.chosen_thread(app).is_some_and(moves)
             }
-            Command::Unarchive => self.archive && thread.is_some_and(|thread| thread.allows(Action::Unarchive)),
             Command::Delete => thread.is_some() || (shown && project),
             Command::ThreadActions => thread.is_some(),
             Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
@@ -1514,11 +1497,21 @@ impl List {
         }
     }
 
+    /// Of its own commands that act on the row chosen, whether one would while the list has the keys.
     fn offers(&self, app: &App, command: Command) -> bool {
-        let thread = self.chosen_thread(app).map(|(_, thread)| thread).filter(|_| !self.archive);
+        let thread = self.chosen_thread(app).map(|(_, thread)| thread);
+        let project = matches!(self.chosen(app), Some(Spot::Project(_)));
+        let shown = !self.archive;
+        let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
         match command {
-            Command::Retitle => thread.is_some(),
-            Command::Unread => thread.is_some_and(|thread| thread.allows(Action::MarkUnread)),
+            Command::Rename => shown && (thread.is_some() || project),
+            Command::Retitle => shown && thread.is_some(),
+            Command::Pin => shown && allows(Action::Pin),
+            Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(thread))),
+            Command::Archive => shown && allows(Action::Archive),
+            Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
+            Command::Unread => shown && allows(Action::MarkUnread),
+            Command::Unarchive => self.archive && allows(Action::Unarchive),
             _ => false,
         }
     }
@@ -1569,44 +1562,8 @@ impl List {
             (Command::Defaults, Some(Spot::Project(key))) => {
                 Some(ListChoice::Defaults(self.acts_on(key, here.machine)?.0))
             }
-            (Command::Rename, Some(Spot::Project(key))) => {
-                let (id, project) = self.acts_on(key, here.machine)?;
-                let title = project.title.clone();
-                self.ask(ListPrompt::Name(Target::Project(id)), &title);
-                None
-            }
-            (Command::Rename, Some(Spot::Thread(id))) => {
-                let title = self.threads.get(&id)?.title.clone();
-                self.ask(ListPrompt::Name(Target::Thread(id)), &title);
-                None
-            }
             (Command::TurnIntoProject, Some(Spot::Thread(id))) => {
                 Some(ListChoice::TurnIntoProject(id, self.threads.get(&id)?.title.clone()))
-            }
-            (Command::Pin, Some(Spot::Thread(thread))) => {
-                let change = if self.threads.get(&thread)?.place.pinned.is_some() {
-                    OrganizeAction::Unpin
-                } else {
-                    OrganizeAction::Pin
-                };
-                Some(ListChoice::Organize { thread, change })
-            }
-            (Command::Settle, Some(Spot::Thread(thread))) => self.settle(thread),
-            (Command::Archive, Some(Spot::Thread(thread))) => {
-                Some(ListChoice::Organize { thread, change: OrganizeAction::Archive })
-            }
-            (Command::ArchiveSettled, _) if self.shelving.is_some() => {
-                self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
-                None
-            }
-            (Command::ArchiveSettled, _) => {
-                let threads = self.on_shelf();
-                let left = threads.iter().filter_map(|at| Some((*at, self.threads.get(at)?.title.clone()))).collect();
-                self.shelving = Some(Shelving { left, ..Shelving::default() });
-                Some(ListChoice::ArchiveSettled(threads))
-            }
-            (Command::Unarchive, Some(Spot::Thread(thread))) => {
-                Some(ListChoice::Organize { thread, change: OrganizeAction::Unarchive })
             }
             (Command::ThreadActions, Some(Spot::Thread(thread))) => {
                 let on = *self.actions(app, here).first()?;
@@ -1711,6 +1668,7 @@ impl List {
         key: &KeyEvent,
         mut asking: ListPrompt,
         here: &PageContext,
+        cx: &mut dyn Context,
     ) -> Option<ListChoice> {
         self.said = None;
         if key.matches("escape") {
@@ -1742,12 +1700,12 @@ impl List {
             ListPrompt::Name(Target::Project(_)) if typed.is_empty() => {
                 Err(Some("A project's name cannot be empty.".to_owned()))
             }
-            ListPrompt::Name(Target::Thread(thread)) => Ok(self
-                .threads
-                .get(thread)
-                .filter(|listed| listed.title != typed)
-                .map(|_| ListChoice::Organize { thread: *thread, change: OrganizeAction::Rename(title) })),
-            ListPrompt::Name(Target::Project(project)) => Ok(Some(ListChoice::Rename { project: *project, title })),
+            ListPrompt::Name(target) => {
+                let target = *target;
+                self.hide_question(app);
+                self.rename(target, title, cx);
+                return None;
+            }
         };
         match chosen {
             Ok(chosen) => {
@@ -2578,7 +2536,7 @@ fn first(rows: &[Row]) -> Option<Spot> {
     thread.or(rows.first()).map(Row::spot)
 }
 
-pub fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
+fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
     match change {
         OrganizeAction::Rename(_) => ("rename", "renamed"),
         OrganizeAction::Pin => ("pin", "pinned"),
@@ -2595,7 +2553,7 @@ fn capitalized(word: &str) -> String {
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
-/// What settling or un-settling it, as the one command does, asks of its daemon.
+/// What settling or un-settling it, as the one command does, asks of its daemon to allow.
 pub(crate) fn settling(thread: &ThreadSummary) -> Action {
     if thread.place.settled.is_some() { Action::Unsettle } else { Action::Settle }
 }
@@ -2672,28 +2630,181 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     rows
 }
 
-/// Its commands act on the row chosen, so only while it has the keys.
-impl Feature for List {
-    fn available(&self, app: &App, command: Command, model: &Model) -> bool {
-        model.has_keys() && self.offers(app, command)
+impl List {
+    /// Whether the daemon was asked, which then answers to [`Feature::heard`].
+    fn organize(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut dyn Context) -> bool {
+        let message = ClientMessage::Organize { thread: thread.id, change: change.clone() };
+        let Some(ticket) = cx.ask(thread.machine, message) else { return false };
+        let leaving = match change {
+            _ if cx.model().shown() != Some(thread) => None,
+            OrganizeAction::Settle => Some(self.after(thread)),
+            OrganizeAction::Archive => Some(Vec::new()),
+            _ => None,
+        };
+        self.awaiting.insert(ticket, Awaiting::Organize { thread, change, leaving });
+        true
     }
 
-    fn title(&self, app: &App, command: Command, _: &Model) -> &'static str {
-        List::title(self, app, command)
+    fn organize_one(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut dyn Context) {
+        if !self.organize(thread, change.clone(), cx) {
+            let (_, done) = organizing(&change);
+            self.tell_of(thread, format!("Not {done}, as the daemon could not be reached."), cx);
+        }
     }
 
-    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
-        let Some((id, _)) = self.chosen_thread(app).filter(|_| self.offers(app, command)) else { return };
-        let (message, unsent) = match command {
-            Command::Retitle => (ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated"),
-            Command::Unread => (ClientMessage::MarkUnread { thread: id.id }, "Not marked unread"),
+    fn archive_settled(&mut self, app: &App, cx: &mut dyn Context) {
+        if self.shelving.is_some() {
+            return self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
+        }
+        let threads = self.on_shelf();
+        let left = threads.iter().filter_map(|at| Some((*at, self.threads.get(at)?.title.clone()))).collect();
+        self.shelving = Some(Shelving { left, ..Shelving::default() });
+        for thread in threads {
+            if !self.organize(thread, OrganizeAction::Archive, cx) {
+                self.answered_on_shelf(app, thread, &OrganizeAction::Archive, Some(UNREACHED));
+            }
+        }
+    }
+
+    fn rename(&mut self, target: Target, title: String, cx: &mut dyn Context) {
+        match target {
+            Target::Thread(thread) => {
+                if self.threads.get(&thread).is_some_and(|listed| listed.title != title) {
+                    self.organize_one(thread, OrganizeAction::Rename(title), cx);
+                }
+            }
+            Target::Project(project) => {
+                let rename = ClientMessage::RenameProject { project: project.id, title };
+                match cx.ask(project.machine, rename) {
+                    Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::RenameProject),
+                    None => self.tell("Not renamed, as the daemon could not be reached.".to_owned()),
+                }
+            }
+        }
+    }
+
+    fn act_on(&mut self, id: ThreadAt, command: Command, cx: &mut dyn Context) {
+        let Some(thread) = self.threads.get(&id) else { return };
+        let change = match command {
+            Command::Pin if thread.place.pinned.is_some() => OrganizeAction::Unpin,
+            Command::Pin => OrganizeAction::Pin,
+            Command::Settle => settle_change(thread),
+            Command::Archive => OrganizeAction::Archive,
+            Command::Unarchive => OrganizeAction::Unarchive,
+            Command::Rename => {
+                let title = thread.title.clone();
+                return self.ask(ListPrompt::Name(Target::Thread(id)), &title);
+            }
+            Command::Retitle => {
+                return self.send(id, ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated", cx);
+            }
+            Command::Unread => {
+                return self.send(id, ClientMessage::MarkUnread { thread: id.id }, "Not marked unread", cx);
+            }
             _ => return,
         };
+        self.organize_one(id, change, cx);
+    }
+
+    fn send(&mut self, id: ThreadAt, message: ClientMessage, unsent: &str, cx: &mut dyn Context) {
         if !cx.send(id.machine, message) {
             self.tell(format!("{unsent}, as the daemon could not be reached."));
         }
     }
+
+    /// Said where the user is, since a thread is settled from its page as well as from the list.
+    fn tell_of(&mut self, thread: ThreadAt, said: String, cx: &mut dyn Context) {
+        if cx.model().has_keys() {
+            self.tell(said);
+        } else {
+            cx.queue(Ask::Tell(thread, said));
+        }
+    }
 }
+
+/// Its commands act on the row chosen, so only while it has the keys, but for settling the thread the page shows.
+impl Feature for List {
+    fn available(&self, app: &App, command: Command, model: &Model) -> bool {
+        match command {
+            Command::SettleCurrent => {
+                let shown = model.shown().and_then(|id| self.summary(id));
+                shown.is_some_and(|thread| thread.allows(settling(thread)))
+            }
+            command => model.has_keys() && self.offers(app, command),
+        }
+    }
+
+    fn title(&self, app: &App, command: Command, model: &Model) -> &'static str {
+        let shown = model.shown().and_then(|id| self.summary(id));
+        match command {
+            Command::SettleCurrent if shown.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
+            command => List::title(self, app, command),
+        }
+    }
+
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+        match (command, self.chosen(app)) {
+            (Command::SettleCurrent, _) => {
+                let shown = cx.model().shown().and_then(|id| Some((id, settle_change(self.summary(id)?))));
+                if let Some((id, change)) = shown {
+                    self.organize_one(id, change, cx);
+                }
+            }
+            _ if !self.offers(app, command) => {}
+            (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
+            (Command::Rename, Some(Spot::Project(key))) => {
+                let Some((id, project)) = self.acts_on(key, cx.model().on()) else { return };
+                let title = project.title.clone();
+                self.ask(ListPrompt::Name(Target::Project(id)), &title);
+            }
+            (command, Some(Spot::Thread(id))) => self.act_on(id, command, cx),
+            _ => {}
+        }
+    }
+
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(awaited) = self.awaiting.remove(&ticket) else { return };
+        match (awaited, answer) {
+            (Awaiting::Organize { thread, change, leaving }, Answer::Said(DaemonMessage::Organized { thread: id }))
+                if *id == thread.id =>
+            {
+                self.organized(app, thread, &change);
+                if let Some(then) = leaving {
+                    cx.queue(Ask::Leave { thread, to: self.first_open(&then) });
+                }
+            }
+            (Awaiting::Organize { thread, change, .. }, Answer::Said(DaemonMessage::Refused { reason })) => {
+                if let Some(said) = self.not_organized(app, thread, &change, reason) {
+                    self.tell_of(thread, said, cx);
+                }
+            }
+            (Awaiting::Organize { thread, change: OrganizeAction::Archive, .. }, Answer::Dropped) => {
+                if let Some(shelving) = &mut self.shelving
+                    && shelving.left.remove(&thread).is_some()
+                {
+                    shelving.dropped += 1;
+                    self.shelved();
+                }
+            }
+            (Awaiting::RenameProject, Answer::Said(DaemonMessage::Project { project })) => {
+                self.update_project(machine, project.clone());
+            }
+            (Awaiting::RenameProject, Answer::Said(DaemonMessage::Refused { reason })) => {
+                self.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
+            }
+            (Awaiting::RenameProject, Answer::Dropped) => {
+                self.tell(format!("Cannot rename it: {}", shown_reason(app, DROPPED)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What settling or un-settling it, as the one command does, asks of its daemon.
+fn settle_change(thread: &ThreadSummary) -> OrganizeAction {
+    if thread.place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
