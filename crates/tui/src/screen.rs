@@ -726,13 +726,6 @@ impl Screen {
         }
     }
 
-    /// Whether the daemon was asked, which then answers once.
-    fn ask_daemon(&mut self, machine: Machine, message: ClientMessage, asked: PendingRequest) -> bool {
-        let Some(ticket) = self.daemons.ask(machine, message) else { return false };
-        self.asked.insert(ticket, asked);
-        true
-    }
-
     /// Whether the thread is being opened, asked now or before.
     fn open_thread(&mut self, id: ThreadAt) -> bool {
         let Some(ticket) = self.daemons.open(id) else { return false };
@@ -2993,8 +2986,10 @@ impl Screen {
 
     /// Of a side chat, whose deletion the list neither asked for nor tells of.
     fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
-        let delete = ClientMessage::Delete { thread: id.id, remove_worktree: false };
-        self.up(id.machine) && self.ask_daemon(id.machine, delete, PendingRequest::Delete(id.id))
+        let asked = self.up(id.machine).then(|| self.daemons.delete_thread(id, false).ok()).flatten();
+        let Some(ticket) = asked else { return false };
+        self.asked.insert(ticket, PendingRequest::Delete(id.id));
+        true
     }
 
     fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
@@ -3880,7 +3875,7 @@ impl Screen {
             return;
         }
         if let Some(turn) = ended.filter(|_| unseen)
-            && !self.daemons.send(self.on, ClientMessage::Seen { thread: id, turn })
+            && self.daemons.mark_seen(ThreadAt::new(self.on, id), turn).is_err()
         {
             return;
         }
@@ -3964,7 +3959,7 @@ impl Screen {
         let on = id.machine;
         if self.daemons.thread(id).is_some() {
             if self.up(on) && self.daemons.follows(id) {
-                self.daemons.send(on, ClientMessage::Look { thread: id.id });
+                _ = self.daemons.look_at_thread(id);
             }
             return match self.daemons.copy(id).filter(|_| self.shown_id() != Some(id)) {
                 Some(thread) => self.show_thread(app, on, thread),

@@ -23,7 +23,7 @@ use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    Action, ClientMessage, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
+    Action, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
     PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
     ThreadSummary, UncommittedCounts,
 };
@@ -1494,7 +1494,7 @@ impl List {
             };
             self.confirming = Some(confirmation);
             if let Some(id) = asks
-                && !cx.send(id.machine, ClientMessage::Worktree { thread: id.id })
+                && cx.daemons().find_removable_worktree(id).is_err()
             {
                 self.unasked();
             }
@@ -2521,8 +2521,8 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
 impl List {
     /// Whether the daemon was asked, which then answers to [`Feature::heard`].
     fn organize(&mut self, thread: ThreadAt, change: OrganizeAction, cx: &mut dyn Context) -> bool {
-        let message = ClientMessage::Organize { thread: thread.id, change: change.clone() };
-        let Some(ticket) = cx.ask(thread.machine, message) else { return false };
+        let Ok(ticket) = cx.daemons().organize_thread(thread, change.clone()) else { return false };
+        cx.hear(ticket);
         let leaving = match change {
             _ if cx.model().shown() != Some(thread) => None,
             OrganizeAction::Settle => Some(self.after(thread)),
@@ -2561,13 +2561,13 @@ impl List {
                     self.organize_one(thread, OrganizeAction::Rename(title), cx);
                 }
             }
-            Target::Project(project) => {
-                let rename = ClientMessage::RenameProject { project: project.id, title };
-                match cx.ask(project.machine, rename) {
-                    Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::RenameProject),
-                    None => self.tell("Not renamed, as the daemon could not be reached.".to_owned()),
+            Target::Project(project) => match cx.daemons().rename_project(project, title) {
+                Ok(ticket) => {
+                    cx.hear(ticket);
+                    self.awaiting.insert(ticket, Awaiting::RenameProject);
                 }
-            }
+                Err(_) => self.tell("Not renamed, as the daemon could not be reached.".to_owned()),
+            },
         }
     }
 
@@ -2585,9 +2585,12 @@ impl List {
             }
             Command::TurnIntoProject => {
                 let title = thread.title.clone();
-                match cx.ask(id.machine, ClientMessage::ProjectFromThread { thread: id.id }) {
-                    Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::TurnIntoProject(title)),
-                    None => self.tell("Not turned into a project, as the daemon could not be reached.".to_owned()),
+                match cx.daemons().make_project_from(id) {
+                    Ok(ticket) => {
+                        cx.hear(ticket);
+                        self.awaiting.insert(ticket, Awaiting::TurnIntoProject(title));
+                    }
+                    Err(_) => self.tell("Not turned into a project, as the daemon could not be reached.".to_owned()),
                 }
                 return;
             }
@@ -2599,36 +2602,42 @@ impl List {
             }
             Command::Delete => return self.ask_delete(app, Target::Thread(id), cx),
             Command::Retitle => {
-                return self.send(id, ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated", cx);
+                let sent = cx.daemons().regenerate_title(id).is_ok();
+                return self.sent(sent, "Not regenerated");
             }
             Command::Unread => {
-                return self.send(id, ClientMessage::MarkUnread { thread: id.id }, "Not marked unread", cx);
+                let sent = cx.daemons().mark_unread(id).is_ok();
+                return self.sent(sent, "Not marked unread");
             }
             _ => return,
         };
         self.organize_one(id, change, cx);
     }
 
-    fn send(&mut self, id: ThreadAt, message: ClientMessage, unsent: &str, cx: &mut dyn Context) {
-        if !cx.send(id.machine, message) {
+    fn sent(&mut self, sent: bool, unsent: &str) {
+        if !sent {
             self.tell(format!("{unsent}, as the daemon could not be reached."));
         }
     }
 
     fn ask_deletion(&mut self, thread: ThreadAt, remove_worktree: bool, cx: &mut dyn Context) {
-        match cx.ask(thread.machine, ClientMessage::Delete { thread: thread.id, remove_worktree }) {
-            Some(ticket) => {
+        match cx.daemons().delete_thread(thread, remove_worktree) {
+            Ok(ticket) => {
+                cx.hear(ticket);
                 self.awaiting.insert(ticket, Awaiting::Delete(thread));
                 self.deleting(thread, remove_worktree);
             }
-            None => self.tell("Not deleted, as the daemon could not be reached.".to_owned()),
+            Err(_) => self.tell("Not deleted, as the daemon could not be reached.".to_owned()),
         }
     }
 
     fn add(&mut self, machine: Machine, folder: String, cx: &mut dyn Context) {
-        match cx.ask(machine, ClientMessage::AddProject { folder: folder.clone() }) {
-            Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::AddProject(folder)),
-            None => self.tell("Not added, as the daemon could not be reached.".to_owned()),
+        match cx.daemons().add_project(machine, folder.clone()) {
+            Ok(ticket) => {
+                cx.hear(ticket);
+                self.awaiting.insert(ticket, Awaiting::AddProject(folder));
+            }
+            Err(_) => self.tell("Not added, as the daemon could not be reached.".to_owned()),
         }
     }
 
@@ -2723,7 +2732,8 @@ impl Feature for List {
             }
             (Command::NewWithoutProject, _) => {
                 let Some(machine) = cx.model().starts_alone() else { return };
-                if let Some(ticket) = cx.ask(machine, ClientMessage::NoProject) {
+                if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
+                    cx.hear(ticket);
                     self.awaiting.insert(ticket, Awaiting::NoProject);
                 }
             }

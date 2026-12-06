@@ -17,7 +17,7 @@ use crate::message_box;
 use crate::page;
 use crate::theme::{self, Themed};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, ItemId, ItemKind, Thread};
+use lithium_protocol::{ItemId, ItemKind, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -364,10 +364,9 @@ impl ChildPane {
 
     /// Its pane closes once the daemon is asked. Its answer comes to a pane gone, so is heard by none.
     fn delete(&self, cx: &mut dyn Context) {
-        let message = ClientMessage::Delete { thread: self.id.id, remove_worktree: false };
-        if !cx.model().up(self.id.machine) || cx.request(self.id.machine, message).is_none() {
-            return cx.note("Not deleted, as the daemon could not be reached.".to_owned());
-        }
+        let asked = cx.model().up(self.id.machine).then(|| cx.daemons().delete_thread(self.id, false).ok()).flatten();
+        let Some(ticket) = asked else { return cx.note("Not deleted, as the daemon could not be reached.".to_owned()) };
+        cx.hear(ticket);
         cx.close();
     }
 
@@ -384,7 +383,7 @@ impl ChildPane {
         }
         if text.trim().is_empty() {
             if holds_queue {
-                cx.send(self.id.machine, ClientMessage::Resume { thread: self.id.id });
+                _ = cx.daemons().resume_thread(self.id);
             }
             return;
         }
