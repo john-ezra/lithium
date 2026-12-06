@@ -1240,7 +1240,7 @@ impl CompanionPane for PullRequestPane {
         Reach::PULL_REQUEST
     }
 
-    fn engaged(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn engaged(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.read_again(app, around);
     }
 
@@ -1278,7 +1278,7 @@ impl CompanionPane for PullRequestPane {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        around: &companions::PaneSurroundings,
+        around: &mut companions::PaneSurroundings,
     ) -> Option<PaneOutcome> {
         match message {
             DaemonMessage::PullRequest { pull_request, .. } => {
@@ -1297,7 +1297,7 @@ impl CompanionPane for PullRequestPane {
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
     /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &companions::PaneSurroundings) -> PaneOutcome {
+    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) -> PaneOutcome {
         match event {
             ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
                 if PullRequestId::named(host, repository, *number) == self.id =>
@@ -1351,13 +1351,13 @@ impl CompanionPane for PullRequestPane {
         );
     }
 
-    fn disconnected(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn disconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.changes_unanswered(app, DROPPED);
         self.act_unanswered(app, DROPPED);
         self.refocus(app, around);
     }
 
-    fn reconnected(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn reconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.read_again(app, around);
     }
 }

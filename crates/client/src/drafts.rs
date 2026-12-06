@@ -4,7 +4,8 @@
 //! logged.
 //!
 //! The app tells [`Drafts::keep`] of each change to a box, and the library writes the draft once typing pauses, on a
-//! thread of its own, so that no app keeps a timer for it and a keystroke never waits on the disk.
+//! thread of its own, so that no app keeps a timer for it and a keystroke never waits on the disk. What is due is
+//! written as the drafts are dropped.
 
 use crate::comments::Comment;
 use crate::files::write_whole;
@@ -111,7 +112,7 @@ impl Drafts {
         self.0.known.borrow_mut().insert(thread, typed);
     }
 
-    /// Called before the app ends.
+    /// What is due is written now, for an app that ends without dropping the drafts.
     pub fn flush(&self) {
         self.0.disk.write_due();
     }
@@ -124,6 +125,7 @@ impl Drafts {
 
 impl Drop for Local {
     fn drop(&mut self) {
+        self.disk.write_due();
         self.disk.due().ended = true;
         self.disk.changed.notify_one();
     }

@@ -1,0 +1,112 @@
+//! What the user has chosen for a new thread before its first message is sent: where it starts, on which agent and
+//! model, and whether in a worktree of its own. What is typed for it is its draft in [`crate::unsent::Unsent`]. What it
+//! would start on is worked out from these choices, what its machine's daemon offers, and its project's defaults.
+
+use crate::daemons::DaemonOffer;
+use lithium_protocol::{BranchList, DefaultModel, Defaults, NewWorktree, RememberedChoice, RuntimeMode, Selection};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewThread {
+    /// Empty until a folder is chosen.
+    pub folder: String,
+    /// Outranks every default.
+    pub named: Option<String>,
+    /// The agent and choice of the page left for this one, which rank below the project's own default.
+    pub carried: Option<(String, Option<Selection>)>,
+    pub choice: Option<Selection>,
+    /// `None` until the user chooses: the mode of its machine's new threads.
+    pub mode: Option<RuntimeMode>,
+    pub plan: Option<bool>,
+    /// The branch a new worktree starts from, where the user chose one.
+    pub base: Option<String>,
+    pub worktree: bool,
+    /// The new worktree's branch as typed, which the daemon names where it is empty.
+    pub branch: String,
+}
+
+impl NewThread {
+    pub fn with(named: Option<String>, carried: Option<(String, Option<Selection>)>, folder: String) -> Self {
+        Self { folder, named, carried, ..Self::default() }
+    }
+
+    pub fn named(agent: Option<String>, folder: String) -> Self {
+        Self::with(agent, None, folder)
+    }
+
+    pub fn carried(agent: Option<String>, selection: Option<Selection>, folder: String) -> Self {
+        Self::with(None, agent.map(|agent| (agent, selection)), folder)
+    }
+
+    /// The agent it would start on, with `offered` its machine's offer and `defaults` its project's.
+    pub fn agent(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<String> {
+        let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
+        let known = |agent: &String| names.contains(agent);
+        let default = defaults.model.as_ref().map(|model| model.agent.clone());
+        self.named
+            .clone()
+            .or_else(|| default.filter(known))
+            .or_else(|| Some(self.carried.as_ref()?.0.clone()))
+            .or_else(|| offered?.last_agent.clone().filter(known))
+            .or_else(|| names.first().cloned())
+    }
+
+    /// What it would run on; `None` where its agent does not take the user's choice.
+    pub fn selection(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<Selection> {
+        let agent = self.agent(offered, defaults)?;
+        let carried = self.carried.as_ref().filter(|(carried, _)| *carried == agent);
+        let carried = carried.and_then(|(_, selection)| selection.as_ref());
+        let starts = starts_on(offered?, &agent, defaults, carried)?;
+        let (mode, plan) = (self.mode.unwrap_or(starts.mode), self.plan.unwrap_or(starts.plan));
+        let chosen = self.choice.clone().unwrap_or(starts);
+        Some(Selection { mode, plan, ..chosen })
+    }
+
+    /// The branch a new worktree would start from, with `branches` its folder's. `None`, until the daemon has listed
+    /// them, stands for the commit the folder is at.
+    pub fn base(&self, branches: Option<&BranchList>) -> Option<String> {
+        if let Some(base) = &self.base {
+            return Some(base.clone());
+        }
+        let Some(BranchList::Listed { branches }) = branches else { return None };
+        let found =
+            branches.iter().find(|branch| branch.default).or_else(|| branches.iter().find(|branch| branch.current));
+        found.map(|branch| branch.name.clone())
+    }
+
+    /// The worktree it would be made in, where it wants one.
+    pub fn worktree(&self, branches: Option<&BranchList>) -> Option<NewWorktree> {
+        let branch = Some(self.branch.trim().to_owned()).filter(|branch| !branch.is_empty());
+        self.worktree.then(|| NewWorktree { branch, base: self.base(branches) })
+    }
+
+    /// To `folder` on a machine whose daemon `runs` some agents, keeping what was chosen of those.
+    pub(crate) fn moved(&mut self, folder: String, runs: impl Fn(&String) -> bool) {
+        self.named = self.named.take().filter(&runs);
+        self.choice = self.choice.take().filter(|_| self.named.is_some());
+        self.carried = self.carried.take().filter(|(agent, _)| runs(agent));
+        (self.folder, self.base) = (folder, None);
+    }
+}
+
+/// What a new thread on `agent` starts on before the user chooses, with `carried` the choice of the page left for it;
+/// `None` where the agent does not take the user's choice.
+pub(crate) fn starts_on(
+    offered: &DaemonOffer,
+    agent: &str,
+    defaults: &Defaults,
+    carried: Option<&Selection>,
+) -> Option<Selection> {
+    if !offered.choosing.iter().any(|choosing| choosing == agent) {
+        return None;
+    }
+    let own = defaults.model.as_ref().filter(|model| model.agent == agent);
+    let own = own.map(|DefaultModel { model, options, .. }| Selection {
+        model: Some(model.clone()),
+        options: options.clone(),
+        ..Selection::default()
+    });
+    let remembered = || offered.remembered.get(agent).map(RememberedChoice::selection);
+    let started = own.or_else(|| carried.cloned()).or_else(remembered).unwrap_or_default();
+    let plan = carried.is_some_and(|carried| carried.plan);
+    Some(Selection { mode: defaults.mode.unwrap_or(offered.default_mode), plan, ..started })
+}
