@@ -15,7 +15,7 @@ use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrol
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Keyed, Lent, Model, Owner};
+use crate::feature::{self, Ask, Context, Feature, Keyed, Lent, Listed, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -1142,13 +1142,7 @@ impl Screen {
             DaemonMessage::ProjectRemoved { project } => {
                 self.project_gone(app, ProjectAt::new(machine, *project));
                 self.list.remove_project(ProjectAt::new(machine, *project));
-                match asked {
-                    Some(PendingRequest::RemoveProject(asked)) if asked == *project => {
-                        self.list.removed(ProjectAt::new(machine, asked));
-                    }
-                    Some(PendingRequest::RemoveProject(asked)) => self.list.not_removed(ProjectAt::new(machine, asked)),
-                    _ => {}
-                }
+                self.list.removed(ProjectAt::new(machine, *project));
                 self.list_changed(app);
             }
             DaemonMessage::Organized { .. } => self.list_changed(app),
@@ -1930,7 +1924,8 @@ impl Screen {
             Owner::Shell => self.shell_works(app, command),
             _ if self.shows_list_first(command) => {
                 // As it will be once shown, with the keys and over the page.
-                let model = Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: false });
+                let model = Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: false })
+                    .standing(self.starting(), Some(Listed::Projects(self.list.chosen_project())));
                 !self.starting() && self.list.available(app, command, &model)
             }
             owner => {
@@ -1958,7 +1953,6 @@ impl Screen {
         match command {
             Command::Palette => !in_terminal && self.over.dialog != Some(DialogKind::Search),
             Command::Keys => !in_terminal && self.over.dialog != Some(DialogKind::Keys),
-            Command::Settings => !self.starting(),
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::Kept => self.daemons.unsent().kept_count() > 0,
@@ -2122,7 +2116,6 @@ impl Screen {
         match command {
             Command::Palette => self.show_search(app, DialogKind::Search),
             Command::Keys => self.show_search(app, DialogKind::Keys),
-            Command::Settings => self.open_settings(app, None),
             Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone() {
@@ -2313,6 +2306,12 @@ impl Screen {
 
     fn model(&self) -> Model<'_> {
         Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: self.keys_in().is_some() })
+            .standing(self.starting(), self.listed())
+    }
+
+    fn listed(&self) -> Option<Listed> {
+        let shows = |archive| if archive { Listed::Archive } else { Listed::Projects(self.list.chosen_project()) };
+        (self.place() == CommandPlace::List).then(|| shows(self.list.shows_archive()))
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -2393,7 +2392,8 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         let (on, _) = self.placing(&instance)?;
-        let model = Model::new(&self.daemons, on, self.shown_id(), self.keyed(&instance));
+        let model = Model::new(&self.daemons, on, self.shown_id(), self.keyed(&instance))
+            .standing(self.starting(), self.listed());
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
             Instance::Pane(opened) => self.companions.there(*opened)?.feature().map(|feature| read(feature, &model)),
@@ -2412,7 +2412,7 @@ impl Screen {
     ) -> Reached {
         let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
         let (shown, keyed) = (self.shown_id(), self.keyed(instance));
-        let mut cx = Lent::new(Model::new(&self.daemons, on, shown, keyed));
+        let mut cx = Lent::new(Model::new(&self.daemons, on, shown, keyed).standing(self.starting(), self.listed()));
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -2459,7 +2459,9 @@ impl Screen {
 
     /// `from` is the feature that asked.
     fn carry_out(&mut self, app: &App, from: &Instance, asks: Vec<Ask>) {
+        let mut list_changed = false;
         for ask in asks {
+            list_changed |= matches!(ask, Ask::Removing(_) | Ask::NotRemoved(_) | Ask::ListSays(_));
             match ask {
                 Ask::Close => match from {
                     Instance::Dialog(kind) if self.over.dialog == Some(*kind) => self.put_away(app),
@@ -2497,7 +2499,14 @@ impl Screen {
                 }
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
+                Ask::ChooseDefaults(project) => self.show_defaults(app, project),
+                Ask::Removing(project) => self.list.removing(app, project),
+                Ask::NotRemoved(project) => self.list.not_removed(project),
+                Ask::ListSays(said) => self.list.tell(said),
             }
+        }
+        if list_changed {
+            self.list_changed(app);
         }
     }
 
@@ -3940,12 +3949,6 @@ impl Screen {
         self.cover(app, DialogKind::Settings);
     }
 
-    fn project_settings(&mut self, app: &App, id: ProjectAt) {
-        self.open_settings(app, Some(Section::Projects));
-        self.dialogs.borrow_mut().settings.choose(Act::Project(id));
-        self.settings_act(app, Act::Project(id));
-    }
-
     fn show_apart(&mut self, app: &App, apart: SeparatePage) {
         match apart {
             SeparatePage::Keys => self.show_search(app, DialogKind::Keys),
@@ -4001,11 +4004,8 @@ impl Screen {
             Act::Writer => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
-            Act::Remove(project) => {
-                if !self.remove_project(app, project) {
-                    self.dialogs.borrow_mut().settings.tell("Not removed, as the daemon could not be reached.");
-                }
-            }
+            // Asked of the daemon by Settings itself.
+            Act::Remove(_) => {}
         }
         self.draw_over(app);
     }
@@ -5256,27 +5256,21 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = self.list_here(&folder, agent.as_deref(), project);
-        let shell = |command| (keys::entry_of(command).owner == Owner::Shell).then(|| self.works(app, command));
-        let elsewhere = match self.pressed(key, shell) {
+        let theirs = |command| {
+            let owner = keys::entry_of(command).owner;
+            (!matches!(owner, Owner::List | Owner::Screen)).then(|| self.works(app, command))
+        };
+        let elsewhere = match self.pressed(key, theirs) {
             KeyResolution::Runs(command) => Some(command),
             KeyResolution::Idle | KeyResolution::Unbound => None,
         };
-        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id(), self.keyed(&Instance::List)));
+        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.keyed(&Instance::List));
+        let mut cx = Lent::new(model.standing(self.starting(), self.listed()));
         let chosen = self.list.key(app, key, &here, elsewhere, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::List, asks);
         self.list_chose(app, chosen);
         true
-    }
-
-    /// Whether the daemon was asked.
-    fn remove_project(&mut self, app: &App, project: ProjectAt) -> bool {
-        let remove = ClientMessage::RemoveProject { project: project.id };
-        let asked = self.ask_daemon(project.machine, remove, PendingRequest::RemoveProject(project.id));
-        if asked {
-            self.list.removing(app, project);
-        }
-        asked
     }
 
     fn list_chose(&mut self, app: &App, chosen: Option<ListChoice>) {
@@ -5286,7 +5280,6 @@ impl Screen {
                 let new = self.new_from_here(machine, agent, folder);
                 _ = self.show_page(app, machine, Showing::New(Box::new(new)));
             }
-            Some(ListChoice::Defaults(project)) => return self.project_settings(app, project),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
             Some(ListChoice::Run(command)) => return self.run(app, command),
             None => {}
@@ -5575,22 +5568,10 @@ impl Screen {
                     _ => self.note(said),
                 }
             }
-            PendingRequest::SetDefaults => {
-                self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
-            }
             PendingRequest::SetActions => {
                 let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
                 self.dialogs.borrow_mut().settings.tell(&said);
                 self.draw_over(app);
-            }
-            PendingRequest::RemoveProject(id) => {
-                self.list.not_removed(ProjectAt::new(machine, id));
-                let said = format!("Cannot remove it: {}", shown_reason(app, reason));
-                if self.over.dialog == Some(DialogKind::Settings) {
-                    self.dialogs.borrow_mut().settings.tell(&said);
-                    self.draw_over(app);
-                }
-                self.list.tell(said);
             }
             PendingRequest::ChangeAccount if machine == self.dialogs.borrow().accounts.on() => {
                 self.dialogs.borrow_mut().accounts.tell(app, reason);
@@ -5995,7 +5976,6 @@ impl Screen {
             if let PendingRequest::Thread(_)
             | PendingRequest::SideChat(_)
             | PendingRequest::NoProject
-            | PendingRequest::SetDefaults
             | PendingRequest::SetActions = asked
             {
                 self.refused(app, machine, asked, DROPPED);
@@ -6429,7 +6409,6 @@ impl DialogSurroundings for Screen {
 
     fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool {
         let asked = match awaited {
-            DialogRequest::SetDefaults => PendingRequest::SetDefaults,
             DialogRequest::SetActions => PendingRequest::SetActions,
             DialogRequest::ChangeAccount => PendingRequest::ChangeAccount,
         };

@@ -279,7 +279,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     in_list(owned(Owner::List, entry(Command::Retitle, "thread.regenerateTitle", &["g"], CommandPlace::List, "regenerate title", "Regenerate title", &["regenerate", "title"]))),
     in_list(owned(Owner::List, entry(Command::Pin, "thread.pin", &["p"], CommandPlace::List, "pin", "Pin thread", &["pin", "unpin", "favorite"]))),
     in_list(owned(Owner::List, entry(Command::Settle, "thread.settle", &["s"], CommandPlace::List, "settle", "Settle thread", &["settle", "done"]))),
-    in_list(entry(Command::Defaults, "project.defaults", &["s"], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"])),
+    in_list(owned(Owner::Dialog(DialogKind::Settings), entry(Command::Defaults, "project.defaults", &["s"], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]))),
     in_list(owned(Owner::List, entry(Command::Archive, "thread.archive", &["e"], CommandPlace::List, "archive", "Archive thread", &["archive", "settled"]))),
     in_list(owned(Owner::List, entry(Command::ArchiveSettled, "thread.archiveSettled", &["shift+e"], CommandPlace::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"]))),
     in_list(owned(Owner::List, entry(Command::Unread, "thread.markUnread", &["u"], CommandPlace::List, "mark unread", "Mark unread", &["unread"]))),
@@ -288,7 +288,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     in_list(owned(Owner::List, from_page(entry(Command::AddProject, "project.add", &["a"], CommandPlace::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])))),
     owned(Owner::Shell, first(entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
     owned(Owner::Shell, first(entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
-    in_list(first(entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]))),
+    in_list(owned(Owner::Dialog(DialogKind::Settings), first(entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"])))),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 

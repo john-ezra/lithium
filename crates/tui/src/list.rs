@@ -44,9 +44,8 @@ pub enum ListChoice {
         agent: Option<String>,
         folder: String,
     },
-    Defaults(ProjectAt),
     LeftArchive,
-    /// The command is the list's, and runs as every feature's does, through the shell.
+    /// The command runs as every feature's does, through the shell: the list's own, or another's its key ran.
     Run(Command),
 }
 
@@ -999,6 +998,16 @@ impl List {
         self.family().children(id).iter().filter(running).count()
     }
 
+    /// The project whose row is chosen, on the page's machine where it has one there.
+    pub fn chosen_project(&self) -> Option<ProjectAt> {
+        let Spot::Project(key) = self.cursor? else { return None };
+        Some(self.acts_on(key, self.page.machine)?.0)
+    }
+
+    pub fn shows_archive(&self) -> bool {
+        self.archive
+    }
+
     pub fn lists_projects(&self) -> bool {
         !self.projects.is_empty()
     }
@@ -1320,7 +1329,7 @@ impl List {
         matches!(self.asking, Some(ListPrompt::Folder(_) | ListPrompt::Name(_)))
     }
 
-    /// `elsewhere` is the command of the shell's that the key runs, if one does, which the list gives it to run.
+    /// `elsewhere` is the command of another feature's that the key runs, if one does, which the list gives it to run.
     pub fn key(
         &mut self,
         app: &App,
@@ -1435,12 +1444,10 @@ impl List {
         let project = matches!(chosen, Some(Spot::Project(_)));
         let shown = !self.archive;
         match command {
-            Command::Settings => shown,
             Command::NewWithoutProject => here.alone,
             Command::NewThread => {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
-            Command::Defaults => shown && project,
             command if entry_of(command).owner == Owner::List => self.offers(app, command),
             _ => false,
         }
@@ -1506,9 +1513,6 @@ impl List {
                 Some(new(id.machine, here.agent, &project.folder))
             }
             (Command::NewThread, None) => Some(new(here.machine, here.agent, here.folder)),
-            (Command::Defaults, Some(Spot::Project(key))) => {
-                Some(ListChoice::Defaults(self.acts_on(key, here.machine)?.0))
-            }
             _ => None,
         }
     }

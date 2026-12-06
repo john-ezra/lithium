@@ -73,6 +73,16 @@ pub struct Model<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     keys: Keyed,
+    starting: bool,
+    listed: Option<Listed>,
+}
+
+/// What the projects list shows, where it has the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// The projects and their threads, with the project whose row is chosen, if a project's is.
+    Projects(Option<ProjectAt>),
+    Archive,
 }
 
 /// Where the keys are, as told to the feature asked.
@@ -87,7 +97,13 @@ pub struct Keyed {
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
     pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
-        Self { daemons, on, shown, keys }
+        Self { daemons, on, shown, keys, starting: false, listed: None }
+    }
+
+    /// As the screen stands besides the thread shown: whether the page's new thread is starting, and what the list
+    /// shows where it has the keys.
+    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
+        Self { starting, listed, ..self }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -111,6 +127,15 @@ impl<'a> Model<'a> {
 
     pub fn pane_has_keys(&self) -> bool {
         self.keys.pane
+    }
+
+    /// Whether the page's new thread is starting, holding its first message.
+    pub fn starting(&self) -> bool {
+        self.starting
+    }
+
+    pub fn listed(&self) -> Option<Listed> {
+        self.listed
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -185,6 +210,13 @@ pub enum Ask {
     /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
     /// there, and else the page shows the project's newest thread, or a new thread in it.
     Enter(ProjectAt),
+    /// The chooser shows over what shows, choosing the project's defaults for its new threads.
+    ChooseDefaults(ProjectAt),
+    /// The list shows the project as being removed, until [`Ask::NotRemoved`] or the daemon's word that it was.
+    Removing(ProjectAt),
+    NotRemoved(ProjectAt),
+    /// The projects list says this, as it does what it was told of its own.
+    ListSays(String),
 }
 
 /// Lent to a feature for one call.
