@@ -7,6 +7,7 @@
 //! tells the app something was heard, and commands in.
 
 mod catch_up;
+mod commands;
 pub mod comments;
 pub mod daemons;
 pub mod drafts;

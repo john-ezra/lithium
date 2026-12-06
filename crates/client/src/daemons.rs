@@ -87,7 +87,10 @@ impl Daemon {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotSent {
     /// The system gave nothing random to name it by. `reason` is in the system's own words.
-    Unnamed { reason: String },
+    Unnamed {
+        reason: String,
+    },
+    Down,
 }
 
 impl From<io::Error> for NotSent {
@@ -100,6 +103,7 @@ impl fmt::Display for NotSent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unnamed { reason } => formatter.write_str(reason),
+            Self::Down => formatter.write_str("down"),
         }
     }
 }
