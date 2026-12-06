@@ -366,6 +366,7 @@ pub fn build(
             named: page_keys,
             asked: HashMap::new(),
             queued: Vec::new(),
+            removal_asked: false,
             turn: 0,
         })
     });
@@ -857,6 +858,8 @@ struct Screen {
     asked: HashMap<Ticket, PendingRequest>,
     /// What the dialog lent out asked of the screen, carried out once it is given back.
     queued: Vec<Ask>,
+    /// Whether the dialog lent out asked for a project's removal, which the projects list shows once it is given back.
+    removal_asked: bool,
     /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
@@ -3827,6 +3830,9 @@ impl Screen {
         let made = lent(&mut dialogs.borrow_mut(), self);
         let asks = std::mem::take(&mut self.queued);
         self.carry_out(app, &Instance::Dialog(kind), asks);
+        if std::mem::take(&mut self.removal_asked) {
+            self.draw_threads(app);
+        }
         made
     }
 
@@ -6327,6 +6333,13 @@ impl Context for Screen {
 
     fn queue(&mut self, ask: Ask) {
         self.queued.push(ask);
+    }
+
+    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
+        let ticket = self.daemons.remove_project(project, named)?;
+        self.queue(Ask::Hear(ticket, Some(project.machine)));
+        self.removal_asked = true;
+        Some(ticket)
     }
 }
 
