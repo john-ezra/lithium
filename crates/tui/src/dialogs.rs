@@ -20,7 +20,7 @@ use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
 use crate::schedules::Schedules;
 use crate::search::Search;
-use crate::settings::{Act, SeparatePage, Settings, SettingsValues};
+use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
 use lithium_client::daemons::Daemons;
@@ -53,6 +53,20 @@ pub enum DialogKind {
     Setup,
     Machines,
     Settings,
+}
+
+/// A dialog opened with something to show, as another feature asks: read only by the dialog it names.
+pub enum DialogOpen {
+    /// At the section.
+    Settings(Section),
+}
+
+impl DialogOpen {
+    pub fn kind(&self) -> DialogKind {
+        match self {
+            Self::Settings(_) => DialogKind::Settings,
+        }
+    }
 }
 
 pub trait Dialog {
@@ -264,6 +278,16 @@ impl Dialogs {
             setup,
             machines,
             settings,
+        }
+    }
+
+    /// The dialog `open` names takes what it is to show, once it covers the page.
+    pub fn open(&mut self, open: DialogOpen) -> DialogOutcome {
+        match open {
+            DialogOpen::Settings(section) => {
+                let chosen = self.settings.enter(section);
+                self.settings.chose(chosen)
+            }
         }
     }
 

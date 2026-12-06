@@ -14,7 +14,7 @@ use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
-use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
+use crate::dialogs::{DialogKind, DialogOpen, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
 use crate::feature::{self, Ask, Context, Feature, Lent, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -2489,10 +2489,12 @@ impl Screen {
                     self.find_waiting(app);
                 }
                 Ask::New { machine, folder, text } => self.new_with(app, machine, folder, text),
-                Ask::Prepare(kind, prepare) => {
-                    if self.over.dialog == Some(kind) {
-                        self.drive(app, kind, |dialogs, around| prepare(app, dialogs, around));
+                Ask::OpenDialog(open) => {
+                    let kind = open.kind();
+                    if self.over.dialog != Some(kind) {
+                        self.cover(app, kind);
                     }
+                    self.drive(app, kind, |dialogs, _| dialogs.open(open));
                 }
             }
         }
@@ -3880,10 +3882,7 @@ impl Screen {
         self.dialogs.borrow_mut().settings.open(at.unwrap_or(Section::General), from_list);
         self.cover(app, DialogKind::Settings);
         if let Some(section) = at {
-            self.drive(app, DialogKind::Settings, |dialogs, _| {
-                let chosen = dialogs.settings.enter(section);
-                dialogs.settings.chose(chosen)
-            });
+            self.drive(app, DialogKind::Settings, |dialogs, _| dialogs.open(DialogOpen::Settings(section)));
         }
     }
 

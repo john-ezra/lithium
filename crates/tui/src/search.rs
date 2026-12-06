@@ -1,6 +1,6 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
+use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
@@ -281,7 +281,6 @@ impl Search {
         self.typed
     }
 
-    /// `None` where nothing is to be asked.
     /// Asks the page's daemon what matches, once the typing has paused.
     pub fn due(&mut self, typed: u64, cx: &mut dyn Context) {
         if typed != self.typed {
@@ -748,11 +747,7 @@ impl Dialog for Search {
             Some(SearchChoice::Settings(section)) => {
                 around.close();
                 around.queue(Ask::Run(Command::Settings));
-                let enter = move |_: &App, dialogs: &mut Dialogs, _: &mut dyn DialogSurroundings| {
-                    let chosen = dialogs.settings.enter(section);
-                    dialogs.settings.chose(chosen)
-                };
-                Ask::Prepare(DialogKind::Settings, Box::new(enter))
+                Ask::OpenDialog(DialogOpen::Settings(section))
             }
             // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
             Some(SearchChoice::Open(_) | SearchChoice::Find { .. } | SearchChoice::Project(_)) if around.starting() => {

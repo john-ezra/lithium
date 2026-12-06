@@ -9,7 +9,7 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
-use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
+use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
@@ -174,12 +174,9 @@ pub enum Ask {
         folder: String,
         text: Option<String>,
     },
-    /// Done to the dialog of that kind, where it shows, as one dialog opens another with something to show.
-    Prepare(DialogKind, Prepare),
+    /// The dialog the opening names shows what it says, covering the page first where it does not show.
+    OpenDialog(DialogOpen),
 }
-
-/// Lent the dialogs as a dialog is, so that it may reach the one it prepares.
-pub type Prepare = Box<dyn FnOnce(&App, &mut Dialogs, &mut dyn DialogSurroundings) -> DialogOutcome>;
 
 /// Lent to a feature for one call.
 pub trait Context {
