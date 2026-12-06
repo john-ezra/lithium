@@ -1,10 +1,11 @@
 //! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::feature::{Ask, Context};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Hint, Reach};
 use crate::panes::Companion;
 use crate::window::Window;
 use opentui::input::KeyEvent;
@@ -131,22 +132,23 @@ impl CompanionPane for Launcher {
         ("Here, in the new pane", Vec::new())
     }
 
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal])
+    fn kind(&self) -> Reach {
+        Reach::LAUNCHER
     }
 
-    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        let launched = Launcher::key(self, key);
-        (!key.matches("ctrl+c"), PaneOutcome::Launch(launched))
+    fn key(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+        match Launcher::key(self, key) {
+            Some(LauncherChoice::Back) => around.close(),
+            Some(LauncherChoice::Chose(chosen)) if chosen != Companion::Launcher => {
+                around.queue(Ask::OpenPane(chosen));
+            }
+            _ => around.draw_panes(),
+        }
+        !key.matches("ctrl+c")
     }
 
-    fn point(
-        &mut self,
-        _app: &App,
-        row: RowClick,
-        _around: &mut PaneSurroundings,
-    ) -> (Option<PointerAction>, PaneOutcome) {
-        (Launcher::point(self, row), PaneOutcome::Nothing)
+    fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
+        Launcher::point(self, row)
     }
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {

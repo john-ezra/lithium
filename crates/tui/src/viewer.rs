@@ -5,15 +5,15 @@
 //! and keeps no list of matches.
 
 use crate::click::Clicks;
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
-use crate::feature::{Context, Feature, Model};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
-use crate::links;
+use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -724,33 +724,37 @@ impl CompanionPane for FilePane {
         ("Here, in the file", self.named.all())
     }
 
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal, Command::Find])
+    fn kind(&self) -> Reach {
+        Reach::FILE
     }
 
     fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        let done = match FilePane::key(self, app, key) {
-            Some(ViewerRequest::Close) => return (true, PaneOutcome::Close),
-            Some(ViewerRequest::Read) => {
-                self.read(app, around);
-                PaneOutcome::Draw
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+        match FilePane::key(self, app, key) {
+            Some(ViewerRequest::Close) => {
+                around.close();
+                return true;
             }
+            Some(ViewerRequest::Read) => self.read(app, around),
             Some(ViewerRequest::Edit(line)) => {
-                let Some(thread) = around.thread() else { return (true, PaneOutcome::Nothing) };
-                PaneOutcome::Edit(links::local(&thread.folder, &self.id.path()), line)
+                if around.thread().is_none() {
+                    return true;
+                }
+                let target = Target::File { path: self.id.path(), line: Some(line) };
+                around.queue(Ask::Follow { target, elsewhere: true });
             }
-            None => PaneOutcome::Draw,
-        };
-        (!key.matches("ctrl+c"), done)
+            None => {}
+        }
+        around.draw();
+        !key.matches("ctrl+c")
     }
 
-    fn paste(&mut self, app: &App, text: &str) -> PaneOutcome {
+    fn paste(&mut self, app: &App, text: &str, around: &mut PaneSurroundings) {
         FilePane::paste(self, app, text);
-        PaneOutcome::Draw
+        around.draw();
     }
 
     fn receive(
@@ -759,14 +763,18 @@ impl CompanionPane for FilePane {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        _around: &mut PaneSurroundings,
-    ) -> Option<PaneOutcome> {
+        around: &mut PaneSurroundings,
+    ) -> bool {
         let said = match message {
             DaemonMessage::File { text, .. } => Ok(text.as_str()),
             DaemonMessage::NoFile { reason, .. } => Err(reason.as_str()),
-            _ => return None,
+            _ => return false,
         };
-        self.answered(app, ticket, said, &self.id.path()).then_some(PaneOutcome::Draw)
+        let heard = self.answered(app, ticket, said, &self.id.path());
+        if heard {
+            around.draw();
+        }
+        heard
     }
 
     /// Its bar names the file from the thread's folder where it is inside it.

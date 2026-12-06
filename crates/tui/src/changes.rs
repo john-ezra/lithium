@@ -2,11 +2,12 @@
 //! thread's next message.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
+use crate::feature::{Ask, Context};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::theme::Themed;
@@ -130,11 +131,7 @@ impl Changes {
     }
 
     /// Says whether it took the key: one it does not, while a comment is written, is the comment's to type.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> (bool, Option<ChangesRequest>) {
-        if back {
-            self.stop_writing();
-            return (true, Some(ChangesRequest::Back));
-        }
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
         if self.writes() {
             return self.write_key(key);
         }
@@ -317,12 +314,8 @@ impl CompanionPane for Changes {
         ("Here, in the changes", self.named.all())
     }
 
-    fn opened_by(&self) -> Option<Command> {
-        Some(Command::Changes)
-    }
-
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(self.opened_by(), &[Command::Threads, Command::Terminal])
+    fn kind(&self) -> Reach {
+        Reach::CHANGES
     }
 
     fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
@@ -331,31 +324,37 @@ impl CompanionPane for Changes {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        let (took, asked) = Changes::key(self, app, key, back);
-        let done = match asked {
-            Some(ChangesRequest::Back) => PaneOutcome::Close,
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+        let (took, asked) = Changes::key(self, app, key);
+        match asked {
+            Some(ChangesRequest::Back) => {
+                around.close();
+                return took && !key.matches("ctrl+c");
+            }
             Some(ChangesRequest::Read) => {
                 if let Some(thread) = around.shown_id().filter(|_| around.reachable()) {
                     self.read(app, thread, around);
                 }
-                PaneOutcome::DrawAll
             }
             // The thread shown is the one whose changes show.
-            Some(ChangesRequest::Comment(comment)) => PaneOutcome::Comment(comment),
-            Some(ChangesRequest::Uncomment(comment)) => PaneOutcome::Uncomment(comment),
-            None => PaneOutcome::DrawAll,
-        };
-        (took && !key.matches("ctrl+c"), done)
+            Some(ChangesRequest::Comment(comment)) => {
+                let page = around.model().page();
+                around.daemons().unsent_mut().comment(page, comment);
+                around.queue(Ask::Refresh);
+            }
+            Some(ChangesRequest::Uncomment(comment)) => {
+                let page = around.model().page();
+                around.daemons().unsent_mut().uncomment(page, &comment);
+                around.queue(Ask::Refresh);
+            }
+            None => {}
+        }
+        around.draw_panes();
+        took && !key.matches("ctrl+c")
     }
 
-    fn point(
-        &mut self,
-        _app: &App,
-        row: RowClick,
-        _around: &mut PaneSurroundings,
-    ) -> (Option<PointerAction>, PaneOutcome) {
-        (Changes::point(self, row), PaneOutcome::Nothing)
+    fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
+        Changes::point(self, row)
     }
 
     fn receive(
@@ -365,14 +364,16 @@ impl CompanionPane for Changes {
         ticket: Ticket,
         message: &DaemonMessage,
         around: &mut PaneSurroundings,
-    ) -> Option<PaneOutcome> {
+    ) -> bool {
         let said = match message {
             DaemonMessage::Diff { diff, .. } => Ok(diff),
             DaemonMessage::NoDiff { reason, .. } => Err(reason.as_str()),
-            _ => return None,
+            _ => return false,
         };
-        let open = around.panes.shows(Companion::Changes);
-        Some(if self.answered(app, ticket, said) && open { PaneOutcome::DrawAll } else { PaneOutcome::Nothing })
+        if self.answered(app, ticket, said) && around.panes.shows(Companion::Changes) {
+            around.draw_panes();
+        }
+        true
     }
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {

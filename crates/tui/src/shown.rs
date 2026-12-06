@@ -3,6 +3,9 @@
 //! start, and its first message.
 
 use crate::conversation::Conversation;
+use crate::list::List;
+use lithium_client::daemons::Daemons;
+use lithium_client::machine::Machine;
 use lithium_client::new_thread::NewThread;
 use std::cell::RefCell;
 use std::ops::Deref;
@@ -24,6 +27,19 @@ impl PageContents {
         match self {
             PageContents::New(new) => new.starting(),
             PageContents::Thread(_) => false,
+        }
+    }
+
+    /// Whether the page, on `on`, is of no project: its thread's project, or the new thread's folder, is the daemon's
+    /// scratch folder.
+    pub fn alone(&self, on: Machine, daemons: &Daemons, list: &List) -> bool {
+        let offers = daemons.offers();
+        match self {
+            PageContents::Thread(conversation) => {
+                let project = list.on(on).project(conversation.borrow().thread().project);
+                project.is_some_and(|project| offers.is_scratch(on, &project.folder))
+            }
+            PageContents::New(_) => offers.is_scratch(on, &daemons.unsent().new_thread().folder),
         }
     }
 }
