@@ -12,6 +12,7 @@
 use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
+use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
@@ -75,6 +76,7 @@ pub struct Model<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
+    alone: bool,
     starting: bool,
     listed: Option<Listed>,
 }
@@ -89,8 +91,8 @@ pub enum Listed {
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys, starting: false, listed: None }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
+        Self { daemons, on, shown, has_keys, alone, starting: false, listed: None }
     }
 
     /// As the screen stands besides the thread shown: whether the page's new thread is starting, and what the list
@@ -104,6 +106,11 @@ impl<'a> Model<'a> {
         Self { on, ..self }
     }
 
+    /// As asked of a feature with the keys where they are.
+    pub fn keyed(self, has_keys: bool) -> Self {
+        Self { has_keys, ..self }
+    }
+
     pub fn on(&self) -> Machine {
         self.on
     }
@@ -111,6 +118,11 @@ impl<'a> Model<'a> {
     /// The thread the page shows, if it shows one.
     pub fn shown(&self) -> Option<ThreadAt> {
         self.shown
+    }
+
+    /// Whether the page is of no project, as a thread without one is.
+    pub fn alone(&self) -> bool {
+        self.alone
     }
 
     /// Whether the feature asked has the keys, with nothing covering it.
@@ -255,8 +267,6 @@ pub enum Ask {
     Cover(DialogKind),
     /// The page shows the thread, opening it.
     Open(ThreadAt),
-    /// The thread shows in a pane beside the page.
-    OpenBeside(ThreadAt),
     /// The page shows the thread, which the daemons hold a copy of.
     Show(ThreadAt),
     /// A link chosen: shown beside the thread, or with `elsewhere` in the user's editor or browser.
@@ -333,6 +343,14 @@ pub enum Ask {
     },
     /// The dialog the opening names shows what it says, covering the page first where it does not show.
     OpenDialog(DialogOpen),
+    /// What the feature asking shows is drawn again: only its pane, where it is one.
+    Draw,
+    /// Every pane beside the page is placed and drawn again.
+    DrawPanes,
+    /// The pane shows beside the page, opening it.
+    OpenPane(Companion),
+    /// Whatever more comes back under the ticket is no longer heard.
+    StopHearing(Ticket),
 }
 
 /// Lent to a feature for one call.
@@ -368,9 +386,14 @@ pub trait Context {
 
     /// Asked in [`Feature::heard`] of a request that has more to answer: its next answer comes too, or, should the link
     /// drop first, [`Answer::Dropped`].
-    #[expect(dead_code, reason = "for the terminal's output and Git's progress, as their panes move onto features")]
     fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
         self.queue(Ask::Hear(ticket, Some(machine)));
+    }
+
+    /// Of a request still heard that the feature no longer waits on, so that nothing more reaches it, the link dropping
+    /// included.
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.queue(Ask::StopHearing(ticket));
     }
 
     /// As [`Context::ask`], and the project shows as being removed, wherever it is read, until the daemon answers.
@@ -407,6 +430,14 @@ pub trait Context {
     fn note(&mut self, note: String) {
         self.queue(Ask::Note(note));
     }
+
+    fn draw(&mut self) {
+        self.queue(Ask::Draw);
+    }
+
+    fn draw_panes(&mut self) {
+        self.queue(Ask::DrawPanes);
+    }
 }
 
 /// A context of its own, for a feature lent out of the screen while the screen holds it.
@@ -415,6 +446,7 @@ pub struct Lent<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
+    alone: bool,
     starting: bool,
     listed: Option<Listed>,
     asks: Vec<Ask>,
@@ -422,8 +454,8 @@ pub struct Lent<'a> {
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
-    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys, starting: false, listed: None, asks: Vec::new() }
+    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
+        Self { daemons, on, shown, has_keys, alone, starting: false, listed: None, asks: Vec::new() }
     }
 
     /// As [`Model::standing`].
@@ -438,7 +470,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.has_keys).standing(self.starting, self.listed)
+        Model::new(self.daemons, self.on, self.shown, self.has_keys, self.alone).standing(self.starting, self.listed)
     }
 
     fn daemons(&mut self) -> &mut Daemons {

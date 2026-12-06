@@ -3,11 +3,12 @@
 //! terminal takes.
 
 use crate::click::Clicks;
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, key_named};
+use crate::keys::{Command, Hint, Reach, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
 use crate::panes::Companion;
@@ -524,46 +525,31 @@ impl CompanionPane for TerminalPage {
         ("Here", Vec::new())
     }
 
-    fn opened_by(&self) -> Option<Command> {
-        Some(Command::Terminal)
-    }
-
-    fn commands(&self) -> Vec<Command> {
-        let others = [
-            Command::TerminalNew,
-            Command::TerminalClose,
-            Command::TerminalScroll(Scroll::PageUp),
-            Command::TerminalScroll(Scroll::PageDown),
-            Command::TerminalScroll(Scroll::Top),
-            Command::TerminalScroll(Scroll::Bottom),
-        ];
-        companions::commands(self.opened_by(), &others)
+    fn kind(&self) -> Reach {
+        Reach::TERMINAL
     }
 
     fn focus(&self, _app: &App) {
         TerminalPage::focus(self);
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Option<PaneOutcome> {
-        let closes = TerminalPage::answer(self, key)?;
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+        let Some(closes) = TerminalPage::answer(self, key) else { return false };
         let close = self.close().filter(|_| closes);
-        Some(match close.is_some_and(|close| around.daemons.send(around.on, close)) {
-            true => PaneOutcome::CloseTerminal(self.number),
-            false => PaneOutcome::Draw,
-        })
-    }
-
-    /// The terminal's escape is its shell's, and the key that showed the terminals hides them.
-    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        match back {
-            true => (true, PaneOutcome::HideTerminals),
-            false => (TerminalPage::key(self, key), PaneOutcome::Nothing),
+        match close.is_some_and(|close| around.send(around.model().on(), close)) {
+            true => around.close(),
+            false => around.draw(),
         }
+        true
     }
 
-    fn paste(&mut self, _app: &App, text: &str) -> PaneOutcome {
+    /// The terminal's escape is its shell's.
+    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> bool {
+        TerminalPage::key(self, key)
+    }
+
+    fn paste(&mut self, _app: &App, text: &str, _around: &mut PaneSurroundings) {
         TerminalPage::paste(self, text);
-        PaneOutcome::Nothing
     }
 
     fn receive(
@@ -573,17 +559,18 @@ impl CompanionPane for TerminalPage {
         ticket: Ticket,
         message: &DaemonMessage,
         around: &mut PaneSurroundings,
-    ) -> Option<PaneOutcome> {
-        let DaemonMessage::Terminal { thread, event, .. } = message else { return None };
+    ) -> bool {
+        let DaemonMessage::Terminal { thread, event, .. } = message else { return false };
         if machine != around.on || !self.follows(*thread, ticket) {
-            return None;
+            return false;
         }
         self.take(app, event);
         // The terminal can take the keys only once the daemon has sent it something.
         if around.has_keys(Companion::Terminal(self.number)) {
             TerminalPage::focus(self);
         }
-        Some(PaneOutcome::DrawAll)
+        around.draw_panes();
+        true
     }
 
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
@@ -611,8 +598,48 @@ impl CompanionPane for TerminalPage {
         }
     }
 
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+
     fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {
         TerminalPage::disconnected(self);
+    }
+}
+
+impl Feature for TerminalPage {
+    fn available(&self, _app: &App, command: Command, _model: &Model) -> bool {
+        match command {
+            Command::TerminalClose => true,
+            // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
+            Command::TerminalScroll(_) => self.has_history(),
+            _ => false,
+        }
+    }
+
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+        match command {
+            Command::TerminalClose => {
+                let model = cx.model();
+                let (on, reachable) = (model.on(), model.reachable());
+                // One that has ended closes at once, as T3 Code closes it once its shell exits.
+                if !self.may_run() {
+                    // Its history goes with it, as the question for one that runs says.
+                    if let Some(close) = self.close().filter(|_| reachable) {
+                        cx.send(on, close);
+                    }
+                    cx.close();
+                } else if reachable {
+                    self.ask_to_close(app);
+                }
+            }
+            Command::TerminalScroll(scroll) => self.scroll(scroll),
+            _ => {}
+        }
     }
 }
 

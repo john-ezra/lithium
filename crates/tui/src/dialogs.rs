@@ -90,6 +90,9 @@ pub trait Dialog {
 
     fn hide(&mut self);
 
+    /// Once put away, after [`Dialog::hide`]: whatever it was waiting on and no longer will is let go.
+    fn hidden(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
+
     /// Once the palette or the keys view that went over it goes.
     fn shown_again(&mut self, _app: &App) {}
 

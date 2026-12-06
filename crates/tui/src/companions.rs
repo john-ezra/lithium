@@ -1,7 +1,7 @@
 //! The panes beside the thread's: its changes, its terminals, its children, the pull requests it links, the files it
 //! links to, and the launcher that opens any of them. Each keeps what it shows, reads what it needs of the screen and
 //! talks to the daemon through [`PaneSurroundings`], draws with what only the screen as a whole can say in
-//! [`PaneDrawFacts`], and hands back as [`PaneOutcome`] whatever it wants done to the screen. Where they are laid out
+//! [`PaneDrawFacts`], and asks through that context for whatever it wants done to the screen. Where they are laid out
 //! is the screen's, in [`Panes`], since the thread's own pane is laid out among them.
 
 use crate::changes::Changes;
@@ -10,52 +10,27 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
 use crate::feature::{Ask, Context, Feature, Model};
 use crate::frame::Room;
-use crate::keys::{self, Command, Hint, Keys};
+use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
-use crate::launcher::{Launcher, LauncherChoice, Offer};
+use crate::launcher::{Launcher, Offer};
 use crate::list::List;
-use crate::panes::{Companion, PaneDirection, Panes};
+use crate::panes::{Companion, Panes};
 use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
-use lithium_client::comments::Comment;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::Draft;
-use lithium_protocol::{DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
+use lithium_protocol::{DaemonMessage, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-
-/// They work in every pane, the terminal too.
-const PANE_COMMANDS: [Command; 14] = [
-    Command::NextPane,
-    Command::PreviousPane,
-    Command::SplitRight,
-    Command::SplitDown,
-    Command::ClosePane,
-    Command::ZoomPane,
-    Command::ResizePane(PaneDirection::Left),
-    Command::ResizePane(PaneDirection::Right),
-    Command::ResizePane(PaneDirection::Up),
-    Command::ResizePane(PaneDirection::Down),
-    Command::Focus(PaneDirection::Left),
-    Command::Focus(PaneDirection::Right),
-    Command::Focus(PaneDirection::Up),
-    Command::Focus(PaneDirection::Down),
-];
-
-/// The screen's commands whose keys work in a pane: the one that opened it, which closes it, those of every pane, and
-/// its own.
-pub fn commands(opened_by: Option<Command>, others: &[Command]) -> Vec<Command> {
-    opened_by.into_iter().chain(PANE_COMMANDS).chain(others.iter().copied()).collect()
-}
 
 pub trait CompanionPane {
     fn view(&self) -> &View;
@@ -65,13 +40,13 @@ pub trait CompanionPane {
     /// Where the keys view says the keys are while this has them, and the pane's own.
     fn keys(&self) -> (&'static str, Vec<Hint>);
 
-    /// The command whose key opens the pane, which closes it when pressed again.
-    fn opened_by(&self) -> Option<Command> {
+    /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
+    fn kind(&self) -> Reach;
+
+    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
+    fn ending(&self) -> Option<Command> {
         None
     }
-
-    /// The screen's commands whose keys work while the pane has the keys, as [`commands`] gathers them.
-    fn commands(&self) -> Vec<Command>;
 
     /// Once it is among the panes, as it reads what it shows.
     fn engaged(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
@@ -79,28 +54,21 @@ pub trait CompanionPane {
     /// Once it has the keys, the keyboard having been taken from whatever had it.
     fn focus(&self, _app: &App) {}
 
-    /// A question the pane asks takes its keys before any command does.
-    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &mut PaneSurroundings) -> Option<PaneOutcome> {
+    /// A question the pane asks takes its keys before any command does: whether one took the key.
+    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &mut PaneSurroundings) -> bool {
+        false
+    }
+
+    /// Whether the pane took the key.
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool;
+
+    fn point(&mut self, _app: &App, _row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
         None
     }
 
-    /// Whether the pane took the key, and what then. `back` is the key of [`CompanionPane::opened_by`].
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome);
+    fn paste(&mut self, _app: &App, _text: &str, _around: &mut PaneSurroundings) {}
 
-    fn point(
-        &mut self,
-        _app: &App,
-        _row: RowClick,
-        _around: &mut PaneSurroundings,
-    ) -> (Option<PointerAction>, PaneOutcome) {
-        (None, PaneOutcome::Nothing)
-    }
-
-    fn paste(&mut self, _app: &App, _text: &str) -> PaneOutcome {
-        PaneOutcome::Nothing
-    }
-
-    /// What the daemon of the page answers under `ticket`, where it is this pane's.
+    /// What the daemon of the page answers under `ticket`: whether it is this pane's.
     fn receive(
         &mut self,
         _app: &App,
@@ -108,14 +76,12 @@ pub trait CompanionPane {
         _ticket: Ticket,
         _message: &DaemonMessage,
         _around: &mut PaneSurroundings,
-    ) -> Option<PaneOutcome> {
-        None
+    ) -> bool {
+        false
     }
 
     /// What happened to the thread shown.
-    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &mut PaneSurroundings) -> PaneOutcome {
-        PaneOutcome::Nothing
-    }
+    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &mut PaneSurroundings) {}
 
     /// Before it is drawn among the panes, which may have given it another room.
     fn placed(&mut self, _around: &mut PaneSurroundings) {}
@@ -139,34 +105,6 @@ pub trait CompanionPane {
 
     /// The daemon of the page can be asked again.
     fn reconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
-}
-
-/// What the screen does once a pane has taken a key, a click, or something the daemon said.
-pub enum PaneOutcome {
-    Nothing,
-    /// The pane is drawn again.
-    Draw,
-    /// Every pane is drawn again.
-    DrawAll,
-    /// The pane closes.
-    Close,
-    /// Every terminal's pane closes, the terminals running on.
-    HideTerminals,
-    /// The terminal's pane closes, and the keys go to the terminal beside it.
-    CloseTerminal(TerminalNumber),
-    Launch(Option<LauncherChoice>),
-    /// The file opens in the editor at the line, and its pane is drawn again.
-    Edit(PathBuf, u32),
-    /// The comment goes on the thread's next message.
-    Comment(Comment),
-    /// The comment comes off the thread's next message.
-    Uncomment(Comment),
-    /// What is typed in the side chat's box is sent, steering the turn running, after which every pane is drawn again.
-    Send {
-        thread: ThreadAt,
-        typed: String,
-        running: Option<ItemId>,
-    },
 }
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
@@ -210,7 +148,8 @@ impl Context for PaneSurroundings<'_> {
             Some(Companion::Child(id)) => id.machine,
             _ => self.on,
         };
-        Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in)
+        let alone = self.shown.alone(self.on, self.daemons, self.list);
+        Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in, alone)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
@@ -277,6 +216,7 @@ impl PaneSurroundings<'_> {
 /// names, and what a new pane could show.
 pub struct PaneDrawFacts {
     pub keys: Rc<RefCell<Keys>>,
+    /// Of the commands whose keys reach a pane.
     pub works: HashSet<Command>,
     pub offers: Vec<Offer>,
     /// How many terminals' panes are open.
@@ -521,34 +461,26 @@ impl Companions {
         ticket: Ticket,
         message: &DaemonMessage,
         around: &mut PaneSurroundings,
-    ) -> Option<(Companion, PaneOutcome)> {
-        let heard = self.every().into_iter().find_map(|companion| {
+    ) {
+        let heard = self.every().into_iter().any(|companion| {
             let receive =
                 |pane: &mut dyn CompanionPane, around: &mut _| pane.receive(app, machine, ticket, message, around);
-            Some((companion, self.lend(companion, around, receive)??))
+            self.lend(companion, around, receive) == Some(true)
         });
-        if heard.is_none() {
+        if !heard {
             for pane in self.pull_requests_closed.values_mut() {
                 if pane.heard_closed(app, ticket, message) {
                     break;
                 }
             }
         }
-        heard
     }
 
     /// What happened to the thread shown, for each pane it concerns.
-    pub fn event(
-        &mut self,
-        app: &App,
-        event: &ThreadEvent,
-        around: &mut PaneSurroundings,
-    ) -> Vec<(Companion, PaneOutcome)> {
-        let every = self.every();
-        let done = every.into_iter().filter_map(|companion| {
-            Some((companion, self.lend(companion, around, |pane, around| pane.event(app, event, around))?))
-        });
-        done.collect()
+    pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut PaneSurroundings) {
+        for companion in self.every() {
+            self.lend(companion, around, |pane, around| pane.event(app, event, around));
+        }
     }
 
     /// A pull request's pane that is closed is told too, as what it asked to act on is not answered.
@@ -573,10 +505,6 @@ impl Companions {
 
     pub fn terminals_mut(&mut self) -> impl Iterator<Item = &mut TerminalPage> {
         self.terminals.values_mut()
-    }
-
-    pub fn terminal_mut(&mut self, number: TerminalNumber) -> Option<&mut TerminalPage> {
-        self.terminals.get_mut(&number)
     }
 
     pub fn children(&self) -> &HashMap<ThreadAt, ChildPane> {
