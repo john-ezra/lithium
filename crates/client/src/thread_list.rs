@@ -32,16 +32,18 @@ impl ThreadList {
         self.threads.insert(ThreadAt::new(machine, thread.id), thread.clone());
     }
 
-    pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
-        self.threads.remove(&ThreadAt::new(machine, thread));
+    /// Whether the thread was listed.
+    pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) -> bool {
+        self.threads.remove(&ThreadAt::new(machine, thread)).is_some()
     }
 
     pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
         self.projects.insert(ProjectAt::new(machine, project.id), project.clone());
     }
 
-    pub(crate) fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
-        self.projects.remove(&ProjectAt::new(machine, project));
+    /// Whether the project was listed.
+    pub(crate) fn unlist_project(&mut self, machine: Machine, project: ProjectId) -> bool {
+        self.projects.remove(&ProjectAt::new(machine, project)).is_some()
     }
 
     pub(crate) fn not_loaded(&mut self, machine: Machine, threads: &[ThreadNotLoaded]) {

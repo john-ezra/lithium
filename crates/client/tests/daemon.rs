@@ -110,14 +110,20 @@ impl Client {
 
     fn notice(&mut self) -> Notice {
         loop {
-            if let Some(notice) = self.daemons.next(None) {
-                if let Notice::Changed(change) = &notice {
-                    self.changes.push(*change);
-                }
+            if let Some(notice) = self.taken() {
                 return notice;
             }
             self.woken.recv_timeout(WAIT).expect("the daemon went quiet");
         }
+    }
+
+    /// What is heard already, if anything.
+    fn taken(&mut self) -> Option<Notice> {
+        let notice = self.daemons.next(None)?;
+        if let Notice::Changed(change) = &notice {
+            self.changes.push(*change);
+        }
+        Some(notice)
     }
 
     fn until<T>(&mut self, mut found: impl FnMut(&Daemons, DaemonMessage, ReceiveOutcome) -> Option<T>) -> T {
@@ -297,11 +303,20 @@ fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_com
         _ => None,
     });
     ask(&mut client, ClientMessage::RenameProject { project: gamma, title: "Gamma".to_owned() });
+    client.until(|_, message, _| {
+        matches!(message, DaemonMessage::Project { project } if project.title == "Gamma").then_some(())
+    });
+    // The daemon carries out each of these on its own, so each is answered before the next is asked.
+    client.listed_as_the_daemon_lists();
+    while client.taken().is_some() {}
+    client.changes.clear();
     ask(&mut client, ClientMessage::RemoveProject { project: gamma });
+    client.until(|_, message, _| matches!(message, DaemonMessage::ProjectRemoved { .. }).then_some(()));
     ask(&mut client, ClientMessage::Delete { thread: beta, remove_worktree: false });
     client.until(|_, message, _| matches!(message, DaemonMessage::Deleted { .. }).then_some(()));
 
     client.listed_as_the_daemon_lists();
+    while client.taken().is_some() {}
     let changes = std::mem::take(&mut client.changes);
     assert!(changes.contains(&Change::Summary(ThreadAt::new(Machine::HERE, beta))), "{changes:?}");
     assert!(changes.contains(&Change::Project(ProjectAt::new(Machine::HERE, gamma))), "{changes:?}");

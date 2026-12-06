@@ -684,8 +684,7 @@ impl Daemons {
                 ReceiveOutcome::Nothing
             }
             DaemonMessage::Unlisted { thread } => {
-                self.list.change(|list| list.unlist(machine, *thread));
-                self.changed.push_back(Change::Summary(ThreadAt::new(machine, *thread)));
+                self.unlist(machine, *thread);
                 ReceiveOutcome::Nothing
             }
             DaemonMessage::NotLoaded { threads } => {
@@ -716,7 +715,13 @@ impl Daemons {
                     _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
                 }
             }
-            DaemonMessage::Organized { .. } | DaemonMessage::Deleted { .. } | DaemonMessage::AccountChanged { .. } => {
+            // Gone on the answer, as an app shows it gone, not only when the `Unlisted` that follows comes.
+            DaemonMessage::Deleted { thread, .. } => {
+                self.unlist(machine, *thread);
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+            }
+            DaemonMessage::Organized { .. } | DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
@@ -781,9 +786,16 @@ impl Daemons {
         self.changed.push_back(Change::Project(ProjectAt::new(machine, project.id)));
     }
 
+    fn unlist(&mut self, machine: Machine, thread: ThreadId) {
+        if self.list.change(|list| list.unlist(machine, thread)) {
+            self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread)));
+        }
+    }
+
     fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
-        self.list.change(|list| list.unlist_project(machine, project));
-        self.changed.push_back(Change::Project(ProjectAt::new(machine, project)));
+        if self.list.change(|list| list.unlist_project(machine, project)) {
+            self.changed.push_back(Change::Project(ProjectAt::new(machine, project)));
+        }
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
