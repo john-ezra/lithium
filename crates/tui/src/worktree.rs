@@ -1,7 +1,6 @@
 use crate::fit::columns;
 use crate::frame::Room;
 use crate::theme::{LEFT, RIGHT, Themed};
-use lithium_protocol::NewWorktree;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
@@ -13,7 +12,6 @@ pub struct WorktreeChoice {
     pub view: View,
     says: Text,
     branch: Input,
-    on: bool,
     room: Room,
 }
 
@@ -33,40 +31,35 @@ impl WorktreeChoice {
             .child(&says)
             .child(&branch);
         view.visible(false);
-        Self { view, says, branch, on: false, room: room.clone() }
-    }
-
-    pub fn is_on(&self) -> bool {
-        self.on
+        Self { view, says, branch, room: room.clone() }
     }
 
     pub fn has_keyboard(&self) -> bool {
         self.branch.is_focused()
     }
 
-    /// The row shows or goes before the focus moves, so that the branch can take the keyboard.
-    pub fn toggle(&mut self, message: &Textarea) {
-        self.on = !self.on;
-        self.view.visible(self.on);
-        if self.on { self.branch.focus() } else { message.focus() }
+    /// The row shows or goes, as the new thread wants a worktree or not, before the focus moves, so that the branch can
+    /// take the keyboard.
+    pub fn show(&self, on: bool, message: &Textarea) {
+        self.view.visible(on);
+        if on { self.branch.focus() } else { message.focus() }
     }
 
     pub fn switch(&self, message: &Textarea) {
         if self.has_keyboard() { message.focus() } else { self.branch.focus() }
     }
 
-    pub fn wanted(&self) -> Option<NewWorktree> {
-        let branch = self.branch.value().trim().to_owned();
-        self.on.then(|| NewWorktree { branch: Some(branch).filter(|branch| !branch.is_empty()), base: None })
+    /// Of each change to the branch as typed, which [`Self::lay_out`] showing the library's does not make.
+    pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>, &str) + 'static) {
+        self.branch.on_change(move |cx, branch| typed(cx, branch));
     }
 
-    pub fn reset(&mut self) {
-        self.on = false;
-        self.branch.set_value("");
-        self.view.visible(false);
-    }
-
-    pub fn lay_out(&self, app: &App, rows: u16) {
+    /// In `rows`, showing the new thread's `branch` as the library holds it, so that the box never shows a name that
+    /// is not the one sent.
+    pub fn lay_out(&self, app: &App, rows: u16, branch: &str) {
+        if rows > 0 && self.branch.value() != branch {
+            self.branch.set_value(branch);
+        }
         let theme = app.theme();
         self.says.fg(theme.muted);
         self.branch.in_theme(&theme);

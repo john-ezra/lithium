@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by
 /// what it shows. `Child` names a thread beside the one shown: where it is on screen, or, as kept, as [`StoredChild`]
 /// says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Companion<Child = ThreadAt> {
     Changes,

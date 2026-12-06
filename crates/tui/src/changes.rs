@@ -325,7 +325,7 @@ impl CompanionPane for Changes {
         companions::commands(self.opened_by(), &[Command::Threads, Command::Terminal])
     }
 
-    fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
+    fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         if let Some(thread) = around.shown_id() {
             self.read(app, thread, around);
         }
@@ -364,7 +364,7 @@ impl CompanionPane for Changes {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        around: &PaneSurroundings,
+        around: &mut PaneSurroundings,
     ) -> Option<PaneOutcome> {
         let said = match message {
             DaemonMessage::Diff { diff, .. } => Ok(diff),
@@ -379,16 +379,15 @@ impl CompanionPane for Changes {
         let down = around.down(around.on);
         let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
         let lit = around.has_keys(Companion::Changes);
-        Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(around.contexts));
+        Changes::draw(self, app, down, around.reachable(), lit, others, &comments::of(&around.page.contexts));
     }
 
     /// As closing it with its own key does.
-    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
+    fn released(&mut self, _around: &mut PaneSurroundings) {
         self.stop_writing();
-        PaneOutcome::Nothing
     }
 
-    fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
+    fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {
         self.unanswered(app, DROPPED);
     }
 }

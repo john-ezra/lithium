@@ -30,6 +30,7 @@ pub enum Owner {
     Conversation,
     /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
+    #[expect(dead_code, reason = "the message box's commands move to it in their own batch")]
     MessageBox,
     Dialog(DialogKind),
     /// The pane that has the keys.
@@ -95,7 +96,8 @@ impl<'a> Model<'a> {
         self.shown
     }
 
-    /// Whether the feature asked has the keys.
+    /// Whether the feature asked has the keys, beneath the list or a dialog where one shows, as it has them again once
+    /// that goes.
     pub fn has_keys(&self) -> bool {
         self.has_keys
     }
@@ -161,9 +163,10 @@ pub enum Ask {
     /// Said on the page, under its bar.
     Note(String),
     /// What the page's message box holds changed, as though typed.
+    #[expect(dead_code, reason = "the message box's commands move to it in their own batch")]
     Typed,
-    /// What comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with none,
-    /// from the group.
+    /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
+    /// none, from the group.
     Hear(Ticket, Option<Machine>),
     /// The page leaves the thread, where it still shows it, for `to` or, with none, a new thread in its project.
     Leave {
@@ -195,12 +198,20 @@ pub trait Context {
         Some(ticket)
     }
 
-    /// The ticket every answer to the request comes back to [`Feature::heard`] under, once handed to the link, until
-    /// the link drops.
+    /// The ticket the request's answer comes back to [`Feature::heard`] under, once handed to the link. Only its first
+    /// answer comes, as most requests are answered once; one answered as it goes asks for each answer after with
+    /// [`Context::keep_hearing`].
     fn request(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
         let ticket = self.model().daemons.request(machine, message)?;
         self.queue(Ask::Hear(ticket, Some(machine)));
         Some(ticket)
+    }
+
+    /// Asked in [`Feature::heard`] of a request that has more to answer: its next answer comes too, or, should the link
+    /// drop first, [`Answer::Dropped`].
+    #[expect(dead_code, reason = "for the terminal's output and Git's progress, as their panes move onto features")]
+    fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
+        self.queue(Ask::Hear(ticket, Some(machine)));
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.
