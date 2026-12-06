@@ -163,7 +163,9 @@ impl Client {
         let done = |thread: &Thread| {
             thread.running_turn.is_none() && thread.items.len() == items && thread.items.last().is_some_and(replied)
         };
-        self.until(|daemons, _, _| daemons.thread(id).filter(|thread| done(thread)).map(|_| ()));
+        while !self.daemons.thread(id).is_some_and(|thread| done(&thread)) {
+            self.notice();
+        }
     }
 }
 

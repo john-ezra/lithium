@@ -20,13 +20,14 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
+use lithium_client::change::ThreadChange;
 use lithium_client::comments;
 use lithium_client::daemons::ThreadCopy;
 use lithium_client::machine::{ChildLocator, ThreadAt};
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::{
     Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
-    Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
+    Task, TaskStatus, Thread, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -516,27 +517,23 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// The thread's copy already holds the event.
-    pub fn apply(&mut self, app: &App, event: &ThreadEvent) {
-        if let ThreadEvent::Rewound { .. } = event {
+    /// The thread's copy already holds the change.
+    pub fn changed(&mut self, app: &App, change: ThreadChange) {
+        if let ThreadChange::Rewound(_) = change {
             self.marked = None;
             self.draw_afresh(app);
             return;
         }
         self.add_new(app);
-        if let Some(item) = changed_by(event) {
-            self.draw(app, item);
-        }
-        if let ThreadEvent::SetupPrinted { .. } = event
-            && let Some(setup) = self.open_setup()
-        {
-            self.draw(app, setup);
-        }
-        if let ThreadEvent::TaskEnded { task, .. }
-        | ThreadEvent::TaskProgressed { task, .. }
-        | ThreadEvent::TaskSelected { task, .. } = event
-        {
-            self.draw_card(app, *task);
+        match change {
+            ThreadChange::Item(item) | ThreadChange::Answered(item) => self.draw(app, item),
+            ThreadChange::Setup => {
+                if let Some(setup) = self.open_setup() {
+                    self.draw(app, setup);
+                }
+            }
+            ThreadChange::Task(task) => self.draw_card(app, task),
+            _ => {}
         }
         self.follow_asking(app);
         self.lay_out(app);
@@ -3356,66 +3353,6 @@ fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
     })
 }
 
-fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
-    match event {
-        ThreadEvent::TextAppended { item, .. }
-        | ThreadEvent::AttachmentAdded { item, .. }
-        | ThreadEvent::InputGiven { item, .. }
-        | ThreadEvent::TodosChanged { item, .. }
-        | ThreadEvent::ItemCompleted { item, .. }
-        | ThreadEvent::ItemFailed { item, .. }
-        | ThreadEvent::Answered { item, .. }
-        | ThreadEvent::Replied { item, .. } => Some(*item),
-        ThreadEvent::MessageWaiting { .. }
-        | ThreadEvent::Rewound { .. }
-        | ThreadEvent::TurnStarted { .. }
-        | ThreadEvent::Steered { .. }
-        | ThreadEvent::WaitingEdited { .. }
-        | ThreadEvent::WaitingRemoved { .. }
-        | ThreadEvent::WaitingMoved { .. }
-        | ThreadEvent::Renamed { .. }
-        | ThreadEvent::Titled { .. }
-        | ThreadEvent::Titling { .. }
-        | ThreadEvent::Pinned { .. }
-        | ThreadEvent::Unpinned
-        | ThreadEvent::Settled { .. }
-        | ThreadEvent::Unsettled
-        | ThreadEvent::Archived { .. }
-        | ThreadEvent::Unarchived
-        | ThreadEvent::ProjectChanged { .. }
-        | ThreadEvent::Woke { .. }
-        | ThreadEvent::TurnCompleted { .. }
-        | ThreadEvent::ItemStarted { .. }
-        | ThreadEvent::Asked { .. }
-        | ThreadEvent::Questioned { .. }
-        | ThreadEvent::HeadChanged { .. }
-        | ThreadEvent::Terminal { .. }
-        | ThreadEvent::SettingsChanged { .. }
-        | ThreadEvent::LimitsChanged { .. }
-        | ThreadEvent::ContextChanged { .. }
-        | ThreadEvent::Starting { .. }
-        | ThreadEvent::SetupPrinted { .. }
-        | ThreadEvent::Commands { .. }
-        | ThreadEvent::Selected { .. }
-        | ThreadEvent::TaskStarted { .. }
-        | ThreadEvent::TaskEnded { .. }
-        | ThreadEvent::TaskProgressed { .. }
-        | ThreadEvent::TaskSelected { .. }
-        | ThreadEvent::TaskDelivered { .. }
-        | ThreadEvent::WakeWaiting { .. }
-        | ThreadEvent::Held { .. }
-        | ThreadEvent::Released { .. }
-        | ThreadEvent::Seen { .. }
-        | ThreadEvent::PullRequestLinked { .. }
-        | ThreadEvent::PullRequestUnlinked { .. }
-        | ThreadEvent::PullRequestSynced { .. }
-        | ThreadEvent::PullRequestWatched { .. }
-        | ThreadEvent::PullRequestFound { .. }
-        | ThreadEvent::IssueLinked { .. }
-        | ThreadEvent::IssueUnlinked { .. } => None,
-    }
-}
-
 struct WaitingRow {
     id: ItemId,
     view: View,
@@ -3450,7 +3387,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{AcceptedAnswers, ContentHash, DaemonMessage};
+    use lithium_protocol::{AcceptedAnswers, ContentHash, DaemonMessage, ThreadEvent};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {

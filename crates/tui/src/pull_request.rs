@@ -17,6 +17,7 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
+use lithium_client::change::ThreadChange;
 use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -24,7 +25,7 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{
     Action, CheckStatus, ChecksStanding, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
     PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -1280,27 +1281,27 @@ impl CompanionPane for PullRequestPane {
     }
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
-    /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) -> bool {
-        match event {
-            ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
-                if PullRequestId::named(host, repository, *number) == self.id =>
-            {
-                self.synced(app, snapshot, around);
-                true
-            }
-            ThreadEvent::PullRequestFound { found: Some(found) }
-                if let Some(snapshot) = &found.snapshot
-                    && PullRequestId::of(found) == self.id =>
-            {
-                self.synced(app, snapshot, around);
-                true
-            }
-            ThreadEvent::PullRequestWatched { host, repository, number, .. } => {
-                PullRequestId::named(host, repository, *number) == self.id
-            }
-            _ => false,
+    /// or stop the watch by how the thread holds it. A pull request both linked and found on the branch is read apart
+    /// in each, so only the one that changed is compared.
+    fn changed(&mut self, app: &App, change: ThreadChange, around: &mut companions::PaneSurroundings) -> bool {
+        if let ThreadChange::PullRequestWatched(number) = change {
+            return number == self.id.number();
         }
+        let thread = {
+            let model = around.model();
+            model.shown().and_then(|shown| model.thread(shown))
+        };
+        let Some(thread) = thread else { return false };
+        let held = match change {
+            ThreadChange::PullRequestSynced(number) if number == self.id.number() => {
+                thread.pull_requests.iter().find(|link| self.id.names(link))
+            }
+            ThreadChange::BranchPullRequest => thread.branch_pull_request.as_ref().filter(|link| self.id.names(link)),
+            _ => return false,
+        };
+        let Some(snapshot) = held.and_then(|link| link.snapshot.as_ref()) else { return false };
+        self.synced(app, snapshot, around);
+        true
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
