@@ -197,7 +197,7 @@ const fn on_button(entry: CommandEntry) -> CommandEntry {
 /// In the order the palette lists them.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
-    unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
+    owned(Owner::Shell, unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     first(entry(Command::Threads, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"])),
     entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     first(entry(Command::NewLocal, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
@@ -283,7 +283,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"])),
     first(entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"])),
     first(entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"])),
-    entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
+    owned(Owner::Shell, entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"])),
 ];
 
 pub fn entry_of(command: Command) -> &'static CommandEntry {

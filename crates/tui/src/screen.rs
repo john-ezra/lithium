@@ -1217,12 +1217,6 @@ impl Screen {
                 self.refresh(app);
             }
             DaemonMessage::Linear { answer, .. } => self.linear_said(app, ticket, answer),
-            DaemonMessage::Found { threads, messages, .. } => {
-                let found = self.dialogs.borrow_mut().search.found(ticket, threads, messages);
-                if found {
-                    self.draw_if(app, DialogKind::Search);
-                }
-            }
             DaemonMessage::ScheduleActed { refused, .. } => {
                 self.dialogs.borrow_mut().schedules.acted(ticket, refused.as_deref());
                 self.draw_if(app, DialogKind::Schedules);
@@ -1951,8 +1945,6 @@ impl Screen {
         }
         let in_terminal = matches!(self.keys_in(), Some(Companion::Terminal(_)));
         match command {
-            Command::Palette => !in_terminal && self.over.dialog != Some(DialogKind::Search),
-            Command::Keys => !in_terminal && self.over.dialog != Some(DialogKind::Keys),
             Command::Threads | Command::AddProject | Command::Settings => !self.starting(),
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
@@ -2109,8 +2101,6 @@ impl Screen {
             self.reveal(app);
         }
         match command {
-            Command::Palette => self.show_search(app, DialogKind::Search),
-            Command::Keys => self.show_search(app, DialogKind::Keys),
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
@@ -2244,7 +2234,10 @@ impl Screen {
 
     /// The layout's, which is the shell's own.
     fn shell_works(&self, _app: &App, command: Command) -> bool {
+        let in_terminal = matches!(self.keys_in(), Some(Companion::Terminal(_)));
         match command {
+            Command::Palette => !in_terminal && self.over.dialog != Some(DialogKind::Search),
+            Command::Keys => !in_terminal && self.over.dialog != Some(DialogKind::Keys),
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
@@ -2260,6 +2253,8 @@ impl Screen {
 
     fn shell_run(&mut self, app: &App, command: Command) {
         match command {
+            Command::Palette => self.show_search(app, DialogKind::Search),
+            Command::Keys => self.show_search(app, DialogKind::Keys),
             Command::NextPane | Command::PreviousPane => {
                 if self.panes.step(command == Command::PreviousPane) {
                     self.reveal(app);
@@ -2475,6 +2470,26 @@ impl Screen {
                 Ask::Typed => self.follow_box(app, false),
                 Ask::Hear(ticket, machine) => {
                     self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
+                }
+                Ask::Run(command) => {
+                    let anywhere = keys::entry_of(command).place == CommandPlace::Anywhere;
+                    if self.over.past_the_list() && !anywhere {
+                        self.reveal(app);
+                    }
+                    if self.works(app, command) {
+                        self.run(app, command);
+                    }
+                }
+                Ask::Found { thread, find } => {
+                    self.find_after = find.map(|(query, item)| (thread, query, item));
+                    self.open(app, thread);
+                    self.find_waiting(app);
+                }
+                Ask::New { machine, folder, text } => self.new_with(app, machine, folder, text),
+                Ask::Prepare(kind, prepare) => {
+                    if self.over.dialog == Some(kind) {
+                        self.drive(app, kind, |dialogs, around| prepare(app, dialogs, around));
+                    }
                 }
             }
         }
@@ -3800,42 +3815,10 @@ impl Screen {
                 }
             }
             DialogOutcome::List => self.show_list(app),
-            DialogOutcome::Found { thread, find } => {
-                self.find_after = find.map(|(query, item)| (thread, query, item));
-                self.open(app, thread);
-                self.find_waiting(app);
-            }
-            DialogOutcome::New { machine, folder, text } => {
-                let (_, agent, _) = self.here();
-                let new = self.new_from_here(machine, agent, folder);
-                if self.show_page(app, machine, Showing::New(Box::new(new)))
-                    && let Some(text) = text
-                {
-                    self.daemons.unsent_mut().type_in(DraftOf::New, &text);
-                    self.show_page_draft();
-                    self.refresh(app);
-                }
-            }
+            DialogOutcome::New { machine, folder, text } => self.new_with(app, machine, folder, text),
             DialogOutcome::Run(command) => {
                 self.put_away(app);
-                // A command runs where the palette was opened, in the list or else on the page, but one that works
-                // anywhere runs over the view the palette covered.
-                let anywhere = keys::entry_of(command).place == CommandPlace::Anywhere;
-                if self.over.past_the_list() && !anywhere {
-                    self.reveal(app);
-                }
-                if self.works(app, command) {
-                    self.run(app, command);
-                }
-            }
-            DialogOutcome::OpenSettings(section) => {
-                self.put_away(app);
-                if self.over.past_the_list() {
-                    self.reveal(app);
-                }
-                if self.works(app, Command::Settings) {
-                    self.open_settings(app, Some(section));
-                }
+                self.carry_out(app, &Instance::Dialog(kind), vec![Ask::Run(command)]);
             }
             DialogOutcome::Take { agent, selection, part } => {
                 self.take_choice(agent, selection, part);
@@ -3874,6 +3857,18 @@ impl Screen {
             DialogOutcome::Switch { branch, shown, create } => self.switch_folder(app, branch, shown, create),
             DialogOutcome::Act(act) => self.settings_act(app, act),
             DialogOutcome::Apart(apart) => self.show_apart(app, apart),
+        }
+    }
+
+    fn new_with(&mut self, app: &App, machine: Machine, folder: String, text: Option<String>) {
+        let (_, agent, _) = self.here();
+        let new = self.new_from_here(machine, agent, folder);
+        if self.show_page(app, machine, Showing::New(Box::new(new)))
+            && let Some(text) = text
+        {
+            self.daemons.unsent_mut().type_in(DraftOf::New, &text);
+            self.show_page_draft();
+            self.refresh(app);
         }
     }
 
@@ -6080,7 +6075,6 @@ impl Screen {
             let mut dialogs = self.dialogs.borrow_mut();
             dialogs.actions.unanswered(DROPPED);
             dialogs.issues.unanswered(DROPPED);
-            dialogs.search.unanswered(DROPPED);
             drop(dialogs);
             if let PageContents::Thread(conversation) = &*self.shown {
                 conversation.borrow_mut().set_reachable(app, false);
@@ -6235,11 +6229,7 @@ impl Screen {
     }
 
     fn search_due(&mut self, app: &App, typed: u64) {
-        let ask = self.dialogs.borrow_mut().search.due(typed);
-        if let Some(ask) = ask {
-            let ticket = self.up(self.on).then(|| self.daemons.request(self.on, ask)).flatten();
-            self.dialogs.borrow_mut().search.asking(ticket);
-        }
+        self.lend(app, DialogKind::Search, |dialogs, around| dialogs.search.due(typed, around));
         if matches!(self.over.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
             self.draw_over(app);
         }

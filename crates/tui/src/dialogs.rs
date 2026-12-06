@@ -20,7 +20,7 @@ use crate::projects::ProjectPicker;
 use crate::rewind::Rewind;
 use crate::schedules::Schedules;
 use crate::search::Search;
-use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
+use crate::settings::{Act, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
 use lithium_client::daemons::Daemons;
@@ -161,11 +161,6 @@ pub enum DialogOutcome {
     Settings(Option<&'static str>),
     /// Back to the projects list, which opened Settings.
     List,
-    /// A thread the palette found, where what matched is then found.
-    Found {
-        thread: ThreadAt,
-        find: Option<(String, ItemId)>,
-    },
     /// A new thread in the folder, with this in its box.
     New {
         machine: Machine,
@@ -174,7 +169,6 @@ pub enum DialogOutcome {
     },
     /// The dialog goes, and the command runs where it was opened.
     Run(Command),
-    OpenSettings(Section),
     /// The thread shown, or the new one, takes the choice, and the chooser goes.
     Take {
         agent: String,

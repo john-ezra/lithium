@@ -9,13 +9,13 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
-use crate::dialogs::DialogKind;
+use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -173,7 +173,26 @@ pub enum Ask {
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.
     Hear(Ticket, Option<Machine>),
+    /// A command the feature asking does not own runs where the dialog asking was opened: in the list, or else on the
+    /// page, but one that works anywhere runs over the view the dialog covered.
+    Run(Command),
+    /// The page shows the thread, opening it, and where `find` names a message, find shows the words there.
+    Found {
+        thread: ThreadAt,
+        find: Option<(String, ItemId)>,
+    },
+    /// A new thread in the folder, with `text` in its box.
+    New {
+        machine: Machine,
+        folder: String,
+        text: Option<String>,
+    },
+    /// Done to the dialog of that kind, where it shows, as one dialog opens another with something to show.
+    Prepare(DialogKind, Prepare),
 }
+
+/// Lent the dialogs as a dialog is, so that it may reach the one it prepares.
+pub type Prepare = Box<dyn FnOnce(&App, &mut Dialogs, &mut dyn DialogSurroundings) -> DialogOutcome>;
 
 /// Lent to a feature for one call.
 pub trait Context {
