@@ -49,17 +49,17 @@ impl WorktreeChoice {
         if self.has_keyboard() { message.focus() } else { self.branch.focus() }
     }
 
-    /// Of each change to the branch as typed, which a reset does not make.
+    /// Of each change to the branch as typed, which [`Self::lay_out`] showing the library's does not make.
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>, &str) + 'static) {
         self.branch.on_change(move |cx, branch| typed(cx, branch));
     }
 
-    pub fn reset(&self) {
-        self.branch.set_value("");
-        self.view.visible(false);
-    }
-
-    pub fn lay_out(&self, app: &App, rows: u16) {
+    /// In `rows`, showing the new thread's `branch` as the library holds it, so that the box never shows a name that
+    /// is not the one sent.
+    pub fn lay_out(&self, app: &App, rows: u16, branch: &str) {
+        if rows > 0 && self.branch.value() != branch {
+            self.branch.set_value(branch);
+        }
         let theme = app.theme();
         self.says.fg(theme.muted);
         self.branch.in_theme(&theme);
