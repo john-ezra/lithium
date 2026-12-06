@@ -265,7 +265,7 @@ impl CompanionPane for ChildPane {
         Some(self)
     }
 
-    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
+    fn released(&mut self, _around: &mut PaneSurroundings) -> PaneOutcome {
         match self.side_chat {
             true => PaneOutcome::Draft(self.id, self.writing.text()),
             false => PaneOutcome::Nothing,
