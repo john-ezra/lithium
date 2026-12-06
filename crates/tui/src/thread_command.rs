@@ -1,8 +1,8 @@
 //! Scripts read what these commands print, so it is printed exactly; only failures are cut to a printable line.
 
-use lithium_client::link::Link;
-use lithium_protocol::runs::{Run, RunStatus, is_message};
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, SendId, Thread, ThreadId};
+use lithium_client::data::runs::{Run, RunStatus, is_message};
+use lithium_client::data::{ItemId, ItemKind, SendId, Thread, ThreadId};
+use lithium_client::link::{Followed, Link};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Read;
@@ -129,14 +129,11 @@ async fn opened((path, on): Daemon<'_>, id: ThreadId) -> Result<(Link, Thread), 
     Ok((link, thread))
 }
 
-async fn follow(link: &mut Link, thread: &mut Thread) -> Result<(), String> {
-    match link.next().await.map_err(|error| error.to_string())? {
-        DaemonMessage::Event { thread: id, event } if id == thread.id => thread.apply(&event),
-        DaemonMessage::Snapshot { thread: now } if now.id == thread.id => *thread = now,
-        DaemonMessage::Gone { thread: id } if id == thread.id => return Err(format!("Thread {} was deleted.", id.0)),
-        _ => {}
+async fn follow(link: &mut Link, thread: &mut Thread) -> Result<Followed, String> {
+    match link.follow(thread).await.map_err(|error| error.to_string())? {
+        Followed::Gone => Err(format!("Thread {} was deleted.", thread.id.0)),
+        followed => Ok(followed),
     }
-    Ok(())
 }
 
 async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: bool) -> Result<Outcome, String> {
@@ -146,18 +143,15 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     // Held messages do not count: a message sent while none runs goes ahead of them.
     let queued = thread.running_turn.is_some() || thread.next_waiting().is_some();
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
-    let sent = ClientMessage::Send { thread: id, text, send_id, selection: None, steer: None, attachments: Vec::new() };
-    link.tell(sent).await.map_err(|error| error.to_string())?;
+    link.send_message(id, text, send_id).await.map_err(|error| error.to_string())?;
     let run = loop {
         if let Some(run) = run_of(&thread, send_id) {
             break run;
         }
-        match link.next().await.map_err(|error| error.to_string())? {
-            DaemonMessage::NotKept { send_id: kept, reason, .. } if kept == send_id => return Err(reason),
-            DaemonMessage::Event { thread: of, event } if of == id => thread.apply(&event),
-            DaemonMessage::Snapshot { thread: now } if now.id == id => thread = now,
-            DaemonMessage::Gone { thread: of } if of == id => return Err(format!("Thread {} was deleted.", of.0)),
-            _ => {}
+        if let Followed::NotKept { send_id: kept, reason } = follow(&mut link, &mut thread).await?
+            && kept == send_id
+        {
+            return Err(reason);
         }
     };
     if !wait {
@@ -314,7 +308,7 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use lithium_protocol::{Choice, Question};
+    use lithium_protocol::{Choice, ClientMessage, DaemonMessage, Question};
     use lithiumd::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Store, Terminals, TestAgent, Turn, TurnStart};
     use lithiumd::{TurnFuture, serve};
 
