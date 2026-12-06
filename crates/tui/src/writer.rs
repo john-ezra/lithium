@@ -10,7 +10,7 @@ use crate::window::Window;
 use lithium_client::daemons::{Offers, WriterOffer};
 use lithium_client::machine::Machine;
 use lithium_client::models::Catalog;
-use lithium_protocol::{Account, ClientMessage, Model, ModelList, ModelOption, OptionValue, Options, Writer};
+use lithium_protocol::{Account, Model, ModelList, ModelOption, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -262,7 +262,7 @@ impl Dialog for WriterPage {
         if let Some(WriterOffer { writer, .. }) = &told
             && around.up(self.on)
         {
-            around.send(self.on, ClientMessage::Models { agent: writer.agent.clone() });
+            let _ = around.daemons().refresh_models(self.on, writer.agent.clone());
         }
         let machine = around.machine_named(app, self.on);
         self.show(app, told, machine);
@@ -277,9 +277,9 @@ impl Dialog for WriterPage {
         match WriterPage::key(self, app, key) {
             Some(WriterChoice::Chose(writer)) if around.up(on) => {
                 if agent.as_ref() != Some(&writer.agent) {
-                    around.send(on, ClientMessage::Models { agent: writer.agent.clone() });
+                    let _ = around.daemons().refresh_models(on, writer.agent.clone());
                 }
-                around.send(on, ClientMessage::SetWriter { writer });
+                let _ = around.daemons().set_writer(on, writer);
             }
             Some(WriterChoice::Chose(_)) | None => {}
             Some(WriterChoice::Back) => return DialogOutcome::Settings(None),

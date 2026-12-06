@@ -12,7 +12,7 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_protocol::{
-    Action, ClientMessage, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
+    Action, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
     RememberedChoice, RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
@@ -593,7 +593,7 @@ impl Dialog for Chooser {
         let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
         self.show(app, on, None, subject, remembered, names);
         for agent in self.agents.clone() {
-            around.send(on, ClientMessage::Models { agent });
+            let _ = around.daemons().refresh_models(on, agent);
         }
     }
 
@@ -632,8 +632,10 @@ impl Dialog for Chooser {
             Some(ChooserChoice::Back) => DialogOutcome::Close,
             Some(ChooserChoice::Defaults(defaults)) => {
                 let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
-                let set = ClientMessage::SetProjectDefaults { project: project.id, defaults };
-                self.setting.extend(around.ask(project.machine, set));
+                if let Ok(ticket) = around.daemons().set_project_defaults(project, defaults) {
+                    around.hear(ticket);
+                    self.setting.push(ticket);
+                }
                 DialogOutcome::Took
             }
             None => DialogOutcome::Took,
