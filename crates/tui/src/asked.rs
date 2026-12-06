@@ -1,9 +1,9 @@
 //! What the screen asked of a daemon, kept by the ticket the client library gave the asking, so that the answer the
 //! library hands back under that ticket finds what it answers.
 
+use crate::companions::Opened;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
-use crate::panes::Companion;
 use lithium_client::daemons::SubmittedMessage;
 use lithium_client::machine::Machine;
 use lithium_protocol::{ProjectId, ThreadId};
@@ -40,8 +40,8 @@ pub struct SideChatStart {
 pub enum Instance {
     /// Gone once neither the page nor a side chat's pane shows it.
     Conversation(Weak<RefCell<Conversation>>),
-    /// Gone once the pane closes.
-    Pane(Companion),
+    /// Gone with that opening of the pane, as [`Opened`] says.
+    Pane(Opened),
     List,
     MessageBox,
     Dialog(DialogKind),
