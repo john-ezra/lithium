@@ -9,13 +9,13 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
-use crate::dialogs::DialogKind;
+use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, SendId, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -160,6 +160,34 @@ pub enum Ask {
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.
     Hear(Ticket, Option<Machine>),
+    /// The page leaves the thread, where it still shows it, for `to` or, with none, a new thread in its project.
+    Leave {
+        thread: ThreadAt,
+        to: Option<ThreadAt>,
+    },
+    /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
+    Tell(ThreadAt, String),
+    /// What is kept for a thread deleted, named by the message that started it, goes: its draft and its panes.
+    Forget(SendId),
+    /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
+    /// there, and else the page shows the project's newest thread, or a new thread in it.
+    Enter(ProjectAt),
+    /// A command the feature asking does not own runs where the dialog asking was opened: in the list, or else on the
+    /// page, but one that works anywhere runs over the view the dialog covered.
+    Run(Command),
+    /// The page shows the thread, opening it, and where `find` names a message, find shows the words there.
+    Found {
+        thread: ThreadAt,
+        find: Option<(String, ItemId)>,
+    },
+    /// A new thread in the folder, with `text` in its box.
+    New {
+        machine: Machine,
+        folder: String,
+        text: Option<String>,
+    },
+    /// The dialog the opening names shows what it says, covering the page first where it does not show.
+    OpenDialog(DialogOpen),
 }
 
 /// Lent to a feature for one call.
