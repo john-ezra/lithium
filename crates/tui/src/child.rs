@@ -7,6 +7,7 @@ use crate::click::{PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::{Conversation, ConversationKeyOutcome};
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -16,7 +17,7 @@ use crate::page;
 use crate::panes::Companion;
 use crate::theme::{self, Themed};
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::ItemKind;
+use lithium_protocol::{ItemKind, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -109,6 +110,16 @@ impl ChildPane {
 
     pub fn is_side_chat(&self) -> bool {
         self.side_chat
+    }
+
+    /// As T3 Code deletes a side chat whose tab the user closes before it has run; one with words waiting, sent or typed,
+    /// stays.
+    pub fn unused(&self, model: &Model) -> bool {
+        let unused =
+            |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty() && thread.waiting.is_empty();
+        model.thread(self.id).is_some_and(|thread| unused(&thread))
+            && !model.unsettled(self.id)
+            && self.writing.text().trim().is_empty()
     }
 
     /// From then on it shows its message box.
@@ -219,19 +230,24 @@ impl CompanionPane for ChildPane {
         }
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, _around: &PaneSurroundings) -> Option<PaneOutcome> {
+    fn answer(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         let deletes = ChildPane::answer(self, key)?;
         Some(if deletes { PaneOutcome::DeleteSideChat(self.id) } else { PaneOutcome::Draw })
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         match self.side_chat {
             true => self.side_chat_key(app, key),
             false => self.child_key(app, key),
         }
     }
 
-    fn point(&mut self, app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+    fn point(
+        &mut self,
+        app: &App,
+        row: RowClick,
+        _around: &mut PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
         let Some(conversation) = self.conversation().cloned() else { return (None, PaneOutcome::Nothing) };
         let Some(did) = conversation.borrow_mut().point(app, row) else { return (None, PaneOutcome::Nothing) };
         (Some(PointerAction::Marked), PaneOutcome::Act(self.id.machine, did))
@@ -239,6 +255,35 @@ impl CompanionPane for ChildPane {
 
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         self.draw_around(app, around, drawing);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for ChildPane {
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        match command {
+            Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
+            _ => false,
+        }
+    }
+
+    /// As T3 Code's side chat pane asks before it deletes one. One never used has nothing to lose, and closing its pane
+    /// deletes it.
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+        if command != Command::DeleteSideChat {
+            return;
+        }
+        match self.unused(&cx.model()) {
+            true => cx.close(),
+            false => self.ask_to_delete(app),
+        }
     }
 }
 
@@ -311,8 +356,8 @@ impl ChildPane {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
                 let side_chat = self.side_chat;
-                let running =
-                    conversation.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
+                let model = Model::new(around.daemons, self.id.machine, around.shown_id(), true);
+                let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
                 });
@@ -321,7 +366,7 @@ impl ChildPane {
                     opens.then(|| Hint::own("enter", "open thread")),
                     side_chat.then(|| Hint::own("enter", "send")),
                     Some(Hint::own("esc", "close")),
-                    (side_chat && running).then(|| named(Command::Stop, "interrupt")).flatten(),
+                    stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
                     side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
                     away.then(|| Hint::own("ctrl+end", "latest")),

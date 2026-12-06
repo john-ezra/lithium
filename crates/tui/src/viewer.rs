@@ -714,11 +714,11 @@ impl CompanionPane for FilePane {
         companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal, Command::Find])
     }
 
-    fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
+    fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let done = match FilePane::key(self, app, key) {
             Some(ViewerRequest::Close) => return (true, PaneOutcome::Close),
             Some(ViewerRequest::Read) => {
@@ -745,7 +745,7 @@ impl CompanionPane for FilePane {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        _around: &PaneSurroundings,
+        _around: &mut PaneSurroundings,
     ) -> Option<PaneOutcome> {
         let said = match message {
             DaemonMessage::File { text, .. } => Ok(text.as_str()),
@@ -766,7 +766,7 @@ impl CompanionPane for FilePane {
         FilePane::draw(self, app, &title, around.down(around.on), lit, edits, others);
     }
 
-    fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
+    fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {
         self.unanswered(app, DROPPED);
     }
 }
@@ -776,7 +776,7 @@ impl FilePane {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         let asked = ClientMessage::File { thread: thread.id, path: self.id.path() };
-        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
         self.ask(ticket);
         if ticket.is_none() {
             self.not_read(app, if up { DROPPED } else { UNREACHED });

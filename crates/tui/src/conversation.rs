@@ -5,12 +5,13 @@
 use crate::agents::elapsed;
 use crate::blocks::code_blocks;
 use crate::click::{Clicks, RowClick};
+use crate::feature::{Context, Feature, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
 use crate::frame::Room;
-use crate::keys::{Hint, key_named};
+use crate::keys::{Command, Hint, entry_of, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::steps::{self, Fold, Run};
@@ -2202,30 +2203,32 @@ impl Conversation {
         }
     }
 
-    /// Oldest first.
-    pub fn users_waiting(&self) -> Vec<ItemId> {
+    /// A side chat's pane interrupts its turn. The page's thread is not stopped while a waiting message is being
+    /// edited.
+    fn stopping(&self, model: &Model) -> Option<ClientMessage> {
         let thread = self.thread.read();
-        let waiting = thread.waiting.iter().map(|message| message.id);
-        waiting.filter(|id| thread.users_waiting(*id)).collect()
-    }
-
-    pub fn interrupts(&self) -> bool {
-        self.reachable && self.thread.read().allows(Action::Interrupt)
-    }
-
-    pub fn stopping(&self) -> Option<ClientMessage> {
-        let thread = self.thread.read();
+        let interrupt = || {
+            let turn = thread.interrupting().filter(|_| thread.allows(Action::Interrupt))?;
+            Some(ClientMessage::Interrupt { thread: thread.id, turn })
+        };
         match thread.id {
-            _ if !self.reachable => None,
+            _ if !self.on_page(model) => interrupt(),
+            _ if !self.reachable || self.editing.is_some() => None,
             id if thread.allows(Action::Stop) => Some(ClientMessage::Stop { thread: id }),
-            id if thread.allows(Action::Interrupt) => {
-                Some(ClientMessage::Interrupt { thread: id, turn: thread.interrupting()? })
-            }
-            _ => None,
+            _ => interrupt(),
         }
     }
 
-    pub fn stops(&self) -> bool {
+    /// Or else in a side chat's pane.
+    fn on_page(&self, model: &Model) -> bool {
+        model.shown() == Some(ThreadAt::new(model.on(), self.thread.read().id))
+    }
+
+    fn interrupts(&self) -> bool {
+        self.reachable && self.thread.read().allows(Action::Interrupt)
+    }
+
+    fn stops(&self) -> bool {
         self.thread.read().allows(Action::Stop)
     }
 
@@ -2234,6 +2237,36 @@ impl Conversation {
         self.thread.read().items.iter().rev().find(open).map(|item| item.id)
     }
 }
+
+impl Feature for Conversation {
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        match command {
+            Command::Stop => self.stopping(model).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn runs.
+    fn hint(&self, _: &App, command: Command, model: &Model) -> Option<&'static str> {
+        match command {
+            Command::Stop if !self.on_page(model) => self.thread.read().running_turn.map(|_| INTERRUPT),
+            Command::Stop if !model.reachable() || self.stopping(model).is_none() => None,
+            Command::Stop if self.stops() => Some(entry_of(command).hint),
+            Command::Stop => self.interrupts().then_some(INTERRUPT),
+            _ => None,
+        }
+    }
+
+    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+        if command == Command::Stop
+            && let Some(stopping) = self.stopping(&cx.model())
+        {
+            cx.send(cx.model().on(), stopping);
+        }
+    }
+}
+
+const INTERRUPT: &str = "interrupt";
 
 struct Finding {
     matches: Vec<Match>,

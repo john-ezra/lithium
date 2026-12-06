@@ -544,17 +544,17 @@ impl CompanionPane for TerminalPage {
         TerminalPage::focus(self);
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &PaneSurroundings) -> Option<PaneOutcome> {
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         let closes = TerminalPage::answer(self, key)?;
         let close = self.close().filter(|_| closes);
-        Some(match close.is_some_and(|close| around.send(around.on, close)) {
+        Some(match close.is_some_and(|close| around.daemons.send(around.on, close)) {
             true => PaneOutcome::CloseTerminal(self.number),
             false => PaneOutcome::Draw,
         })
     }
 
     /// The terminal's escape is its shell's, and the key that showed the terminals hides them.
-    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         match back {
             true => (true, PaneOutcome::HideTerminals),
             false => (TerminalPage::key(self, key), PaneOutcome::Nothing),
@@ -572,7 +572,7 @@ impl CompanionPane for TerminalPage {
         machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        around: &PaneSurroundings,
+        around: &mut PaneSurroundings,
     ) -> Option<PaneOutcome> {
         let DaemonMessage::Terminal { thread, event, .. } = message else { return None };
         if machine != around.on || !self.follows(*thread, ticket) {
@@ -588,15 +588,15 @@ impl CompanionPane for TerminalPage {
 
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
     /// can be.
-    fn placed(&mut self, around: &PaneSurroundings) {
+    fn placed(&mut self, around: &mut PaneSurroundings) {
         let Some(shown) = around.shown_id().filter(|_| around.reachable()) else { return };
         match self.thread() == Some(shown.id) {
             true => {
                 if let Some(resized) = self.resized() {
-                    around.send(around.on, resized);
+                    around.daemons.send(around.on, resized);
                 }
             }
-            false => self.open(shown.id, |asked| around.request(around.on, asked)),
+            false => self.open(shown.id, |asked| around.daemons.request(around.on, asked)),
         }
     }
 
@@ -605,13 +605,13 @@ impl CompanionPane for TerminalPage {
     }
 
     /// It goes on in the daemon, which is told the interface no longer follows it.
-    fn released(&mut self, around: &PaneSurroundings) {
+    fn released(&mut self, around: &mut PaneSurroundings) {
         if let Some(leave) = self.leave().filter(|_| around.up(around.on)) {
-            around.send(around.on, leave);
+            around.daemons.send(around.on, leave);
         }
     }
 
-    fn disconnected(&mut self, _app: &App, _around: &PaneSurroundings) {
+    fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {
         TerminalPage::disconnected(self);
     }
 }

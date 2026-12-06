@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by
 /// what it shows. `Child` names a thread beside the one shown: where it is on screen, or, as kept, as [`StoredChild`]
 /// says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Companion<Child = ThreadAt> {
     Changes,
@@ -316,16 +316,18 @@ impl Panes {
     }
 
     /// In the new pane that offers what to show, if one is open; else beside the pane that has the keys, in a middle
-    /// `width` by `height`, whatever room it has.
-    pub fn open(&mut self, companion: Companion, width: u16, height: u16) {
+    /// `width` by `height`, whatever room it has. The pane it takes the place of, if any.
+    pub fn open(&mut self, companion: Companion, width: u16, height: u16) -> Option<Companion> {
         if self.shows(companion) {
-            return;
+            return None;
         }
         let with = Pane::Companion(companion);
-        if !self.tree.replace(Pane::Companion(Companion::Launcher), with) {
+        let replaced = self.tree.replace(Pane::Companion(Companion::Launcher), with);
+        if !replaced {
             self.tree.split(self.keys, self.axis_of_split(Axis::Across), with, width, height);
         }
         (self.keys, self.zoomed) = (with, false);
+        replaced.then_some(Companion::Launcher)
     }
 
     /// In a middle `width` by `height`, none zoomed.

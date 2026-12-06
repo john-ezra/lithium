@@ -325,13 +325,13 @@ impl CompanionPane for Changes {
         companions::commands(self.opened_by(), &[Command::Threads, Command::Terminal])
     }
 
-    fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
+    fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         if let Some(thread) = around.shown_id() {
             self.read(app, thread, around);
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let (took, asked) = Changes::key(self, app, key, back);
         let done = match asked {
             Some(ChangesRequest::Back) => PaneOutcome::Close,
@@ -349,7 +349,12 @@ impl CompanionPane for Changes {
         (took && !key.matches("ctrl+c"), done)
     }
 
-    fn point(&mut self, _app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+    fn point(
+        &mut self,
+        _app: &App,
+        row: RowClick,
+        _around: &mut PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
         (Changes::point(self, row), PaneOutcome::Nothing)
     }
 
@@ -359,7 +364,7 @@ impl CompanionPane for Changes {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        around: &PaneSurroundings,
+        around: &mut PaneSurroundings,
     ) -> Option<PaneOutcome> {
         let said = match message {
             DaemonMessage::Diff { diff, .. } => Ok(diff),
@@ -378,11 +383,11 @@ impl CompanionPane for Changes {
     }
 
     /// As closing it with its own key does.
-    fn released(&mut self, _around: &PaneSurroundings) {
+    fn released(&mut self, _around: &mut PaneSurroundings) {
         self.stop_writing();
     }
 
-    fn disconnected(&mut self, app: &App, _around: &PaneSurroundings) {
+    fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {
         self.unanswered(app, DROPPED);
     }
 }
@@ -394,7 +399,7 @@ impl Changes {
             None => Vec::new(),
         };
         let turn = self.reading(thread, turns);
-        let ticket = around.request(thread.machine, ClientMessage::Diff { thread: thread.id, turn });
+        let ticket = around.daemons.request(thread.machine, ClientMessage::Diff { thread: thread.id, turn });
         self.asking(ticket);
         if ticket.is_none() {
             self.unanswered(app, DROPPED);

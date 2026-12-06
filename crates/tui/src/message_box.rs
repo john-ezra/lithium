@@ -5,6 +5,7 @@
 use crate::attach;
 use crate::click::Clicks;
 use crate::conversation::Conversation;
+use crate::feature::Feature;
 use crate::fit::cut_end;
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -216,3 +217,5 @@ impl MessageBox {
         self.notes.remove(&id).unwrap_or_default()
     }
 }
+
+impl Feature for MessageBox {}
