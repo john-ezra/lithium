@@ -1625,10 +1625,9 @@ impl List {
         self.ask(ListPrompt::Folder(Browser::new(machine, from)), value);
     }
 
-    /// `request` answers `None` where the daemon could not be asked.
-    pub fn browse(&mut self, request: impl FnOnce(Machine, ClientMessage) -> Option<Ticket>) {
+    pub fn browse(&mut self, daemons: &Daemons) {
         if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.ask(&self.input.value(), request);
+            browser.ask(&self.input.value(), daemons);
         }
     }
 

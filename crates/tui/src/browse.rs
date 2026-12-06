@@ -5,9 +5,8 @@ use crate::chooser::ChooserLine;
 use crate::fit::one_line;
 use crate::keys::Hint;
 use crate::menu::matching;
-use lithium_client::daemons::Ticket;
+use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::Machine;
-use lithium_protocol::ClientMessage;
 use lithium_protocol::{Folder, FolderListing};
 use opentui::input::KeyEvent;
 use opentui::prelude::App;
@@ -66,14 +65,14 @@ impl Browser {
         ["up", "down", "tab", "alt+enter"].into_iter().any(|named| key.matches(named))
     }
 
-    /// `request` answers `None` where the daemon could not be asked.
-    pub fn ask(&mut self, value: &str, request: impl FnOnce(Machine, ClientMessage) -> Option<Ticket>) {
+    pub fn ask(&mut self, value: &str, daemons: &Daemons) {
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return };
         if self.asked.as_ref().is_some_and(|(_, folder)| folder == typed.folder) {
             return;
         }
         let from = relative(value).then(|| self.from.clone()).flatten();
-        let ticket = request(self.machine, ClientMessage::Browse { path: typed.folder.to_owned(), from });
+        let path = typed.folder.to_owned();
+        let ticket = daemons.up(self.machine).then(|| daemons.browse_folders(self.machine, path, from).ok()).flatten();
         self.asked = ticket.map(|ticket| (ticket, typed.folder.to_owned()));
         self.listed = None;
         self.highlighted = None;

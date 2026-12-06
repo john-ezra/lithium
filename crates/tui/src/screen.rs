@@ -335,7 +335,7 @@ pub fn build(
             if screen.reachable()
                 && screen.companions.terminals().get(&typed.number).is_some_and(|page| page.takes(typed))
             {
-                screen.daemons.send(screen.on, typed.into());
+                let _ = typed.send(&screen.daemons, screen.on);
             }
         }
     });
@@ -4621,8 +4621,7 @@ impl Screen {
     }
 
     fn browse(&mut self) {
-        let daemons = &self.daemons;
-        self.list.browse(|machine, request| daemons.up(machine).then(|| daemons.request(machine, request)).flatten());
+        self.list.browse(&self.daemons);
     }
 
     fn ask_repositories(&mut self, machine: Machine) {

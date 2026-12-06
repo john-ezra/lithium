@@ -162,15 +162,15 @@ impl Menu {
         self.open.is_some()
     }
 
-    /// `cursor` is a byte offset. What is to be sent is returned, and the files are asked for through `request`, which
-    /// answers `None` where the daemon could not be asked.
+    /// `cursor` is a byte offset. What is to be sent is returned, and the files are asked for through `find_files`, given
+    /// the folder and the query, which answers `None` where the daemon could not be asked.
     pub fn follow(
         &mut self,
         text: &str,
         cursor: usize,
         edited: bool,
         context: MenuContext,
-        request: impl FnOnce(ClientMessage) -> Option<Ticket>,
+        find_files: impl FnOnce(String, String) -> Option<Ticket>,
     ) -> Vec<ClientMessage> {
         let at = Trigger::at(text, cursor);
         let dismissed =
@@ -189,7 +189,7 @@ impl Menu {
         }
         self.open = open;
         self.context = context;
-        let asks = self.asks(request);
+        let asks = self.asks(find_files);
         self.entries = self.worked_out();
         asks
     }
@@ -210,7 +210,7 @@ impl Menu {
         self.entries = self.worked_out();
     }
 
-    fn asks(&mut self, request: impl FnOnce(ClientMessage) -> Option<Ticket>) -> Vec<ClientMessage> {
+    fn asks(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) -> Vec<ClientMessage> {
         let Some(open) = &self.open else { return Vec::new() };
         let MenuContext { agent, folder, .. } = &self.context;
         match open.kind {
@@ -228,7 +228,7 @@ impl Menu {
                 if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
                     return Vec::new();
                 }
-                let ticket = request(ClientMessage::Files { folder: folder.clone(), query: query.clone() });
+                let ticket = find_files(folder.clone(), query.clone());
                 self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
                 Vec::new()
             }

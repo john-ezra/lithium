@@ -17,14 +17,14 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
+use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
-use lithium_client::machine::Machine;
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{
-    Action, CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod,
-    PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict,
-    checks_standing,
+    Action, CheckStatus, ChecksStanding, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
+    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -99,9 +99,14 @@ impl PullRequestId {
         self.name(|name| name.number)
     }
 
-    /// Its host and repository.
-    pub fn place(self) -> (String, String) {
-        self.name(|name| (name.host.clone(), name.repository.clone()))
+    /// As the thread reaches it.
+    fn at(self, thread: ThreadAt) -> PullRequestAt {
+        self.name(|name| PullRequestAt {
+            thread,
+            host: name.host.clone(),
+            repository: name.repository.clone(),
+            number: name.number,
+        })
     }
 
     pub fn names(self, link: &PullRequestLink) -> bool {
@@ -1375,13 +1380,14 @@ impl PullRequestPane {
     pub fn read(&mut self, app: &App, cx: &mut dyn Context) {
         let model = cx.model();
         let Some(thread) = model.shown().filter(|thread| model.up(thread.machine)) else { return };
-        let ((host, repository), number) = (self.id.place(), self.id.number());
         let now = model.now();
         if let Some(replaced) = self.asked.take() {
             cx.stop_hearing(replaced);
         }
-        let ticket =
-            cx.request(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number });
+        let ticket = cx.daemons().read_pull_request(self.id.at(thread)).ok();
+        if let Some(ticket) = ticket {
+            cx.hear(ticket);
+        }
         self.ask(ticket, now);
         if ticket.is_none() {
             self.unanswered(app, DROPPED);
@@ -1408,7 +1414,6 @@ impl PullRequestPane {
         let model = cx.model();
         let Some(thread) = model.shown() else { return };
         let up = model.up(thread.machine);
-        let ((host, repository), number) = (self.id.place(), self.id.number());
         // Asked from the first page, they are read anew, and what was asked of them before is no longer waited on.
         if page.is_none() {
             let replaced = [self.changes_asked.take(), self.more.and_then(|(_, asked)| asked)];
@@ -1416,8 +1421,10 @@ impl PullRequestPane {
                 cx.stop_hearing(asked);
             }
         }
-        let asked = ClientMessage::PullRequestDiff { thread: thread.id, host, repository, number, page };
-        let ticket = up.then(|| cx.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| cx.daemons().read_pull_request_diff(self.id.at(thread), page).ok()).flatten();
+        if let Some(ticket) = ticket {
+            cx.hear(ticket);
+        }
         let why = if up { DROPPED } else { UNREACHED };
         match (page, ticket) {
             (Some(_), Some(ticket)) => self.ask_more(ticket),
@@ -1472,9 +1479,10 @@ impl PullRequestPane {
         let model = cx.model();
         let Some(thread) = model.shown() else { return };
         let up = model.up(thread.machine);
-        let ((host, repository), number) = (self.id.place(), self.id.number());
-        let asked = ClientMessage::PullRequestAct { thread: thread.id, host, repository, number, act: act.clone() };
-        let ticket = up.then(|| cx.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| cx.daemons().act_on_pull_request(self.id.at(thread), act.clone()).ok()).flatten();
+        if let Some(ticket) = ticket {
+            cx.hear(ticket);
+        }
         self.acting(app, ticket, act);
         if ticket.is_none() {
             self.refocus(app, &cx.model());
