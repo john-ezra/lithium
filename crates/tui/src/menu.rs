@@ -6,7 +6,7 @@ use crate::keys::Hint;
 use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_protocol::{Command, CommandList, FileEntry, Skill};
+use lithium_client::data::{Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -200,6 +200,11 @@ impl Menu {
         self.asking.remove(&key);
         self.commands.insert(key, (Instant::now(), commands));
         self.entries = self.worked_out();
+    }
+
+    /// The ticket of the files last asked for, while their answer is still awaited or shows.
+    pub fn files_asked(&self) -> Option<Ticket> {
+        self.files.asked.as_ref().map(|(asked, ..)| *asked)
     }
 
     pub fn found(&mut self, ticket: Ticket, entries: Vec<FileEntry>) {
