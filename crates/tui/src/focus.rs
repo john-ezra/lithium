@@ -16,29 +16,45 @@ pub enum Layer {
     Column(Column),
     /// A pane beside the thread's, which takes every key it is offered.
     Pane(Companion),
-    /// Find, open on the thread's pane, whose line takes what is typed.
+    /// One of the thread's pane's own, which the page hears.
+    Page(PageLayer),
+}
+
+/// The layers of the thread's pane, top down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageLayer {
+    /// Find, whose line takes what is typed.
     Find,
     /// The message box's menu, while it shows.
     Menu,
-    /// Choosing among the conversation's steps or links, which a key it does not use ends.
-    Choosing,
-    /// The box's own keys and commands, ahead of the conversation's, so that what the box does with enter wins over an
-    /// answer that would take its words.
+    /// Choosing among the conversation's steps or links, which a key it does not use ends, as the command does.
+    Choosing(Command),
+    /// The box's own keys, while it edits a waiting message or has something attached to take off.
     MessageBox,
-    /// The conversation shown, or the new thread's page.
-    Page,
+    /// The conversation shown, or the new thread's page. A side chat's command the box holds goes first on enter, so
+    /// that it wins over an answer that would take the box's words.
+    Shown,
     /// Recalling what was sent, below the conversation's keys. What no layer takes is typed into the box.
     Typing,
+}
+
+impl PageLayer {
+    /// Whether a key it does not take goes no further: find's line takes what is typed.
+    pub fn holds_keys(self) -> bool {
+        self == PageLayer::Find
+    }
 }
 
 impl Layer {
     /// Which of the table's commands run before the layer hears the key. The details column lets none through: it
     /// hears every key first, and goes on one it does not use.
-    fn lets_through(self) -> &'static [Ahead] {
+    fn lets_through(self) -> Vec<Ahead> {
         match self {
-            Layer::Column(Column::Details) => &[],
-            Layer::Find | Layer::Choosing | Layer::MessageBox => &[Ahead::Anywhere, Ahead::First],
-            _ => &[Ahead::Anywhere],
+            Layer::Column(Column::Details) => Vec::new(),
+            Layer::Page(PageLayer::Find | PageLayer::MessageBox) => vec![Ahead::Anywhere, Ahead::First],
+            Layer::Page(PageLayer::Choosing(ending)) => vec![Ahead::Anywhere, Ahead::First, Ahead::Ending(ending)],
+            Layer::Page(PageLayer::Shown) => vec![Ahead::Anywhere, Ahead::AfterFind],
+            _ => vec![Ahead::Anywhere],
         }
     }
 }
@@ -50,6 +66,10 @@ pub enum Ahead {
     Anywhere,
     /// The page's, before find and the message box.
     First,
+    /// The page's, once the box's own keys have had the key and before the conversation hears it.
+    AfterFind,
+    /// The command that ends the choosing, before the choosing hears the key.
+    Ending(Command),
 }
 
 impl Ahead {
@@ -57,6 +77,8 @@ impl Ahead {
         match self {
             Ahead::Anywhere => entry.place == CommandPlace::Anywhere,
             Ahead::First => entry.page_order == Some(PageOrder::First),
+            Ahead::AfterFind => entry.page_order == Some(PageOrder::AfterFind),
+            Ahead::Ending(ending) => entry.command == ending,
         }
     }
 
@@ -71,7 +93,8 @@ impl Ahead {
 pub struct ThreadPane {
     pub finding: bool,
     pub menu: bool,
-    pub choosing: bool,
+    /// The command that ends the choosing open, if one is.
+    pub choosing: Option<Command>,
 }
 
 /// What covers the panes: a column with the keys, and a dialog that may show over that column or over the panes.
@@ -159,12 +182,12 @@ impl Stack {
             self.dialog.map(Layer::Dialog),
             self.column.map(Layer::Column),
             companion,
-            (thread && self.thread.finding).then_some(Layer::Find),
-            (thread && self.thread.menu).then_some(Layer::Menu),
-            (thread && self.thread.choosing).then_some(Layer::Choosing),
-            thread.then_some(Layer::MessageBox),
-            thread.then_some(Layer::Page),
-            thread.then_some(Layer::Typing),
+            (thread && self.thread.finding).then_some(Layer::Page(PageLayer::Find)),
+            (thread && self.thread.menu).then_some(Layer::Page(PageLayer::Menu)),
+            self.thread.choosing.filter(|_| thread).map(|ending| Layer::Page(PageLayer::Choosing(ending))),
+            thread.then_some(Layer::Page(PageLayer::MessageBox)),
+            thread.then_some(Layer::Page(PageLayer::Shown)),
+            thread.then_some(Layer::Page(PageLayer::Typing)),
         ]
         .into_iter()
         .flatten()
@@ -175,8 +198,7 @@ impl Stack {
     pub fn walk(self) -> Vec<(Layer, Vec<Ahead>)> {
         let mut tried = Vec::new();
         let walk = self.layers().map(|layer| {
-            let ahead: Vec<Ahead> =
-                layer.lets_through().iter().copied().filter(|ahead| !tried.contains(ahead)).collect();
+            let ahead: Vec<Ahead> = layer.lets_through().into_iter().filter(|ahead| !tried.contains(ahead)).collect();
             tried.extend(&ahead);
             (layer, ahead)
         });
@@ -184,7 +206,7 @@ impl Stack {
     }
 
     pub fn keys(self) -> Layer {
-        self.layers().next().unwrap_or(Layer::Page)
+        self.layers().next().unwrap_or(Layer::Page(PageLayer::Shown))
     }
 
     pub fn dialog(self) -> Option<DialogKind> {
@@ -242,7 +264,7 @@ impl Stack {
     }
 
     fn past_the_list(self) -> Layer {
-        self.layers().find(|layer| *layer != Layer::Column(Column::Threads)).unwrap_or(Layer::Page)
+        self.layers().find(|layer| *layer != Layer::Column(Column::Threads)).unwrap_or(Layer::Page(PageLayer::Shown))
     }
 }
 

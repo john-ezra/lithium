@@ -6,9 +6,10 @@ use crate::chooser;
 use crate::click::Clicks;
 use crate::composer::{self, Label};
 use crate::conversation;
-use crate::feature::Model;
+use crate::feature::{self, Ask, Context, Lent, Model};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped, wrapped_within};
+use crate::focus::PageLayer;
 use crate::frame::{self, Room};
 use crate::group::NO_PROJECT;
 use crate::issues;
@@ -17,19 +18,22 @@ use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
 use crate::list::{ThreadStanding, branch_shown, running_badge, standing_word};
 use crate::menu;
-use crate::message_box::MessageBox;
+use crate::message_box::{self, MessageBox, SendMode};
+use crate::recall::Direction;
 use crate::search::capitalized;
 use crate::shown::{PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::WorktreeChoice;
+use lithium_client::daemons::Daemons;
 use lithium_client::link::{Disconnected, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
-use lithium_client::unsent::{Draft, DraftOf, Unsent};
+use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use lithium_protocol::{
     Action, GitStanding, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus, Thread,
     ThreadId, ThreadState,
 };
+use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -261,6 +265,55 @@ pub struct Asking {
     pub side_chats_key: Option<String>,
 }
 
+/// The page's features, as each acts through a context of its own, so that what it asks is carried out as its own and
+/// what comes back finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Conversation,
+    MessageBox,
+}
+
+/// Lent to the page as it acts: the context each of its features acts through in turn, which keeps what each asked,
+/// in the order asked.
+pub struct Around<'a> {
+    lent: Lent<'a>,
+    part: Part,
+    asked: Vec<(Part, Vec<Ask>)>,
+}
+
+impl<'a> Around<'a> {
+    pub fn new(lent: Lent<'a>) -> Self {
+        Self { lent, part: Part::MessageBox, asked: Vec::new() }
+    }
+
+    fn by(&mut self, part: Part) -> &mut dyn Context {
+        self.part = part;
+        self
+    }
+
+    /// What each feature asked, a run of asks at a time.
+    pub fn done(self) -> Vec<(Part, Vec<Ask>)> {
+        self.asked
+    }
+}
+
+impl Context for Around<'_> {
+    fn model(&self) -> Model<'_> {
+        self.lent.model()
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.lent.daemons()
+    }
+
+    fn queue(&mut self, ask: Ask) {
+        match self.asked.last_mut() {
+            Some((part, asks)) if *part == self.part => asks.push(ask),
+            _ => self.asked.push((self.part, vec![ask])),
+        }
+    }
+}
+
 /// What the page last drew of what features change without a word: its own draft, the new thread's choices where it
 /// starts one and the branch its folder is moving to, the model chosen for the thread shown and whether it is
 /// rewinding, and how many messages are kept.
@@ -469,14 +522,14 @@ impl Page {
         }
     }
 
-    /// The thread's pane is `width` wide on a screen `height` tall. A pane beside that covers it leaves the page only
-    /// the rows of its bar and its session row, `covered_to`.
     /// The commands whose keys the page names for what it shows, which [`PageFacts::keys`] carries.
     pub fn named_commands(&self) -> impl Iterator<Item = Command> + use<> {
         let new = matches!(*self.shown, PageContents::New(_));
         NAMED.into_iter().chain(NAMED_NEW.into_iter().filter(move |_| new))
     }
 
+    /// The thread's pane is `width` wide on a screen `height` tall. A pane beside that covers it leaves the page only
+    /// the rows of its bar and its session row, `covered_to`.
     pub fn place(&self, width: u16, height: u16, covered_to: Option<u16>) {
         self.room.set(width, height);
         self.fit_lane();
@@ -1033,6 +1086,166 @@ impl Page {
         self.message_box.apply_theme(&theme, box_edge(&theme, lit));
     }
 
+    /// Hears a key offered to one of its layers, acting through its features as each is lent.
+    pub fn key(&mut self, app: &App, layer: PageLayer, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
+        match layer {
+            PageLayer::Find => self.find_key(app, key),
+            PageLayer::Menu => self.menu_key(key, around.by(Part::MessageBox)),
+            PageLayer::Choosing(_) => self.choosing_key(app, key, around.by(Part::Conversation)),
+            PageLayer::MessageBox => self.box_key(key, around.by(Part::MessageBox)),
+            PageLayer::Shown => self.shown_key(app, key, around),
+            PageLayer::Typing => self.typing_key(key, around.by(Part::MessageBox)),
+        }
+    }
+
+    fn find_key(&mut self, app: &App, key: &KeyEvent) -> feature::Keyed {
+        let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
+        let conversation = conversation.clone();
+        let forward = match () {
+            () if key.matches("escape") => {
+                self.find.close();
+                conversation.borrow_mut().end_find(app);
+                self.message_box.focus();
+                return feature::Keyed::Took;
+            }
+            () if key.matches("enter") => true,
+            () if key.matches("shift+enter") => false,
+            () if conversation.borrow().scroll_key(key) => return feature::Keyed::Took,
+            () => return feature::Keyed::Passed,
+        };
+        if self.find.looked() {
+            conversation.borrow_mut().find_step(app, forward);
+        } else {
+            self.find_due(app, self.find.latest());
+        }
+        feature::Keyed::Took
+    }
+
+    /// Looks for what find holds, once what was typed last is due. Says whether it looked.
+    pub fn find_due(&mut self, app: &App, typed: u64) -> bool {
+        if !self.find.due(typed) {
+            return false;
+        }
+        if let PageContents::Thread(conversation) = &*self.shown {
+            conversation.borrow_mut().find(app, &self.find.query(), None);
+        }
+        self.find.ran();
+        true
+    }
+
+    fn menu_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
+        let Some(chooser) = self.message_box.menu_key(key) else { return feature::Keyed::Passed };
+        self.typed(false, cx);
+        if chooser {
+            cx.queue(Ask::Run(Command::Model));
+        }
+        feature::Keyed::Took
+    }
+
+    /// Choosing among the steps or the links takes every key until it ends.
+    fn choosing_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
+        let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
+        if conversation.borrow_mut().choose(app, key, cx) { feature::Keyed::Took } else { feature::Keyed::Changed }
+    }
+
+    fn box_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
+        let on = cx.model().on();
+        // The last chip shown goes, and the contexts show after the files.
+        if self.unattaches(cx.model().unsent(), on) && key.matches("backspace") {
+            cx.daemons().unsent_mut().unattach(self.draft_of(on));
+            cx.queue(Ask::Typed);
+            return feature::Keyed::Took;
+        }
+        if !cx.model().reachable() || self.editing().is_none() {
+            return feature::Keyed::Passed;
+        }
+        match () {
+            () if key.matches("enter") => self.message_box.send(SendMode::Queued, cx),
+            () if key.matches("escape") => self.message_box.end_edit(EditEnd::Cancelled, cx),
+            () if key.matches("ctrl+x") => self.message_box.end_edit(EditEnd::Removed, cx),
+            () => return feature::Keyed::Passed,
+        }
+        feature::Keyed::Took
+    }
+
+    fn shown_key(&mut self, app: &App, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
+        let cx = around.by(Part::MessageBox);
+        // As T3 Code lets a side chat command win over a request that would take the words as its answer.
+        let side_command = message_box::side_command(&self.message_box.text()).is_some();
+        if key.matches("enter") && self.editing().is_none() && message_box::side_chats(&cx.model()) && side_command {
+            self.message_box.send(SendMode::Steering, cx);
+            return feature::Keyed::Took;
+        }
+        let conversation = match &*self.shown {
+            PageContents::Thread(conversation) => conversation.clone(),
+            PageContents::New(_) if self.wants_worktree(cx.model().unsent()) && key.matches("tab") => {
+                self.choice.switch(&self.message_box.message);
+                return feature::Keyed::Took;
+            }
+            PageContents::New(_) => return feature::Keyed::Passed,
+        };
+        let cx = around.by(Part::Conversation);
+        if let Some(parent) = self.subagent_parent(cx.model().on())
+            && key.matches("enter")
+        {
+            cx.queue(Ask::Open(parent));
+            return feature::Keyed::Took;
+        }
+        if conversation.borrow_mut().key(app, key, cx).took() { feature::Keyed::Took } else { feature::Keyed::Changed }
+    }
+
+    /// Up and down bring back what was sent before, where the thread takes messages.
+    fn typing_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
+        let direction = match () {
+            () if key.matches("up") => Direction::Back,
+            () if key.matches("down") => Direction::Forward,
+            () => return feature::Keyed::Passed,
+        };
+        let Some(id) = cx.model().shown() else { return feature::Keyed::Passed };
+        let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
+        if !self.shown_allows(Action::Send) || !self.message_box.recall(id, conversation, direction) {
+            return feature::Keyed::Passed;
+        }
+        self.typed(false, cx);
+        feature::Keyed::Took
+    }
+
+    /// What the box holds is taken as the draft of what the page shows, as the box's change handler reports only what
+    /// the user typed, and its menu follows it.
+    pub fn typed(&mut self, edited: bool, cx: &mut dyn Context) {
+        let on = cx.model().on();
+        cx.daemons().unsent_mut().type_in(self.draft_of(on), &self.message_box.text());
+        self.follow_menu(edited, cx);
+    }
+
+    /// The box's menu follows what the box holds.
+    pub fn follow_menu(&mut self, edited: bool, cx: &mut dyn Context) {
+        let (context, on) = (self.menu_context(&cx.model()), cx.model().on());
+        let daemons = &*cx.daemons();
+        self.message_box.follow_menu(edited, context, |ask| daemons.send(on, ask), |ask| daemons.request(on, ask));
+    }
+
+    fn menu_context(&self, model: &Model) -> Option<menu::MenuContext> {
+        if !model.reachable() || self.shown.starting() {
+            return None;
+        }
+        let chooses = model.selection().is_some();
+        Some(match &*self.shown {
+            PageContents::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
+                let compacts = at_rest && !thread.items.is_empty();
+                let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
+                menu::MenuContext { agent, folder, chooses, compacts, side_chats: message_box::side_chats(model) }
+            }
+            PageContents::New(_) => {
+                let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
+                menu::MenuContext { agent, folder, chooses, compacts: false, side_chats: false }
+            }
+        })
+    }
+
     /// The box's edge is lit while the thread's pane is the one the panes give the keys to.
     pub fn light_box(&self, app: &App, lit: bool) {
         self.message_box.view.border_color(box_edge(&app.theme(), lit));
@@ -1051,11 +1264,11 @@ impl Page {
     }
 
     /// A new thread that has a folder and is not yet starting.
-    pub fn to_start(&self, unsent: &Unsent) -> bool {
+    fn to_start(&self, unsent: &Unsent) -> bool {
         !self.shown.starting() && self.new_shown(unsent).is_some_and(|new| !new.folder.is_empty())
     }
 
-    pub fn unplaced(&self, unsent: &Unsent) -> bool {
+    fn unplaced(&self, unsent: &Unsent) -> bool {
         self.new_shown(unsent).is_some_and(|new| new.folder.is_empty())
     }
 
@@ -1064,18 +1277,18 @@ impl Page {
     }
 
     /// The thread a subagent shown was delegated from, on the same machine.
-    pub fn subagent_parent(&self, on: Machine) -> Option<ThreadAt> {
+    fn subagent_parent(&self, on: Machine) -> Option<ThreadAt> {
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let from = conversation.borrow().thread().delegated_from.clone()?;
         from.native.then(|| ThreadAt::new(on, from.thread))
     }
 
-    pub fn shown_allows(&self, action: Action) -> bool {
+    fn shown_allows(&self, action: Action) -> bool {
         let PageContents::Thread(conversation) = &*self.shown else { return false };
         conversation.borrow().thread().allows(action)
     }
 
-    pub fn rewinding(&self, model: &Model) -> bool {
+    fn rewinding(&self, model: &Model) -> bool {
         model.shown().is_some_and(|shown| model.rewinding(shown))
     }
 
@@ -1107,7 +1320,7 @@ impl Page {
     }
 
     /// Whether backspace takes the last attachment or context, as the box holds no text.
-    pub fn unattaches(&self, unsent: &Unsent, on: Machine) -> bool {
+    fn unattaches(&self, unsent: &Unsent, on: Machine) -> bool {
         self.draft(unsent, on).carries()
             && self.message_box.attaching(self.editing().is_some())
             && self.message_box.text().is_empty()
@@ -1132,7 +1345,7 @@ fn around_box(rows: u16) -> (u16, u16) {
     (above, rows - above)
 }
 
-pub fn ran(thread: &Thread) -> &'static str {
+fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
         ThreadState::Working | ThreadState::Asking | ThreadState::Waiting => "running",
