@@ -1341,7 +1341,8 @@ impl CompanionPane for PullRequestPane {
     /// Kept closed, it waits only on its act, whose answer shows once it opens again, and reads again then.
     fn released(&mut self, around: &mut companions::PaneSurroundings) {
         self.among = false;
-        let reads = [self.asked, self.changes_asked, self.more.and_then(|(_, asked)| asked)];
+        let reads =
+            [self.asked.take(), self.changes_asked.take(), self.more.as_mut().and_then(|(_, asked)| asked.take())];
         for asked in reads.into_iter().flatten() {
             around.stop_hearing(asked);
         }
