@@ -7,9 +7,10 @@
 use crate::catch_up::same;
 use crate::comments::{self, MessageContext};
 use crate::drafts::Drafts;
+use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_request};
-use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
+use crate::machine::{self, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread;
 use crate::unsent::{
@@ -17,8 +18,9 @@ use crate::unsent::{
 };
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId,
-    RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
+    Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId, Project,
+    ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload,
+    Writer,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +40,7 @@ pub struct Daemons {
     /// while asking, so that a view reading the session can ask through it.
     asked: RefCell<HashMap<Machine, HashMap<RequestId, Awaited>>>,
     unsent: Unsent,
+    grouping: Grouping,
 }
 
 #[derive(Default)]
@@ -57,6 +60,8 @@ struct Daemon {
     chosen: HashMap<ThreadId, Selection>,
     /// The prompt of the message each was rewound to before, which goes back to the box once the thread is rewound.
     rewinding: HashMap<(ThreadId, ItemId), String>,
+    /// As the daemon last listed them.
+    projects: HashMap<ProjectId, Project>,
 }
 
 impl Daemon {
@@ -234,6 +239,11 @@ impl Offers {
         self.0.borrow().get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
     }
 
+    /// Whether `folder` is the one the machine's daemon keeps threads without a project in.
+    pub fn scratch_is(&self, machine: Machine, folder: &str) -> bool {
+        self.0.borrow().get(&machine).and_then(|offer| offer.scratch.as_deref()) == Some(folder)
+    }
+
     fn change<T>(&self, machine: Machine, change: impl FnOnce(&mut DaemonOffer) -> T) -> T {
         change(self.0.borrow_mut().entry(machine).or_default())
     }
@@ -314,11 +324,13 @@ impl Daemons {
     /// `inbox` is the one `transport` tells what it hears.
     /// `drafts` keeps each thread's draft past the app.
     pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines, drafts: Drafts) -> Self {
+        let offers = Offers::default();
         Self {
             transport: RefCell::new(transport),
             inbox,
             each: HashMap::new(),
-            offers: Offers::default(),
+            grouping: Grouping::new(offers.clone()),
+            offers,
             models: Catalog::default(),
             machines,
             asked: RefCell::default(),
@@ -418,7 +430,8 @@ impl Daemons {
 
     fn receive(&mut self, machine: Machine, request: Option<RequestId>, message: &DaemonMessage) -> ReceiveOutcome {
         match message {
-            DaemonMessage::List { agents, choosing, accounts, remembered, .. } => {
+            DaemonMessage::List { agents, choosing, accounts, remembered, projects, .. } => {
+                self.daemon(machine).projects = projects.iter().map(|project| (project.id, project.clone())).collect();
                 self.offers.change(machine, |offered| {
                     offered.agent_names.clone_from(agents);
                     offered.choosing.clone_from(choosing);
@@ -555,12 +568,26 @@ impl Daemons {
                 }
                 _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
             },
+            DaemonMessage::ProjectListed { project } => {
+                self.daemon(machine).projects.insert(project.id, project.clone());
+                ReceiveOutcome::Nothing
+            }
+            DaemonMessage::ProjectUnlisted { project } => {
+                self.daemon(machine).projects.remove(project);
+                ReceiveOutcome::Nothing
+            }
             // Also told, under no request, of what another client asked.
-            DaemonMessage::Project { .. }
-            | DaemonMessage::ProjectRemoved { .. }
-            | DaemonMessage::Organized { .. }
-            | DaemonMessage::Deleted { .. }
-            | DaemonMessage::AccountChanged { .. } => {
+            DaemonMessage::Project { project } => {
+                self.daemon(machine).projects.insert(project.id, project.clone());
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(Ticket::of))
+            }
+            DaemonMessage::ProjectRemoved { project } => {
+                self.daemon(machine).projects.remove(project);
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(Ticket::of))
+            }
+            DaemonMessage::Organized { .. } | DaemonMessage::Deleted { .. } | DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(Ticket::of))
             }
@@ -590,11 +617,16 @@ impl Daemons {
             | DaemonMessage::NoFile { .. }
             | DaemonMessage::Linear { .. }
             | DaemonMessage::ScheduleActed { .. }
-            | DaemonMessage::Repositories { .. }
             | DaemonMessage::Terminal { .. } => match request {
                 Some(request) => ReceiveOutcome::Requested(Ticket::of(request)),
                 None => ReceiveOutcome::Nothing,
             },
+            DaemonMessage::Repositories { projects } => {
+                if let Some(request) = request {
+                    self.grouping.answered(machine, Ticket::of(request), projects);
+                }
+                ReceiveOutcome::Nothing
+            }
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
                 let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
@@ -880,14 +912,98 @@ impl Daemons {
         }
     }
 
-    /// The agent the new thread would start on, on `machine`, with `defaults` its project's.
-    pub fn new_agent(&self, machine: Machine, defaults: &Defaults) -> Option<String> {
-        self.unsent.new_thread().agent(self.offered(machine).as_ref(), defaults)
+    /// The agent the new thread would start on, on `machine`.
+    pub fn new_agent(&self, machine: Machine) -> Option<String> {
+        self.unsent.new_thread().agent(self.offered(machine).as_ref(), &self.new_defaults(machine))
     }
 
-    /// What the new thread would run on, on `machine`, with `defaults` its project's.
-    pub fn new_selection(&self, machine: Machine, defaults: &Defaults) -> Option<Selection> {
-        self.unsent.new_thread().selection(self.offered(machine).as_ref(), defaults)
+    /// What the new thread would run on, on `machine`.
+    pub fn new_selection(&self, machine: Machine) -> Option<Selection> {
+        self.unsent.new_thread().selection(self.offered(machine).as_ref(), &self.new_defaults(machine))
+    }
+
+    /// Of the project the new thread on `machine` is in, if any.
+    fn new_defaults(&self, machine: Machine) -> Defaults {
+        let folder = &self.unsent.new_thread().folder;
+        let project = self.projects().find(|(at, project)| at.machine == machine && project.folder == *folder);
+        project.map(|(_, project)| project.defaults.clone()).unwrap_or_default()
+    }
+
+    /// Every machine's, as its daemon last listed them.
+    fn projects(&self) -> impl Iterator<Item = (ProjectAt, &Project)> {
+        let each = self.each.iter();
+        each.flat_map(|(machine, daemon)| {
+            daemon.projects.values().map(|project| (ProjectAt::new(*machine, project.id), project))
+        })
+    }
+
+    pub fn project(&self, at: ProjectAt) -> Option<Project> {
+        self.each.get(&at.machine)?.projects.get(&at.id).cloned()
+    }
+
+    /// Whether any machine has a project besides the one it keeps threads without a project in.
+    pub fn any_project(&self) -> bool {
+        self.projects().any(|(at, project)| self.grouping.key_of(at, &project.folder) != GroupKey::NoProject)
+    }
+
+    /// Where the new thread on `machine` could run instead: each machine with a project of the same repository, or,
+    /// out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s own
+    /// among them, this machine first and the rest by name.
+    pub fn run_on(&self, machine: Machine) -> Vec<(Machine, String)> {
+        let folder = self.unsent.new_thread().folder.clone();
+        if folder.is_empty() {
+            return Vec::new();
+        }
+        let mut machines: Vec<(Machine, String)> = match self.offers.scratch_is(machine, &folder) {
+            true => {
+                let scratch = |machine| Some((machine, self.offered(machine)?.scratch?));
+                self.machines.all().into_iter().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
+            }
+            false => self.group_folders(machine, &folder),
+        };
+        machines.retain(|(other, _)| *other != machine);
+        machines.push((machine, folder));
+        let name = |machine: Machine| self.machines.name(machine).to_lowercase();
+        machines.sort_by_key(|(machine, _)| (*machine != Machine::HERE, name(*machine)));
+        machines
+    }
+
+    /// The folder of each machine's project in the group of the one in `folder` on `machine`, the first of each by
+    /// where it is.
+    fn group_folders(&self, machine: Machine, folder: &str) -> Vec<(Machine, String)> {
+        let found = self.projects().find(|(at, project)| at.machine == machine && project.folder == folder);
+        let Some((at, _)) = found else { return Vec::new() };
+        let key = self.grouping.key_of(at, folder);
+        let mut members: Vec<(ProjectAt, &Project)> =
+            self.projects().filter(|(at, project)| self.grouping.key_of(*at, &project.folder) == key).collect();
+        members.sort_unstable_by_key(|(at, _)| *at);
+        let mut folders: Vec<(Machine, String)> = Vec::new();
+        for (at, project) in members {
+            if folders.iter().all(|(listed, _)| *listed != at.machine) {
+                folders.push((at.machine, project.folder.clone()));
+            }
+        }
+        folders
+    }
+
+    /// What the thread's next message would run on: what was chosen for it here, or else what the last message waiting
+    /// was sent to run on, as the daemon hands each its turn in order, or else what the thread holds.
+    pub fn selection(&self, id: ThreadAt) -> Option<Selection> {
+        let thread = self.thread(id)?;
+        let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
+        let held = thread.selection.as_ref()?;
+        Some(self.chosen(id).unwrap_or_else(|| waiting.unwrap_or(held).clone()))
+    }
+
+    /// Whether the new thread on `machine` can start in a new worktree: it has a folder, in a project, which the daemon
+    /// has not said is outside a repository. A new worktree already chosen stays offered where the daemon later says
+    /// there is no repository, and goes with the first message for the daemon to refuse, rather than start the thread
+    /// in the folder unasked.
+    pub fn offers_worktree(&self, machine: Machine) -> bool {
+        let new = self.unsent.new_thread();
+        let scratch = self.offered(machine).and_then(|offered| offered.scratch);
+        let outside = self.head(machine, &new.folder) == Some(GitStanding::Outside);
+        !new.folder.is_empty() && scratch.as_ref() != Some(&new.folder) && (!outside || new.worktree)
     }
 
     /// The branch the new thread's worktree would start from, on `machine`.
@@ -903,24 +1019,22 @@ impl Daemons {
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 
-    /// The new thread's page on `machine` is left before the thread started, and what was typed on it is kept, with
-    /// `defaults` its project's.
-    pub fn leave_new(&mut self, machine: Machine, defaults: &Defaults) {
-        let (agent, on) = (self.new_agent(machine, defaults), self.machines.paired_name(machine));
+    /// The new thread's page on `machine` is left before the thread started, and what was typed on it is kept.
+    pub fn leave_new(&mut self, machine: Machine) {
+        let (agent, on) = (self.new_agent(machine), self.machines.paired_name(machine));
         self.unsent.leave_new(machine, on, agent);
     }
 
     /// A new thread on `machine` as the user chose it, with what its box holds as its first message, held until the
-    /// daemon makes it and asked again of each new connection until then. `defaults` are its project's, and `alone`
-    /// says it is in none.
-    pub fn start(&mut self, machine: Machine, defaults: Defaults, alone: bool) -> io::Result<()> {
+    /// daemon makes it and asked again of each new connection until then. `alone` says it is in no project.
+    pub fn start(&mut self, machine: Machine, alone: bool) -> io::Result<()> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
-        let new = self.unsent.new_thread();
+        let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
             folder: new.folder.clone(),
-            agent: self.new_agent(machine, &defaults),
-            selection: self.new_selection(machine, &defaults),
+            agent: self.new_agent(machine),
+            selection: self.new_selection(machine),
             worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
             alone,
         };
@@ -1156,6 +1270,7 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
+        self.grouping.forget(machine);
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
@@ -1188,6 +1303,16 @@ impl Daemons {
     /// Shared with whatever names a model.
     pub fn models(&self) -> Catalog {
         self.models.clone()
+    }
+
+    /// Which projects are one, as the daemons last said.
+    pub fn grouping(&self) -> Grouping {
+        self.grouping.clone()
+    }
+
+    /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
+    pub fn ask_repositories(&self, machine: Machine) {
+        self.grouping.asking(machine, self.request(machine, ClientMessage::Repositories));
     }
 
     /// Shared with whatever names a machine.

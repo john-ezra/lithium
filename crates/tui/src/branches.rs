@@ -1,13 +1,14 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_protocol::{Branch, BranchList};
+use lithium_protocol::{Branch, BranchList, GitStanding, Head};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -223,22 +224,34 @@ impl Dialog for BranchPicker {
         self.view.visible(false);
     }
 
+    fn shown(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        let model = around.model();
+        let new = model.unsent().new_thread();
+        let chosen = match (new.worktree, model.head(&new.folder)) {
+            (true, _) => model.new_base(),
+            (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch),
+            (false, _) => None,
+        };
+        self.show(new.worktree, chosen);
+        let on = model.on();
+        around.daemons().ask_branches(on, new.folder.clone());
+    }
+
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let Some(chose) = BranchPicker::key(self, key, around.branches().as_ref(), back) else {
+        let Some(chose) = BranchPicker::key(self, key, listed(&around.model()).as_ref(), back) else {
             return DialogOutcome::Passed;
         };
         match chose {
-            None => DialogOutcome::Draw,
-            Some(BranchChoice::Back) => DialogOutcome::Close,
-            Some(BranchChoice::Branch(branch)) if self.base => DialogOutcome::Base(branch.name),
+            None => return DialogOutcome::Draw,
+            Some(BranchChoice::Back) => return DialogOutcome::Close,
+            Some(BranchChoice::Branch(branch)) if self.base => start_from(around, branch.name),
             Some(BranchChoice::Branch(branch)) => {
                 let shown = branch.local_name().to_owned();
-                DialogOutcome::Switch { branch: branch.name, shown, create: false }
+                switch(around, branch.name, shown, false);
             }
-            Some(BranchChoice::Create(name)) => {
-                DialogOutcome::Switch { branch: name.clone(), shown: name, create: true }
-            }
+            Some(BranchChoice::Create(name)) => switch(around, name.clone(), name, true),
         }
+        DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
@@ -247,6 +260,56 @@ impl Dialog for BranchPicker {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        BranchPicker::draw(self, app, around.branches().as_ref());
+        BranchPicker::draw(self, app, listed(&around.model()).as_ref());
     }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for BranchPicker {
+    /// While the new thread the page shows is in a repository whose folder is not moving to another branch.
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        let Some(folder) = folder(model).filter(|_| model.reachable() && !model.unsent().starting()) else {
+            return false;
+        };
+        let in_repository = matches!(model.head(&folder), Some(GitStanding::At(_)));
+        model.offers_worktree() && in_repository && model.switching(&folder).is_none()
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        cx.cover(DialogKind::Branches);
+    }
+}
+
+/// The folder of the new thread the page shows, once it has one.
+fn folder(model: &Model) -> Option<String> {
+    let new = model.unsent().new_thread();
+    (model.shown().is_none() && !new.folder.is_empty()).then(|| new.folder.clone())
+}
+
+fn listed(model: &Model) -> Option<BranchList> {
+    folder(model).and_then(|folder| model.branches(&folder))
+}
+
+fn start_from(cx: &mut dyn Context, branch: String) {
+    cx.close();
+    if cx.model().shown().is_none() {
+        cx.daemons().unsent_mut().choose_base(branch);
+    }
+}
+
+/// The strip names the branch as `shown` until the daemon has answered.
+fn switch(cx: &mut dyn Context, branch: String, shown: String, create: bool) {
+    cx.close();
+    let model = cx.model();
+    let Some(folder) = folder(&model) else { return };
+    let on = model.on();
+    cx.daemons().switch(on, folder, branch, shown, create);
+    cx.queue(Ask::Refresh);
 }

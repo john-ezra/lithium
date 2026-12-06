@@ -1,6 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{self, Command, CommandPlace, Hint, Keys, entry_of};
@@ -10,9 +11,10 @@ use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::machine::{ProjectAt, ThreadAt};
-use lithium_protocol::ClientMessage;
+use lithium_client::link::DROPPED;
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
+use lithium_protocol::{ClientMessage, DaemonMessage};
 use lithium_protocol::{FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -279,40 +281,21 @@ impl Search {
         self.typed
     }
 
-    /// `None` where nothing is to be asked.
-    pub fn due(&mut self, typed: u64) -> Option<ClientMessage> {
+    /// Asks the page's daemon what matches, once the typing has paused.
+    pub fn due(&mut self, typed: u64, cx: &mut dyn Context) {
         if typed != self.typed {
-            return None;
+            return;
         }
         let query = self.input.value();
         if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) || self.listed.is_some() {
             self.asked = None;
             self.answer = None;
-            return None;
+            return;
         }
-        Some(ClientMessage::Search { query })
-    }
-
-    /// `None` for a search the daemon could not be sent.
-    pub fn asking(&mut self, ticket: Option<Ticket>) {
-        self.asked = ticket;
-        if ticket.is_none() {
+        let on = cx.model().on();
+        self.asked = cx.model().up(on).then(|| cx.request(on, ClientMessage::Search { query })).flatten();
+        if self.asked.is_none() {
             self.said = Some("Not searched, as the daemon cannot be reached.".to_owned());
-        }
-    }
-
-    pub fn found(&mut self, ticket: Ticket, threads: &[FoundThread], messages: &[FoundMessage]) -> bool {
-        if self.asked != Some(ticket) {
-            return false;
-        }
-        self.asked = None;
-        self.answer = Some(SearchResults { threads: threads.to_vec(), messages: messages.to_vec() });
-        true
-    }
-
-    pub fn unanswered(&mut self, reason: &str) {
-        if self.asked.take().is_some() {
-            self.said = Some(format!("Not searched, as {reason}."));
         }
     }
 
@@ -708,6 +691,31 @@ fn marked(text: &str, marks: &[MarkedSpan], theme: &Theme) -> Vec<Span<'static>>
     spans
 }
 
+fn close(cx: &mut dyn DialogSurroundings) -> DialogOutcome {
+    cx.close();
+    DialogOutcome::Took
+}
+
+/// It owns no command, and hears what it searched for.
+impl Feature for Search {
+    fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
+        if self.asked != Some(ticket) {
+            return;
+        }
+        match answer {
+            Answer::Said(DaemonMessage::Found { threads, messages, .. }) => {
+                self.asked = None;
+                self.answer = Some(SearchResults { threads: threads.clone(), messages: messages.clone() });
+            }
+            Answer::Dropped => {
+                self.asked = None;
+                self.said = Some(format!("Not searched, as {DROPPED}."));
+            }
+            Answer::Said(_) | Answer::Machines(_) => {}
+        }
+    }
+}
+
 impl Dialog for Search {
     fn view(&self) -> &View {
         &self.view
@@ -730,29 +738,46 @@ impl Dialog for Search {
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let on = around.on();
         let Some(chosen) = Search::key(self, key, &around.list().on(on), back) else { return DialogOutcome::Passed };
-        match chosen {
-            Some(SearchChoice::Back) => DialogOutcome::Close,
-            Some(SearchChoice::Run(command)) => DialogOutcome::Run(command),
-            Some(SearchChoice::Settings(section)) => DialogOutcome::OpenSettings(section),
+        let ask = match chosen {
+            Some(SearchChoice::Back) => return close(around),
+            Some(SearchChoice::Run(command)) => {
+                around.close();
+                Ask::Run(command)
+            }
+            Some(SearchChoice::Settings(section)) => {
+                around.close();
+                around.queue(Ask::Run(Command::Settings));
+                Ask::OpenDialog(DialogOpen::Settings(section))
+            }
             // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
             Some(SearchChoice::Open(_) | SearchChoice::Find { .. } | SearchChoice::Project(_)) if around.starting() => {
-                DialogOutcome::Draw
+                return DialogOutcome::Draw;
             }
             Some(SearchChoice::Project(project)) => {
                 let list = around.list();
                 let folder = list.on(project.machine).project(project.id).map(|project| project.folder.clone());
                 match (list.newest_open_among(project), folder) {
-                    (Some(thread), _) => DialogOutcome::Found { thread, find: None },
-                    (None, Some(folder)) => DialogOutcome::New { machine: project.machine, folder, text: None },
-                    (None, None) => DialogOutcome::Draw,
+                    (Some(thread), _) => Ask::Found { thread, find: None },
+                    (None, Some(folder)) => Ask::New { machine: project.machine, folder, text: None },
+                    (None, None) => return DialogOutcome::Draw,
                 }
             }
-            Some(SearchChoice::Open(id)) => DialogOutcome::Found { thread: ThreadAt::new(on, id), find: None },
+            Some(SearchChoice::Open(id)) => Ask::Found { thread: ThreadAt::new(on, id), find: None },
             Some(SearchChoice::Find { thread, item, find }) => {
-                DialogOutcome::Found { thread: ThreadAt::new(on, thread), find: Some((find, item)) }
+                Ask::Found { thread: ThreadAt::new(on, thread), find: Some((find, item)) }
             }
-            None => DialogOutcome::Draw,
-        }
+            None => return DialogOutcome::Draw,
+        };
+        around.queue(ask);
+        DialogOutcome::Took
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {

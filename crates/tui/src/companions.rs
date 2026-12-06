@@ -8,7 +8,7 @@ use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
-use crate::feature::{Ask, Context, Feature, Keyed, Model};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
@@ -115,7 +115,7 @@ pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
     pub on: Machine,
     pub shown: &'a PageContents,
-    pub daemons: &'a Daemons,
+    pub daemons: &'a mut Daemons,
     pub list: &'a List,
     /// The pane that has the keys, where nothing shows over the panes.
     pub keys_in: Option<Companion>,
@@ -148,9 +148,12 @@ impl Context for PaneSurroundings<'_> {
             Some(Companion::Child(id)) => id.machine,
             _ => self.on,
         };
-        let keys = Keyed { here: by.is_some() && by == self.keys_in, pane: self.keys_in.is_some() };
         let alone = self.shown.alone(self.on, self.daemons, self.list);
-        Model::new(self.daemons, on, self.shown_id(), keys, alone)
+        Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in, alone)
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.daemons
     }
 
     fn queue(&mut self, ask: Ask) {
