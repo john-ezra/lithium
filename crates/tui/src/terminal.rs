@@ -13,8 +13,10 @@ use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
+use lithium_client::data::{TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState};
+use lithium_client::response::Response;
+use lithium_client::response::terminal::TerminalResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -186,11 +188,6 @@ impl TerminalPage {
         self.shown.as_ref().map(|shown| shown.thread)
     }
 
-    /// Whether what the daemon sends under `ticket` is this terminal's.
-    fn follows(&self, thread: ThreadId, ticket: Ticket) -> bool {
-        self.shown.as_ref().is_some_and(|shown| shown.thread == thread && shown.following == Some(ticket))
-    }
-
     fn following(&self) -> Option<Ticket> {
         self.shown.as_ref().and_then(|shown| shown.following)
     }
@@ -312,20 +309,20 @@ impl TerminalPage {
         Some(room)
     }
 
-    /// Only what [`TerminalPage::follows`].
-    pub fn take(&mut self, app: &App, event: &TerminalEvent) {
+    /// Only what its following is answered.
+    pub fn take(&mut self, app: &App, event: TerminalEvent) {
         let Some(shown) = self.shown.as_mut() else { return };
         match event {
             TerminalEvent::Screen { terminal, size, screen } => {
-                shown.terminal = Some(*terminal);
+                shown.terminal = Some(terminal);
                 let emulator = match &shown.emulator {
                     Some(emulator) => {
-                        fit(emulator, *size);
+                        fit(emulator, size);
                         emulator.write(RESET);
                         emulator.clone()
                     }
                     None => {
-                        let emulator = emulator(app, &self.proxy, shown.thread, self.number, *size);
+                        let emulator = emulator(app, &self.proxy, shown.thread, self.number, size);
                         self.area.clear();
                         self.area.add(&emulator);
                         shown.emulator = Some(emulator.clone());
@@ -352,7 +349,7 @@ impl TerminalPage {
             }
             TerminalEvent::Resized { size } => {
                 if let Some(emulator) = &shown.emulator {
-                    fit(emulator, *size);
+                    fit(emulator, size);
                 }
             }
             TerminalEvent::Ended => {
@@ -365,7 +362,7 @@ impl TerminalPage {
                 }
             }
             TerminalEvent::Failed { reason } => {
-                shown.stage = Stage::Failed(reason.clone());
+                shown.stage = Stage::Failed(reason);
                 shown.closing = None;
                 shown.emulator = None;
                 self.area.clear();
@@ -665,18 +662,20 @@ impl Feature for TerminalPage {
     /// Of its following, every message the daemon sends of the terminal, until the terminal ends or fails.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         match answer {
-            Answer::Said(DaemonMessage::Terminal { thread, event, .. }) if self.follows(*thread, ticket) => {
-                self.take(app, event);
+            Answer::Response(Response::Terminal(TerminalResponse::Event(event)))
+                if self.following() == Some(ticket) =>
+            {
                 if !matches!(event, TerminalEvent::Ended | TerminalEvent::Failed { .. }) {
                     cx.keep_hearing(ticket, machine);
                 }
+                self.take(app, event);
                 // The terminal can take the keys only once the daemon has sent it something.
                 if cx.model().has_keys() {
                     TerminalPage::focus(self);
                 }
             }
             Answer::Dropped if self.following() == Some(ticket) => self.disconnected(),
-            _ => {}
+            Answer::Dropped | Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => {}
         }
     }
 }
