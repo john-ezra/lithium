@@ -375,7 +375,7 @@ impl CompanionPane for Changes {
 impl Feature for Changes {
     /// Only the latest read's answer is taken.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        if self.asked != Some(ticket) {
+        if self.asked.take_if(|asked| *asked == ticket).is_none() {
             return;
         }
         let taken = match answer {

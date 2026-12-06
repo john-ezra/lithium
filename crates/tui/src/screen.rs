@@ -1212,10 +1212,6 @@ impl Screen {
     /// Answers to what was sent under a ticket, in whatever order they come.
     fn requested(&mut self, app: &App, machine: Machine, ticket: Ticket, message: &DaemonMessage) {
         match message {
-            // A terminal's.
-            DaemonMessage::Terminal { .. } => {
-                self.with_panes(app, |companions, around| companions.receive(app, machine, ticket, message, around));
-            }
             DaemonMessage::Browsed { listed, .. } => {
                 if self.list.browsed(machine, ticket, listed.clone()) {
                     self.list_changed(app);
@@ -2214,7 +2210,22 @@ impl Screen {
         instance: &Instance,
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
-        let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
+        let pane = self.placing(instance).and_then(|(_, pane)| pane);
+        let reached = self.hand(app, instance, act);
+        if reached == Reached::Acted {
+            self.draw_again(app, instance, pane);
+        }
+        reached
+    }
+
+    /// Lends the feature a context and carries out what it asked of the screen.
+    fn hand(
+        &mut self,
+        app: &App,
+        instance: &Instance,
+        act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
+    ) -> Reached {
+        let Some((on, _)) = self.placing(instance) else { return Reached::Gone };
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(instance), self.standing(), self.alone());
         let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone, &*self.now).standing(standing);
@@ -2241,11 +2252,7 @@ impl Screen {
         };
         let asks = cx.done();
         self.carry_out(app, instance, asks);
-        if !acted {
-            return Reached::NotAFeature;
-        }
-        self.draw_again(app, instance, pane);
-        Reached::Acted
+        if acted { Reached::Acted } else { Reached::NotAFeature }
     }
 
     /// Lends the message box a context as it takes what is typed in it or what it asked for, and draws it again.
@@ -2380,7 +2387,13 @@ impl Screen {
         machine: Machine,
         answer: feature::Answer,
     ) -> Reached {
-        self.act_in(app, by, |feature, cx| feature.heard(app, ticket, machine, answer, cx))
+        let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
+        match by {
+            // A pane asks to draw what its answer changed, as drawing the page for each would put a redraw of it in
+            // every terminal's output.
+            Instance::Pane(_) => self.hand(app, by, hear),
+            by => self.act_in(app, by, hear),
+        }
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
@@ -4974,14 +4987,11 @@ impl Screen {
 
     /// A thread followed when the link dropped, followed again on the new connection.
     fn reopened(&mut self, app: &App, id: ThreadAt) {
-        let machine = id.machine;
         let Some(running) = self.daemons.thread(id).map(|thread| thread.terminals.clone()) else { return };
         self.install(app, id);
         if let Some(conversation) = self.conversation_of(id) {
             conversation.borrow_mut().set_reachable(app, true);
-            for page in self.companions.terminals_mut() {
-                page.follow_again(id.id, |asked| self.daemons.request(machine, asked));
-            }
+            self.with_panes(app, |companions, around| companions.follow_again(id, around));
         }
         // A terminal pane kept while the link was down that never opened is gone with its shell, as one
         // restored then would have been.
@@ -5438,11 +5448,10 @@ impl Screen {
                 self.refused(app, machine, asked, DROPPED);
             }
         }
-        if self.on == machine {
-            self.with_panes(app, |companions, around| companions.disconnected(app, around));
-            if let PageContents::Thread(conversation) = &*self.shown {
-                conversation.borrow_mut().set_reachable(app, false);
-            }
+        if self.on == machine
+            && let PageContents::Thread(conversation) = &*self.shown
+        {
+            conversation.borrow_mut().set_reachable(app, false);
         }
         for (_, conversation) in self.children_shown().filter(|(id, _)| id.machine == machine) {
             conversation.borrow_mut().set_reachable(app, false);

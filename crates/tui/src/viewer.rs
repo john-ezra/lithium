@@ -706,19 +706,18 @@ impl Feature for FilePane {
         }
     }
 
-    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, _cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
         if self.asked != Some(ticket) {
             return;
         }
-        match answer {
-            Answer::Said(DaemonMessage::File { text, .. }) => {
-                self.answered(app, ticket, Ok(text), &self.id.path());
-            }
-            Answer::Said(DaemonMessage::NoFile { reason, .. }) => {
-                self.answered(app, ticket, Err(reason), &self.id.path());
-            }
-            Answer::Said(_) | Answer::Machines(_) => {}
-            Answer::Dropped => self.unanswered(app, DROPPED),
+        let said = match answer {
+            Answer::Said(DaemonMessage::File { text, .. }) => Ok(text.as_str()),
+            Answer::Said(DaemonMessage::NoFile { reason, .. }) => Err(reason.as_str()),
+            Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Dropped => return self.unanswered(app, DROPPED),
+        };
+        if self.answered(app, ticket, said, &self.id.path()) {
+            cx.draw();
         }
     }
 }
