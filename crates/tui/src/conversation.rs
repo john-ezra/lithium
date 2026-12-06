@@ -1536,6 +1536,12 @@ impl Conversation {
         self.did_read(app, key).is_some_and(|did| did.carried(cx))
     }
 
+    /// While choosing among the steps or the links, the choosing's own keys. Says whether it took the key; one it does
+    /// not use ends the choosing.
+    pub fn choose(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+        self.did_choose(app, key).is_some_and(|did| did.carried(cx))
+    }
+
     /// While choosing among the steps or the links, what the key does to the choosing. `None` while not choosing, or
     /// where the key ended it and goes on.
     fn did_choose(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
@@ -4618,6 +4624,27 @@ mod tests {
         assert_eq!(last, ["fn main() {}"]);
         assert_eq!(first, ["cargo build", "cargo test"]);
         assert_eq!(copied(), ["fn main() {}", "cargo build\ncargo test", reply]);
+    }
+
+    #[test]
+    fn enter_while_choosing_takes_what_is_marked_and_sends_nothing_the_box_holds() {
+        let (app, sent) = screen_of_height(40);
+        for message in [
+            started(6, ItemKind::AssistantText, "```sh\ncargo test\n```"),
+            event(ThreadEvent::ItemCompleted { item: ItemId(6), at: None }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.render();
+        app.type_text("/side not yet");
+        sent.borrow_mut().clear();
+
+        app.press("alt+v");
+        app.press("enter");
+
+        assert_eq!(copied(), ["cargo test"]);
+        assert!(sent.borrow().is_empty(), "sent: {:?}", sent.borrow());
+        assert!(app.render().text().contains("/side not yet"));
     }
 
     #[test]
