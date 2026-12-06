@@ -50,6 +50,7 @@ use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
+use lithium_client::response::Response;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
@@ -687,6 +688,8 @@ impl Screen {
                     self.apply_message(app, machine, &message, outcome);
                     self.ask_models();
                 }
+                Notice::Response { ticket, response } => self.respond(app, ticket, response),
+                Notice::Changed(change) => match change {},
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
@@ -697,6 +700,14 @@ impl Screen {
                     }
                 }
             }
+        }
+    }
+
+    /// To the feature that hears the ticket, unless it no longer waits on it. An answer changes nothing the library
+    /// holds, so nothing else on screen is caught up with it.
+    fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
+        if let Some(PendingRequest::Heard { by, .. }) = self.asked.remove(&ticket) {
+            self.heard_by(app, &by, ticket, ticket.machine(), feature::Answer::Response(response));
         }
     }
 

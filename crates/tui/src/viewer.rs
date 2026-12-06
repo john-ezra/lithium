@@ -711,7 +711,7 @@ impl Feature for FilePane {
         let said = match answer {
             Answer::Said(DaemonMessage::File { text, .. }) => Ok(text.as_str()),
             Answer::Said(DaemonMessage::NoFile { reason, .. }) => Err(reason.as_str()),
-            Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
         self.answered(app, ticket, said, &self.id.path());

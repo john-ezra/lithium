@@ -11,11 +11,14 @@ use crate::settings;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{
+    self, FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId, WHOLE_WORD, fold_search_query,
+    match_class, score_search_terms, score_thread,
+};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_protocol::DaemonMessage;
-use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-use lithium_protocol::{FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
+use lithium_client::response::Response;
+use lithium_client::response::search::SearchResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -144,7 +147,7 @@ enum Choice {
     Command(usize),
     Section(settings::Section),
     Project(Box<PickableProject>),
-    Thread(ThreadId, Option<lithium_protocol::Hint>),
+    Thread(ThreadId, Option<data::Hint>),
     Message(FoundMessage),
     Key(usize, usize),
 }
@@ -704,15 +707,15 @@ impl Feature for Search {
             return;
         }
         match answer {
-            Answer::Said(DaemonMessage::Found { threads, messages, .. }) => {
+            Answer::Response(Response::Search(SearchResponse::Found { threads, messages })) => {
                 self.asked = None;
-                self.answer = Some(SearchResults { threads: threads.clone(), messages: messages.clone() });
+                self.answer = Some(SearchResults { threads, messages });
             }
             Answer::Dropped => {
                 self.asked = None;
                 self.said = Some(format!("Not searched, as {DROPPED}."));
             }
-            Answer::Said(_) | Answer::Machines(_) => {}
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => {}
         }
     }
 }

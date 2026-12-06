@@ -375,7 +375,7 @@ impl Feature for Changes {
         let said = match answer {
             Answer::Said(DaemonMessage::Diff { diff, .. }) => Ok(diff),
             Answer::Said(DaemonMessage::NoDiff { reason, .. }) => Err(reason.as_str()),
-            Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
         self.diff.answered(app, said);
