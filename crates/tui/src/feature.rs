@@ -75,6 +75,8 @@ pub struct Model<'a> {
     shown: Option<ThreadAt>,
     has_keys: bool,
     alone: bool,
+    /// Seconds since the Unix epoch.
+    now: &'a dyn Fn() -> u64,
     standing: Standing,
 }
 
@@ -97,8 +99,15 @@ pub enum Listed {
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
-        Self { daemons, on, shown, has_keys, alone, standing: Standing::default() }
+    pub fn new(
+        daemons: &'a Daemons,
+        on: Machine,
+        shown: Option<ThreadAt>,
+        has_keys: bool,
+        alone: bool,
+        now: &'a dyn Fn() -> u64,
+    ) -> Self {
+        Self { daemons, on, shown, has_keys, alone, now, standing: Standing::default() }
     }
 
     pub fn standing(self, standing: Standing) -> Self {
@@ -132,6 +141,11 @@ impl<'a> Model<'a> {
     /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
         self.has_keys
+    }
+
+    /// Seconds since the Unix epoch.
+    pub fn now(&self) -> u64 {
+        (self.now)()
     }
 
     /// Whether the page's new thread is starting, holding its first message.
@@ -465,14 +479,22 @@ pub struct Lent<'a> {
     shown: Option<ThreadAt>,
     has_keys: bool,
     alone: bool,
+    now: &'a dyn Fn() -> u64,
     standing: Standing,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
-    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
-        Self { daemons, on, shown, has_keys, alone, standing: Standing::default(), asks: Vec::new() }
+    pub fn new(
+        daemons: &'a mut Daemons,
+        on: Machine,
+        shown: Option<ThreadAt>,
+        has_keys: bool,
+        alone: bool,
+        now: &'a dyn Fn() -> u64,
+    ) -> Self {
+        Self { daemons, on, shown, has_keys, alone, now, standing: Standing::default(), asks: Vec::new() }
     }
 
     pub fn standing(self, standing: Standing) -> Self {
@@ -486,7 +508,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.has_keys, self.alone).standing(self.standing)
+        Model::new(self.daemons, self.on, self.shown, self.has_keys, self.alone, self.now).standing(self.standing)
     }
 
     fn daemons(&mut self) -> &mut Daemons {

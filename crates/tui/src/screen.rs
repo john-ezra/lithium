@@ -85,7 +85,6 @@ macro_rules! around {
             shown: &$screen.shown,
             daemons: &mut $screen.daemons,
             list: &$screen.list,
-            panes: &$screen.panes,
             keys_in,
             now: &*$screen.now,
             home: $screen.home.as_deref(),
@@ -1213,18 +1212,8 @@ impl Screen {
     /// Answers to what was sent under a ticket, in whatever order they come.
     fn requested(&mut self, app: &App, machine: Machine, ticket: Ticket, message: &DaemonMessage) {
         match message {
-            // The panes' own.
-            DaemonMessage::File { .. }
-            | DaemonMessage::NoFile { .. }
-            | DaemonMessage::Diff { .. }
-            | DaemonMessage::NoDiff { .. }
-            | DaemonMessage::PullRequest { .. }
-            | DaemonMessage::NoPullRequest { .. }
-            | DaemonMessage::PullRequestDiff { .. }
-            | DaemonMessage::NoPullRequestDiff { .. }
-            | DaemonMessage::PullRequestActed { .. }
-            | DaemonMessage::PullRequestNotActed { .. }
-            | DaemonMessage::Terminal { .. } => {
+            // A terminal's.
+            DaemonMessage::Terminal { .. } => {
                 self.with_panes(app, |companions, around| companions.receive(app, machine, ticket, message, around));
             }
             DaemonMessage::Browsed { listed, .. } => {
@@ -1527,7 +1516,7 @@ impl Screen {
         }
         let conversation = conversation.clone();
         let (shown, standing, alone) = (self.shown_id(), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone).standing(standing);
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone, &*self.now).standing(standing);
         let took = conversation.borrow_mut().key(app, key, &mut cx);
         let asks = cx.done();
         let direction = match () {
@@ -1744,7 +1733,7 @@ impl Screen {
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let conversation = conversation.clone();
         let (shown, standing, alone) = (self.shown_id(), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone).standing(standing);
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone, &*self.now).standing(standing);
         let took = conversation.borrow_mut().point(app, row, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
@@ -1873,7 +1862,8 @@ impl Screen {
                 // As it will be once shown, with the keys and over the page.
                 let listed = Some(Listed::Projects(self.list.chosen_project()));
                 let standing = Standing { listed, ..self.standing() };
-                let model = Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone()).standing(standing);
+                let model = Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone(), &*self.now)
+                    .standing(standing);
                 !self.starting() && self.list.available(app, command, &model)
             }
             owner => {
@@ -2113,7 +2103,7 @@ impl Screen {
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone()).standing(self.standing())
+        Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone(), &*self.now).standing(self.standing())
     }
 
     fn standing(&self) -> Standing {
@@ -2206,7 +2196,7 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         let (on, _) = self.placing(&instance)?;
-        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance), self.alone())
+        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance), self.alone(), &*self.now)
             .standing(self.standing());
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
@@ -2227,7 +2217,7 @@ impl Screen {
         let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(instance), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone).standing(standing);
+        let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone, &*self.now).standing(standing);
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -2262,7 +2252,7 @@ impl Screen {
     fn box_acts(&mut self, app: &App, act: impl FnOnce(&mut MessageBox, &mut dyn Context)) {
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(&Instance::MessageBox), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone).standing(standing);
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone, &*self.now).standing(standing);
         act(&mut self.message_box, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::MessageBox, asks);
@@ -3501,8 +3491,15 @@ impl Screen {
         let here = self.list_here(&folder, project);
         self.list.ready(app, &here);
         let named = if self.place() == CommandPlace::List { self.list_names(app) } else { Vec::new() };
-        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&Instance::List), self.alone())
-            .standing(self.standing());
+        let model = Model::new(
+            &self.daemons,
+            self.on,
+            self.shown_id(),
+            self.has_keys(&Instance::List),
+            self.alone(),
+            &*self.now,
+        )
+        .standing(self.standing());
         self.list.draw(app, &named, &model);
     }
 
@@ -4869,7 +4866,7 @@ impl Screen {
         };
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(&Instance::List), self.standing(), self.alone());
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone).standing(standing);
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone, &*self.now).standing(standing);
         let chosen = self.list.key(app, key, elsewhere, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::List, asks);

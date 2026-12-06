@@ -8,7 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
-use crate::feature::Context;
+use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -175,6 +175,8 @@ pub struct PullRequestPane {
     changes_asked: Option<Ticket>,
     /// The page of its files after those read, with the request for it once it is asked for; none when all are read.
     more: Option<(u32, Option<Ticket>)>,
+    /// Whether it is among the panes, rather than kept closed, when it reads nothing.
+    among: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,6 +298,7 @@ impl PullRequestPane {
             changes_asked,
             reads_changes: false,
             more: None,
+            among: false,
         }
     }
 
@@ -649,7 +652,7 @@ impl PullRequestPane {
     }
 
     /// The act was sent, and the link to the daemon dropped before it answered, so it may have been done.
-    pub fn act_unanswered(&mut self, app: &App, why: &str) {
+    fn act_unanswered(&mut self, app: &App, why: &str) {
         if let Some((_, act)) = self.acting.take() {
             let (doing, ..) = words(&act);
             let words = format!("{doing} may not have finished: {}", shown_reason(app, why));
@@ -1242,6 +1245,7 @@ impl CompanionPane for PullRequestPane {
     }
 
     fn engaged(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
+        self.among = true;
         self.read_again(app, around);
     }
 
@@ -1250,7 +1254,7 @@ impl CompanionPane for PullRequestPane {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> bool {
-        let watch = self.watch(around);
+        let watch = self.watch(&around.model());
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
             Some(PullRequestPaneRequest::Read) => self.read_again(app, around),
@@ -1270,33 +1274,6 @@ impl CompanionPane for PullRequestPane {
         let pointed = PullRequestPane::point(self, row);
         self.read_more(app, around);
         pointed
-    }
-
-    fn receive(
-        &mut self,
-        app: &App,
-        _machine: Machine,
-        ticket: Ticket,
-        message: &DaemonMessage,
-        around: &mut companions::PaneSurroundings,
-    ) -> bool {
-        let heard = match message {
-            DaemonMessage::PullRequest { pull_request, .. } => {
-                self.read_answered(app, ticket, Ok(pull_request), around)
-            }
-            DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), around),
-            DaemonMessage::PullRequestDiff { diff, more, .. } => {
-                self.changes_read(app, ticket, Ok((diff, *more)), around)
-            }
-            DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), around),
-            DaemonMessage::PullRequestActed { acted, .. } => self.acted_open(app, ticket, Ok(acted), around),
-            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_open(app, ticket, Err(reason), around),
-            _ => false,
-        };
-        if heard {
-            around.draw();
-        }
-        heard
     }
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
@@ -1345,7 +1322,7 @@ impl CompanionPane for PullRequestPane {
             (None, None, Some(standing)) => standing_word(standing, &theme).0.to_owned(),
             (None, None, None) => "reading".to_owned(),
         };
-        let (now, watch) = (around.now(), self.watch(around));
+        let (now, watch) = (around.now(), self.watch(&around.model()));
         PullRequestPane::draw(
             self,
             app,
@@ -1353,10 +1330,21 @@ impl CompanionPane for PullRequestPane {
         );
     }
 
-    fn disconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
-        self.changes_unanswered(app, DROPPED);
-        self.act_unanswered(app, DROPPED);
-        self.refocus(app, around);
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+
+    /// Kept closed, it waits only on its act, whose answer shows once it opens again, and reads again then.
+    fn released(&mut self, around: &mut companions::PaneSurroundings) {
+        self.among = false;
+        let reads = [self.asked, self.changes_asked, self.more.and_then(|(_, asked)| asked)];
+        for asked in reads.into_iter().flatten() {
+            around.stop_hearing(asked);
+        }
     }
 
     fn reconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
@@ -1364,41 +1352,75 @@ impl CompanionPane for PullRequestPane {
     }
 }
 
+impl Feature for PullRequestPane {
+    /// Each part takes only the answer to its own latest request.
+    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        let message = match answer {
+            Answer::Said(message) => message,
+            Answer::Machines(_) => return,
+            Answer::Dropped => return self.dropped(app, ticket, cx),
+        };
+        match message {
+            DaemonMessage::PullRequest { pull_request, .. } => self.read_answered(app, ticket, Ok(pull_request), cx),
+            DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), cx),
+            DaemonMessage::PullRequestDiff { diff, more, .. } => {
+                self.changes_read(app, ticket, Ok((diff, *more)), cx);
+            }
+            DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), cx),
+            DaemonMessage::PullRequestActed { acted, .. } => self.acted_heard(app, ticket, Ok(acted), cx),
+            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_heard(app, ticket, Err(reason), cx),
+            _ => {}
+        }
+    }
+}
+
 impl PullRequestPane {
-    pub fn read(&mut self, app: &App, around: &companions::PaneSurroundings) {
-        let Some(thread) = around.shown_id().filter(|thread| around.up(thread.machine)) else { return };
+    pub fn read(&mut self, app: &App, cx: &mut dyn Context) {
+        let model = cx.model();
+        let Some(thread) = model.shown().filter(|thread| model.up(thread.machine)) else { return };
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        let ticket = around
-            .daemons
-            .request(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number });
-        self.ask(ticket, around.now());
+        let now = model.now();
+        if let Some(replaced) = self.asked.take() {
+            cx.stop_hearing(replaced);
+        }
+        let ticket =
+            cx.request(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number });
+        self.ask(ticket, now);
         if ticket.is_none() {
             self.unanswered(app, DROPPED);
         }
     }
 
     /// As T3 Code's refresh reads its code tab again once it has shown.
-    fn read_again(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn read_again(&mut self, app: &App, cx: &mut dyn Context) {
         let changes = self.reads_changes();
-        self.read(app, around);
+        self.read(app, cx);
         if changes {
-            self.read_changes(app, None, around);
+            self.read_changes(app, None, cx);
         }
     }
 
     /// Where its changes come a page at a time and the user has come near the last file read.
-    fn read_more(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn read_more(&mut self, app: &App, cx: &mut dyn Context) {
         if let Some(page) = self.wants_more() {
-            self.read_changes(app, Some(page), around);
+            self.read_changes(app, Some(page), cx);
         }
     }
 
-    fn read_changes(&mut self, app: &App, page: Option<u32>, around: &companions::PaneSurroundings) {
-        let Some(thread) = around.shown_id() else { return };
-        let up = around.up(thread.machine);
+    fn read_changes(&mut self, app: &App, page: Option<u32>, cx: &mut dyn Context) {
+        let model = cx.model();
+        let Some(thread) = model.shown() else { return };
+        let up = model.up(thread.machine);
         let ((host, repository), number) = (self.id.place(), self.id.number());
+        // Asked from the first page, they are read anew, and what was asked of them before is no longer waited on.
+        if page.is_none() {
+            let replaced = [self.changes_asked.take(), self.more.and_then(|(_, asked)| asked)];
+            for asked in replaced.into_iter().flatten() {
+                cx.stop_hearing(asked);
+            }
+        }
         let asked = ClientMessage::PullRequestDiff { thread: thread.id, host, repository, number, page };
-        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| cx.request(thread.machine, asked)).flatten();
         let why = if up { DROPPED } else { UNREACHED };
         match (page, ticket) {
             (Some(_), Some(ticket)) => self.ask_more(ticket),
@@ -1417,13 +1439,11 @@ impl PullRequestPane {
         app: &App,
         ticket: Ticket,
         said: Result<&PullRequestDetail, &String>,
-        around: &companions::PaneSurroundings,
-    ) -> bool {
-        let Some(moved) = self.answered(app, ticket, said.map_err(String::as_str)) else { return false };
-        if moved {
-            self.read_changes(app, None, around);
+        cx: &mut dyn Context,
+    ) {
+        if self.answered(app, ticket, said.map_err(String::as_str)) == Some(true) {
+            self.read_changes(app, None, cx);
         }
-        true
     }
 
     fn changes_read(
@@ -1431,67 +1451,68 @@ impl PullRequestPane {
         app: &App,
         ticket: Ticket,
         said: Result<(&Diff, Option<u32>), &String>,
-        around: &companions::PaneSurroundings,
-    ) -> bool {
-        if !self.changes_answered(app, ticket, said.map_err(String::as_str)) {
-            return false;
+        cx: &mut dyn Context,
+    ) {
+        if self.changes_answered(app, ticket, said.map_err(String::as_str)) {
+            self.read_more(app, cx);
         }
-        self.read_more(app, around);
-        true
     }
 
-    fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, around: &companions::PaneSurroundings) {
+    fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, cx: &mut dyn Context) {
         if self.differs(snapshot) {
-            self.read(app, around);
+            self.read(app, cx);
         }
     }
 
     /// Whether the thread's agent watches it, where the thread can watch it or does.
-    fn watch(&self, around: &companions::PaneSurroundings) -> Option<bool> {
-        let thread = around.thread()?;
+    fn watch(&self, model: &Model) -> Option<bool> {
+        let thread = model.thread(model.shown()?)?;
         let watching = self.id.in_thread(&thread).is_some_and(|link| link.watching().is_some());
         (watching || thread.allows(Action::Watch)).then_some(watching)
     }
 
-    fn act(&mut self, app: &App, act: PullRequestAct, around: &companions::PaneSurroundings) {
-        let Some(thread) = around.shown_id() else { return };
-        let up = around.up(thread.machine);
+    fn act(&mut self, app: &App, act: PullRequestAct, cx: &mut dyn Context) {
+        let model = cx.model();
+        let Some(thread) = model.shown() else { return };
+        let up = model.up(thread.machine);
         let ((host, repository), number) = (self.id.place(), self.id.number());
         let asked = ClientMessage::PullRequestAct { thread: thread.id, host, repository, number, act: act.clone() };
-        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| cx.request(thread.machine, asked)).flatten();
         self.acting(app, ticket, act);
         if ticket.is_none() {
-            self.refocus(app, around);
+            self.refocus(app, &cx.model());
         }
     }
 
-    fn acted_open(
+    /// Among the panes, it reads again, as T3 Code does after an action; kept closed, it does once it opens.
+    fn acted_heard(
         &mut self,
         app: &App,
         ticket: Ticket,
         said: Result<&PullRequestActOutcome, &String>,
-        around: &companions::PaneSurroundings,
-    ) -> bool {
-        if !self.acted(app, ticket, said.map_err(String::as_str)) {
-            return false;
+        cx: &mut dyn Context,
+    ) {
+        if self.acted(app, ticket, said.map_err(String::as_str)) && self.among {
+            self.read_again(app, cx);
+            self.refocus(app, &cx.model());
         }
-        self.read_again(app, around);
-        self.refocus(app, around);
-        true
     }
 
-    /// Closed, it takes the answer to its act, and shows it when it opens again.
-    pub fn heard_closed(&mut self, app: &App, ticket: Ticket, message: &DaemonMessage) -> bool {
-        match message {
-            DaemonMessage::PullRequestActed { acted, .. } => self.acted(app, ticket, Ok(acted)),
-            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted(app, ticket, Err(reason)),
-            _ => false,
+    /// The link dropped before the daemon answered. The pull request as last read stays, and is read again once the
+    /// link is back.
+    fn dropped(&mut self, app: &App, ticket: Ticket, cx: &mut dyn Context) {
+        let changes = [self.changes_asked, self.more.and_then(|(_, asked)| asked)];
+        if self.acting.as_ref().is_some_and(|(acting, _)| *acting == ticket) {
+            self.act_unanswered(app, DROPPED);
+            self.refocus(app, &cx.model());
+        } else if changes.contains(&Some(ticket)) {
+            self.changes_unanswered(app, DROPPED);
         }
     }
 
     /// A box whose post failed takes the keyboard back, where its pane has the keys.
-    fn refocus(&self, app: &App, around: &companions::PaneSurroundings) {
-        if around.has_keys(Companion::PullRequest(self.id)) {
+    fn refocus(&self, app: &App, model: &Model) {
+        if model.has_keys() {
             PullRequestPane::focus(self, app);
         }
     }

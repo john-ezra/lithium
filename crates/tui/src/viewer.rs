@@ -6,7 +6,7 @@
 
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::feature::{Ask, Context, Feature, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
@@ -211,6 +211,7 @@ pub struct FilePane {
     pub named: KeysLine,
     room: Room,
     state: State,
+    /// The latest read, until it is answered.
     asked: Option<Ticket>,
     /// The request whose answer shows.
     read: Option<Ticket>,
@@ -261,11 +262,6 @@ impl FilePane {
             finding: None,
             shown: 0..0,
         }
-    }
-
-    /// `None` for a read the daemon could not be sent.
-    pub fn ask(&mut self, ticket: Option<Ticket>) {
-        self.asked = ticket;
     }
 
     /// As a link names one: marked, and brought into sight once the file shows.
@@ -709,6 +705,22 @@ impl Feature for FilePane {
             self.find(app);
         }
     }
+
+    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, _cx: &mut dyn Context) {
+        if self.asked != Some(ticket) {
+            return;
+        }
+        match answer {
+            Answer::Said(DaemonMessage::File { text, .. }) => {
+                self.answered(app, ticket, Ok(text), &self.id.path());
+            }
+            Answer::Said(DaemonMessage::NoFile { reason, .. }) => {
+                self.answered(app, ticket, Err(reason), &self.id.path());
+            }
+            Answer::Said(_) | Answer::Machines(_) => {}
+            Answer::Dropped => self.unanswered(app, DROPPED),
+        }
+    }
 }
 
 impl CompanionPane for FilePane {
@@ -757,26 +769,6 @@ impl CompanionPane for FilePane {
         around.draw();
     }
 
-    fn receive(
-        &mut self,
-        app: &App,
-        _machine: Machine,
-        ticket: Ticket,
-        message: &DaemonMessage,
-        around: &mut PaneSurroundings,
-    ) -> bool {
-        let said = match message {
-            DaemonMessage::File { text, .. } => Ok(text.as_str()),
-            DaemonMessage::NoFile { reason, .. } => Err(reason.as_str()),
-            _ => return false,
-        };
-        let heard = self.answered(app, ticket, said, &self.id.path());
-        if heard {
-            around.draw();
-        }
-        heard
-    }
-
     /// Its bar names the file from the thread's folder where it is inside it.
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         let lit = around.has_keys(Companion::File(self.id));
@@ -796,19 +788,25 @@ impl CompanionPane for FilePane {
         Some(self)
     }
 
-    fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {
-        self.unanswered(app, DROPPED);
+    /// What it was reading is no longer waited on.
+    fn released(&mut self, around: &mut PaneSurroundings) {
+        if let Some(asked) = self.asked.take() {
+            around.stop_hearing(asked);
+        }
     }
 }
 
 impl FilePane {
-    pub fn read(&mut self, app: &App, around: &PaneSurroundings) {
-        let Some(thread) = around.shown_id() else { return };
-        let up = around.up(thread.machine);
+    pub fn read(&mut self, app: &App, cx: &mut dyn Context) {
+        let model = cx.model();
+        let Some(thread) = model.shown() else { return };
+        let up = model.up(thread.machine);
+        if let Some(replaced) = self.asked.take() {
+            cx.stop_hearing(replaced);
+        }
         let asked = ClientMessage::File { thread: thread.id, path: self.id.path() };
-        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
-        self.ask(ticket);
-        if ticket.is_none() {
+        self.asked = up.then(|| cx.request(thread.machine, asked)).flatten();
+        if self.asked.is_none() {
             self.not_read(app, if up { DROPPED } else { UNREACHED });
         }
     }
