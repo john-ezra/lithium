@@ -12,12 +12,11 @@ use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
-use crate::list::ThreadStanding;
+use crate::list::{List, ThreadStanding};
 use crate::message_box;
 use crate::page;
-use crate::panes::Companion;
 use crate::theme::{self, Themed};
-use lithium_client::machine::ThreadAt;
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ClientMessage, ItemId, ItemKind, Thread};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -244,8 +243,58 @@ impl CompanionPane for ChildPane {
         })
     }
 
-    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        self.draw_around(app, around, drawing);
+    /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+        let theme = app.theme();
+        let conversation = self.conversation().map(|conversation| conversation.borrow());
+        let thread = conversation.as_ref().map(|conversation| conversation.thread());
+        let (title, agent) =
+            drawing.named.get(&self.id).map(|(title, agent)| (title.as_str(), agent.as_str())).unwrap_or_default();
+        let agent =
+            model.offered(self.id.machine).map_or(agent.to_owned(), |offered| offered.name_of(agent).to_owned());
+        let named = [one_line(app, title), one_line(app, &agent)].into_iter().filter(|part| !part.is_empty());
+        let named = named.collect::<Vec<_>>().join(" · ");
+        let status = match (model.down(self.id.machine), thread.as_deref()) {
+            (Some(down), _) => down,
+            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0,
+            (None, None) => "",
+        };
+        let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
+            Some(choosing) => choosing.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect(),
+            None => {
+                let named = |command, word| drawing.hint(command, word);
+                let key = |command| drawing.key(command);
+                let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
+                    (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
+                });
+                let side_chat = self.side_chat;
+                let model = model.at(self.id.machine).keyed(true);
+                let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
+                let said = conversation.as_ref().is_some_and(|conversation| {
+                    conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
+                });
+                let opens = conversation.is_some() && !side_chat;
+                let hints = [
+                    opens.then(|| Hint::own("enter", "open thread")),
+                    side_chat.then(|| Hint::own("enter", "send")),
+                    Some(Hint::own("esc", "close")),
+                    stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
+                    (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
+                    side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
+                    away.then(|| Hint::own("ctrl+end", "latest")),
+                    scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
+                    steps.then(|| key(Command::Steps)).flatten(),
+                    key(Command::Threads),
+                    Some(Hint::own("ctrl+c", "quit")),
+                    key(Command::NextPane),
+                ];
+                hints.into_iter().flatten().collect()
+            }
+        };
+        // The pane fits it to its rows.
+        drop(thread);
+        drop(conversation);
+        ChildPane::draw(self, app, &named, status, model.has_keys(), hints);
     }
 
     fn feature(&self) -> Option<&dyn Feature> {
@@ -394,64 +443,15 @@ impl ChildPane {
         !key.matches("ctrl+c")
     }
 
-    /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
-    pub fn draw_around(&self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        let theme = app.theme();
+    /// How the list names it: by its thread where that has loaded, and else by the list's own; with the agent it runs
+    /// on.
+    pub fn named(&self, list: &List, on: Machine) -> (String, String) {
         let conversation = self.conversation().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        let (title, agent) = match (thread.as_deref(), around.list.summary(self.id)) {
-            (Some(thread), _) => (around.list.titled(around.on, thread), thread.agent.as_str()),
-            (None, Some(summary)) => {
-                (around.list.titled_for(around.on, &summary.title, summary.parent), summary.agent.as_str())
-            }
-            (None, None) => (String::new(), ""),
-        };
-        let agent = around
-            .daemons
-            .offered(self.id.machine)
-            .map_or(agent.to_owned(), |offered| offered.name_of(agent).to_owned());
-        let named = [one_line(app, &title), one_line(app, &agent)].into_iter().filter(|part| !part.is_empty());
-        let named = named.collect::<Vec<_>>().join(" · ");
-        let status = match (around.down(self.id.machine), thread.as_deref()) {
-            (Some(down), _) => down,
-            (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0,
-            (None, None) => "",
-        };
-        let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
-            Some(choosing) => choosing.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect(),
-            None => {
-                let named = |command, word| drawing.hint(command, word);
-                let key = |command| drawing.key(command);
-                let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
-                    (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
-                });
-                let side_chat = self.side_chat;
-                let model = around.model().at(self.id.machine).keyed(true);
-                let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
-                let said = conversation.as_ref().is_some_and(|conversation| {
-                    conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
-                });
-                let opens = conversation.is_some() && !side_chat;
-                let hints = [
-                    opens.then(|| Hint::own("enter", "open thread")),
-                    side_chat.then(|| Hint::own("enter", "send")),
-                    Some(Hint::own("esc", "close")),
-                    stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
-                    (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
-                    side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
-                    away.then(|| Hint::own("ctrl+end", "latest")),
-                    scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
-                    steps.then(|| key(Command::Steps)).flatten(),
-                    key(Command::Threads),
-                    Some(Hint::own("ctrl+c", "quit")),
-                    key(Command::NextPane),
-                ];
-                hints.into_iter().flatten().collect()
-            }
-        };
-        // The pane fits it to its rows.
-        drop(thread);
-        drop(conversation);
-        self.draw(app, &named, status, around.has_keys(Companion::Child(self.id)), hints);
+        match (thread.as_deref(), list.summary(self.id)) {
+            (Some(thread), _) => (list.titled(on, thread), thread.agent.clone()),
+            (None, Some(summary)) => (list.titled_for(on, &summary.title, summary.parent), summary.agent.clone()),
+            (None, None) => (String::new(), String::new()),
+        }
     }
 }

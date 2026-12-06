@@ -14,6 +14,7 @@ use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
+use lithium_client::link::down_word;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
@@ -171,6 +172,11 @@ impl<'a> Model<'a> {
         self.daemons.up(machine)
     }
 
+    /// What a view says of that daemon while the link to it is down.
+    pub fn down(&self, machine: Machine) -> Option<&'static str> {
+        self.daemons.down(machine).as_ref().map(down_word)
+    }
+
     pub fn follows(&self, id: ThreadAt) -> bool {
         self.daemons.follows(id)
     }
@@ -189,9 +195,14 @@ impl<'a> Model<'a> {
         self.daemons.unsettled(id)
     }
 
+    /// Read from the copy the daemons are followed by.
+    pub fn thread_shown(&self) -> Option<Arc<Thread>> {
+        self.thread(self.shown?)
+    }
+
     /// As the copy of the thread shown says; nothing where no thread shows.
     pub fn allows(&self, action: Action) -> bool {
-        self.shown.and_then(|id| self.thread(id)).is_some_and(|thread| thread.allows(action))
+        self.thread_shown().is_some_and(|thread| thread.allows(action))
     }
 
     /// What is typed and kept that no daemon has taken.

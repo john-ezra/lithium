@@ -11,7 +11,6 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
-use crate::panes::Companion;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
@@ -78,6 +77,8 @@ pub struct TerminalPage {
     room: Room,
     proxy: AppProxy,
     shown: Option<TerminalSession>,
+    /// The interface's, by which its bar shows the thread's folder.
+    home: Option<String>,
 }
 
 struct TerminalSession {
@@ -135,7 +136,7 @@ impl PendingInput {
 }
 
 impl TerminalPage {
-    pub fn new(app: &App, number: TerminalNumber, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, number: TerminalNumber, clicks: &Clicks, home: Option<String>) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let named = NamedKeys::new(clicks);
@@ -163,6 +164,7 @@ impl TerminalPage {
             proxy: app.proxy(),
             shown: None,
             room: Room::new(0, 0),
+            home,
         }
     }
 
@@ -587,8 +589,22 @@ impl CompanionPane for TerminalPage {
         }
     }
 
-    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        self.draw_around(app, around, drawing);
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+        let Some(thread) = model.thread_shown() else { return };
+        let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
+        // Named as they act in the terminal, whether it has the keys or not.
+        let works = |command| match command {
+            Command::TerminalClose => true,
+            command => drawing.works(command),
+        };
+        let bindings = drawing.keys.borrow();
+        let keys = BarKeys {
+            back: bindings.key_of(Command::Terminal, works),
+            close: bindings.key_of(Command::TerminalClose, works),
+            several: drawing.terminals > 1,
+        };
+        let (down, lit) = (model.down(model.on()), model.has_keys());
+        TerminalPage::draw(self, app, &folder, ThreadStanding::of(&thread), down, &keys, lit);
     }
 
     fn released(&mut self, around: &mut PaneSurroundings) {
@@ -653,26 +669,6 @@ impl Feature for TerminalPage {
             Answer::Dropped if self.following() == Some(ticket) => self.disconnected(),
             _ => {}
         }
-    }
-}
-
-impl TerminalPage {
-    pub fn draw_around(&self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        let Some(thread) = around.thread() else { return };
-        let folder = one_line(app, &folder_as_shown(&thread.folder, around.home));
-        // Named as they act in the terminal, whether it has the keys or not.
-        let works = |command| match command {
-            Command::TerminalClose => true,
-            command => drawing.works(command),
-        };
-        let bindings = drawing.keys.borrow();
-        let keys = BarKeys {
-            back: bindings.key_of(Command::Terminal, works),
-            close: bindings.key_of(Command::TerminalClose, works),
-            several: drawing.terminals > 1,
-        };
-        let (down, lit) = (around.down(around.on), around.has_keys(Companion::Terminal(self.number)));
-        self.draw(app, &folder, ThreadStanding::of(&thread), down, &keys, lit);
     }
 }
 

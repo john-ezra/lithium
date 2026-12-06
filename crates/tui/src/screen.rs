@@ -79,17 +79,8 @@ use std::time::Duration;
 macro_rules! around {
     ($screen:ident) => {{
         let keys_in = $screen.keys_in();
-        companions::PaneSurroundings {
-            on: $screen.on,
-            page: $screen.daemons.unsent().draft(page_of($screen.on, &$screen.shown)),
-            shown: &$screen.shown,
-            daemons: &mut $screen.daemons,
-            list: &$screen.list,
-            keys_in,
-            now: &*$screen.now,
-            home: $screen.home.as_deref(),
-            asked: companions::PaneAsks::default(),
-        }
+        let (on, now) = ($screen.on, &*$screen.now);
+        companions::PaneSurroundings::new(on, &$screen.shown, &mut $screen.daemons, &$screen.list, keys_in, now)
     }};
 }
 
@@ -221,7 +212,7 @@ pub fn build(
     });
     list.list_every_project(interface.lists_every_project());
     let named = || KeysLine::new(&keys, &clicks);
-    let mut companions = Companions::new(app, height, &keys, &clicks);
+    let mut companions = Companions::new(app, height, &keys, &clicks, home.clone());
     let popup = Layer::new(app, &clicks, dialog::VIEW);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
@@ -2748,11 +2739,7 @@ impl Screen {
         self.lay_out(app, about.as_deref(), notice, cued, session);
         if !self.companions.terminals().is_empty() {
             let drawing = self.drawing(app);
-            self.with_panes(app, |companions, around| {
-                for page in companions.terminals().values() {
-                    page.draw_around(app, around, &drawing);
-                }
-            });
+            self.with_panes(app, |companions, around| companions.draw_terminals(app, around, &drawing));
         }
     }
 
@@ -4236,9 +4223,9 @@ impl Screen {
                 screen.show_typed(cx.app());
                 let drawing = screen.drawing(cx.app());
                 screen.with_panes(cx.app(), |companions, around| {
-                    if let Some(pane) = companions.children().get(&id) {
-                        pane.draw_around(cx.app(), around, &drawing);
-                    }
+                    companions.lend(Companion::Child(id), around, |pane, around| {
+                        pane.draw(cx.app(), &around.model(), &drawing);
+                    });
                 });
             }
         });
@@ -4744,7 +4731,7 @@ impl Screen {
             for companion in shown {
                 companions.lend(companion, around, |pane, around| {
                     pane.placed(around);
-                    pane.draw(app, around, &drawing);
+                    pane.draw(app, &around.model(), &drawing);
                 });
             }
         });
@@ -4753,7 +4740,7 @@ impl Screen {
     fn draw_companion(&mut self, app: &App, companion: Companion) {
         let drawing = self.drawing(app);
         self.with_panes(app, |companions, around| {
-            companions.lend(companion, around, |pane, around| pane.draw(app, around, &drawing));
+            companions.lend(companion, around, |pane, around| pane.draw(app, &around.model(), &drawing));
         });
     }
 
@@ -4765,13 +4752,14 @@ impl Screen {
     ) -> R {
         let mut around = around!(self);
         let made = lent(&mut self.companions, &mut around);
-        for (by, ask) in around.asked.done() {
+        for (by, ask) in around.done() {
             self.carry_out(app, &Instance::Pane(by), vec![ask]);
         }
         made
     }
 
-    /// Which commands work, for the keys the panes' bars name, and what the launcher offers where it shows.
+    /// Which commands work, for the keys the panes' bars name, what the launcher offers where it shows, and how the
+    /// list names each child's pane.
     fn drawing(&self, app: &App) -> PaneDrawFacts {
         // A pane names only keys that reach it, and only a command that can take a key in a pane can take one of those.
         let takes = keys::COMMANDS.iter().filter(|entry| takes_keys_in_panes(entry));
@@ -4781,6 +4769,7 @@ impl Screen {
             works: works.collect(),
             offers: if self.panes.shows(Companion::Launcher) { self.offers(app) } else { Vec::new() },
             terminals: self.companions.terminals().len(),
+            named: self.companions.children().iter().map(|(id, pane)| (*id, pane.named(&self.list, self.on))).collect(),
         }
     }
 
