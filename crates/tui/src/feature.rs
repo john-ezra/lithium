@@ -19,7 +19,8 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Action, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, Project, Selection, SendId, Thread,
+    Action, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, ModelList, Project, Selection, SendId,
+    Thread,
 };
 use opentui::prelude::App;
 use std::sync::Arc;
@@ -244,6 +245,16 @@ impl<'a> Model<'a> {
     /// Where a thread without a project would start, as one can only once the page's new thread is not starting.
     pub fn starts_alone(&self) -> Option<Machine> {
         if self.standing.starting { None } else { self.daemons.starts_alone(self.on) }
+    }
+
+    /// Whether the group has machines besides this one.
+    pub fn several_machines(&self) -> bool {
+        self.daemons.machines().several()
+    }
+
+    /// The models the agent lists on the page's machine, once it has listed them.
+    pub fn models(&self, agent: &str) -> Option<ModelList> {
+        self.daemons.models().list(self.on, agent)
     }
 
     pub fn machine_name(&self, machine: Machine) -> String {

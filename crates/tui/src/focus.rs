@@ -218,11 +218,6 @@ impl Stack {
         }
     }
 
-    /// Whether the message box has the keyboard: the thread's pane has the keys, and find is not over it.
-    pub fn in_box(self) -> bool {
-        self.pane() == Some(Pane::Thread) && !self.thread.finding
-    }
-
     pub fn in_terminal(self) -> bool {
         matches!(self.companion(), Some(Companion::Terminal(_)))
     }

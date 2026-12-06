@@ -45,12 +45,12 @@ impl PageContents {
 }
 
 /// Read through [`Deref`]; changed only as its methods allow.
-pub struct Page(PageContents);
+pub struct Shown(PageContents);
 
-/// Given only while the page may be replaced, by [`Page::leave`] and [`Page::end_start`].
+/// Given only while the page may be replaced, by [`Shown::leave`] and [`Shown::end_start`].
 pub struct LeavePermit(());
 
-impl Page {
+impl Shown {
     pub fn new(shown: PageContents) -> Self {
         Self(shown)
     }
@@ -64,7 +64,7 @@ impl Page {
         std::mem::replace(&mut self.0, shown)
     }
 
-    /// The new thread the page shows, open to change, though its start ends only by [`Page::end_start`].
+    /// The new thread the page shows, open to change, though its start ends only by [`Shown::end_start`].
     pub fn new_mut(&mut self) -> Option<&mut UnstartedThread> {
         match &mut self.0 {
             PageContents::Thread(_) => None,
@@ -80,7 +80,7 @@ impl Page {
     }
 }
 
-impl Deref for Page {
+impl Deref for Shown {
     type Target = PageContents;
 
     fn deref(&self) -> &PageContents {
