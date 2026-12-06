@@ -48,6 +48,8 @@ pub struct Daemons {
     list: ListCopy,
     /// What changed of the copy as the messages taken were folded in, told before anything more is taken.
     changed: VecDeque<Change>,
+    /// The reason the daemon gave for not making the new thread last started.
+    start_refused: Option<String>,
 }
 
 #[derive(Default)]
@@ -67,6 +69,19 @@ struct Daemon {
     chosen: HashMap<ThreadId, Selection>,
     /// The prompt of the message each was rewound to before, which goes back to the box once the thread is rewound.
     rewinding: HashMap<(ThreadId, ItemId), String>,
+    /// Of each thread followed when the link dropped that the daemon did not open again, until the app lets it go.
+    not_reopened: HashMap<ThreadId, NotReopened>,
+    /// The reason the daemon last gave for not stopping each task.
+    not_stopped: HashMap<(ThreadId, u32), String>,
+}
+
+/// Why the daemon did not open again a thread followed when the link dropped.
+#[derive(Clone, Debug)]
+pub enum NotReopened {
+    Refused(String),
+    /// What it holds under the thread's number is this other conversation, which is held in its place once the app
+    /// lets the thread go.
+    Another(Thread),
 }
 
 impl Daemon {
@@ -153,6 +168,8 @@ enum Awaited {
     Command,
     /// As [`Awaited::Answer`]; asked again, it is not asked twice.
     Opening(ThreadId),
+    /// As [`Awaited::Answer`], of a fork of a thread.
+    Fork,
     /// Of a thread followed when the link dropped.
     Again(ThreadId),
     /// The page asks again only once this is answered.
@@ -176,6 +193,33 @@ enum Awaited {
         project: ProjectId,
         named: String,
     },
+}
+
+/// Whether a request's answers are told as responses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Not,
+    /// Each answer, none of which the library folds.
+    Answers,
+    /// Each answer, which the library may also fold, leaving out of the response what it folded.
+    Folded,
+}
+
+impl Awaited {
+    fn read(&self) -> Read {
+        match self {
+            Self::Command => Read::Answers,
+            Self::Opening(_) | Self::Fork | Self::SideChat(..) | Self::Rewind(..) => Read::Folded,
+            Self::Answer
+            | Self::Again(_)
+            | Self::Head
+            | Self::Branches(_)
+            | Self::Switch { .. }
+            | Self::Models(_)
+            | Self::Start
+            | Self::Removing { .. } => Read::Not,
+        }
+    }
 }
 
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
@@ -324,31 +368,13 @@ pub enum ReceiveOutcome {
     /// As [`ReceiveOutcome::Facts`], and the switch of a folder's branch asked from here is over. `branch` is the name
     /// it showed by meanwhile.
     Switched(String),
-    /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked. A thread the
-    /// message opened is followed, with its copy held.
+    /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked.
     Answered(Option<Ticket>),
     /// As [`ReceiveOutcome::Answered`], and the project the app asked to remove, by the name it showed by, is removed.
     Removed(String, Option<Ticket>),
-    /// The daemon refused the rewind to this message, which is no longer awaited.
-    NotRewound(ThreadAt, ItemId),
     /// The message answers, or tells how far along is, what the app sent under this ticket through
     /// [`Daemons::request`].
     Requested(Ticket),
-    /// The copy held of the thread is the daemon's whole copy.
-    Replaced(ThreadAt),
-    /// A thread followed when the link dropped is followed again as the conversation it was, its copy the daemon's.
-    Reopened(ThreadAt),
-    /// What the daemon opened again under the number of a thread followed when the link dropped is another
-    /// conversation, which this is. The copy held is still the one from before.
-    Another(ThreadAt, Box<Thread>),
-    /// A thread followed when the link dropped that the daemon would not open again, for this reason.
-    NotReopened(ThreadAt, String),
-    /// The new thread held in [`Unsent`] was made, and is followed, and its first message is handed to it. What the
-    /// new thread's box held meanwhile is now its draft.
-    Started(ThreadAt),
-    /// The daemon would not make the new thread, for this reason, and its first message is back in the new thread's
-    /// box.
-    NotStarted(String),
     /// This machine's daemon listed the group again. Machines that joined are linked to, and those that went are
     /// these, each unlinked and still known, by its name too, until [`Daemons::forget`] forgets it.
     Paired(Vec<Gone>),
@@ -413,6 +439,7 @@ impl Daemons {
             unsent: Unsent::new(drafts),
             list: ListCopy::default(),
             changed: VecDeque::new(),
+            start_refused: None,
         }
     }
 
@@ -465,6 +492,13 @@ impl Daemons {
         self.request(machine, message).ok_or(NotSent::Down)
     }
 
+    /// Of a fork, the ticket its answer is told under as a [`Notice::Response`], once handed to the link. The thread it
+    /// makes is held and followed.
+    pub(crate) fn ask_fork(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
+        let request = self.awaiting(machine, message, Awaited::Fork).ok_or(NotSent::Down)?;
+        Ok(Ticket::of(machine, request))
+    }
+
     /// As [`Self::command`], and each answer is told as a [`Notice::Response`]. If the connection ends first, the ticket
     /// is among those [`DroppedConnection`] says go unanswered.
     pub(crate) fn command_read(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
@@ -474,15 +508,18 @@ impl Daemons {
 
     /// Applied, and told as a [`Response`] where it answers a command whose answers are read.
     fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Notice {
-        let read = request.filter(|request| self.reads(machine, *request));
-        let outcome = self.receive(machine, request, &message);
+        let read = request.map(|request| (request, self.reads(machine, request)));
+        let (told, outcome) = (self.changed.len(), self.receive(machine, request, &message));
         let message = Box::new(message);
-        let Some(request) = read else { return Notice::Said { machine, message, outcome } };
+        let Some((request, read)) = read.filter(|(_, read)| *read != Read::Not) else {
+            return Notice::Said { machine, message, outcome };
+        };
         // Read, an answer the library folds would never reach what folds it again outside the library, such as an app's
-        // list.
-        let folded = !matches!(outcome, ReceiveOutcome::Requested(_) | ReceiveOutcome::Nothing)
+        // list, unless the request is one whose answers are read as well as folded.
+        let folded = (!matches!(outcome, ReceiveOutcome::Requested(_) | ReceiveOutcome::Nothing)
+            || self.changed.len() > told)
             && !matches!(*message, DaemonMessage::Refused { .. });
-        if cfg!(debug_assertions) && folded {
+        if cfg!(debug_assertions) && folded && read != Read::Folded {
             panic!("a command whose answer is folded was sent to be read: {message:?}");
         }
         match Response::read(message) {
@@ -504,10 +541,9 @@ impl Daemons {
     }
 
     /// Whether the request's answers are read into responses.
-    fn reads(&self, machine: Machine, request: RequestId) -> bool {
+    fn reads(&self, machine: Machine, request: RequestId) -> Read {
         let asked = self.asked.borrow();
-        let awaited = asked.get(&machine).and_then(|asked| asked.get(&request));
-        matches!(awaited, Some(Awaited::Command))
+        asked.get(&machine).and_then(|asked| asked.get(&request)).map_or(Read::Not, Awaited::read)
     }
 
     /// Of a command the daemon does not answer, once handed to the link.
@@ -631,12 +667,15 @@ impl Daemons {
                 Some(Awaited::Switch { shown, .. }) => ReceiveOutcome::Switched(shown),
                 _ => ReceiveOutcome::Facts,
             },
-            DaemonMessage::NotRewound { .. } => match self.answered(machine, request) {
-                Some(Awaited::Rewind(thread, message)) => {
-                    ReceiveOutcome::NotRewound(ThreadAt::new(machine, thread), message)
-                }
-                _ => ReceiveOutcome::Nothing,
-            },
+            DaemonMessage::NotRewound { .. } => {
+                self.answered(machine, request);
+                ReceiveOutcome::Nothing
+            }
+            DaemonMessage::NotStopped { thread, task, reason } => {
+                self.daemon(machine).not_stopped.insert((*thread, *task), reason.clone());
+                self.changed.push_back(Change::NotStopped { at: ThreadAt::new(machine, *thread), task: *task });
+                ReceiveOutcome::Nothing
+            }
             DaemonMessage::Event { thread, event } => {
                 let Some(daemon) = self.each.get_mut(&machine) else { return ReceiveOutcome::Nothing };
                 // Besides the daemon's whole copy, only a waiting message settles what was handed to the daemon.
@@ -655,7 +694,9 @@ impl Daemons {
                 let Some(held) = daemon.followed.get(&thread.id) else { return ReceiveOutcome::Nothing };
                 held.replace(thread);
                 daemon.settle(thread.id, |send_id| thread.holds(send_id));
-                ReceiveOutcome::Replaced(ThreadAt::new(machine, thread.id))
+                let at = ThreadAt::new(machine, thread.id);
+                self.changed.push_back(Change::Thread { at, change: ThreadChange::Whole });
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Opened { thread } => {
                 let id = ThreadAt::new(machine, thread.id);
@@ -666,12 +707,15 @@ impl Daemons {
                     && let Some(held) = daemon.followed.get(&thread.id)
                 {
                     if !same(&held.read(), thread) {
-                        return ReceiveOutcome::Another(id, Box::new(thread.clone()));
+                        daemon.not_reopened.insert(thread.id, NotReopened::Another(thread.clone()));
+                        self.changed.push_back(Change::NotReopened(id));
+                        return ReceiveOutcome::Nothing;
                     }
                     held.replace(thread);
                     daemon.settle(thread.id, |send_id| thread.holds(send_id));
                     self.resend(id);
-                    return ReceiveOutcome::Reopened(id);
+                    self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Reopened });
+                    return ReceiveOutcome::Nothing;
                 }
                 match daemon.followed.get(&thread.id) {
                     Some(held) => held.replace(thread),
@@ -684,28 +728,33 @@ impl Daemons {
                     Some(Awaited::Start) => {
                         self.unsent.carry_new(id);
                         self.started(id);
-                        ReceiveOutcome::Started(id)
+                        self.changed.push_back(Change::Started(id));
                     }
                     Some(Awaited::SideChat(_, first)) => {
                         if let Some(first) = first {
                             self.hand(id, first);
                         }
-                        ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+                        self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held });
                     }
-                    _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
+                    _ => self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held }),
                 }
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Refused { reason } => match self.answered(machine, request) {
                 Some(Awaited::Again(thread)) => {
-                    ReceiveOutcome::NotReopened(ThreadAt::new(machine, thread), reason.clone())
+                    self.daemon(machine).not_reopened.insert(thread, NotReopened::Refused(reason.clone()));
+                    self.changed.push_back(Change::NotReopened(ThreadAt::new(machine, thread)));
+                    ReceiveOutcome::Nothing
                 }
                 Some(Awaited::Start) => {
                     self.give_start_back();
-                    ReceiveOutcome::NotStarted(reason.clone())
+                    self.start_refused = Some(reason.clone());
+                    self.changed.push_back(Change::NotStarted);
+                    ReceiveOutcome::Nothing
                 }
                 Some(Awaited::SideChat(parent, first)) => {
                     self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
-                    ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+                    ReceiveOutcome::Nothing
                 }
                 _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
             },
@@ -854,18 +903,19 @@ impl Daemons {
         let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
         for (id, awaited) in asked {
             match awaited {
-                Awaited::Answer | Awaited::Command | Awaited::Opening(_) | Awaited::Removing { .. } => {
-                    unanswered.push(Ticket::of(machine, id))
-                }
+                Awaited::Answer
+                | Awaited::Command
+                | Awaited::Opening(_)
+                | Awaited::Fork
+                | Awaited::Removing { .. }
+                | Awaited::Rewind(..) => unanswered.push(Ticket::of(machine, id)),
                 Awaited::SideChat(parent, first) => {
                     unanswered.push(Ticket::of(machine, id));
                     side_chats.push((parent, first));
                 }
                 Awaited::Models(agent) => models.unask(machine, &agent),
-                // Done, a rewind still shows in the thread, which the next connection is asked for. A start is asked
-                // again of it, or given back below.
-                Awaited::Rewind(..)
-                | Awaited::Again(_)
+                // A start is asked again of the next connection, or given back below.
+                Awaited::Again(_)
                 | Awaited::Head
                 | Awaited::Branches(_)
                 | Awaited::Switch { .. }
@@ -982,7 +1032,7 @@ impl Daemons {
         self.each.get(&id.machine)?.followed.get(&id.id).cloned()
     }
 
-    pub fn hold(&mut self, id: ThreadAt, thread: Thread) {
+    fn hold(&mut self, id: ThreadAt, thread: Thread) {
         let started_by = thread.started_by;
         self.daemon(id.machine).followed.insert(id.id, ThreadCopy::new(thread));
         self.unsent.read(id, started_by);
@@ -1015,9 +1065,11 @@ impl Daemons {
     }
 
     /// Of a thread the daemon no longer has, for `why`, in words for the user: what was typed for it, and what was sent
-    /// to it that it had yet to show it took, are kept, and the copy that was held is returned.
+    /// to it that it had yet to show it took, are kept, and the copy that was held is returned. Another conversation the
+    /// daemon opened again under its number is then held in its place.
     pub fn let_go(&mut self, id: ThreadAt, why: String) -> Option<ThreadCopy> {
         let daemon = self.each.get_mut(&id.machine)?;
+        let another = daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
         let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
         let held = daemon.followed.remove(&id.id);
@@ -1048,7 +1100,25 @@ impl Daemons {
             };
             self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
         }
+        if let Some(NotReopened::Another(thread)) = another {
+            self.hold(id, thread);
+        }
         held
+    }
+
+    /// Of a thread followed when the link dropped, until the app lets it go.
+    pub fn not_reopened(&self, id: ThreadAt) -> Option<&NotReopened> {
+        self.each.get(&id.machine)?.not_reopened.get(&id.id)
+    }
+
+    /// The reason the daemon gave for not making the new thread last started.
+    pub fn start_refused(&self) -> Option<&str> {
+        self.start_refused.as_deref()
+    }
+
+    /// The reason the daemon last gave for not stopping the task.
+    pub fn not_stopped(&self, id: ThreadAt, task: u32) -> Option<&str> {
+        self.each.get(&id.machine)?.not_stopped.get(&(id.id, task)).map(String::as_str)
     }
 
     /// Handed to the link, and sent again to each new connection until the daemon shows it took it.
@@ -1212,6 +1282,7 @@ impl Daemons {
             alone,
         };
         let Draft { text: first, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        self.start_refused = None;
         self.unsent.starting = Some(Start { machine, send_id, choice, defaults, first_id, first, files, contexts });
         self.ask_start(machine);
         Ok(())
@@ -1484,14 +1555,13 @@ impl Daemons {
         self.daemon(id.machine).chosen.insert(id.id, selection);
     }
 
-    /// Whether the daemon was handed the rewind, which then awaits the thread showing it.
-    pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) -> bool {
+    /// The ticket a refusal of the rewind comes back under, once handed to the daemon, which then awaits the thread
+    /// showing it.
+    pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) -> Option<Ticket> {
         let rewind = ClientMessage::Rewind { thread: id.id, message, files };
-        let sent = self.await_answer(id.machine, rewind, Awaited::Rewind(id.id, message)).is_some();
-        if sent {
-            self.daemon(id.machine).rewinding.insert((id.id, message), prompt);
-        }
-        sent
+        let asked = self.await_answer(id.machine, rewind, Awaited::Rewind(id.id, message))?;
+        self.daemon(id.machine).rewinding.insert((id.id, message), prompt);
+        Some(Ticket::of(id.machine, asked))
     }
 
     pub fn rewinding(&self, id: ThreadAt) -> bool {

@@ -41,9 +41,10 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::waker::Wake;
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::comments;
 use lithium_client::daemons::{
-    DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
+    DaemonOffer, Daemons, DroppedConnection, Gone, NotReopened, Notice, ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
 };
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
@@ -51,6 +52,7 @@ use lithium_client::link::{DROPPED, Disconnected, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
@@ -698,7 +700,7 @@ impl Screen {
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
                 // The views still take what changed from the messages, heard as said.
-                Notice::Changed(_) => {}
+                Notice::Changed(change) => self.arrange(app, &change),
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
@@ -712,18 +714,64 @@ impl Screen {
         }
     }
 
-    /// To the feature that hears the ticket. An answer changes nothing the library holds, so nothing else on screen is
-    /// caught up with it. Only a feature heard a command whose answers are read, as only one hears them.
+    /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread or
+    /// rewind. What the answer changed of the library's copy is told after it, as a change, which the rest of the screen
+    /// is caught up with.
     fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
-        let by = match self.asked.get(&ticket) {
-            Some(PendingRequest::Heard { by, .. }) => by.clone(),
-            _ => return unheard(ticket),
+        let machine = ticket.machine();
+        let by = match self.asked.remove(&ticket) {
+            Some(PendingRequest::Heard { by, .. }) => by,
+            Some(PendingRequest::Thread(id)) => {
+                match response {
+                    Response::Thread(ThreadResponse::Opened(_)) => self.opened(app, ThreadAt::new(machine, id)),
+                    Response::Refused(reason) => self.refused(app, machine, PendingRequest::Thread(id), &reason),
+                    _ => {}
+                }
+                return;
+            }
+            Some(PendingRequest::Rewind(id, message)) => {
+                if let Response::Thread(ThreadResponse::NotRewound(reason)) = response {
+                    self.rewound(app, ThreadAt::new(machine, id), message, Some(&reason));
+                }
+                return;
+            }
+            Some(PendingRequest::Delete(_)) | None => return unheard(ticket),
         };
-        self.asked.remove(&ticket);
         match self.heard_by(app, &by, ticket, ticket.machine(), feature::Answer::Response(response)) {
             Reached::Acted => {}
             Reached::Gone => self.daemons.stop_reading(ticket),
             Reached::NotAFeature => unheard(ticket),
+        }
+    }
+
+    /// What a change makes of the screen itself, before any feature hears it: which thread the page or a pane shows,
+    /// and what it says of what the library asked on its own.
+    fn arrange(&mut self, app: &App, change: &Change) {
+        match *change {
+            Change::Thread { at, change: ThreadChange::Whole } => self.install(app, at),
+            Change::Thread { at, change: ThreadChange::Reopened } => self.reopened(app, at),
+            Change::Started(at) => self.started(app, at),
+            Change::NotStarted => {
+                let reason = shown_reason(app, self.daemons.start_refused().unwrap_or_default());
+                self.start_refused(app, format!("Cannot start the thread: {reason}"));
+            }
+            Change::NotReopened(at) => match self.daemons.not_reopened(at) {
+                Some(NotReopened::Refused(reason)) => {
+                    let why = shown_reason(app, reason);
+                    self.let_go(app, at, why);
+                    self.list_changed(app);
+                }
+                Some(NotReopened::Another(thread)) => {
+                    let folder = thread.folder.clone();
+                    self.another(app, at, &folder);
+                }
+                None => {}
+            },
+            Change::NotStopped { at, task } => {
+                let reason = self.daemons.not_stopped(at, task).unwrap_or_default().to_owned();
+                self.not_stopped(app, at, task, &reason);
+            }
+            _ => {}
         }
     }
 
@@ -780,22 +828,6 @@ impl Screen {
                     self.requested(app, machine, ticket, message);
                 }
             }
-            ReceiveOutcome::NotRewound(id, rewound_to) => {
-                if let DaemonMessage::NotRewound { reason, .. } = message {
-                    self.rewound(app, id, rewound_to, Some(reason));
-                }
-            }
-            ReceiveOutcome::Replaced(id) => self.install(app, id),
-            ReceiveOutcome::Reopened(id) => self.reopened(app, id),
-            ReceiveOutcome::Another(id, thread) => self.another(app, id, *thread),
-            ReceiveOutcome::NotReopened(id, reason) => {
-                self.let_go(app, id, shown_reason(app, &reason));
-                self.list_changed(app);
-            }
-            ReceiveOutcome::Started(id) => self.started(app, id),
-            ReceiveOutcome::NotStarted(reason) => {
-                self.start_refused(app, format!("Cannot start the thread: {}", shown_reason(app, &reason)));
-            }
             ReceiveOutcome::Paired(gone) => {
                 if let DaemonMessage::Machines { members, dialed_at, codes } = message {
                     self.machines_listed(app, gone, members, dialed_at, codes);
@@ -818,7 +850,6 @@ impl Screen {
     /// Answers to what was asked, each under the ticket of what it answers.
     fn answer_to(&mut self, app: &App, machine: Machine, asked: Option<PendingRequest>, message: &DaemonMessage) {
         match message {
-            DaemonMessage::Opened { thread } => self.opened(app, ThreadAt::new(machine, thread.id), asked),
             DaemonMessage::Refused { reason } => {
                 if let Some(asked) = asked {
                     self.refused(app, machine, asked, reason);
@@ -878,6 +909,8 @@ impl Screen {
             | DaemonMessage::AccountChanged { .. }
             | DaemonMessage::Deleted { .. }
             | DaemonMessage::NotRewound { .. }
+            | DaemonMessage::Retitled { .. }
+            | DaemonMessage::NotStopped { .. }
             | DaemonMessage::File { .. }
             | DaemonMessage::NoFile { .. }
             | DaemonMessage::Diff { .. }
@@ -963,10 +996,6 @@ impl Screen {
                 self.list_changed(app);
             }
             DaemonMessage::Accounts { .. } => self.accounts_listed(app, machine),
-            DaemonMessage::Retitled { retitled, .. } => {
-                self.list.retitled(app, retitled);
-                self.list_changed(app);
-            }
             DaemonMessage::Writer { writer, writers } => {
                 let shows = self.stack().dialog() == Some(DialogKind::Writer);
                 let mut dialogs = self.dialogs.borrow_mut();
@@ -993,9 +1022,6 @@ impl Screen {
                 self.list_changed(app);
             }
             DaemonMessage::Gone { thread } => self.gone(app, ThreadAt::new(machine, *thread)),
-            DaemonMessage::NotStopped { thread, task, reason } => {
-                self.not_stopped(app, ThreadAt::new(machine, *thread), *task, reason)
-            }
             DaemonMessage::NotKept { thread, send_id, reason } => {
                 self.not_kept(app, ThreadAt::new(machine, *thread), *send_id, reason);
             }
@@ -3003,6 +3029,7 @@ impl Screen {
     }
 
     fn rewound(&mut self, app: &App, id: ThreadAt, message: ItemId, refused: Option<&str>) {
+        self.unask_rewind(id, message);
         let Some(prompt) = self.daemons.rewound(id, message) else { return };
         if let Some(late) = self.rewinding.remove(&(id, message)) {
             app.cancel_timer(late);
@@ -3023,10 +3050,19 @@ impl Screen {
 
     fn rewind_late(&mut self, app: &App, id: ThreadAt, message: ItemId) {
         self.rewinding.remove(&(id, message));
+        self.unask_rewind(id, message);
         if self.daemons.rewound(id, message).is_some() {
             self.tell(id, REWIND_LATE);
             self.marks.page(app);
         }
+    }
+
+    /// A rewind no longer awaited is refused under its ticket, if at all, as nothing.
+    fn unask_rewind(&mut self, id: ThreadAt, message: ItemId) {
+        let asked = |ticket: &Ticket, asked: &PendingRequest| {
+            ticket.machine() == id.machine && matches!(asked, PendingRequest::Rewind(thread, at) if (*thread, *at) == (id.id, message))
+        };
+        self.asked.retain(|ticket, pending| !asked(ticket, pending));
     }
 
     fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> NewThread {
@@ -3974,12 +4010,11 @@ impl Screen {
     }
 
     /// The copy of the thread opened is held by now.
-    fn opened(&mut self, app: &App, id: ThreadAt, asked: Option<PendingRequest>) {
-        let machine = id.machine;
+    fn opened(&mut self, app: &App, id: ThreadAt) {
         let Some(thread) = self.daemons.copy(id) else { return };
-        match asked {
-            _ if self.wanted == Some(id) => self.show_thread(app, machine, thread),
-            _ => self.show_child(app, id),
+        match self.wanted == Some(id) {
+            true => self.show_thread(app, id.machine, thread),
+            false => self.show_child(app, id),
         }
     }
 
@@ -4016,10 +4051,9 @@ impl Screen {
 
     /// What the daemon opened again under the number of a thread followed is another conversation, which is followed
     /// in its place.
-    fn another(&mut self, app: &App, id: ThreadAt, thread: Thread) {
-        let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
+    fn another(&mut self, app: &App, id: ThreadAt, folder: &str) {
+        let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
         self.let_go(app, id, format!("what it holds as thread {} is another conversation, in {folder}", id.id.0));
-        self.daemons.hold(id, thread);
         self.marks.page(app);
     }
 
@@ -4185,7 +4219,7 @@ impl Screen {
                 self.list.not_deleted(ThreadAt::new(machine, id));
                 self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
             }
-            PendingRequest::Heard { .. } => {}
+            PendingRequest::Heard { .. } | PendingRequest::Rewind(..) => {}
         }
         self.list_changed(app);
     }
@@ -4809,7 +4843,11 @@ impl DialogSurroundings for Screen {
     }
 
     fn rewind(&mut self, app: &App, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
-        if Screen::reachable(self) && self.daemons.rewind(id, message, files, prompt) {
+        if !Screen::reachable(self) {
+            return;
+        }
+        if let Some(ticket) = self.daemons.rewind(id, message, files, prompt) {
+            self.asked.insert(ticket, PendingRequest::Rewind(id.id, message));
             let late = app.set_timeout(REWIND_WITHIN, move |cx| {
                 let _ = cx.app().proxy().send(RewindLate(id, message));
             });
