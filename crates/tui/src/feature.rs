@@ -13,11 +13,11 @@ use crate::asked::PendingRequest;
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
-use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, Thread};
+use lithium_protocol::{Action, ClientMessage, DaemonMessage, Selection, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -147,6 +147,27 @@ impl<'a> Model<'a> {
     pub fn draft(&self) -> Arc<Draft> {
         self.unsent().draft(self.page())
     }
+
+    /// What the daemon on the machine offers to run.
+    pub fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
+        self.daemons.offered(machine)
+    }
+
+    /// The agent of the thread shown, or the one the new thread would start on.
+    pub fn agent(&self) -> Option<String> {
+        match self.shown {
+            Some(id) => self.thread(id).map(|thread| thread.agent.clone()),
+            None => self.daemons.new_agent(self.on),
+        }
+    }
+
+    /// What the next message of the thread shown would run on, or what the new thread would.
+    pub fn selection(&self) -> Option<Selection> {
+        match self.shown {
+            Some(id) => self.daemons.selection(id),
+            None => self.daemons.new_selection(self.on),
+        }
+    }
 }
 
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
@@ -198,6 +219,8 @@ pub enum Ask {
     ClearNotes,
     /// A new thread's page, in the project of the page shown.
     NewHere,
+    /// The page is drawn again, as something it shows changed.
+    Refresh,
 }
 
 /// Lent to a feature for one call.

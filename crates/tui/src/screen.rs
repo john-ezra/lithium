@@ -7,7 +7,7 @@ use crate::agents::{self, Agent, Lineage};
 use crate::asked::{Instance, PendingRequest};
 use crate::attach::{self, PasteOutcome};
 use crate::child::ChildPane;
-use crate::chooser::{self, ChooserSubject, Part};
+use crate::chooser::{self, ChooserSubject};
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::companions::{self, Companions, PaneDrawFacts};
 use crate::composer::{self, Label};
@@ -42,7 +42,7 @@ use crate::pull_request::{self, PullRequestId};
 use crate::recall::Direction;
 use crate::search::{self, KeysOrigin, capitalized};
 use crate::settings::{self, Act, Section, SeparatePage};
-use crate::shown::{EndedStart, LeavePermit, Page, PageContents, PageContentsMut, Showing, UnstartedThread};
+use crate::shown::{EndedStart, LeavePermit, Page, PageContents, Showing, UnstartedThread};
 use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched};
 use crate::viewer::{self, FileId};
@@ -61,9 +61,9 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
-    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, Defaults, GitStanding, Head, ItemId,
-    ItemKind, ModelList, OptionValue, OrganizeAction, Project, PullRequestLink, Reply, Selection, SendId, Task,
-    TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
+    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, Head, ItemId, ItemKind,
+    ModelList, OptionValue, OrganizeAction, Project, PullRequestLink, Reply, Selection, SendId, Task, TaskStatus,
+    TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -1433,7 +1433,7 @@ impl Screen {
         if let Some(chooser) = (!self.find.is_open()).then(|| self.message_box.menu_key(key)).flatten() {
             self.take_box();
             if chooser {
-                self.show_models(app, false);
+                self.run(app, Command::Model);
             }
             self.follow_box(app, false);
             return true;
@@ -1931,7 +1931,6 @@ impl Screen {
         };
         let views = self.has_views();
         let choosing = self.to_start();
-        let takes = thread.as_ref().is_some_and(|conversation| conversation.thread().allows(Action::Send));
         if self.lists(command) {
             let (folder, agent, project) = self.here();
             return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
@@ -1964,10 +1963,6 @@ impl Screen {
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
-            }
-            Command::Model | Command::Effort | Command::Mode => {
-                let chooses = self.selection().is_some() && self.shown_agent().is_some();
-                reachable && !self.starting() && chooses && (thread.is_none() || takes)
             }
             Command::SettleCurrent => {
                 self.shown_summary().is_some_and(|thread| thread.allows(crate::list::settling(thread)))
@@ -2170,9 +2165,6 @@ impl Screen {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.draw(app);
             }
-            Command::Model => self.show_models(app, false),
-            Command::Effort => self.show_models(app, true),
-            Command::Mode => self.show_modes(app),
             Command::SettleCurrent => {
                 let chosen = self.shown_id().and_then(|id| self.list.settle(id));
                 self.list_chose(app, chosen);
@@ -2425,6 +2417,7 @@ impl Screen {
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.notes.clear(),
                 Ask::NewHere => self.new_in_project(app),
+                Ask::Refresh => self.refresh(app),
             }
         }
     }
@@ -3364,11 +3357,6 @@ impl Screen {
         self.new_shown().is_some_and(|new| new.worktree)
     }
 
-    /// The project's defaults of the new thread the page shows.
-    fn new_defaults(&self) -> Defaults {
-        self.new_shown().map(|new| self.project_defaults(self.on, &new.folder)).unwrap_or_default()
-    }
-
     /// With the columns that choose another project, which are the project's name or the words asking for one.
     fn asks(&self, app: &App, room: usize) -> (Vec<Span<'static>>, Option<Range<usize>>) {
         let Some(new) = self.new_shown() else { return (Vec::new(), None) };
@@ -3448,7 +3436,7 @@ impl Screen {
         }
         // Nothing else keeps a new thread's page, so what was typed on it is kept.
         if matches!(*self.shown, PageContents::New(_)) {
-            self.daemons.leave_new(self.on, &self.new_defaults());
+            self.daemons.leave_new(self.on);
         }
         self.replace_shown(app, leave, machine, shown);
         let text = match showing {
@@ -3768,14 +3756,6 @@ impl Screen {
                     self.open_settings(app, Some(section));
                 }
             }
-            DialogOutcome::Take { agent, selection, part } => {
-                self.take_choice(agent, selection, part);
-                self.reveal(app);
-            }
-            DialogOutcome::Pick { agent, selection } => {
-                self.take_choice(agent, selection, Part::Model);
-                self.refresh(app);
-            }
             DialogOutcome::RunOn(machine) => {
                 self.reveal(app);
                 if let Some((machine, folder)) = self.run_on().into_iter().find(|(listed, _)| *listed == machine) {
@@ -3995,31 +3975,6 @@ impl Screen {
         self.dialogs.borrow_mut().setup.show(app, id, &project, &name);
     }
 
-    fn choosing(&self) -> Option<(Selection, String)> {
-        let chooses = self.reachable() && !self.starting();
-        Some((self.selection().filter(|_| chooses)?, self.shown_agent()?))
-    }
-
-    fn show_models(&mut self, app: &App, effort: bool) {
-        let Some((selection, agent)) = self.choosing() else { return };
-        let (agents, reported) = match &*self.shown {
-            PageContents::Thread(conversation) => {
-                let reported = conversation.borrow().thread().settings.model.as_deref().map(str::to_owned);
-                (vec![agent.clone()], reported)
-            }
-            PageContents::New(_) => {
-                let offered = self.offered(self.on).map(|offered| offered.offered_to_choose(Some(&agent)));
-                (offered.unwrap_or_default(), None)
-            }
-        };
-        self.cover_with_chooser(app, None, ChooserSubject::Model { agents, agent, selection, reported, effort });
-    }
-
-    fn show_modes(&mut self, app: &App) {
-        let Some((selection, agent)) = self.choosing() else { return };
-        self.cover_with_chooser(app, None, ChooserSubject::Mode { agent, selection });
-    }
-
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let defaults = project.defaults.clone();
@@ -4058,38 +4013,11 @@ impl Screen {
     }
 
     fn shown_agent(&self) -> Option<String> {
-        match &*self.shown {
-            PageContents::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
-            PageContents::New(_) => self.daemons.new_agent(self.on, &self.new_defaults()),
-        }
+        self.model().agent()
     }
 
-    fn take_choice(&mut self, agent: String, selection: Selection, part: Part) {
-        match (self.shown.parts(), part) {
-            (PageContentsMut::Thread(conversation), _) => {
-                let thread = conversation.borrow().thread().id;
-                self.daemons.choose(ThreadAt::new(self.on, thread), selection);
-            }
-            (PageContentsMut::New(_), Part::Mode) => self.daemons.unsent_mut().choose_mode(selection.mode),
-            (PageContentsMut::New(_), Part::Plan) => self.daemons.unsent_mut().choose_plan(selection.plan),
-            (PageContentsMut::New(_), Part::Model) => self.daemons.unsent_mut().choose_model(agent, selection),
-        }
-    }
-
-    /// What the last waiting message was sent to run on comes before what the thread holds, as the daemon hands each
-    /// its turn in order.
     fn selection(&self) -> Option<Selection> {
-        match &*self.shown {
-            PageContents::Thread(conversation) => {
-                let conversation = conversation.borrow();
-                let thread = conversation.thread();
-                let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
-                let held = thread.selection.as_ref()?;
-                let chosen = self.daemons.chosen(ThreadAt::new(self.on, thread.id));
-                Some(chosen.unwrap_or_else(|| waiting.unwrap_or(held).clone()))
-            }
-            PageContents::New(_) => self.daemons.new_selection(self.on, &self.new_defaults()),
-        }
+        self.model().selection()
     }
 
     fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
@@ -4136,10 +4064,6 @@ impl Screen {
             conversation.borrow_mut().set_children(app, self.children_on(id.machine));
         }
         self.draw_over(app);
-    }
-
-    fn project_defaults(&self, machine: Machine, folder: &str) -> Defaults {
-        self.list.project_in(machine, folder).map(|project| project.defaults.clone()).unwrap_or_default()
     }
 
     fn accounts_listed(&mut self, app: &App, machine: Machine) {
@@ -5610,10 +5534,10 @@ impl Screen {
             self.note(why);
             return self.refresh(app);
         }
-        let (alone, defaults) = (self.alone(), self.new_defaults());
-        let PageContentsMut::New(new) = self.shown.parts() else { return };
+        let alone = self.alone();
+        let Some(new) = self.shown.new_mut() else { return };
         // The library asks again of the next connection where this one ends first.
-        match self.daemons.start(self.on, defaults, alone).map(|()| new.start(then_new)) {
+        match self.daemons.start(self.on, alone).map(|()| new.start(then_new)) {
             Ok(()) => {
                 self.use_project();
                 self.empty_box();

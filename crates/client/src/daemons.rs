@@ -17,8 +17,9 @@ use crate::unsent::{
 };
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId,
-    RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
+    Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId, Project,
+    ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload,
+    Writer,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -57,6 +58,8 @@ struct Daemon {
     chosen: HashMap<ThreadId, Selection>,
     /// The prompt of the message each was rewound to before, which goes back to the box once the thread is rewound.
     rewinding: HashMap<(ThreadId, ItemId), String>,
+    /// As the daemon last listed them.
+    projects: HashMap<ProjectId, Project>,
 }
 
 impl Daemon {
@@ -413,7 +416,8 @@ impl Daemons {
 
     fn receive(&mut self, machine: Machine, request: Option<RequestId>, message: &DaemonMessage) -> ReceiveOutcome {
         match message {
-            DaemonMessage::List { agents, choosing, accounts, remembered, .. } => {
+            DaemonMessage::List { agents, choosing, accounts, remembered, projects, .. } => {
+                self.daemon(machine).projects = projects.iter().map(|project| (project.id, project.clone())).collect();
                 self.offers.change(machine, |offered| {
                     offered.agent_names.clone_from(agents);
                     offered.choosing.clone_from(choosing);
@@ -550,12 +554,26 @@ impl Daemons {
                 }
                 _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
             },
+            DaemonMessage::ProjectListed { project } => {
+                self.daemon(machine).projects.insert(project.id, project.clone());
+                ReceiveOutcome::Nothing
+            }
+            DaemonMessage::ProjectUnlisted { project } => {
+                self.daemon(machine).projects.remove(project);
+                ReceiveOutcome::Nothing
+            }
             // Also told, under no request, of what another client asked.
-            DaemonMessage::Project { .. }
-            | DaemonMessage::ProjectRemoved { .. }
-            | DaemonMessage::Organized { .. }
-            | DaemonMessage::Deleted { .. }
-            | DaemonMessage::AccountChanged { .. } => {
+            DaemonMessage::Project { project } => {
+                self.daemon(machine).projects.insert(project.id, project.clone());
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(Ticket::of))
+            }
+            DaemonMessage::ProjectRemoved { project } => {
+                self.daemon(machine).projects.remove(project);
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(Ticket::of))
+            }
+            DaemonMessage::Organized { .. } | DaemonMessage::Deleted { .. } | DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(Ticket::of))
             }
@@ -875,14 +893,31 @@ impl Daemons {
         }
     }
 
-    /// The agent the new thread would start on, on `machine`, with `defaults` its project's.
-    pub fn new_agent(&self, machine: Machine, defaults: &Defaults) -> Option<String> {
-        self.unsent.new_thread().agent(self.offered(machine).as_ref(), defaults)
+    /// The agent the new thread would start on, on `machine`.
+    pub fn new_agent(&self, machine: Machine) -> Option<String> {
+        self.unsent.new_thread().agent(self.offered(machine).as_ref(), &self.new_defaults(machine))
     }
 
-    /// What the new thread would run on, on `machine`, with `defaults` its project's.
-    pub fn new_selection(&self, machine: Machine, defaults: &Defaults) -> Option<Selection> {
-        self.unsent.new_thread().selection(self.offered(machine).as_ref(), defaults)
+    /// What the new thread would run on, on `machine`.
+    pub fn new_selection(&self, machine: Machine) -> Option<Selection> {
+        self.unsent.new_thread().selection(self.offered(machine).as_ref(), &self.new_defaults(machine))
+    }
+
+    /// Of the project the new thread on `machine` is in, if any.
+    fn new_defaults(&self, machine: Machine) -> Defaults {
+        let folder = &self.unsent.new_thread().folder;
+        let projects = self.each.get(&machine).map(|daemon| daemon.projects.values());
+        let project = projects.and_then(|mut projects| projects.find(|project| project.folder == *folder));
+        project.map(|project| project.defaults.clone()).unwrap_or_default()
+    }
+
+    /// What the thread's next message would run on: what was chosen for it here, or else what the last message waiting
+    /// was sent to run on, as the daemon hands each its turn in order, or else what the thread holds.
+    pub fn selection(&self, id: ThreadAt) -> Option<Selection> {
+        let thread = self.thread(id)?;
+        let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
+        let held = thread.selection.as_ref()?;
+        Some(self.chosen(id).unwrap_or_else(|| waiting.unwrap_or(held).clone()))
     }
 
     /// The branch the new thread's worktree would start from, on `machine`.
@@ -898,24 +933,22 @@ impl Daemons {
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 
-    /// The new thread's page on `machine` is left before the thread started, and what was typed on it is kept, with
-    /// `defaults` its project's.
-    pub fn leave_new(&mut self, machine: Machine, defaults: &Defaults) {
-        let (agent, on) = (self.new_agent(machine, defaults), self.machines.paired_name(machine));
+    /// The new thread's page on `machine` is left before the thread started, and what was typed on it is kept.
+    pub fn leave_new(&mut self, machine: Machine) {
+        let (agent, on) = (self.new_agent(machine), self.machines.paired_name(machine));
         self.unsent.leave_new(machine, on, agent);
     }
 
     /// A new thread on `machine` as the user chose it, with what its box holds as its first message, held until the
-    /// daemon makes it and asked again of each new connection until then. `defaults` are its project's, and `alone`
-    /// says it is in none.
-    pub fn start(&mut self, machine: Machine, defaults: Defaults, alone: bool) -> io::Result<()> {
+    /// daemon makes it and asked again of each new connection until then. `alone` says it is in no project.
+    pub fn start(&mut self, machine: Machine, alone: bool) -> io::Result<()> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
-        let new = self.unsent.new_thread();
+        let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
             folder: new.folder.clone(),
-            agent: self.new_agent(machine, &defaults),
-            selection: self.new_selection(machine, &defaults),
+            agent: self.new_agent(machine),
+            selection: self.new_selection(machine),
             worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
             alone,
         };

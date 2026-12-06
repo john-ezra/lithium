@@ -1,6 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogRequest, DialogSurroundings};
+use crate::feature::{self, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -9,8 +10,8 @@ use crate::window::Window;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_protocol::{
-    ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice,
-    RuntimeMode, Selection,
+    Action, ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
+    RememberedChoice, RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -174,6 +175,8 @@ pub struct Chooser {
     room: Room,
     /// The project whose defaults show.
     defaults: Option<ProjectAt>,
+    /// The command that asked for the chooser, which lists what it chooses once it covers the page.
+    opening: Option<Command>,
 }
 
 impl Chooser {
@@ -206,6 +209,7 @@ impl Chooser {
             window,
             room: room.clone(),
             defaults: None,
+            opening: None,
         }
     }
 
@@ -557,14 +561,48 @@ impl Dialog for Chooser {
         true
     }
 
+    fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
+        let Some(command) = self.opening.take() else { return };
+        let model = around.model();
+        let Some((selection, agent)) = choosing(&model) else { return };
+        let (on, offered) = (model.on(), model.offered(model.on()));
+        let subject = match command {
+            Command::Mode => ChooserSubject::Mode { agent, selection },
+            _ => {
+                let (agents, reported) = match model.shown().and_then(|id| model.thread(id)) {
+                    Some(thread) => (vec![agent.clone()], thread.settings.model.as_deref().map(str::to_owned)),
+                    None => (
+                        offered.as_ref().map(|offered| offered.offered_to_choose(Some(&agent))).unwrap_or_default(),
+                        None,
+                    ),
+                };
+                ChooserSubject::Model { agents, agent, selection, reported, effort: command == Command::Effort }
+            }
+        };
+        let remembered = offered.as_ref().map(|offered| offered.remembered.clone()).unwrap_or_default();
+        let names = offered.as_ref().map(|offered| offered.names()).unwrap_or_default();
+        self.show(app, on, None, subject, remembered, names);
+        for agent in self.agents.clone() {
+            around.send(on, ClientMessage::Models { agent });
+        }
+    }
+
     fn hide(&mut self) {
         self.view.visible(false);
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Chooser::key(self, app, key, back) {
-            Some(ChooserChoice::Took { agent, selection, part }) => DialogOutcome::Take { agent, selection, part },
-            Some(ChooserChoice::Picked { agent, selection }) => DialogOutcome::Pick { agent, selection },
+            Some(ChooserChoice::Took { agent, selection, part }) => {
+                take(around, agent, selection, part);
+                around.close();
+                DialogOutcome::Took
+            }
+            Some(ChooserChoice::Picked { agent, selection }) => {
+                take(around, agent, selection, Part::Model);
+                around.queue(Ask::Refresh);
+                DialogOutcome::Took
+            }
             Some(ChooserChoice::Machine(machine)) => DialogOutcome::RunOn(machine),
             Some(ChooserChoice::Worktree(worktree)) => DialogOutcome::Worktree(worktree),
             Some(ChooserChoice::Back) if self.defaults.take().is_some() => DialogOutcome::Settings(None),
@@ -587,6 +625,51 @@ impl Dialog for Chooser {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Chooser::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for Chooser {
+    fn available(&self, _: &App, command: Command, model: &feature::Model) -> bool {
+        match command {
+            Command::Model | Command::Effort | Command::Mode => {
+                choosing(model).is_some() && (model.shown().is_none() || model.allows(Action::Send))
+            }
+            _ => false,
+        }
+    }
+
+    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+        if choosing(&cx.model()).is_some() {
+            self.opening = Some(command);
+            cx.cover(DialogKind::Chooser);
+        }
+    }
+}
+
+/// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.
+fn choosing(model: &feature::Model) -> Option<(Selection, String)> {
+    let chooses = model.reachable() && !model.unsent().starting();
+    Some((model.selection().filter(|_| chooses)?, model.agent()?))
+}
+
+/// The thread shown takes the choice from its next message, or the new thread takes the part chosen.
+fn take(cx: &mut (impl Context + ?Sized), agent: String, selection: Selection, part: Part) {
+    if let Some(id) = cx.model().shown() {
+        return cx.daemons().choose(id, selection);
+    }
+    let unsent = cx.daemons().unsent_mut();
+    match part {
+        Part::Mode => unsent.choose_mode(selection.mode),
+        Part::Plan => unsent.choose_plan(selection.plan),
+        Part::Model => unsent.choose_model(agent, selection),
     }
 }
 
