@@ -616,13 +616,12 @@ impl Daemons {
                 Some(request) => ReceiveOutcome::Requested(Ticket::of(request)),
                 None => ReceiveOutcome::Nothing,
             },
-            DaemonMessage::Repositories { projects } => match request {
-                Some(request) => {
+            DaemonMessage::Repositories { projects } => {
+                if let Some(request) = request {
                     self.grouping.answered(machine, Ticket::of(request), projects);
-                    ReceiveOutcome::Requested(Ticket::of(request))
                 }
-                None => ReceiveOutcome::Nothing,
-            },
+                ReceiveOutcome::Nothing
+            }
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
                 let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
@@ -1252,11 +1251,8 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
-    /// The ticket is the one its answer comes back under.
-    pub fn ask_repositories(&self, machine: Machine) -> Option<Ticket> {
-        let ticket = self.request(machine, ClientMessage::Repositories);
-        self.grouping.asking(machine, ticket);
-        ticket
+    pub fn ask_repositories(&self, machine: Machine) {
+        self.grouping.asking(machine, self.request(machine, ClientMessage::Repositories));
     }
 
     pub fn machines(&self) -> Machines {

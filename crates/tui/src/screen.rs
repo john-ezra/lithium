@@ -215,7 +215,10 @@ pub fn build(
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let clipboard: Clipboard = Rc::new(clipboard);
     let keys = Rc::new(RefCell::new(keys));
-    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
+    #[cfg(test)]
+    let heard_in_tests = inbox.clone();
+    let mut daemons = Daemons::new(transport, inbox, machines.clone(), kept);
+    let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
     });
@@ -223,9 +226,6 @@ pub fn build(
     let named = || KeysLine::new(&keys, &clicks);
     let mut companions = Companions::new(app, height, &keys, &clicks);
     let popup = Layer::new(app, &clicks, dialog::VIEW);
-    #[cfg(test)]
-    let heard_in_tests = inbox.clone();
-    let mut daemons = Daemons::new(transport, inbox, machines.clone(), kept);
     let models = daemons.models().clone();
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
     let page_keys = named();
@@ -1208,10 +1208,6 @@ impl Screen {
                 self.dialogs.borrow_mut().schedules.acted(ticket, refused.as_deref());
                 self.draw_if(app, DialogKind::Schedules);
             }
-            DaemonMessage::Repositories { projects, .. } => {
-                self.list.repositories(machine, ticket, projects.clone());
-                self.list_changed(app);
-            }
             _ => {}
         }
     }
@@ -1249,8 +1245,7 @@ impl Screen {
             | DaemonMessage::Files { .. }
             | DaemonMessage::Linear { .. }
             | DaemonMessage::Found { .. }
-            | DaemonMessage::ScheduleActed { .. }
-            | DaemonMessage::Repositories { .. } => {}
+            | DaemonMessage::ScheduleActed { .. } => {}
             DaemonMessage::Event { thread, event }
                 if let Some(conversation) = self.conversation_of(ThreadAt::new(machine, *thread)) =>
             {
@@ -1295,8 +1290,11 @@ impl Screen {
                 self.list.not_loaded(machine, threads.clone());
                 self.refresh(app);
             }
-            DaemonMessage::Scratch { folder } => {
-                self.list.scratch(machine, folder.clone());
+            DaemonMessage::Repositories { .. } => {
+                self.list.regrouped();
+                self.list_changed(app);
+            }
+            DaemonMessage::Scratch { .. } => {
                 self.list_changed(app);
             }
             DaemonMessage::ProjectListed { project } => {
@@ -6057,8 +6055,7 @@ impl Screen {
     }
 
     fn ask_repositories(&mut self, machine: Machine) {
-        let ticket = self.daemons.ask_repositories(machine);
-        self.list.asking_repositories(machine, ticket);
+        self.daemons.ask_repositories(machine);
     }
 
     fn list_typed(&mut self, app: &App) {
