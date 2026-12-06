@@ -15,7 +15,6 @@ use crate::theme::{self, Themed};
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::request::Request;
 use lithium_client::unsent::Draft;
 use lithium_protocol::ClientMessage;
 use opentui::input::KeyEvent;
@@ -141,7 +140,7 @@ impl MessageBox {
         edited: bool,
         context: Option<menu::MenuContext>,
         mut send: impl FnMut(ClientMessage) -> bool,
-        request: impl FnOnce(Request) -> Option<Ticket>,
+        request: impl FnOnce(ClientMessage) -> Option<Ticket>,
     ) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());

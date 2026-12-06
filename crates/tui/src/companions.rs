@@ -22,7 +22,6 @@ use lithium_client::comments::Comment;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::request::Request;
 use lithium_client::unsent::Draft;
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
@@ -223,7 +222,7 @@ impl PaneSurroundings<'_> {
     }
 
     /// The ticket its answers come back under, once sent.
-    pub fn request(&self, machine: Machine, request: Request) -> Option<Ticket> {
+    pub fn request(&self, machine: Machine, request: ClientMessage) -> Option<Ticket> {
         self.daemons.request(machine, request)
     }
 

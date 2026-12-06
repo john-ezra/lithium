@@ -9,7 +9,7 @@ use lithium_client::link::{Disconnected, Heard, Listener, Transport};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
 use lithium_client::unsent::{DraftOf, StartChoice};
 use lithium_protocol::machines::MachinesRequest;
-use lithium_protocol::{ClientMessage, DaemonMessage, SendId, Thread, ThreadId};
+use lithium_protocol::{ClientLine, ClientMessage, DaemonLine, DaemonMessage, SendId, Thread, ThreadId};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 const PROJECT: &str = "/work/project";
 
-struct Sent(Rc<RefCell<Vec<ClientMessage>>>);
+struct Sent(Rc<RefCell<Vec<ClientLine>>>);
 
 impl Transport for Sent {
-    fn send(&mut self, _: Machine, message: ClientMessage) -> bool {
-        self.0.borrow_mut().push(message);
+    fn send(&mut self, _: Machine, line: ClientLine) -> bool {
+        self.0.borrow_mut().push(line);
         true
     }
 
@@ -45,7 +45,7 @@ impl Waker for Asleep {
 struct Client {
     daemons: Daemons,
     inbox: Inbox,
-    sent: Rc<RefCell<Vec<ClientMessage>>>,
+    sent: Rc<RefCell<Vec<ClientLine>>>,
 }
 
 impl Client {
@@ -89,9 +89,11 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     client.daemons.start(Machine::HERE, choice).unwrap();
     client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
     client.hear(Heard::Reconnected);
-    client.hear(Heard::Said(Box::new(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) })));
+    let asked = client.sent.borrow().last().map(|line| line.id).unwrap();
+    let opened = DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) };
+    client.hear(Heard::Said(Box::new(DaemonLine::answer(asked, opened))));
 
-    let sent = client.sent.borrow();
+    let sent: Vec<ClientMessage> = client.sent.borrow().iter().map(|line| line.message.clone()).collect();
     let [start, ClientMessage::List, again, ClientMessage::Send { thread: ThreadId(7), text, .. }] = &sent[..] else {
         panic!("{sent:?}");
     };
@@ -128,7 +130,7 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     let reopened = opened().daemons.unsent().draft(DraftOf::Thread(id)).clone();
 
     assert_eq!((kept.text.as_str(), &kept.contexts[..]), ("Half a thought", &[MessageContext::Comment(comment)][..]));
-    let sent = again.sent.borrow();
+    let sent: Vec<ClientMessage> = again.sent.borrow().iter().map(|line| line.message.clone()).collect();
     let [ClientMessage::Send { text, .. }] = &sent[..] else { panic!("{sent:?}") };
     for told in ["Half a thought", "src/lib.rs", "Call it once", "+    run();"] {
         assert!(text.contains(told), "{told:?} is not in what the agent is sent:\n{text}");

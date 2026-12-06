@@ -9,6 +9,7 @@ use lithium_client::machine::{Machine, Machines, ThreadAt};
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
@@ -164,34 +165,34 @@ fn replied(item: &lithium_protocol::Item) -> bool {
     item.kind == ItemKind::AssistantText && item.text == lithiumd::REPLY
 }
 
+/// A refusal is ready at once and a start is not, so the daemon answers these out of the order asked.
 #[test]
-fn each_answer_comes_back_under_the_ticket_of_what_it_answers() {
+fn overlapping_requests_are_each_answered_under_their_own_ticket_a_refusal_included() {
     let places = Places::new("tickets");
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
     let alpha = client.start(&places, "alpha").unwrap();
-    // Not answered in turn, so it takes no ticket and must not take another's answer.
+    // Asked with no ticket, so it must take no one's answer.
     client.daemons.send(Machine::HERE, ClientMessage::Models { agent: "test".to_owned() });
     let missing = client.daemons.ask(Machine::HERE, ClientMessage::Open { thread: ThreadId(9_999) }).unwrap();
     let beta = client.start(&places, "beta").unwrap();
 
     let mut answers = Vec::new();
     while answers.len() < 3 {
-        let answered = client.until(|_, message, outcome| match outcome {
-            ReceiveOutcome::Answered(ticket) => Some((ticket, message)),
+        let (ticket, said) = client.until(|_, message, outcome| match (outcome, message) {
+            (ReceiveOutcome::Answered(ticket), DaemonMessage::Opened { thread }) => {
+                Some((ticket, thread.folder.rsplit('/').next().unwrap().to_owned()))
+            }
+            (ReceiveOutcome::Answered(ticket), DaemonMessage::Refused { .. }) => Some((ticket, "refused".to_owned())),
+            (ReceiveOutcome::Answered(_), other) => panic!("{other:?} answered nothing asked"),
             _ => None,
         });
-        answers.push(answered);
+        answers.push((ticket.expect("an answer to nothing asked"), said));
     }
 
-    let said = |(ticket, message): &(Option<Ticket>, DaemonMessage)| match message {
-        DaemonMessage::Opened { thread } => (*ticket, thread.folder.rsplit('/').next().unwrap().to_owned()),
-        DaemonMessage::Refused { .. } => (*ticket, "refused".to_owned()),
-        other => panic!("{other:?} answered nothing asked"),
-    };
-    let said: Vec<_> = answers.iter().map(said).collect();
-    let expected = [(Some(alpha), "alpha"), (Some(missing), "refused"), (Some(beta), "beta")];
-    assert_eq!(said, expected.map(|(ticket, text)| (ticket, text.to_owned())));
+    let expected = [(alpha, "alpha"), (missing, "refused"), (beta, "beta")];
+    let expected = HashMap::from(expected.map(|(ticket, said)| (ticket, said.to_owned())));
+    assert_eq!(answers.into_iter().collect::<HashMap<_, _>>(), expected);
     daemon.stop();
 }
 

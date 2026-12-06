@@ -1286,12 +1286,13 @@ fn linear_answer(body: &Value) -> Value {
     json!({"data": data})
 }
 
-async fn linear_ask(client: &mut Client, request: u64, ask: LinearAsk) -> (LinearAnswer, String) {
-    client.send(ClientMessage::Linear { request, ask }).await;
+async fn linear_ask(client: &mut Client, ask: LinearAsk) -> (LinearAnswer, String) {
+    let request = client.send(ClientMessage::Linear { ask }).await;
     loop {
         let line = client.line().await.expect("the daemon closed the connection");
-        if let DaemonMessage::Linear { request: answered, answer } = lithium_protocol::decode(&line).unwrap()
-            && answered == request
+        let said: lithium_protocol::DaemonLine = lithium_protocol::decode(&line).unwrap();
+        if let DaemonMessage::Linear { answer } = said.message
+            && said.request == Some(request)
         {
             return (answer, line);
         }
@@ -1314,12 +1315,12 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
     // The asks below pass over the thread's events, and the tools that write need its turn running.
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
 
-    let (connected, line) = linear_ask(&mut client, 1, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let (connected, line) = linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
     let LinearAnswer::Status { status } = connected else { panic!("not connected: {connected:?}") };
     assert_eq!((status.account.as_deref(), status.teams.len()), (Some("ada"), 2), "{status:?}");
     assert!(!line.contains(LINEAR_KEY), "the client was sent the key: {line}");
     let teams = vec!["ops".to_owned(), "ENG".to_owned()];
-    let (bound, line) = linear_ask(&mut client, 2, LinearAsk::Bind { project: thread.project, teams }).await;
+    let (bound, line) = linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams }).await;
     let LinearAnswer::Status { status } = bound else { panic!("not bound: {bound:?}") };
     assert_eq!(status.bindings[0].teams, ["OPS", "ENG"], "{status:?}");
     assert!(!line.contains(LINEAR_KEY), "the client was sent the key: {line}");

@@ -13,9 +13,9 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
-use lithium_client::request::Request;
 use lithium_protocol::{
-    IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
+    ClientMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
+    ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
@@ -562,7 +562,7 @@ impl Issues {
             Some(IssuesRequest::Back) if self.shows_key() => DialogOutcome::Settings(None),
             Some(IssuesRequest::Back) => DialogOutcome::Close,
             Some(IssuesRequest::Ask(awaited, ask)) => {
-                let ticket = around.request(self.on, Request::Linear { ask });
+                let ticket = around.request(self.on, ClientMessage::Linear { ask });
                 self.sent(awaited, ticket);
                 DialogOutcome::Draw
             }
@@ -655,15 +655,16 @@ impl Dialog for Issues {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{Binding, ClientMessage, DaemonMessage, Team};
+    use lithium_protocol::{Binding, ClientMessage, DaemonLine, DaemonMessage, Team};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
 
     const KEY: &str = "lin_api_stand_in_0123456789";
 
     fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, answer: LinearAnswer) -> String {
-        let Some(ClientMessage::Linear { request, .. }) = sent.borrow().last().cloned() else { panic!("not asked") };
-        app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
+        let Some(ClientMessage::Linear { .. }) = sent.borrow().last().cloned() else { panic!("not asked") };
+        let request = request_of(|asked| matches!(asked, ClientMessage::Linear { .. }));
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Linear { answer })).unwrap();
         settled(app)
     }
 

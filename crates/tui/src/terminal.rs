@@ -13,7 +13,6 @@ use crate::list::ThreadStanding;
 use crate::panes::Companion;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::Machine;
-use lithium_client::request::Request;
 use lithium_protocol::{
     Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
 };
@@ -191,9 +190,9 @@ impl TerminalPage {
     }
 
     /// Not while the pane has no room, as the shell would take the size it is opened at.
-    pub fn open(&mut self, thread: ThreadId, request: impl FnOnce(Request) -> Option<Ticket>) {
+    pub fn open(&mut self, thread: ThreadId, request: impl FnOnce(ClientMessage) -> Option<Ticket>) {
         let Some(room) = self.terminal_room() else { return };
-        let following = request(Request::OpenTerminal { thread, number: self.number, size: room });
+        let following = request(ClientMessage::OpenTerminal { thread, number: self.number, size: room });
         let stage = Stage::Opening(PendingInput::default());
         self.shown =
             Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room, closing: None });
@@ -233,14 +232,14 @@ impl TerminalPage {
 
     /// Call only once the daemon has said that `thread` is the thread it holds. Follows the terminal it named before
     /// and no other, so it starts none.
-    pub fn follow_again(&mut self, thread: ThreadId, request: impl FnOnce(Request) -> Option<Ticket>) {
+    pub fn follow_again(&mut self, thread: ThreadId, request: impl FnOnce(ClientMessage) -> Option<Ticket>) {
         let (room, number) = (self.terminal_room(), self.number);
         let Some(shown) = self.shown.as_mut().filter(|shown| shown.thread == thread) else { return };
         let Some(terminal) = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following)) else {
             return;
         };
         let size = room.unwrap_or(shown.room);
-        let following = request(Request::FollowTerminal { thread, number, terminal, size });
+        let following = request(ClientMessage::FollowTerminal { thread, number, terminal, size });
         (shown.stage, shown.following, shown.room) = (Stage::Following, following, size);
     }
 
@@ -642,7 +641,8 @@ impl TerminalPage {
 mod tests {
     use crate::testing::*;
     use lithium_protocol::{
-        Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent,
+        Bytes, ClientMessage, DaemonLine, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
+        ThreadEvent,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -650,7 +650,9 @@ mod tests {
 
     /// `nth` counts from 1, one for each terminal the interface asks for.
     fn terminal(app: &TestApp, nth: usize, event: TerminalEvent) {
-        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, following: following(nth), event }).unwrap();
+        app.proxy()
+            .send(DaemonLine::answer(following(nth), DaemonMessage::Terminal { thread: THREAD, event }))
+            .unwrap();
     }
 
     fn output(app: &TestApp, bytes: &[u8]) {
@@ -801,11 +803,7 @@ mod tests {
         assert_eq!(before, []);
         let followed = opens(&sent);
         assert!(
-            matches!(
-                followed[..],
-                [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: again, .. }]
-                    if again != following(1)
-            ),
+            matches!(followed[..], [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, .. }]),
             "{followed:?}"
         );
     }
@@ -835,9 +833,9 @@ mod tests {
             matches!(
                 asked[..],
                 [
-                    ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, following: again, .. },
-                    ClientMessage::OpenTerminal { thread: THREAD, following: anew, .. },
-                ] if again != following(1) && anew != again
+                    ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, .. },
+                    ClientMessage::OpenTerminal { thread: THREAD, .. },
+                ]
             ),
             "{asked:?}"
         );
@@ -865,8 +863,8 @@ mod tests {
     fn the_terminal_goes_when_its_thread_is_deleted() {
         for gone_first in [true, false] {
             let (app, sent) = opened(30);
-            let gone = DaemonMessage::Gone { thread: THREAD };
-            let ended = DaemonMessage::Terminal { thread: THREAD, following: following(1), event: ENDED };
+            let gone = DaemonLine::told(DaemonMessage::Gone { thread: THREAD });
+            let ended = DaemonLine::answer(following(1), DaemonMessage::Terminal { thread: THREAD, event: ENDED });
             let told = if gone_first { [gone, ended] } else { [ended, gone] };
 
             for message in told {

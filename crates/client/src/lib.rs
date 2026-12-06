@@ -15,5 +15,4 @@ pub mod inbox;
 pub mod link;
 pub mod machine;
 pub mod models;
-pub mod request;
 pub mod unsent;
