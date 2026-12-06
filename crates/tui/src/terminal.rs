@@ -572,7 +572,7 @@ impl CompanionPane for TerminalPage {
         machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        around: &PaneSurroundings,
+        around: &mut PaneSurroundings,
     ) -> Option<PaneOutcome> {
         let DaemonMessage::Terminal { thread, event, .. } = message else { return None };
         if machine != around.on || !self.follows(*thread, ticket) {
@@ -588,7 +588,7 @@ impl CompanionPane for TerminalPage {
 
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
     /// can be.
-    fn placed(&mut self, around: &PaneSurroundings) {
+    fn placed(&mut self, around: &mut PaneSurroundings) {
         let Some(shown) = around.shown_id().filter(|_| around.reachable()) else { return };
         match self.thread() == Some(shown.id) {
             true => {
@@ -605,13 +605,13 @@ impl CompanionPane for TerminalPage {
     }
 
     /// It goes on in the daemon, which is told the interface no longer follows it.
-    fn released(&mut self, around: &PaneSurroundings) {
+    fn released(&mut self, around: &mut PaneSurroundings) {
         if let Some(leave) = self.leave().filter(|_| around.up(around.on)) {
             around.daemons.send(around.on, leave);
         }
     }
 
-    fn disconnected(&mut self, _app: &App, _around: &PaneSurroundings) {
+    fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {
         TerminalPage::disconnected(self);
     }
 }

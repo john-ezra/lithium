@@ -9,7 +9,6 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
-use crate::asked::PendingRequest;
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
@@ -27,7 +26,7 @@ pub enum Owner {
     Screen,
     /// The layout of the page and its panes, which is the shell's own.
     Shell,
-    /// The pane with the keys, where it lets the command through, and else the page's conversation.
+    /// The pane with the keys, where it lists the command, and else the page's conversation.
     Conversation,
     /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
@@ -73,13 +72,22 @@ pub struct Model<'a> {
     daemons: &'a Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    has_keys: bool,
+    keys: Keyed,
+}
+
+/// Where the keys are, as told to the feature asked.
+#[derive(Clone, Copy, Default)]
+pub struct Keyed {
+    /// The feature asked has them, and nothing covers it.
+    pub here: bool,
+    /// A pane beside the page has them, or has them again once the projects list goes; none does under a dialog.
+    pub pane: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
+        Self { daemons, on, shown, keys }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -96,9 +104,13 @@ impl<'a> Model<'a> {
         self.shown
     }
 
-    /// Whether the feature asked has the keys.
+    /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
-        self.has_keys
+        self.keys.here
+    }
+
+    pub fn pane_has_keys(&self) -> bool {
+        self.keys.pane
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -240,19 +252,13 @@ pub enum Ask {
         thread: ThreadAt,
         title: String,
     },
-    /// Sends what the daemon answers once, the answer going where `awaited` says.
-    Await {
-        machine: Machine,
-        message: ClientMessage,
-        awaited: PendingRequest,
-    },
     /// Said on the page, under its bar.
     Note(String),
     /// What the page's message box holds changed, as though typed, and what shows what goes with it, the conversation's
     /// mark of a message edited and the panes, is drawn again.
     Typed,
-    /// What comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with none,
-    /// from the group.
+    /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
+    /// none, from the group.
     Hear(Ticket, Option<Machine>),
     /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
     /// thread's page follows once it has.
@@ -298,12 +304,20 @@ pub trait Context {
         Some(ticket)
     }
 
-    /// The ticket every answer to the request comes back to [`Feature::heard`] under, once handed to the link, until
-    /// the link drops.
+    /// The ticket the request's answer comes back to [`Feature::heard`] under, once handed to the link. Only its first
+    /// answer comes, as most requests are answered once; one answered as it goes asks for each answer after with
+    /// [`Context::keep_hearing`].
     fn request(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
         let ticket = self.model().daemons.request(machine, message)?;
         self.queue(Ask::Hear(ticket, Some(machine)));
         Some(ticket)
+    }
+
+    /// Asked in [`Feature::heard`] of a request that has more to answer: its next answer comes too, or, should the link
+    /// drop first, [`Answer::Dropped`].
+    #[expect(dead_code, reason = "for the terminal's output and Git's progress, as their panes move onto features")]
+    fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
+        self.queue(Ask::Hear(ticket, Some(machine)));
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.
@@ -339,14 +353,14 @@ pub struct Lent<'a> {
     daemons: &'a mut Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    has_keys: bool,
+    keys: Keyed,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
-    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys, asks: Vec::new() }
+    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
+        Self { daemons, on, shown, keys, asks: Vec::new() }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -356,7 +370,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.has_keys)
+        Model::new(self.daemons, self.on, self.shown, self.keys)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
