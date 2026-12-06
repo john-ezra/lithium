@@ -12,9 +12,11 @@ use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{ItemId, Since};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{DaemonMessage, ItemId, Since};
+use lithium_client::response::Response;
+use lithium_client::response::git::GitResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -373,12 +375,11 @@ impl Feature for Changes {
             return;
         }
         let said = match answer {
-            Answer::Said(DaemonMessage::Diff { diff, .. }) => Ok(diff),
-            Answer::Said(DaemonMessage::NoDiff { reason, .. }) => Err(reason.as_str()),
+            Answer::Response(Response::Git(GitResponse::Diff(said))) => said,
             Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
-        self.diff.answered(app, said);
+        self.diff.answered(app, said.as_ref().map_err(String::as_str));
     }
 }
 

@@ -697,7 +697,7 @@ impl Screen {
                     self.ask_models();
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
-                // The list folds the same messages into its own copy, heard as said.
+                // The views still take what changed from the messages, heard as said.
                 Notice::Changed(_) => {}
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);

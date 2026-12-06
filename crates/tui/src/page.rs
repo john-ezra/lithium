@@ -1235,10 +1235,16 @@ impl Page {
     /// The box's menu follows what the box holds.
     pub fn follow_menu(&mut self, edited: bool, cx: &mut dyn Context) {
         let (context, on) = (self.menu_context(&cx.model()), cx.model().on());
+        let asked = self.message_box.menu.files_asked();
         let daemons = &*cx.daemons();
         let list_commands = |agent, folder| daemons.list_commands(FolderAt { machine: on, folder }, agent).is_ok();
         let find_files = |folder, query| daemons.find_files(FolderAt { machine: on, folder }, query).ok();
         self.message_box.follow_menu(edited, context, list_commands, find_files);
+        let asking = self.message_box.menu.files_asked();
+        if asking != asked {
+            asked.into_iter().for_each(|asked| cx.stop_hearing(asked));
+            asking.into_iter().for_each(|asking| cx.hear(asking));
+        }
     }
 
     fn menu_context(&self, model: &Model) -> Option<menu::MenuContext> {

@@ -12,6 +12,6 @@ impl Daemons {
 
     /// Adds a task, runs one now, turns one on or off, or deletes one, as `act` says.
     pub fn act_on_schedule(&self, machine: Machine, act: ScheduleAct) -> Result<Ticket, NotSent> {
-        self.command(machine, ClientMessage::Schedule { act })
+        self.command_read(machine, ClientMessage::Schedule { act })
     }
 }
