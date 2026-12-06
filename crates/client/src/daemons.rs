@@ -88,6 +88,8 @@ impl Daemon {
 pub enum NotSent {
     /// The system gave nothing random to name it by. `reason` is in the system's own words.
     Unnamed { reason: String },
+    /// The link to the machine's daemon is down.
+    Down,
 }
 
 impl From<io::Error> for NotSent {
@@ -100,20 +102,29 @@ impl fmt::Display for NotSent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unnamed { reason } => formatter.write_str(reason),
+            Self::Down => formatter.write_str("the daemon cannot be reached"),
         }
     }
 }
 
 impl std::error::Error for NotSent {}
 
-/// Names one asking of a daemon, so that whoever asked can tell its answer from every other. It is the id the request
-/// and its every answer carry, and orders them as asked.
+/// Names one asking of a machine's daemon, so that whoever asked can tell its answer from every other. It holds the
+/// id the request and its every answer carry, which orders them as asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ticket(u64);
+pub struct Ticket {
+    request: u64,
+    machine: Machine,
+}
 
 impl Ticket {
-    fn of(request: RequestId) -> Self {
-        Self(request.0)
+    fn of(machine: Machine, request: RequestId) -> Self {
+        Self { request: request.0, machine }
+    }
+
+    /// Whose daemon was asked; of the group, this machine's.
+    pub fn machine(self) -> Machine {
+        self.machine
     }
 }
 
@@ -415,22 +426,32 @@ impl Daemons {
                     Notice::Reconnected(machine)
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
-                    Notice::Machines { ticket: Ticket(request), answer }
+                    Notice::Machines { ticket: Ticket::of(Machine::HERE, RequestId(request)), answer }
                 }
             });
         }
     }
 
+    /// Of a command the daemon answers, the ticket its answers come back under, once handed to the link.
+    pub(crate) fn command(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
+        self.request(machine, message).ok_or(NotSent::Down)
+    }
+
+    /// Of a command the daemon does not answer, once handed to the link.
+    pub(crate) fn tell(&self, machine: Machine, message: ClientMessage) -> Result<(), NotSent> {
+        self.send(machine, message).then_some(()).ok_or(NotSent::Down)
+    }
+
     /// Asks this machine's daemon about the group, on a connection of its own.
     pub fn ask_machines(&self, asked: MachinesRequest) -> Ticket {
-        let ticket = Ticket::of(next_request());
-        self.transport.borrow_mut().ask_machines(ticket.0, asked);
+        let ticket = Ticket::of(Machine::HERE, next_request());
+        self.transport.borrow_mut().ask_machines(ticket.request, asked);
         ticket
     }
 
     /// The ticket every answer to the request comes back under, once handed to the link.
     pub fn request(&self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
-        self.sent(machine, message).map(Ticket::of)
+        self.sent(machine, message).map(|request| Ticket::of(machine, request))
     }
 
     /// As [`Self::request`], and awaited until it is answered or `awaited` otherwise ends.
@@ -590,9 +611,9 @@ impl Daemons {
                         if let Some(first) = first {
                             self.hand(id, first);
                         }
-                        ReceiveOutcome::Answered(request.map(Ticket::of))
+                        ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
                     }
-                    _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
+                    _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
                 }
             }
             DaemonMessage::Refused { reason } => match self.answered(machine, request) {
@@ -605,9 +626,9 @@ impl Daemons {
                 }
                 Some(Awaited::SideChat(parent, first)) => {
                     self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
-                    ReceiveOutcome::Answered(request.map(Ticket::of))
+                    ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
                 }
-                _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
+                _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
             },
             DaemonMessage::ProjectListed { project } => {
                 self.daemon(machine).projects.insert(project.id, project.clone());
@@ -621,20 +642,20 @@ impl Daemons {
             DaemonMessage::Project { project } => {
                 self.daemon(machine).projects.insert(project.id, project.clone());
                 self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(Ticket::of))
+                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
             DaemonMessage::ProjectRemoved { project } => {
                 self.daemon(machine).projects.remove(project);
                 match self.answered(machine, request) {
                     Some(Awaited::Removing { project: asked, named }) if asked == *project => {
-                        ReceiveOutcome::Removed(named, request.map(Ticket::of))
+                        ReceiveOutcome::Removed(named, request.map(|request| Ticket::of(machine, request)))
                     }
-                    _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
+                    _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
                 }
             }
             DaemonMessage::Organized { .. } | DaemonMessage::Deleted { .. } | DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(Ticket::of))
+                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
             DaemonMessage::Gone { thread } => {
                 if let Some(daemon) = self.each.get_mut(&machine) {
@@ -663,12 +684,12 @@ impl Daemons {
             | DaemonMessage::Linear { .. }
             | DaemonMessage::ScheduleActed { .. }
             | DaemonMessage::Terminal { .. } => match request {
-                Some(request) => ReceiveOutcome::Requested(Ticket::of(request)),
+                Some(request) => ReceiveOutcome::Requested(Ticket::of(machine, request)),
                 None => ReceiveOutcome::Nothing,
             },
             DaemonMessage::Repositories { projects } => {
                 if let Some(request) = request {
-                    self.grouping.answered(machine, Ticket::of(request), projects);
+                    self.grouping.answered(machine, Ticket::of(machine, request), projects);
                 }
                 ReceiveOutcome::Nothing
             }
@@ -717,9 +738,11 @@ impl Daemons {
         let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
         for (id, awaited) in asked {
             match awaited {
-                Awaited::Answer | Awaited::Opening(_) | Awaited::Removing { .. } => unanswered.push(Ticket::of(id)),
+                Awaited::Answer | Awaited::Opening(_) | Awaited::Removing { .. } => {
+                    unanswered.push(Ticket::of(machine, id))
+                }
                 Awaited::SideChat(parent, first) => {
-                    unanswered.push(Ticket::of(id));
+                    unanswered.push(Ticket::of(machine, id));
                     side_chats.push((parent, first));
                 }
                 Awaited::Models(agent) => models.unask(machine, &agent),
@@ -733,7 +756,7 @@ impl Daemons {
                 | Awaited::Start => {}
             }
         }
-        unanswered.sort_by_key(|ticket| ticket.0);
+        unanswered.sort();
         for (parent, first) in side_chats {
             self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
         }
@@ -798,7 +821,7 @@ impl Daemons {
     /// Of a request the daemon answers once, the ticket its answer comes back under, once handed to the link. If the
     /// connection ends first, the ticket is among those [`DroppedConnection`] says go unanswered.
     pub fn ask(&self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
-        self.awaiting(machine, message, Awaited::Answer).map(Ticket::of)
+        self.awaiting(machine, message, Awaited::Answer).map(|request| Ticket::of(machine, request))
     }
 
     /// The ticket of the thread's opening, asked now or before. `None` where it could not be asked.
@@ -807,13 +830,14 @@ impl Daemons {
             |(_, awaited): &(&RequestId, &Awaited)| matches!(awaited, Awaited::Opening(thread) if *thread == id.id);
         let asked = self.asked.get_mut().get(&id.machine).and_then(|asked| asked.iter().find(opening));
         if let Some((asked, _)) = asked {
-            return Some(Ticket::of(*asked));
+            return Some(Ticket::of(id.machine, *asked));
         }
         if !self.up(id.machine) {
             return None;
         }
         let opening = Awaited::Opening(id.id);
-        self.await_answer(id.machine, ClientMessage::Open { thread: id.id }, opening).map(Ticket::of)
+        self.await_answer(id.machine, ClientMessage::Open { thread: id.id }, opening)
+            .map(|request| Ticket::of(id.machine, request))
     }
 
     /// Of a thread the daemon opened before the app began.
@@ -1118,7 +1142,7 @@ impl Daemons {
         if !editing {
             self.unsent.take(of);
         }
-        Ok(Some(Ticket::of(asked)))
+        Ok(Some(Ticket::of(parent.machine, asked)))
     }
 
     /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it
@@ -1502,7 +1526,8 @@ impl Daemons {
     /// shows by.
     pub fn remove_project(&self, project: ProjectAt, named: String) -> Option<Ticket> {
         let remove = ClientMessage::RemoveProject { project: project.id };
-        self.awaiting(project.machine, remove, Awaited::Removing { project: project.id, named }).map(Ticket::of)
+        let removing = Awaited::Removing { project: project.id, named };
+        self.awaiting(project.machine, remove, removing).map(|request| Ticket::of(project.machine, request))
     }
 
     pub fn removing(&self, project: ProjectAt) -> bool {

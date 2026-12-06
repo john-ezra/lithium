@@ -3,7 +3,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature};
+use crate::feature::{Answer, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -485,7 +485,7 @@ impl Dialog for Accounts {
                 let on = self.on;
                 match around.up(on).then(|| around.daemons().change_account(on, change).ok()).flatten() {
                     Some(ticket) => {
-                        around.queue(Ask::Hear(ticket, Some(on)));
+                        around.hear(ticket);
                         self.changing.push(ticket);
                     }
                     None => {

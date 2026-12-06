@@ -13,8 +13,8 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_protocol::DaemonMessage;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-use lithium_protocol::{ClientMessage, DaemonMessage};
 use lithium_protocol::{FoundMessage, FoundThread, Head, HintField, ItemId, MarkedSpan, ThreadId};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -293,9 +293,10 @@ impl Search {
             return;
         }
         let on = cx.model().on();
-        self.asked = cx.model().up(on).then(|| cx.request(on, ClientMessage::Search { query })).flatten();
-        if self.asked.is_none() {
-            self.said = Some("Not searched, as the daemon cannot be reached.".to_owned());
+        self.asked = cx.model().up(on).then(|| cx.daemons().search(on, query).ok()).flatten();
+        match self.asked {
+            Some(ticket) => cx.hear(ticket),
+            None => self.said = Some("Not searched, as the daemon cannot be reached.".to_owned()),
         }
     }
 

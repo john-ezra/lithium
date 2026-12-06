@@ -205,7 +205,7 @@ impl Dialog for SetupPage {
                 let project = self.project.expect("the setup command shows only of a project");
                 match around.daemons().set_project_actions(project, actions) {
                     Ok(ticket) => {
-                        around.queue(Ask::Hear(ticket, Some(project.machine)));
+                        around.hear(ticket);
                         self.saving.push(ticket);
                         DialogOutcome::Settings(None)
                     }

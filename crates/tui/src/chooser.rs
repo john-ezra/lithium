@@ -633,7 +633,7 @@ impl Dialog for Chooser {
             Some(ChooserChoice::Defaults(defaults)) => {
                 let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
                 if let Ok(ticket) = around.daemons().set_project_defaults(project, defaults) {
-                    around.queue(Ask::Hear(ticket, Some(project.machine)));
+                    around.hear(ticket);
                     self.setting.push(ticket);
                 }
                 DialogOutcome::Took
