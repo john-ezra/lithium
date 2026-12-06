@@ -703,6 +703,8 @@ impl Screen {
                     self.after_told(app, true);
                     self.ask_models();
                 }
+                // The list still takes what changed of it from the messages, heard as said.
+                Notice::Changed(_) => {}
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
