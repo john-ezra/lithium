@@ -8,7 +8,7 @@ use crate::fit::{cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::list::{List, REMOVE_KEYS};
+use crate::list::{List, REMOVE_DROPPED, REMOVE_KEYS};
 use crate::notify;
 use crate::theme;
 use crate::visibility::Visibility;
@@ -16,12 +16,11 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
-use lithium_protocol::{Account, ClientMessage, DaemonMessage, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_protocol::{Account, DaemonMessage, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,8 +227,8 @@ pub struct Settings {
     room: Room,
     /// Whether the projects list had the keys as Settings opened, which it gives them back to.
     from_list: bool,
-    /// Each project asked to be removed, by the ticket its answer comes under.
-    removals: HashMap<Ticket, ProjectAt>,
+    /// The tickets the removals asked are answered under.
+    removals: Vec<Ticket>,
 }
 
 impl Settings {
@@ -257,7 +256,7 @@ impl Settings {
             window,
             room: room.clone(),
             from_list: false,
-            removals: HashMap::new(),
+            removals: Vec::new(),
         }
     }
 
@@ -567,7 +566,8 @@ impl Dialog for Settings {
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Settings::key(self, app, key, back) {
             Some(SettingsChoice::Act(Act::Remove(project))) => {
-                self.remove(project, around);
+                let named = around.list().named(app, project);
+                self.remove(project, named, around);
                 DialogOutcome::Draw
             }
             chosen => self.chose(chosen),
@@ -594,12 +594,9 @@ impl Dialog for Settings {
 }
 
 impl Settings {
-    fn remove(&mut self, project: ProjectAt, cx: &mut dyn Context) {
-        match cx.ask(project.machine, ClientMessage::RemoveProject { project: project.id }) {
-            Some(ticket) => {
-                self.removals.insert(ticket, project);
-                cx.queue(Ask::Removing(project));
-            }
+    fn remove(&mut self, project: ProjectAt, named: String, cx: &mut dyn Context) {
+        match cx.remove_project(project, named) {
+            Some(ticket) => self.removals.push(ticket),
             None => self.tell("Not removed, as the daemon could not be reached."),
         }
     }
@@ -639,20 +636,18 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some(project) = self.removals.remove(&ticket) else { return };
-        // Removed, the shell has taken it as told; dropped, the list has said so.
+        let Some(at) = self.removals.iter().position(|asked| *asked == ticket) else { return };
+        self.removals.remove(at);
         let reason = match answer {
             Answer::Said(DaemonMessage::Refused { reason }) => reason,
-            Answer::Said(DaemonMessage::ProjectRemoved { project: removed }) if *removed != project.id => {
-                return cx.queue(Ask::NotRemoved(project));
-            }
+            Answer::Dropped => return cx.queue(Ask::ListSays(REMOVE_DROPPED.to_owned())),
+            // Removed, the shell has taken it as told and said so.
             _ => return,
         };
         let said = format!("Cannot remove it: {}", shown_reason(app, reason));
         if cx.model().has_keys() {
             self.tell(&said);
         }
-        cx.queue(Ask::NotRemoved(project));
         cx.queue(Ask::ListSays(said));
     }
 }

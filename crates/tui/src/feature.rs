@@ -138,6 +138,11 @@ impl<'a> Model<'a> {
         self.listed
     }
 
+    /// Whether this client asked to remove the project, and the daemon has yet to answer.
+    pub fn removing(&self, project: ProjectAt) -> bool {
+        self.daemons.removing(project)
+    }
+
     /// Whether the daemon of the page can be told of the thread shown.
     pub fn reachable(&self) -> bool {
         self.daemons.up(self.on) && self.shown.is_none_or(|id| self.daemons.follows(id))
@@ -212,9 +217,6 @@ pub enum Ask {
     Enter(ProjectAt),
     /// The chooser shows over what shows, choosing the project's defaults for its new threads.
     ChooseDefaults(ProjectAt),
-    /// The list shows the project as being removed, until [`Ask::NotRemoved`] or the daemon's word that it was.
-    Removing(ProjectAt),
-    NotRemoved(ProjectAt),
     /// The projects list says this, as it does what it was told of its own.
     ListSays(String),
 }
@@ -252,6 +254,14 @@ pub trait Context {
     #[expect(dead_code, reason = "for the terminal's output and Git's progress, as their panes move onto features")]
     fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
         self.queue(Ask::Hear(ticket, Some(machine)));
+    }
+
+    /// As [`Context::ask`], and the project shows as being removed, wherever it is read, until the daemon answers.
+    /// `named` is the name it shows by, which the removal is said under.
+    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
+        let ticket = self.model().daemons.remove_project(project, named)?;
+        self.queue(Ask::Hear(ticket, Some(project.machine)));
+        Some(ticket)
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.

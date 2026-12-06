@@ -76,7 +76,7 @@ enum Awaiting {
     },
     RenameProject,
     Delete(ThreadAt),
-    RemoveProject(ProjectAt),
+    RemoveProject,
     /// With the thread's title, which the project takes.
     TurnIntoProject(String),
     /// With the folder as typed, to ask for again where the daemon does not add it.
@@ -111,8 +111,6 @@ pub struct List {
     said: Option<StatusLine>,
     confirming: Option<Confirmation>,
     deleting: HashMap<ThreadAt, Deletion>,
-    /// Each named as when its removal was confirmed.
-    removing: HashMap<ProjectAt, String>,
     shelving: Option<Shelving>,
     awaiting: HashMap<Ticket, Awaiting>,
     asking: Option<ListPrompt>,
@@ -253,7 +251,7 @@ const DELETES: &str = "Lithium removes its record from disk, for good. The provi
 const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
                               out: the list shows whether the thread is still there once the link is back.";
 
-const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered the removal, which it may have carried \
+pub const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered the removal, which it may have carried \
                               out: the list shows whether the project is still there once the link is back.";
 
 const REMOVES_THREADS: &str = "Those threads are deleted from Lithium. Provider sessions are kept.";
@@ -565,7 +563,6 @@ impl List {
             said: None,
             confirming: None,
             deleting: HashMap::new(),
-            removing: HashMap::new(),
             shelving: None,
             awaiting: HashMap::new(),
             asking: None,
@@ -668,18 +665,12 @@ impl List {
         if self.deleting.len() < before {
             self.tell(DELETE_DROPPED.to_owned());
         }
-        let before = self.removing.len();
-        self.removing.retain(|at, _| at.machine != machine);
-        if self.removing.len() < before {
-            self.tell(REMOVE_DROPPED.to_owned());
-        }
     }
 
     pub fn forget(&mut self, app: &App, machine: Machine, shown: Option<ThreadAt>) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
         self.deleting.retain(|at, _| at.machine != machine);
-        self.removing.retain(|at, _| at.machine != machine);
         self.grouping.forget(machine);
         self.listed.remove(&machine);
         self.down.remove(&machine);
@@ -1097,19 +1088,15 @@ impl List {
         self.deleting.remove(&thread);
     }
 
-    pub fn removing(&mut self, app: &App, id: ProjectAt) {
+    /// As a removal is said.
+    pub fn named(&self, app: &App, id: ProjectAt) -> String {
         let (title, on) = self.project_named(app, id).unwrap_or_default();
-        self.removing.insert(id, format!("“{title}”{on}"));
+        format!("“{title}”{on}")
     }
 
-    pub fn removed(&mut self, id: ProjectAt) {
-        let Some(named) = self.removing.remove(&id) else { return };
-        self.remove_project(id);
-        self.said = Some(StatusLine { text: format!("Removed {named}."), refusing: false });
-    }
-
-    pub fn not_removed(&mut self, id: ProjectAt) {
-        self.removing.remove(&id);
+    /// Of a project this client asked to remove, by [`List::named`].
+    pub fn removed(&mut self, named: &str) {
+        self.say(format!("Removed {named}."));
     }
 
     fn organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction) {
@@ -1550,7 +1537,7 @@ impl List {
         let confirmation = Confirmation { target, offer, showing: None };
         let pending = match target {
             Target::Thread(id) => self.deleting.contains_key(&id),
-            Target::Project(id) => self.removing.contains_key(&id),
+            Target::Project(id) => cx.model().removing(id),
         };
         if pending {
             let being = if confirmation.is_removal() { "removed" } else { "deleted" };
@@ -1917,19 +1904,19 @@ impl List {
     }
 
     /// `named` holds the commands its keys line names, in the table's order, with the word for each.
-    pub fn draw(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) {
+    pub fn draw(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)], model: &Model) {
         if !self.covered {
-            return self.draw_now(app, here, named);
+            return self.draw_now(app, here, named, model);
         }
         // Out of this drawing alone, which would end or show it; whatever else reaches it under the palette still does.
         let asked = (self.confirming.take(), self.asking.take());
         self.keyboard = false;
-        self.draw_now(app, here, named);
+        self.draw_now(app, here, named, model);
         self.keyboard = true;
         (self.confirming, self.asking) = asked;
     }
 
-    fn draw_now(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) {
+    fn draw_now(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)], model: &Model) {
         let theme = app.theme();
         let fill = if self.column { theme.surface } else { theme.background };
         self.view.bg(fill);
@@ -2036,7 +2023,7 @@ impl List {
             view.add(&mark);
             match row {
                 Row::Project(group) => {
-                    let removing = group.members().iter().any(|(at, _)| self.removing.contains_key(at));
+                    let removing = group.members().iter().any(|(at, _)| model.removing(*at));
                     let removing = if removing { "  removing" } else { "" };
                     let machines = group.members().iter().map(|(at, _)| self.machines.paired_name(at.machine));
                     let machines: Option<Vec<String>> = machines.map(|name| Some(one_line(app, &name?))).collect();
@@ -2709,11 +2696,8 @@ impl List {
     }
 
     fn ask_removal(&mut self, app: &App, project: ProjectAt, cx: &mut dyn Context) {
-        match cx.ask(project.machine, ClientMessage::RemoveProject { project: project.id }) {
-            Some(ticket) => {
-                self.awaiting.insert(ticket, Awaiting::RemoveProject(project));
-                self.removing(app, project);
-            }
+        match cx.remove_project(project, self.named(app, project)) {
+            Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::RemoveProject),
             None => self.tell("Not removed, as the daemon could not be reached.".to_owned()),
         }
     }
@@ -2825,18 +2809,10 @@ impl Feature for List {
                 self.not_deleted(thread);
                 self.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
             }
-            (Awaiting::RemoveProject(id), Answer::Said(DaemonMessage::ProjectRemoved { project }))
-                if *project == id.id =>
-            {
-                self.removed(id);
-            }
-            (Awaiting::RemoveProject(id), Answer::Said(DaemonMessage::ProjectRemoved { .. })) => {
-                self.not_removed(id);
-            }
-            (Awaiting::RemoveProject(id), Answer::Said(DaemonMessage::Refused { reason })) => {
-                self.not_removed(id);
+            (Awaiting::RemoveProject, Answer::Said(DaemonMessage::Refused { reason })) => {
                 self.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
             }
+            (Awaiting::RemoveProject, Answer::Dropped) => self.tell(REMOVE_DROPPED.to_owned()),
             (Awaiting::TurnIntoProject(title), Answer::Said(DaemonMessage::Project { .. })) => self.turned(app, &title),
             (Awaiting::TurnIntoProject(_), Answer::Said(DaemonMessage::Refused { reason })) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));

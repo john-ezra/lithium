@@ -1055,6 +1055,22 @@ impl Screen {
         true
     }
 
+    fn answered(&mut self, app: &App, machine: Machine, ticket: Option<Ticket>, message: &DaemonMessage) {
+        match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
+            Some((ticket, PendingRequest::Heard { by, .. })) => {
+                let told = tells_every_client(message);
+                if told {
+                    self.answer_to(app, machine, None, message);
+                }
+                let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
+                if reached == Reached::NotAFeature && !told {
+                    self.answer_to(app, machine, None, message);
+                }
+            }
+            asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
+        }
+    }
+
     fn apply_message(&mut self, app: &App, machine: Machine, message: &DaemonMessage, outcome: ReceiveOutcome) {
         match outcome {
             ReceiveOutcome::Nothing => self.pass_to_views(app, machine, message),
@@ -1067,20 +1083,10 @@ impl Screen {
                 self.pass_to_views(app, machine, message);
                 self.refresh(app);
             }
-            ReceiveOutcome::Answered(ticket) => {
-                match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
-                    Some((ticket, PendingRequest::Heard { by, .. })) => {
-                        let told = tells_every_client(message);
-                        if told {
-                            self.answer_to(app, machine, None, message);
-                        }
-                        let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
-                        if reached == Reached::NotAFeature && !told {
-                            self.answer_to(app, machine, None, message);
-                        }
-                    }
-                    asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
-                }
+            ReceiveOutcome::Answered(ticket) => self.answered(app, machine, ticket, message),
+            ReceiveOutcome::Removed(named, ticket) => {
+                self.list.removed(&named);
+                self.answered(app, machine, ticket, message);
             }
             // Heard once, unless the feature keeps hearing it; where it is not yet a feature, its answers go where they
             // went before.
@@ -1141,7 +1147,6 @@ impl Screen {
             DaemonMessage::ProjectRemoved { project } => {
                 self.project_gone(app, ProjectAt::new(machine, *project));
                 self.list.remove_project(ProjectAt::new(machine, *project));
-                self.list.removed(ProjectAt::new(machine, *project));
                 self.list_changed(app);
             }
             DaemonMessage::Organized { .. } => self.list_changed(app),
@@ -2454,9 +2459,7 @@ impl Screen {
 
     /// `from` is the feature that asked.
     fn carry_out(&mut self, app: &App, from: &Instance, asks: Vec<Ask>) {
-        let mut list_changed = false;
         for ask in asks {
-            list_changed |= matches!(ask, Ask::Removing(_) | Ask::NotRemoved(_) | Ask::ListSays(_));
             match ask {
                 Ask::Close => match from {
                     Instance::Dialog(kind) if self.over.dialog == Some(*kind) => self.put_away(app),
@@ -2495,13 +2498,11 @@ impl Screen {
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
                 Ask::ChooseDefaults(project) => self.show_defaults(app, project),
-                Ask::Removing(project) => self.list.removing(app, project),
-                Ask::NotRemoved(project) => self.list.not_removed(project),
-                Ask::ListSays(said) => self.list.tell(said),
+                Ask::ListSays(said) => {
+                    self.list.tell(said);
+                    self.list_changed(app);
+                }
             }
-        }
-        if list_changed {
-            self.list_changed(app);
         }
     }
 
@@ -3716,7 +3717,8 @@ impl Screen {
         let here = self.list_here(&folder, agent.as_deref(), project);
         self.list.ready(app, &here);
         let named = if self.place() == CommandPlace::List { self.list_names(app, &here) } else { Vec::new() };
-        self.list.draw(app, &here, &named);
+        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.keyed(&Instance::List));
+        self.list.draw(app, &here, &named, &model);
     }
 
     /// What the list's keys line names, as each command's owner names it while the list has the keys.
