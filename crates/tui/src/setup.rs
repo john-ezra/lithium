@@ -198,7 +198,7 @@ impl Dialog for SetupPage {
             Some(SetupChoice::Actions(actions)) => {
                 let project = self.project.expect("the setup command shows only of a project");
                 let set = ClientMessage::SetProjectActions { project: project.id, actions };
-                match around.ask(project.machine, set, DialogRequest::SetActions) {
+                match around.ask_awaiting(project.machine, set, DialogRequest::SetActions) {
                     true => DialogOutcome::Settings(None),
                     false => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
                 }

@@ -1244,7 +1244,7 @@ impl CompanionPane for PullRequestPane {
         companions::commands(self.opened_by(), &[Command::Threads, Command::Changes, Command::Terminal])
     }
 
-    fn engaged(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn engaged(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.read_again(app, around);
     }
 
@@ -1257,7 +1257,7 @@ impl CompanionPane for PullRequestPane {
         app: &App,
         key: &KeyEvent,
         back: bool,
-        around: &companions::PaneSurroundings,
+        around: &mut companions::PaneSurroundings,
     ) -> (bool, PaneOutcome) {
         if back {
             return (true, PaneOutcome::Close);
@@ -1278,7 +1278,7 @@ impl CompanionPane for PullRequestPane {
         &mut self,
         app: &App,
         row: RowClick,
-        around: &companions::PaneSurroundings,
+        around: &mut companions::PaneSurroundings,
     ) -> (Option<PointerAction>, PaneOutcome) {
         let pointed = PullRequestPane::point(self, row);
         self.read_more(app, around);
@@ -1291,7 +1291,7 @@ impl CompanionPane for PullRequestPane {
         _machine: Machine,
         ticket: Ticket,
         message: &DaemonMessage,
-        around: &companions::PaneSurroundings,
+        around: &mut companions::PaneSurroundings,
     ) -> Option<PaneOutcome> {
         match message {
             DaemonMessage::PullRequest { pull_request, .. } => {
@@ -1310,7 +1310,7 @@ impl CompanionPane for PullRequestPane {
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
     /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &companions::PaneSurroundings) -> PaneOutcome {
+    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) -> PaneOutcome {
         match event {
             ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
                 if PullRequestId::named(host, repository, *number) == self.id =>
@@ -1364,13 +1364,13 @@ impl CompanionPane for PullRequestPane {
         );
     }
 
-    fn disconnected(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn disconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.changes_unanswered(app, DROPPED);
         self.act_unanswered(app, DROPPED);
         self.refocus(app, around);
     }
 
-    fn reconnected(&mut self, app: &App, around: &companions::PaneSurroundings) {
+    fn reconnected(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.read_again(app, around);
     }
 }
@@ -1379,8 +1379,9 @@ impl PullRequestPane {
     pub fn read(&mut self, app: &App, around: &companions::PaneSurroundings) {
         let Some(thread) = around.shown_id().filter(|thread| around.up(thread.machine)) else { return };
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        let ticket =
-            around.request(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number });
+        let ticket = around
+            .daemons
+            .request(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number });
         self.ask(ticket, around.now());
         if ticket.is_none() {
             self.unanswered(app, DROPPED);
@@ -1408,7 +1409,7 @@ impl PullRequestPane {
         let up = around.up(thread.machine);
         let ((host, repository), number) = (self.id.place(), self.id.number());
         let asked = ClientMessage::PullRequestDiff { thread: thread.id, host, repository, number, page };
-        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
         let why = if up { DROPPED } else { UNREACHED };
         match (page, ticket) {
             (Some(_), Some(ticket)) => self.ask_more(ticket),
@@ -1468,7 +1469,7 @@ impl PullRequestPane {
         let up = around.up(thread.machine);
         let ((host, repository), number) = (self.id.place(), self.id.number());
         let asked = ClientMessage::PullRequestAct { thread: thread.id, host, repository, number, act: act.clone() };
-        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
         self.acting(app, ticket, act);
         if ticket.is_none() {
             self.refocus(app, around);

@@ -8,6 +8,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -19,6 +20,7 @@ use crate::machines::{
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::Disconnected;
+use lithium_client::machine::Machine;
 use lithium_protocol::machines::{
     AgentLink, AgentLinksState, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice,
     UnusedCode,
@@ -1636,6 +1638,15 @@ impl MachinesPage {
     }
 }
 
+/// It owns no command, and hears what it asked of the group.
+impl Feature for MachinesPage {
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
+        if let Answer::Machines(answer) = answer {
+            self.answered(app, ticket, answer.clone());
+        }
+    }
+}
+
 impl Dialog for MachinesPage {
     fn view(&self) -> &View {
         &self.view
@@ -1696,6 +1707,14 @@ impl Dialog for MachinesPage {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         MachinesPage::draw(self, app, around.now(), |name| around.disconnected(name));
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
     }
 }
 
