@@ -2206,7 +2206,22 @@ impl Screen {
         instance: &Instance,
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
-        let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
+        let pane = self.placing(instance).and_then(|(_, pane)| pane);
+        let reached = self.hand(app, instance, act);
+        if reached == Reached::Acted {
+            self.draw_again(app, instance, pane);
+        }
+        reached
+    }
+
+    /// Lends the feature a context and carries out what it asked of the screen.
+    fn hand(
+        &mut self,
+        app: &App,
+        instance: &Instance,
+        act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
+    ) -> Reached {
+        let Some((on, _)) = self.placing(instance) else { return Reached::Gone };
         let (shown, has_keys, starting, listed, alone) =
             (self.shown_id(), self.has_keys(instance), self.starting(), self.listed(), self.alone());
         let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone, &*self.now).standing(starting, listed);
@@ -2233,11 +2248,7 @@ impl Screen {
         };
         let asks = cx.done();
         self.carry_out(app, instance, asks);
-        if !acted {
-            return Reached::NotAFeature;
-        }
-        self.draw_again(app, instance, pane);
-        Reached::Acted
+        if acted { Reached::Acted } else { Reached::NotAFeature }
     }
 
     /// Lends the message box a context as it takes what is typed in it or what it asked for, and draws it again.
@@ -2365,7 +2376,16 @@ impl Screen {
         machine: Machine,
         answer: feature::Answer,
     ) -> Reached {
-        self.act_in(app, by, |feature, cx| feature.heard(app, ticket, machine, answer, cx))
+        let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
+        let Instance::Pane(opened) = by else { return self.act_in(app, by, hear) };
+        // A pane's answer is drawn in the pane alone, as drawing the page for each would put a redraw of it in every
+        // terminal's output.
+        let shows = self.panes.shows(opened.companion);
+        let reached = self.hand(app, by, hear);
+        if reached == Reached::Acted && shows {
+            self.draw_companion(app, opened.companion);
+        }
+        reached
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
