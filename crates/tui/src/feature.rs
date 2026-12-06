@@ -17,7 +17,7 @@ use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{
     Action, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, ModelList, Project, Selection, SendId,
     Thread,
@@ -68,7 +68,7 @@ pub trait Feature {
 
 pub enum Answer<'a> {
     Said(&'a DaemonMessage),
-    /// Of the group, to [`Context::ask_machines`].
+    /// Of the group, to a command about it.
     Machines(&'a Result<MachinesAnswer, String>),
     /// The link dropped before the daemon answered, or, of a request, before it answered again.
     Dropped,
@@ -445,10 +445,10 @@ pub trait Context {
         self.model().daemons.send(machine, message)
     }
 
-    /// The next answer under the ticket a command gave out comes to [`Feature::heard`], or, should the link to its
-    /// machine drop first, [`Answer::Dropped`].
+    /// The next answer under the ticket a command gave out comes to [`Feature::heard`], or, should the link it went over
+    /// drop first, [`Answer::Dropped`].
     fn hear(&mut self, ticket: Ticket) {
-        self.queue(Ask::Hear(ticket, Some(ticket.machine())));
+        self.queue(Ask::Hear(ticket, ticket.link()));
     }
 
     /// Asked in [`Feature::heard`] of a request that has more to answer: its next answer comes too, or, should the link
@@ -469,13 +469,6 @@ pub trait Context {
         let ticket = self.model().daemons.remove_project(project, named)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
         Some(ticket)
-    }
-
-    /// Asks this machine's daemon about the group, on a connection of its own.
-    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
-        let ticket = self.model().daemons.ask_machines(asked);
-        self.queue(Ask::Hear(ticket, None));
-        ticket
     }
 
     fn close(&mut self) {
