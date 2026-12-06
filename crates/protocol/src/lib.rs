@@ -76,7 +76,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 89;
+pub const PROTOCOL_VERSION: u32 = 90;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,15 +94,48 @@ impl Hello {
     }
 }
 
+/// Names a request on its connection. The client picks it, and every answer to the request carries it back. Two
+/// requests on a connection that are both awaiting their answers must have different ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(pub u64);
+
+/// Each line a threads client sends after its hello: every request carries an id, whether or not anything answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientLine {
+    pub id: RequestId,
+    pub message: ClientMessage,
+}
+
+/// Each line a daemon sends a threads client after its hello. An answer names the request it answers, and may come
+/// after answers to later requests; a request may be answered by several, as a terminal followed is by each of its
+/// messages. What the daemon tells of what the connection follows, such as a thread's events or a change to the list,
+/// names none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonLine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestId>,
+    pub message: DaemonMessage,
+}
+
+impl DaemonLine {
+    pub fn answer(request: RequestId, message: DaemonMessage) -> Self {
+        Self { request: Some(request), message }
+    }
+
+    pub fn told(message: DaemonMessage) -> Self {
+        Self { request: None, message }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
-    /// The daemon answers starts, opens, lists, and deletes in the order sent, each with its own answer or
-    /// [`DaemonMessage::Refused`]. On a connection already following the thread, the answer replaces what it had, as a
-    /// snapshot does. A `send_id` whose thread the daemon has, or is starting, is answered with that thread and starts
-    /// nothing; one whose start was refused or whose thread was deleted starts afresh. A start that cannot make its
-    /// `worktree` is refused and leaves nothing behind.
+    /// Answered with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`]. On a connection already following the
+    /// thread, the answer replaces what it had, as a snapshot does. A `send_id` whose thread the daemon has, or is
+    /// starting, is answered with that thread and starts nothing; one whose start was refused or whose thread was
+    /// deleted starts afresh. A start that cannot make its `worktree` is refused and leaves nothing behind.
     ///
     /// In the folder [`DaemonMessage::Scratch`] names, the thread gets a new folder of its own there, named partly from
     /// `first`, the text the client will send it first, and never a worktree.
@@ -231,7 +264,6 @@ pub enum ClientMessage {
         message: ItemId,
         files: bool,
     },
-    /// The [`DaemonMessage::Worktree`] answer may come after answers to later requests.
     Worktree {
         thread: ThreadId,
     },
@@ -258,20 +290,16 @@ pub enum ClientMessage {
         agent: String,
         folder: String,
     },
-    /// `folder` is absolute on the daemon's machine. Matches come best first, without what Git ignores. The
-    /// [`DaemonMessage::Files`] answer names `request` and may come after answers to later requests.
+    /// `folder` is absolute on the daemon's machine. Matches come best first, without what Git ignores.
     Files {
         folder: String,
         query: String,
-        request: u64,
     },
-    /// `folder` is absolute on the daemon's machine. Asks no remote. The [`DaemonMessage::Head`] answer names `folder`
-    /// and may come after answers to later requests.
+    /// `folder` is absolute on the daemon's machine. Asks no remote. Answered with [`DaemonMessage::Head`].
     Head {
         folder: String,
     },
-    /// `folder` is absolute on the daemon's machine. Asks no remote. The [`DaemonMessage::Branches`] answer names
-    /// `folder` and may come after answers to later requests.
+    /// `folder` is absolute on the daemon's machine. Asks no remote. Answered with [`DaemonMessage::Branches`].
     Branches {
         folder: String,
     },
@@ -285,40 +313,32 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         create: bool,
     },
-    /// Matches titles, branches, projects, and message text, leaving out delegated threads. The
-    /// [`DaemonMessage::Found`] answer names `request` and may come after answers to later requests.
+    /// Matches titles, branches, projects, and message text, leaving out delegated threads.
     Search {
         query: String,
-        request: u64,
     },
     /// Against the commit the folder was at when the thread started, or its current one for a thread with no record of
     /// that; with `turn`, what that turn changed between its checkpoints. A new `Diff` ends any unanswered earlier one
-    /// on the connection, which then gets no answer. The answer names `request` and may come after answers to later
-    /// requests; an unknown thread gets a `NoDiff`.
+    /// on the connection, which then gets no answer. An unknown thread gets a `NoDiff`.
     Diff {
         thread: ThreadId,
-        request: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<ItemId>,
     },
-    /// Read through the user's own `gh` in the thread's folder, as he signed it in. The answer names `request` and may
-    /// come after answers to later requests; an unknown thread, or a pull request GitHub did not give, gets a
-    /// [`DaemonMessage::NoPullRequest`].
+    /// Read through the user's own `gh` in the thread's folder, as he signed it in. An unknown thread, or a pull
+    /// request GitHub did not give, gets a [`DaemonMessage::NoPullRequest`].
     PullRequest {
         thread: ThreadId,
-        request: u64,
         host: String,
         repository: String,
         number: u64,
     },
-    /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it needs
-    /// no branch checked out. A pull request too large for GitHub to give whole comes as its files, a page of them to
+    /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it
+    /// needs no branch checked out. A pull request too large for GitHub to give whole comes as its files, a page of them to
     /// an answer: with no `page` the answer holds the first, and with the `more` of an answer, those that follow it.
-    /// The answer names `request` and may come after answers to later requests; an unknown thread, or changes GitHub
-    /// did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
+    /// An unknown thread, or changes GitHub did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
     PullRequestDiff {
         thread: ThreadId,
-        request: u64,
         host: String,
         repository: String,
         number: u64,
@@ -326,54 +346,45 @@ pub enum ClientMessage {
         page: Option<u32>,
     },
     /// Done through the user's own `gh` in the thread's folder, by the steps the agent's tool for it takes. Runs on if
-    /// the connection drops. The [`DaemonMessage::PullRequestActed`] or [`DaemonMessage::PullRequestNotActed`] answer
-    /// names `request` and may come after answers to later requests.
+    /// the connection drops. Answered with [`DaemonMessage::PullRequestActed`] or
+    /// [`DaemonMessage::PullRequestNotActed`].
     PullRequestAct {
         thread: ThreadId,
-        request: u64,
         host: String,
         repository: String,
         number: u64,
         act: PullRequestAct,
     },
-    /// The answer names `request` and may come after answers to later requests. A second answer with the same `request`
-    /// follows if a fetch of the upstream, started or found under way by the asking, ends within seconds and changes
-    /// where the folder stands.
+    /// A second answer follows if a fetch of the upstream, started or found under way by the asking, ends within
+    /// seconds and changes where the folder stands.
     GitStatus {
         thread: ThreadId,
-        request: u64,
     },
     /// Each step is told as it begins with [`DaemonMessage::GitProgress`], and the end with [`DaemonMessage::GitActed`]
-    /// or [`DaemonMessage::GitFailed`], each naming `request`. Runs on if the connection drops.
+    /// or [`DaemonMessage::GitFailed`]. Runs on if the connection drops.
     GitAct {
         thread: ThreadId,
-        request: u64,
         act: GitAct,
     },
-    /// The answer may come after answers to later requests.
     Content {
         sha256: ContentHash,
     },
     /// A file for the user to look at, read whole as T3 Code's file viewer reads one: anywhere the user's account can
     /// read but the daemon's own state, and only text. `path` is absolute on the daemon's machine, under `~/`, or from
-    /// the thread's folder. The answer names `request` and may come after answers to later requests; an unknown thread
-    /// gets a [`DaemonMessage::NoFile`].
+    /// the thread's folder. An unknown thread gets a [`DaemonMessage::NoFile`].
     File {
         thread: ThreadId,
-        request: u64,
         path: String,
     },
     /// Follows the thread's terminal of that number while it runs, or starts one at `size`. Answered with
     /// [`TerminalEvent::Screen`] and then each change, or [`TerminalEvent::Failed`], each in a
-    /// [`DaemonMessage::Terminal`] carrying `following`, the client's number that tells this following from an earlier
-    /// one's messages still in flight. Opening or following ends this connection's earlier following of the same
-    /// terminal. That message names no terminal number, so `following` alone tells a client which of its terminals a
-    /// message is for, and must differ from every other following of the thread's terminals on this connection.
+    /// [`DaemonMessage::Terminal`]. Every one of them answers this request, so its id tells this following from an
+    /// earlier one's messages still in flight, and tells a client which of its terminals a message is for. Opening or
+    /// following ends this connection's earlier following of the same terminal.
     OpenTerminal {
         thread: ThreadId,
         number: TerminalNumber,
         size: TerminalSize,
-        following: u64,
     },
     /// Starts no terminal. `size` takes effect only while no other connection follows. Answered as
     /// [`ClientMessage::OpenTerminal`] is, or with [`TerminalEvent::Ended`] if that terminal no longer runs, whatever
@@ -383,7 +394,6 @@ pub enum ClientMessage {
         number: TerminalNumber,
         terminal: TerminalId,
         size: TerminalSize,
-        following: u64,
     },
     LeaveTerminal {
         thread: ThreadId,
@@ -420,11 +430,10 @@ pub enum ClientMessage {
     /// `~` names the home directory on the daemon's machine, a path from `.` or `..` starts from `from`, and any other
     /// is absolute. A path ending in `/`, or `~` alone, lists that folder; any other lists the names in its parent that
     /// begin with its last part, ignoring case. Names beginning with a dot appear only where the path ends in `/` or
-    /// its last part begins with a dot. The answer names `request` and may come after answers to later requests.
+    /// its last part begins with a dot.
     Browse {
         path: String,
         from: Option<String>,
-        request: u64,
     },
     /// `title` is trimmed and must not be empty. Answered with [`DaemonMessage::Project`] or
     /// [`DaemonMessage::Refused`].
@@ -449,10 +458,8 @@ pub enum ClientMessage {
     ProjectFromThread {
         thread: ThreadId,
     },
-    /// The answer names `request` and may come after answers to later requests. Only this and an agent's own issue
-    /// tools may make the daemon reach Linear.
+    /// Only this and an agent's own issue tools may make the daemon reach Linear.
     Linear {
-        request: u64,
         ask: LinearAsk,
     },
     /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered with
@@ -505,17 +512,12 @@ pub enum ClientMessage {
     /// Answered with [`DaemonMessage::Schedules`], sent again at each change. Asking again on the same connection
     /// changes nothing.
     Schedules,
-    /// The answer names `request` and may come after answers to later requests.
     Schedule {
-        request: u64,
         act: ScheduleAct,
     },
     /// Asked by another machine's daemon to place a task it delegates, and by an interface to show one repository's
-    /// projects across machines as one. Asks no remote. The answer names `request` and may come after answers to later
-    /// requests.
-    Repositories {
-        request: u64,
-    },
+    /// projects across machines as one. Asks no remote.
+    Repositories,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,7 +613,7 @@ pub enum DaemonMessage {
     Opened {
         thread: Thread,
     },
-    /// Answers a start, open, list, delete, or change to a project. `reason` is in words for the user.
+    /// Answers any request that says it may be refused so. `reason` is in words for the user.
     Refused {
         reason: String,
     },
@@ -692,7 +694,6 @@ pub enum DaemonMessage {
         project: ProjectId,
     },
     Browsed {
-        request: u64,
         listed: FolderListing,
     },
     Project {
@@ -721,7 +722,6 @@ pub enum DaemonMessage {
     },
     /// `truncated` says more matched than these. A folder that cannot be read has none.
     Files {
-        request: u64,
         entries: Vec<FileEntry>,
         truncated: bool,
     },
@@ -743,13 +743,11 @@ pub enum DaemonMessage {
     /// `threads` matched by title, branch, or project, best first, at most 20; `messages` holds at most 10 others whose
     /// messages matched, best first.
     Found {
-        request: u64,
         threads: Vec<FoundThread>,
         messages: Vec<FoundMessage>,
     },
     Diff {
         thread: ThreadId,
-        request: u64,
         diff: Diff,
     },
     /// Nothing of the thread changed, nor its folder or the provider's conversation unless `reason` says so.
@@ -765,22 +763,18 @@ pub enum DaemonMessage {
     },
     NoDiff {
         thread: ThreadId,
-        request: u64,
         reason: String,
     },
     PullRequest {
         thread: ThreadId,
-        request: u64,
         pull_request: Box<PullRequestDetail>,
     },
     NoPullRequest {
         thread: ThreadId,
-        request: u64,
         reason: String,
     },
     PullRequestDiff {
         thread: ThreadId,
-        request: u64,
         diff: Diff,
         /// The page that holds the files after these; none when these are the last.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -788,44 +782,36 @@ pub enum DaemonMessage {
     },
     NoPullRequestDiff {
         thread: ThreadId,
-        request: u64,
         reason: String,
     },
     PullRequestActed {
         thread: ThreadId,
-        request: u64,
         acted: PullRequestActOutcome,
     },
     PullRequestNotActed {
         thread: ThreadId,
-        request: u64,
         reason: String,
     },
-    /// A second answer to the same `request` replaces it.
+    /// A second answer to the same request replaces it.
     GitStatus {
         thread: ThreadId,
-        request: u64,
         status: GitStatus,
     },
     NoGitStatus {
         thread: ThreadId,
-        request: u64,
         reason: String,
     },
     GitProgress {
         thread: ThreadId,
-        request: u64,
         step: String,
     },
     GitActed {
         thread: ThreadId,
-        request: u64,
         done: GitDone,
     },
     /// Steps done before the failure, such as a commit before a failed push, stay done.
     GitFailed {
         thread: ThreadId,
-        request: u64,
         title: String,
         reason: String,
     },
@@ -840,18 +826,15 @@ pub enum DaemonMessage {
     },
     File {
         thread: ThreadId,
-        request: u64,
         text: String,
     },
     NoFile {
         thread: ThreadId,
-        request: u64,
         reason: String,
     },
-    /// `following` is the client's number from the open or follow that asked for the terminal.
+    /// Answers the open or follow that asked for the terminal.
     Terminal {
         thread: ThreadId,
-        following: u64,
         event: TerminalEvent,
     },
     /// A client that falls too far behind the list is sent a whole [`DaemonMessage::List`] in place of the changes it
@@ -885,7 +868,6 @@ pub enum DaemonMessage {
         reason: String,
     },
     Linear {
-        request: u64,
         answer: LinearAnswer,
     },
     /// The message no longer waits to be given to the agent, or the thread's file could not take the change. `text` is
@@ -904,7 +886,6 @@ pub enum DaemonMessage {
     },
     /// `refused` says why not, in words for the user; absent when done.
     ScheduleActed {
-        request: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
@@ -916,7 +897,6 @@ pub enum DaemonMessage {
     },
     /// In increasing order of project id.
     Repositories {
-        request: u64,
         projects: Vec<ProjectRepository>,
     },
     /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever a

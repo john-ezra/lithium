@@ -20,11 +20,11 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
-use lithium_client::request::Request;
 use lithium_protocol::{
-    Action, CheckStatus, ChecksStanding, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
+    Action, CheckStatus, ChecksStanding, ClientMessage, DaemonMessage, Diff, Discussion, MergeMethod,
+    PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict,
+    checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -1380,7 +1380,7 @@ impl PullRequestPane {
         let Some(thread) = around.shown_id().filter(|thread| around.up(thread.machine)) else { return };
         let ((host, repository), number) = (self.id.place(), self.id.number());
         let ticket =
-            around.request(thread.machine, Request::PullRequest { thread: thread.id, host, repository, number });
+            around.request(thread.machine, ClientMessage::PullRequest { thread: thread.id, host, repository, number });
         self.ask(ticket, around.now());
         if ticket.is_none() {
             self.unanswered(app, DROPPED);
@@ -1407,7 +1407,7 @@ impl PullRequestPane {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        let asked = Request::PullRequestDiff { thread: thread.id, host, repository, number, page };
+        let asked = ClientMessage::PullRequestDiff { thread: thread.id, host, repository, number, page };
         let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
         let why = if up { DROPPED } else { UNREACHED };
         match (page, ticket) {
@@ -1467,7 +1467,7 @@ impl PullRequestPane {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         let ((host, repository), number) = (self.id.place(), self.id.number());
-        let asked = Request::PullRequestAct { thread: thread.id, host, repository, number, act: act.clone() };
+        let asked = ClientMessage::PullRequestAct { thread: thread.id, host, repository, number, act: act.clone() };
         let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
         self.acting(app, ticket, act);
         if ticket.is_none() {
@@ -1511,13 +1511,11 @@ impl PullRequestPane {
 mod tests {
     use crate::testing::*;
     use lithium_protocol::{
-        Change, ClientMessage, Contents, DaemonMessage, Diff, Discussion, FileDiff, LinkSource, MergeMethod,
-        PullRequestAccess, PullRequestAct, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
-        Remark, Since, Thread, ThreadEvent,
+        Change, ClientMessage, Contents, DaemonLine, DaemonMessage, Diff, Discussion, FileDiff, LinkSource,
+        MergeMethod, PullRequestAccess, PullRequestAct, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+        PullRequestState, Remark, RequestId, Since, Thread, ThreadEvent,
     };
     use opentui::testing::TestApp;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     fn detail(updated: u64) -> PullRequestDetail {
         PullRequestDetail {
@@ -1550,18 +1548,21 @@ mod tests {
         Diff { since: Since::PullRequest, files: vec![file], cut: Vec::new() }
     }
 
-    fn changes(request: u64, path: &str) -> DaemonMessage {
-        DaemonMessage::PullRequestDiff { thread: THREAD, request, diff: changed(path), more: None }
+    fn changes(request: RequestId, path: &str) -> DaemonLine {
+        DaemonLine::answer(request, DaemonMessage::PullRequestDiff { thread: THREAD, diff: changed(path), more: None })
     }
 
-    fn asked(sent: &RefCell<Vec<ClientMessage>>, changes: bool) -> Vec<u64> {
-        let sent = sent.borrow();
-        let asked = sent.iter().filter_map(|message| match message {
-            ClientMessage::PullRequest { request, .. } if !changes => Some(*request),
-            ClientMessage::PullRequestDiff { request, .. } if changes => Some(*request),
+    fn asked(changes: bool) -> Vec<RequestId> {
+        let asked = requests().into_iter().filter_map(|(request, message)| match message {
+            ClientMessage::PullRequest { .. } if !changes => Some(request),
+            ClientMessage::PullRequestDiff { .. } if changes => Some(request),
             _ => None,
         });
         asked.collect()
+    }
+
+    fn read(request: RequestId, pull_request: PullRequestDetail) -> DaemonLine {
+        DaemonLine::answer(request, DaemonMessage::PullRequest { thread: THREAD, pull_request: Box::new(pull_request) })
     }
 
     fn linked() -> Thread {
@@ -1581,14 +1582,14 @@ mod tests {
 
     #[test]
     fn its_changes_are_read_again_once_it_is_seen_to_have_changed_and_an_older_read_never_shows() {
-        let (app, sent) = showing(COVERED, 24, linked());
-        let give = |message: DaemonMessage| {
-            app.proxy().send(message).unwrap();
+        let (app, _) = showing(COVERED, 24, linked());
+        let give = |line: DaemonLine| {
+            app.proxy().send(line).unwrap();
             settled(&app)
         };
         let read = |updated: u64| {
-            let request = *asked(&sent, false).last().expect("the pull request was asked for");
-            give(DaemonMessage::PullRequest { thread: THREAD, request, pull_request: Box::new(detail(updated)) })
+            let request = *asked(false).last().expect("the pull request was asked for");
+            give(read(request, detail(updated)))
         };
         let synced = |title: &str| {
             let snapshot = PullRequestSnapshot {
@@ -1600,44 +1601,44 @@ mod tests {
                 ended: None,
             };
             let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
-            give(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot }))
+            give(DaemonLine::told(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })))
         };
         app.press("alt+p");
         read(1000);
         app.press("c");
         settled(&app);
-        let first = asked(&sent, true)[0];
+        let first = asked(true)[0];
         give(changes(first, "before.rs"));
         synced("Renamed");
         let unchanged = read(1000);
         synced("Renamed again");
         read(2000);
         let late = give(changes(first, "late.rs"));
-        let second = *asked(&sent, true).last().unwrap();
+        let second = *asked(true).last().unwrap();
         let after = give(changes(second, "after.rs"));
 
         assert!(unchanged.contains("before.rs"), "{unchanged}");
-        assert_eq!(asked(&sent, true).len(), 2);
+        assert_eq!(asked(true).len(), 2);
         assert!(!late.contains("late.rs"), "{late}");
         assert!(after.contains("after.rs"), "{after}");
     }
 
     #[test]
     fn files_that_come_a_page_at_a_time_are_read_on_once_the_last_one_read_is_chosen() {
-        let (app, sent) = opened(detail(1000));
+        let app = opened(detail(1000));
         app.press("c");
         settled(&app);
         let pages = || {
-            let sent = sent.borrow();
-            let pages = sent.iter().filter_map(|message| match message {
-                ClientMessage::PullRequestDiff { request, page, .. } => Some((*request, *page)),
+            let pages = requests().into_iter().filter_map(|(request, message)| match message {
+                ClientMessage::PullRequestDiff { page, .. } => Some((request, page)),
                 _ => None,
             });
             pages.collect::<Vec<_>>()
         };
-        let give = |request: u64, path: &str, more: Option<u32>| {
+        let give = |request: RequestId, path: &str, more: Option<u32>| {
             let diff = changed(path);
-            app.proxy().send(DaemonMessage::PullRequestDiff { thread: THREAD, request, diff, more }).unwrap();
+            let answer = DaemonMessage::PullRequestDiff { thread: THREAD, diff, more };
+            app.proxy().send(DaemonLine::answer(request, answer)).unwrap();
             settled(&app)
         };
         let (first, _) = pages()[0];
@@ -1650,20 +1651,19 @@ mod tests {
         assert_eq!(pages().len(), 2);
     }
 
-    fn opened(read: PullRequestDetail) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    fn opened(read: PullRequestDetail) -> TestApp {
         // Wide enough that the pane is beside the page, as it is in use.
-        let (app, sent) = showing(170, 30, linked());
+        let (app, _) = showing(170, 30, linked());
         app.press("alt+p");
-        let request = *asked(&sent, false).last().expect("the pull request was asked for");
-        app.proxy().send(DaemonMessage::PullRequest { thread: THREAD, request, pull_request: Box::new(read) }).unwrap();
+        let request = *asked(false).last().expect("the pull request was asked for");
+        app.proxy().send(self::read(request, read)).unwrap();
         settled(&app);
-        (app, sent)
+        app
     }
 
-    fn act(sent: &RefCell<Vec<ClientMessage>>) -> (u64, PullRequestAct) {
-        let sent = sent.borrow();
-        let mut acts = sent.iter().filter_map(|message| match message {
-            ClientMessage::PullRequestAct { request, act, .. } => Some((*request, act.clone())),
+    fn act() -> (RequestId, PullRequestAct) {
+        let mut acts = requests().into_iter().filter_map(|(request, message)| match message {
+            ClientMessage::PullRequestAct { act, .. } => Some((request, act)),
             _ => None,
         });
         acts.next_back().expect("an act was sent")
@@ -1671,7 +1671,7 @@ mod tests {
 
     #[test]
     fn a_merge_is_by_the_way_marked_and_pinned_to_the_head_that_was_read() {
-        let (app, sent) = opened(detail(1000));
+        let app = opened(detail(1000));
         app.press("m");
         app.press("down");
         let snapshot = PullRequestSnapshot {
@@ -1685,18 +1685,16 @@ mod tests {
         let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
         app.proxy().send(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })).unwrap();
         settled(&app);
-        let request = *asked(&sent, false).last().unwrap();
+        let request = *asked(false).last().unwrap();
         let mut moved = detail(2000);
         moved.title = "Run every check again".to_owned();
         moved.head = Some("0123456789abcdef".to_owned());
-        app.proxy()
-            .send(DaemonMessage::PullRequest { thread: THREAD, request, pull_request: Box::new(moved) })
-            .unwrap();
+        app.proxy().send(read(request, moved)).unwrap();
         let reread = settled(&app);
         app.press("enter");
         settled(&app);
 
-        let (_, merge) = act(&sent);
+        let (_, merge) = act();
         let head = "abcdef1234567890".to_owned();
         assert!(reread.contains("Run every check again"), "{reread}");
         assert_eq!(merge, PullRequestAct::Merge { method: MergeMethod::Squash, head });
@@ -1716,21 +1714,21 @@ mod tests {
             more: false,
         };
         read.discussions = vec![discussion];
-        let (app, sent) = opened(read.clone());
+        let app = opened(read.clone());
         app.press("tab");
         app.press("enter");
         app.type_text("Because it cannot fail");
         app.press("enter");
         settled(&app);
-        let (request, reply) = act(&sent);
+        let (request, reply) = act();
         let reason = "HTTP 403".to_owned();
-        app.proxy().send(DaemonMessage::PullRequestNotActed { thread: THREAD, request, reason }).unwrap();
-        app.press("alt+p");
-        app.press("alt+p");
-        let again = *asked(&sent, false).last().unwrap();
         app.proxy()
-            .send(DaemonMessage::PullRequest { thread: THREAD, request: again, pull_request: Box::new(read) })
+            .send(DaemonLine::answer(request, DaemonMessage::PullRequestNotActed { thread: THREAD, reason }))
             .unwrap();
+        app.press("alt+p");
+        app.press("alt+p");
+        let again = *asked(false).last().unwrap();
+        app.proxy().send(self::read(again, read)).unwrap();
         let frame = settled(&app);
 
         let body = "Because it cannot fail".to_owned();
@@ -1740,7 +1738,7 @@ mod tests {
 
     #[test]
     fn tab_in_a_box_being_written_in_leaves_its_words_there() {
-        let (app, sent) = opened(detail(1000));
+        let app = opened(detail(1000));
         app.press("enter");
         app.type_text("All");
         app.press("tab");
@@ -1750,6 +1748,6 @@ mod tests {
         app.press("enter");
         settled(&app);
 
-        assert_eq!(act(&sent).1, PullRequestAct::Comment { body: "All of it".to_owned() });
+        assert_eq!(act().1, PullRequestAct::Comment { body: "All of it".to_owned() });
     }
 }

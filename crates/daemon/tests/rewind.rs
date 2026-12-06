@@ -53,8 +53,8 @@ impl Agent for Writer {
 
 /// Asks again, since a turn's checkpoint may be made a moment after the turn ends.
 async fn turn_paths(client: &mut Client, thread: &Thread, turn: ItemId) -> Vec<String> {
-    for request in 1.. {
-        client.send(ClientMessage::Diff { thread: thread.id, request, turn: Some(turn) }).await;
+    for tries in 1.. {
+        client.send(ClientMessage::Diff { thread: thread.id, turn: Some(turn) }).await;
         let said: Result<Diff, String> = loop {
             match client.message().await.expect("the daemon answers") {
                 DaemonMessage::Diff { diff, .. } => break Ok(diff),
@@ -64,7 +64,7 @@ async fn turn_paths(client: &mut Client, thread: &Thread, turn: ItemId) -> Vec<S
         };
         match said {
             Ok(diff) => return diff.files.into_iter().map(|file| file.path).collect(),
-            Err(reason) if reason.contains("no checkpoint") && request < 100 => {
+            Err(reason) if reason.contains("no checkpoint") && tries < 100 => {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             Err(reason) => panic!("no diff of the turn: {reason}"),

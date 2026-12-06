@@ -13,8 +13,7 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
-use lithium_client::request::Request;
-use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
+use lithium_protocol::{ClientMessage, GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -165,14 +164,14 @@ impl Actions {
 
     fn read_status(&mut self, thread: ThreadAt, around: &mut dyn DialogSurroundings) {
         self.reading = true;
-        self.asked = around.request(thread.machine, Request::GitStatus { thread: thread.id });
+        self.asked = around.request(thread.machine, ClientMessage::GitStatus { thread: thread.id });
         if self.asked.is_none() {
             self.unanswered(DROPPED);
         }
     }
 
     fn act(&mut self, thread: ThreadAt, act: GitAct, around: &mut dyn DialogSurroundings) {
-        match around.request(thread.machine, Request::GitAct { thread: thread.id, act }) {
+        match around.request(thread.machine, ClientMessage::GitAct { thread: thread.id, act }) {
             Some(ticket) => self.running = Some((ticket, None)),
             None => self.said = Some(ActReport::failed(DROPPED)),
         }
@@ -888,7 +887,7 @@ impl Dialog for Actions {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{ChangedFile, ClientMessage, DaemonMessage};
+    use lithium_protocol::{ChangedFile, ClientMessage, DaemonLine, DaemonMessage};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -926,7 +925,8 @@ mod tests {
     fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
         app.press("alt+g");
-        let ClientMessage::GitStatus { thread, request } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let ClientMessage::GitStatus { thread } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let request = request_of(|asked| matches!(asked, ClientMessage::GitStatus { .. }));
         let files = vec![
             ChangedFile { path: "crates/daemon/src/lib.rs".to_owned(), insertions: 12, deletions: 3 },
             ChangedFile { path: "README.md".to_owned(), insertions: 2, deletions: 0 },
@@ -940,7 +940,7 @@ mod tests {
             files,
             ..GitStatus::default()
         };
-        app.proxy().send(DaemonMessage::GitStatus { thread, request, status }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::GitStatus { thread, status })).unwrap();
         settled(&app);
         (app, sent)
     }
@@ -949,11 +949,12 @@ mod tests {
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
         let (app, sent) = showing(100, 24, earlier());
         app.press("alt+g");
-        let ClientMessage::GitStatus { thread, request } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let ClientMessage::GitStatus { thread } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
+        let request = request_of(|asked| matches!(asked, ClientMessage::GitStatus { .. }));
         let path = |at: usize| format!("src/file_{at:02}.rs");
         let files = (0..16).map(|at| ChangedFile { path: path(at), insertions: 1, deletions: 0 }).collect();
         let status = GitStatus { files, ..status() };
-        app.proxy().send(DaemonMessage::GitStatus { thread, request, status }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::GitStatus { thread, status })).unwrap();
         settled(&app);
         app.press("c");
         app.press("tab");
