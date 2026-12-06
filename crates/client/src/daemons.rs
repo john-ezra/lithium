@@ -1327,6 +1327,17 @@ impl Daemons {
         self.machines.clone()
     }
 
+    /// The machine a thread without a project starts on, of those up that offer one: this one, else `on`, else the
+    /// only one.
+    pub fn starts_alone(&self, on: Machine) -> Option<Machine> {
+        let offers = |machine: &Machine| {
+            self.up(*machine) && self.offered(*machine).is_some_and(|offered| offered.scratch.is_some())
+        };
+        let offering: Vec<Machine> = self.machines.all().into_iter().filter(offers).collect();
+        let first = [Machine::HERE, on].into_iter().find(|machine| offering.contains(machine));
+        first.or(if let [only] = offering[..] { Some(only) } else { None })
+    }
+
     /// Only an agent that takes the user's choice lists its models, and each is asked once.
     pub fn ask_models(&mut self, machine: Machine, agent: String) {
         if self.offers.chooses(machine, &agent)

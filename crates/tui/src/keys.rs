@@ -141,6 +141,8 @@ pub struct CommandEntry {
     pub placed: Placed,
     /// Running it gives its owner the keyboard, as a find bar or a choosing does.
     pub takes_keys: bool,
+    /// Its key is typed into a terminal that has the keys, and the command does not run there.
+    pub typed_in_terminal: bool,
 }
 
 impl CommandEntry {
@@ -172,6 +174,7 @@ const fn entry(
         page_order: None,
         placed: Placed::Nowhere,
         takes_keys: false,
+        typed_in_terminal: false,
     }
 }
 
@@ -185,6 +188,10 @@ const fn from_page(entry: CommandEntry) -> CommandEntry {
 
 const fn takes_keys(entry: CommandEntry) -> CommandEntry {
     CommandEntry { takes_keys: true, ..entry }
+}
+
+const fn typed_in_terminal(entry: CommandEntry) -> CommandEntry {
+    CommandEntry { typed_in_terminal: true, ..entry }
 }
 
 const fn owned(owner: Owner, entry: CommandEntry) -> CommandEntry {
@@ -210,11 +217,11 @@ const fn in_list(entry: CommandEntry) -> CommandEntry {
 /// In the order the palette lists them.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
-    owned(Owner::Shell, unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
+    owned(Owner::Shell, typed_in_terminal(unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])))),
     owned(Owner::Shell, first(entry(Command::Threads, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
-    in_list(entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
+    in_list(owned(Owner::List, entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
     owned(Owner::MessageBox, first(entry(Command::NewLocal, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
-    in_list(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
+    in_list(owned(Owner::List, typed_in_terminal(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])))),
     owned(Owner::Conversation, on_button(after_find(entry(Command::Stop, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
     owned(Owner::MessageBox, first(entry(Command::Kept, "composer.restoreKept", &["alt+r"], CommandPlace::PageOrList, "kept", "Put back what was kept", &["kept", "draft", "restore"]))),
     owned(Owner::MessageBox, after_find(unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], CommandPlace::Page, "queue", "Queue message", &["queue", "send later"])))),
@@ -296,7 +303,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     owned(Owner::Shell, first(entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
     owned(Owner::Shell, first(entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
     in_list(owned(Owner::Dialog(DialogKind::Settings), first(entry(Command::Settings, "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"])))),
-    owned(Owner::Shell, entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"])),
+    owned(Owner::Shell, typed_in_terminal(entry(Command::Keys, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]))),
 ];
 
 pub fn entry_of(command: Command) -> &'static CommandEntry {

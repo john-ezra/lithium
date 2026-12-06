@@ -8,7 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::family::Family;
-use crate::feature::{Answer, Ask, Context, Feature, Model, Owner};
+use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group};
@@ -40,11 +40,6 @@ use std::time::Duration;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ListChoice {
     Open(ThreadAt),
-    New {
-        machine: Machine,
-        agent: Option<String>,
-        folder: String,
-    },
     LeftArchive,
     /// The command runs as every feature's does, through the shell: the list's own, or another's its key ran.
     Run(Command),
@@ -82,6 +77,7 @@ enum Awaiting {
     TurnIntoProject(String),
     /// With the folder as typed, to ask for again where the daemon does not add it.
     AddProject(String),
+    NoProject,
 }
 
 /// What the page shows, as the list last saw it, which a folder typed from `.` starts from.
@@ -464,9 +460,7 @@ pub struct PageContext<'a> {
     pub machine: Machine,
     pub thread: Option<ThreadAt>,
     pub folder: &'a str,
-    pub agent: Option<&'a str>,
     pub project: Option<ProjectAt>,
-    pub alone: bool,
 }
 
 fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
@@ -1295,7 +1289,6 @@ impl List {
         &mut self,
         app: &App,
         key: &KeyEvent,
-        here: &PageContext,
         elsewhere: Option<Command>,
         cx: &mut dyn Context,
     ) -> Option<ListChoice> {
@@ -1304,7 +1297,7 @@ impl List {
             return None;
         }
         if let Some(asking) = self.asking.take() {
-            return self.answered(app, key, asking, here, cx);
+            return self.answered(app, key, asking, cx);
         }
         self.said = None;
         let page = isize::try_from(self.window.count()).unwrap_or(1).max(1);
@@ -1328,7 +1321,7 @@ impl List {
         if key.matches("enter") && !self.archive {
             return match self.chosen(app) {
                 Some(Spot::Thread(id)) => Some(ListChoice::Open(id)),
-                Some(Spot::Project(_)) => self.run(app, Command::NewThread, here),
+                Some(Spot::Project(_)) => Some(ListChoice::Run(Command::NewThread)),
                 Some(Spot::Settled) => {
                     self.settled_open = !self.settled_open;
                     None
@@ -1336,15 +1329,15 @@ impl List {
                 None => None,
             };
         }
-        let bindings = self.bindings.clone();
+        let (bindings, model) = (self.bindings.clone(), cx.model());
         let pressed = bindings.borrow().pressed(
             key,
             CommandPlace::List,
-            |command| Some(Some(command) == elsewhere || self.works(app, command, here)),
+            |command| Some(Some(command) == elsewhere || self.works(app, command, &model)),
             |_| false,
         );
         match pressed {
-            KeyResolution::Runs(command) => self.run(app, command, here),
+            KeyResolution::Runs(command) => Some(ListChoice::Run(command)),
             KeyResolution::Idle | KeyResolution::Unbound => None,
         }
     }
@@ -1399,28 +1392,25 @@ impl List {
         }
     }
 
-    pub fn works(&self, app: &App, command: Command, here: &PageContext) -> bool {
-        let chosen = self.chosen(app);
-        let thread = self.chosen_thread(app).map(|(_, thread)| thread);
-        let project = matches!(chosen, Some(Spot::Project(_)));
-        let shown = !self.archive;
+    /// Of its own commands, whether one would run while it has the keys.
+    fn works(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
-            Command::NewWithoutProject => here.alone,
-            Command::NewThread => {
-                shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
-            }
-            command if entry_of(command).owner == Owner::List => self.offers(app, command),
-            _ => false,
+            Command::NewWithoutProject => model.starts_alone().is_some(),
+            command => self.offers(app, command),
         }
     }
 
     /// Of its own commands that act on the row chosen, whether one would while the list has the keys.
     fn offers(&self, app: &App, command: Command) -> bool {
+        let chosen = self.chosen(app);
         let thread = self.chosen_thread(app).map(|(_, thread)| thread);
-        let project = matches!(self.chosen(app), Some(Spot::Project(_)));
+        let project = matches!(chosen, Some(Spot::Project(_)));
         let shown = !self.archive;
         let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
         match command {
+            Command::NewThread => {
+                shown && (thread.is_some() || project || (chosen.is_none() && !self.page.folder.is_empty()))
+            }
             Command::Rename => shown && (thread.is_some() || project),
             Command::Retitle => shown && thread.is_some(),
             Command::Pin => shown && allows(Action::Pin),
@@ -1454,45 +1444,21 @@ impl List {
         }
     }
 
-    pub fn run(&mut self, app: &App, command: Command, here: &PageContext) -> Option<ListChoice> {
-        let chosen = self.chosen(app);
-        let new = |machine: Machine, agent: Option<&str>, folder: &str| ListChoice::New {
-            machine,
-            agent: agent.map(str::to_owned),
-            folder: folder.to_owned(),
-        };
-        match (command, chosen) {
-            (command, _) if entry_of(command).owner != Owner::Screen => Some(ListChoice::Run(command)),
-            (Command::NewThread, Some(Spot::Thread(id))) => {
-                let thread = self.threads.get(&id)?;
-                let project = self.projects.get(&ProjectAt::new(id.machine, thread.project));
-                let folder = project.map_or(&thread.folder, |project| &project.folder);
-                Some(new(id.machine, here.agent, folder))
-            }
-            (Command::NewThread, Some(Spot::Project(key))) => {
-                let (id, project) = self.acts_on(key, here.machine)?;
-                Some(new(id.machine, here.agent, &project.folder))
-            }
-            (Command::NewThread, None) => Some(new(here.machine, here.agent, here.folder)),
-            _ => None,
-        }
-    }
-
     fn actions(&self, app: &App) -> Vec<Command> {
         ACTIONS.iter().copied().filter(|command| self.offers(app, *command)).collect()
     }
 
     /// The command chosen runs as its key would, the menu gone.
-    fn act(&mut self, app: &App, key: &KeyEvent, actions: ThreadActionsMenu, here: &PageContext) -> Option<ListChoice> {
+    fn act(&mut self, app: &App, key: &KeyEvent, actions: ThreadActionsMenu) -> Option<ListChoice> {
         let offered = self.actions(app);
         let bindings = self.bindings.clone();
         let entry = |command| offered.contains(&command).then_some(true);
         if let KeyResolution::Runs(command) = bindings.borrow().pressed(key, CommandPlace::List, entry, |_| false) {
-            return self.run(app, command, here);
+            return Some(ListChoice::Run(command));
         }
         let at = offered.iter().position(|command| *command == actions.on).unwrap_or(0);
         let by = match () {
-            () if key.matches("enter") => return self.run(app, *offered.get(at)?, here),
+            () if key.matches("enter") => return Some(ListChoice::Run(*offered.get(at)?)),
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
             () => 0,
@@ -1570,7 +1536,6 @@ impl List {
         app: &App,
         key: &KeyEvent,
         mut asking: ListPrompt,
-        here: &PageContext,
         cx: &mut dyn Context,
     ) -> Option<ListChoice> {
         self.said = None;
@@ -1582,7 +1547,7 @@ impl List {
         let (typed, title) = (value.trim(), value.trim().to_owned());
         let chosen = match &mut asking {
             ListPrompt::Machine(at) => return self.choose_machine(key, *at),
-            ListPrompt::Actions(actions) => return self.act(app, key, *actions, here),
+            ListPrompt::Actions(actions) => return self.act(app, key, *actions),
             ListPrompt::Folder(browser) => {
                 let machine = browser.machine();
                 match browser.key(key, &value) {
@@ -1878,19 +1843,19 @@ impl List {
     }
 
     /// `named` holds the commands its keys line names, in the table's order, with the word for each.
-    pub fn draw(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)], model: &Model) {
+    pub fn draw(&mut self, app: &App, named: &[(Command, &'static str)], model: &Model) {
         if !self.covered {
-            return self.draw_now(app, here, named, model);
+            return self.draw_now(app, named, model);
         }
         // Out of this drawing alone, which would end or show it; whatever else reaches it under the palette still does.
         let asked = (self.confirming.take(), self.asking.take());
         self.keyboard = false;
-        self.draw_now(app, here, named, model);
+        self.draw_now(app, named, model);
         self.keyboard = true;
         (self.confirming, self.asking) = asked;
     }
 
-    fn draw_now(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)], model: &Model) {
+    fn draw_now(&mut self, app: &App, named: &[(Command, &'static str)], model: &Model) {
         let theme = app.theme();
         let fill = if self.column { theme.surface } else { theme.background };
         self.view.bg(fill);
@@ -1900,7 +1865,7 @@ impl List {
         self.says.fg(theme.foreground);
         self.input.in_theme(&theme);
         dialog::apply_theme(app, &self.heading, Some(&self.aside), &self.answers);
-        let keys = self.draw_foot(app, here, named);
+        let keys = self.draw_foot(app, named, model);
         self.draw_question(app);
         self.menu.view.visible(false);
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
@@ -2107,17 +2072,17 @@ impl List {
         self.spinning = spinning;
         // The shelf and the rows after it are drawn at the foot of the room.
         let marked = marked.map(|at| if shelf.is_some_and(|shelf| at >= shelf) { room - (drawn - at) } else { at });
-        self.draw_menu(app, here, marked);
+        self.draw_menu(app, model, marked);
     }
 
     /// `marked` counts from the first row drawn. The list's view is at the screen's top left, where the menu is held
     /// from.
-    fn draw_menu(&self, app: &App, here: &PageContext, marked: Option<usize>) {
+    fn draw_menu(&self, app: &App, model: &Model, marked: Option<usize>) {
         let Some((ListPrompt::Actions(actions), marked)) = self.asking.as_ref().zip(marked) else { return };
         let on = actions.on;
         let theme = app.theme();
         let bindings = self.bindings.borrow();
-        let works = |command: Command| self.works(app, command, here);
+        let works = |command: Command| self.works(app, command, model);
         let entries: Vec<(Command, &'static str, String)> = self
             .actions(app)
             .into_iter()
@@ -2304,7 +2269,7 @@ impl List {
     }
 
     /// The row's own keys, around the commands their owners name: one the row's enter does is named by enter alone.
-    fn keys_now(&self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) -> Vec<Hint> {
+    fn keys_now(&self, app: &App, named: &[(Command, &'static str)], model: &Model) -> Vec<Hint> {
         let enter = match self.cursor {
             _ if self.archive || self.projects.is_empty() => None,
             Some(Spot::Project(_)) => Some("new thread"),
@@ -2314,7 +2279,7 @@ impl List {
         };
         let rows = self.archive || !self.projects.is_empty();
         let bindings = self.bindings.borrow();
-        let works = |command: Command| self.works(app, command, here);
+        let works = |command: Command| self.works(app, command, model);
         let commands = named.iter().filter(|(_, does)| enter != Some(*does));
         let commands = commands.filter_map(|(command, does)| bindings.hint(*command, does, works));
         let before = enter.map(|does| Hint::own("enter", does)).into_iter().chain([Hint::own("esc", "back")]);
@@ -2323,14 +2288,17 @@ impl List {
     }
 
     /// The word its keys line names one of its own commands by, where it would act on the row chosen.
-    fn word(&self, app: &App, command: Command) -> Option<&'static str> {
+    fn word(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let thread = self.chosen_thread(app).map(|(_, thread)| thread);
         let place = thread.map(|thread| thread.place).unwrap_or_default();
         let project = matches!(self.cursor, Some(Spot::Project(_)));
         match command {
             // Named among the threads and on the shelf it archives, not on a project's row.
             Command::ArchiveSettled if project => None,
-            _ if !self.offers(app, command) => None,
+            // Of the two ways to start, only the one its rows lead to: in a project where it lists one, else without.
+            Command::NewThread if !self.lists_projects() => None,
+            Command::NewWithoutProject if self.lists_projects() => None,
+            _ if !self.works(app, command, model) => None,
             Command::Pin if place.pinned.is_some() => Some("unpin"),
             Command::Settle if place.settled.is_some() => Some("un-settle"),
             Command::Retitle if thread.is_some_and(|thread| thread.titling) => Some("regenerating…"),
@@ -2340,7 +2308,7 @@ impl List {
     }
 
     /// While the list asks, its rows of keys stay, empty, so nothing under the dialog moves.
-    fn draw_foot(&mut self, app: &App, here: &PageContext, named: &[(Command, &'static str)]) -> usize {
+    fn draw_foot(&mut self, app: &App, named: &[(Command, &'static str)], model: &Model) -> usize {
         let theme = app.theme();
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
@@ -2349,7 +2317,7 @@ impl List {
         let named = match asks {
             true => Vec::new(),
             false => {
-                let keys = if self.keyboard { self.keys_now(app, here, named) } else { Vec::new() };
+                let keys = if self.keyboard { self.keys_now(app, named, model) } else { Vec::new() };
                 let named = self.named.row(app, keys, usize::from(self.room.width().saturating_sub(self.margin() - 1)));
                 self.foot_rows = self.named.rows();
                 named
@@ -2676,6 +2644,33 @@ impl List {
         }
     }
 
+    /// Where a new thread from the row chosen starts: in the project of the thread or project chosen, and with neither,
+    /// in the page's folder.
+    fn starts_in(&self, chosen: Option<Spot>, on: Machine) -> Option<(Machine, String)> {
+        match chosen {
+            Some(Spot::Thread(id)) => {
+                let thread = self.threads.get(&id)?;
+                let project = self.projects.get(&ProjectAt::new(id.machine, thread.project));
+                Some((id.machine, project.map_or(&thread.folder, |project| &project.folder).clone()))
+            }
+            Some(Spot::Project(key)) => {
+                let (id, project) = self.acts_on(key, on)?;
+                Some((id.machine, project.folder.clone()))
+            }
+            Some(Spot::Settled) => None,
+            None => Some((self.page.machine, self.page.folder.clone())),
+        }
+    }
+
+    fn not_alone(&mut self, app: &App, reason: &str, cx: &mut dyn Context) {
+        let said = format!("Could not start without a project: {}", shown_reason(app, reason));
+        if cx.model().has_keys() {
+            self.tell(said);
+        } else {
+            cx.note(said);
+        }
+    }
+
     /// Said where the user is, since a thread is settled from its page as well as from the list.
     fn tell_of(&mut self, thread: ThreadAt, said: String, cx: &mut dyn Context) {
         if cx.model().has_keys() {
@@ -2694,6 +2689,7 @@ impl Feature for List {
                 let shown = model.shown().and_then(|id| self.summary(id));
                 shown.is_some_and(|thread| thread.allows(settling(thread)))
             }
+            Command::NewWithoutProject => model.starts_alone().is_some(),
             command => model.has_keys() && self.offers(app, command),
         }
     }
@@ -2701,7 +2697,7 @@ impl Feature for List {
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         match command {
             Command::SettleCurrent => self.available(app, command, model).then(|| entry_of(command).hint),
-            command => model.has_keys().then(|| self.word(app, command)).flatten(),
+            command => model.has_keys().then(|| self.word(app, command, model)).flatten(),
         }
     }
 
@@ -2721,7 +2717,18 @@ impl Feature for List {
                     self.organize_one(id, change, cx);
                 }
             }
+            (Command::NewWithoutProject, _) => {
+                let Some(machine) = cx.model().starts_alone() else { return };
+                if let Some(ticket) = cx.ask(machine, ClientMessage::NoProject) {
+                    self.awaiting.insert(ticket, Awaiting::NoProject);
+                }
+            }
             _ if !self.offers(app, command) => {}
+            (Command::NewThread, chosen) => {
+                if let Some((machine, folder)) = self.starts_in(chosen, cx.model().on()) {
+                    cx.queue(Ask::New { machine, folder, text: None });
+                }
+            }
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
             (Command::AddProject, _) => match self.can_add_on()[..] {
                 [only] => self.ask_folder(only, ADD_FROM),
@@ -2803,6 +2810,15 @@ impl Feature for List {
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
             }
+            (Awaiting::NoProject, Answer::Said(DaemonMessage::Project { project })) => {
+                // Where the page's new thread is starting, the page stays and so does the row chosen.
+                if !cx.model().starting() {
+                    self.choose_project(ProjectAt::new(machine, project.id));
+                }
+                cx.queue(Ask::New { machine, folder: project.folder.clone(), text: None });
+            }
+            (Awaiting::NoProject, Answer::Said(DaemonMessage::Refused { reason })) => self.not_alone(app, reason, cx),
+            (Awaiting::NoProject, Answer::Dropped) => self.not_alone(app, DROPPED, cx),
             _ => {}
         }
     }
