@@ -347,6 +347,15 @@ impl Unsent {
         }
     }
 
+    /// What was typed and attached for the new thread while it started is the started thread's, and the new thread's
+    /// box is empty for the next.
+    pub(crate) fn carry_new(&mut self, id: ThreadAt) {
+        let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
+        if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
+            self.put(DraftOf::Thread(id), vec![text], files, contexts);
+        }
+    }
+
     /// A new thread's page is left before the thread started, and what was typed on it is kept.
     pub(crate) fn leave_new(&mut self, machine: Machine, on: Option<String>, agent: Option<String>) {
         let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));

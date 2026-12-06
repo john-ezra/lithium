@@ -259,7 +259,8 @@ pub enum ReceiveOutcome {
     Another(ThreadAt, Box<Thread>),
     /// A thread followed when the link dropped that the daemon would not open again, for this reason.
     NotReopened(ThreadAt, String),
-    /// The new thread held in [`Unsent`] was made, and is followed, and its first message is handed to it.
+    /// The new thread held in [`Unsent`] was made, and is followed, and its first message is handed to it. What the
+    /// new thread's box held meanwhile is now its draft.
     Started(ThreadAt),
     /// The daemon would not make the new thread, for this reason, and its first message is back in the new thread's
     /// box.
@@ -522,6 +523,7 @@ impl Daemons {
                 }
                 match asked {
                     Some(Awaited::Start) => {
+                        self.unsent.carry_new(id);
                         self.started(id);
                         ReceiveOutcome::Started(id)
                     }

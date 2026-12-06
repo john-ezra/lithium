@@ -298,7 +298,6 @@ impl MessageBox {
     /// The edit of a waiting message the box holds ends as `how` says, and the box holds again what it held before.
     pub fn end_edit(&mut self, how: EditEnd, cx: &mut dyn Context) {
         let Some(id) = cx.model().shown() else { return };
-        cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), &self.text());
         if let Some(text) = cx.daemons().end_edit(id, how) {
             self.edit_shown(&text, cx);
         }
@@ -306,7 +305,7 @@ impl MessageBox {
 
     /// The box holds `text` for the edit of a waiting message begun or ended, which the conversation marks.
     fn edit_shown(&mut self, text: &str, cx: &mut dyn Context) {
-        self.message.set_text(text);
+        self.show(text);
         cx.queue(Ask::Typed);
     }
 

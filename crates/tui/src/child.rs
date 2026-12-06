@@ -268,13 +268,6 @@ impl CompanionPane for ChildPane {
     fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
         Some(self)
     }
-
-    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
-        match self.side_chat {
-            true => PaneOutcome::Draft(self.id, self.writing.text()),
-            false => PaneOutcome::Nothing,
-        }
-    }
 }
 
 impl Feature for ChildPane {
