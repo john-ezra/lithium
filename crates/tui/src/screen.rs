@@ -41,6 +41,7 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::waker::Wake;
+use lithium_client::change::Change;
 use lithium_client::comments;
 use lithium_client::daemons::{
     DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
@@ -698,7 +699,7 @@ impl Screen {
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
                 // The views still take what changed from the messages, heard as said.
-                Notice::Changed(_) => {}
+                Notice::Changed(change) => self.standing_changed(app, &change),
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
@@ -754,11 +755,6 @@ impl Screen {
         match outcome {
             ReceiveOutcome::Nothing => self.pass_to_views(app, machine, message),
             ReceiveOutcome::Facts => {
-                self.pass_to_views(app, machine, message);
-                self.marks.page(app);
-            }
-            ReceiveOutcome::Switched(branch) => {
-                self.page.notes.retain(|note| *note != still_switching(&branch));
                 self.pass_to_views(app, machine, message);
                 self.marks.page(app);
             }
@@ -1018,30 +1014,8 @@ impl Screen {
                 self.marks.page(app);
             }
             DaemonMessage::Commands { .. } => {}
-            DaemonMessage::Head { folder, standing } => {
-                let shown = machine == self.on && self.shown_folder().as_ref() == Some(folder);
-                if shown && matches!(standing, GitStanding::At(_)) && self.daemons.branches(machine, folder).is_none() {
-                    self.ask_branches();
-                }
-            }
-            DaemonMessage::Branches { folder, .. } => {
-                self.page.notes.retain(|note| note != BRANCHES_LOADING);
-                if machine == self.on
-                    && self.shown_folder().as_ref() == Some(folder)
-                    && self.stack().dialog() == Some(DialogKind::Branches)
-                {
-                    self.marks.over(app);
-                }
-            }
-            DaemonMessage::Switched { folder, refused, .. } => {
-                if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
-                    // The folder's own branch has changed, and with it what a new worktree may start from.
-                    self.ask_branches();
-                    if let Some(refused) = refused {
-                        self.note(shown_reason(app, refused));
-                    }
-                }
-            }
+            // Folded into the library's copy, whose change is told.
+            DaemonMessage::Head { .. } | DaemonMessage::Branches { .. } | DaemonMessage::Switched { .. } => {}
             DaemonMessage::Schedules { tasks, time_zone } => {
                 let (tasks, zone) = (tasks.clone(), time_zone.clone());
                 self.drive(app, DialogKind::Schedules, |dialogs, _| {
@@ -2196,6 +2170,41 @@ impl Screen {
         self.daemons.ask_branches(self.on, folder);
     }
 
+    /// Of the folder the page shows, once Git has said it is in a repository.
+    fn ask_branches_unknown(&mut self) {
+        let Some(folder) = self.shown_folder() else { return };
+        let in_repository = matches!(self.daemons.head(self.on, &folder), Some(GitStanding::At(_)));
+        if in_repository && self.daemons.branches(self.on, &folder).is_none() {
+            self.ask_branches();
+        }
+    }
+
+    /// What the page and its waiting notes show of a folder's Git standing. The note that the folder is still
+    /// switching goes once the copy no longer says it switches to the branch the page last showed.
+    fn standing_changed(&mut self, app: &App, change: &Change) {
+        match change {
+            Change::Head(at) => {
+                if let Some(drawn) = self.page.switching_drawn() {
+                    let switching = self.daemons.switching(at.machine, &at.folder);
+                    let shown = at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder);
+                    if shown && switching.as_deref() != Some(drawn) {
+                        let note = still_switching(drawn);
+                        self.page.notes.retain(|shown| *shown != note);
+                    }
+                }
+                if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
+                    self.ask_branches_unknown();
+                }
+                self.marks.page(app);
+            }
+            Change::Branches(_) => {
+                self.page.notes.retain(|note| note != BRANCHES_LOADING);
+                self.marks.page(app);
+            }
+            _ => {}
+        }
+    }
+
     /// A thread waits while its folder moves to another branch, which would change under it, and in a new worktree
     /// until its base branch is known, without which it would start from the folder's commit. A folder outside any
     /// repository is the daemon's to refuse.
@@ -2228,6 +2237,8 @@ impl Screen {
             return;
         }
         self.daemons.ask_head(self.on, new.folder.clone());
+        // Asked again only while unknown, as where the link dropped before the branches came.
+        self.ask_branches_unknown();
     }
 
     fn look_at_head(&mut self) {
