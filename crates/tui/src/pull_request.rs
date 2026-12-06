@@ -1360,16 +1360,17 @@ impl Feature for PullRequestPane {
             Answer::Machines(_) => return,
             Answer::Dropped => return self.dropped(app, ticket, cx),
         };
-        match message {
+        let heard = match message {
             DaemonMessage::PullRequest { pull_request, .. } => self.read_answered(app, ticket, Ok(pull_request), cx),
             DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), cx),
-            DaemonMessage::PullRequestDiff { diff, more, .. } => {
-                self.changes_read(app, ticket, Ok((diff, *more)), cx);
-            }
+            DaemonMessage::PullRequestDiff { diff, more, .. } => self.changes_read(app, ticket, Ok((diff, *more)), cx),
             DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), cx),
             DaemonMessage::PullRequestActed { acted, .. } => self.acted_heard(app, ticket, Ok(acted), cx),
             DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_heard(app, ticket, Err(reason), cx),
-            _ => {}
+            _ => false,
+        };
+        if heard {
+            cx.draw();
         }
     }
 }
@@ -1440,10 +1441,12 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<&PullRequestDetail, &String>,
         cx: &mut dyn Context,
-    ) {
-        if self.answered(app, ticket, said.map_err(String::as_str)) == Some(true) {
+    ) -> bool {
+        let Some(moved) = self.answered(app, ticket, said.map_err(String::as_str)) else { return false };
+        if moved {
             self.read_changes(app, None, cx);
         }
+        true
     }
 
     fn changes_read(
@@ -1452,10 +1455,12 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<(&Diff, Option<u32>), &String>,
         cx: &mut dyn Context,
-    ) {
-        if self.changes_answered(app, ticket, said.map_err(String::as_str)) {
-            self.read_more(app, cx);
+    ) -> bool {
+        if !self.changes_answered(app, ticket, said.map_err(String::as_str)) {
+            return false;
         }
+        self.read_more(app, cx);
+        true
     }
 
     fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, cx: &mut dyn Context) {
@@ -1491,11 +1496,15 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<&PullRequestActOutcome, &String>,
         cx: &mut dyn Context,
-    ) {
-        if self.acted(app, ticket, said.map_err(String::as_str)) && self.among {
+    ) -> bool {
+        if !self.acted(app, ticket, said.map_err(String::as_str)) {
+            return false;
+        }
+        if self.among {
             self.read_again(app, cx);
             self.refocus(app, &cx.model());
         }
+        true
     }
 
     /// The link dropped before the daemon answered. The pull request as last read stays, and is read again once the

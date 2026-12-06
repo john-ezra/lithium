@@ -2377,15 +2377,12 @@ impl Screen {
         answer: feature::Answer,
     ) -> Reached {
         let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
-        let Instance::Pane(opened) = by else { return self.act_in(app, by, hear) };
-        // A pane's answer is drawn in the pane alone, as drawing the page for each would put a redraw of it in every
-        // terminal's output.
-        let shows = self.panes.shows(opened.companion);
-        let reached = self.hand(app, by, hear);
-        if reached == Reached::Acted && shows {
-            self.draw_companion(app, opened.companion);
+        match by {
+            // A pane asks to draw what its answer changed, as drawing the page for each would put a redraw of it in
+            // every terminal's output.
+            Instance::Pane(_) => self.hand(app, by, hear),
+            by => self.act_in(app, by, hear),
         }
-        reached
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
