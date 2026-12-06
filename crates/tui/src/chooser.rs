@@ -1,7 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{self, Answer, Ask, Context, Feature};
+use crate::feature::{self, Answer, Ask, Context, Feature, SaidIn};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
@@ -710,7 +710,7 @@ impl Feature for Chooser {
             Answer::Dropped => DROPPED,
             _ => return,
         };
-        cx.queue(Ask::ListSays(format!("Cannot set its defaults: {}", shown_reason(app, reason))));
+        cx.queue(Ask::Say(SaidIn::List, format!("Cannot set its defaults: {}", shown_reason(app, reason))));
     }
 }
 
