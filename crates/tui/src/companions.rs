@@ -14,13 +14,13 @@ use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, Offer};
 use crate::list::List;
-use crate::panes::{Companion, Panes};
+use crate::panes::Companion;
 use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::link::{DROPPED, down_word};
+use lithium_client::link::down_word;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::Draft;
 use lithium_protocol::{DaemonMessage, TerminalNumber, Thread, ThreadEvent};
@@ -119,7 +119,6 @@ pub struct PaneSurroundings<'a> {
     pub list: &'a List,
     /// The pane that has the keys, where nothing shows over the panes.
     pub keys_in: Option<Companion>,
-    pub panes: &'a Panes,
     pub now: &'a dyn Fn() -> u64,
     pub home: Option<&'a str>,
     /// What the page's box holds, whose contexts go with the thread's next message.
@@ -149,7 +148,7 @@ impl Context for PaneSurroundings<'_> {
             _ => self.on,
         };
         let alone = self.shown.alone(self.on, self.daemons, self.list);
-        Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in, alone)
+        Model::new(self.daemons, on, self.shown_id(), by.is_some() && by == self.keys_in, alone, self.now)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
@@ -452,8 +451,7 @@ impl Companions {
         }
     }
 
-    /// The pane the daemon's answer is for, and what then. A pull request's pane that is closed takes the answer to an
-    /// act too, and shows it when it opens again.
+    /// The pane the daemon's answer is for, and what then.
     pub fn receive(
         &mut self,
         app: &App,
@@ -462,16 +460,11 @@ impl Companions {
         message: &DaemonMessage,
         around: &mut PaneSurroundings,
     ) {
-        let heard = self.every().into_iter().any(|companion| {
+        for companion in self.every() {
             let receive =
                 |pane: &mut dyn CompanionPane, around: &mut _| pane.receive(app, machine, ticket, message, around);
-            self.lend(companion, around, receive) == Some(true)
-        });
-        if !heard {
-            for pane in self.pull_requests_closed.values_mut() {
-                if pane.heard_closed(app, ticket, message) {
-                    break;
-                }
+            if self.lend(companion, around, receive) == Some(true) {
+                return;
             }
         }
     }
@@ -483,13 +476,9 @@ impl Companions {
         }
     }
 
-    /// A pull request's pane that is closed is told too, as what it asked to act on is not answered.
     pub fn disconnected(&mut self, app: &App, around: &mut PaneSurroundings) {
         for companion in self.every() {
             self.lend(companion, around, |pane, around| pane.disconnected(app, around));
-        }
-        for pane in self.pull_requests_closed.values_mut() {
-            pane.act_unanswered(app, DROPPED);
         }
     }
 
