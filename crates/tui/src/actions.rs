@@ -12,9 +12,11 @@ use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{GitAct, GitAction, GitStatus, PullRequestState};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{DaemonMessage, GitAct, GitAction, GitStatus, PullRequestState};
+use lithium_client::response::Response;
+use lithium_client::response::git::{GitFailure, GitResponse};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -191,14 +193,16 @@ impl Actions {
     fn reading_heard(&mut self, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let first = std::mem::take(&mut self.reading);
         match answer {
-            Answer::Said(DaemonMessage::GitStatus { status, .. }) => {
-                self.read = GitStatusRead::Known(Box::new(status.clone()));
+            Answer::Response(Response::Git(GitResponse::Status(Ok(status)))) => {
+                self.read = GitStatusRead::Known(Box::new(status));
                 if first {
                     return cx.keep_hearing(ticket, machine);
                 }
+                cx.stop_hearing(ticket);
             }
-            Answer::Said(DaemonMessage::NoGitStatus { reason, .. }) => {
-                self.read = GitStatusRead::Unavailable(reason.clone());
+            Answer::Response(Response::Git(GitResponse::Status(Err(reason)))) => {
+                self.read = GitStatusRead::Unavailable(reason);
+                cx.stop_hearing(ticket);
             }
             Answer::Dropped if first => self.read = GitStatusRead::Unavailable(DROPPED.to_owned()),
             Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) | Answer::Dropped => {}
@@ -209,18 +213,18 @@ impl Actions {
     /// `true` once the action has come to an end the daemon told, after which the folder is to be read again.
     fn action_heard(&mut self, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) -> bool {
         let (said, told) = match answer {
-            Answer::Said(DaemonMessage::GitProgress { step, .. }) => {
+            Answer::Response(Response::Git(GitResponse::Progress(step))) => {
                 if let Some((_, at)) = &mut self.running {
-                    *at = Some(step.clone());
+                    *at = Some(step);
                 }
                 cx.keep_hearing(ticket, machine);
                 return false;
             }
-            Answer::Said(DaemonMessage::GitActed { done, .. }) => {
-                (ActReport { title: done.title.clone(), description: done.description.clone(), failed: false }, true)
+            Answer::Response(Response::Git(GitResponse::Acted(Ok(done)))) => {
+                (ActReport { title: done.title, description: done.description, failed: false }, true)
             }
-            Answer::Said(DaemonMessage::GitFailed { title, reason, .. }) => {
-                (ActReport { title: title.clone(), description: Some(reason.clone()), failed: true }, true)
+            Answer::Response(Response::Git(GitResponse::Acted(Err(GitFailure { title, reason })))) => {
+                (ActReport { title, description: Some(reason), failed: true }, true)
             }
             Answer::Dropped => (ActReport::failed(DROPPED), false),
             Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return false,
