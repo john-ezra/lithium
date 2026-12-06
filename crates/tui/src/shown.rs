@@ -1,11 +1,18 @@
 //! What the page shows, and the one way it is replaced. A new thread whose start the daemon has been sent keeps the page
-//! until that start is over: answered, refused, or given up. The client library holds the start and its first message.
+//! until that start is over: answered, refused, or given up. The client library holds the new thread's choices, its
+//! start, and its first message.
 
 use crate::conversation::Conversation;
-use lithium_protocol::{RuntimeMode, Selection};
+use lithium_client::new_thread::NewThread;
 use std::cell::RefCell;
 use std::ops::Deref;
 use std::rc::Rc;
+
+/// What the page is to show, a new thread with the choices it starts with.
+pub enum Showing {
+    Thread(Rc<RefCell<Conversation>>),
+    New(Box<NewThread>),
+}
 
 pub enum PageContents {
     Thread(Rc<RefCell<Conversation>>),
@@ -52,7 +59,7 @@ impl Page {
     pub fn end_start(&mut self) -> Option<EndedStart> {
         let PageContents::New(new) = &mut self.0 else { return None };
         let Stage::Starting { then_new } = std::mem::replace(&mut new.stage, Stage::Typing) else { return None };
-        Some(EndedStart { then_new, folder: new.folder.clone(), leave: LeavePermit(()) })
+        Some(EndedStart { then_new, leave: LeavePermit(()) })
     }
 }
 
@@ -73,38 +80,15 @@ pub enum PageContentsMut<'a> {
 pub struct EndedStart {
     /// Whether a new thread's page follows it.
     pub then_new: bool,
-    pub folder: String,
     pub leave: LeavePermit,
 }
 
+#[derive(Default)]
 pub struct UnstartedThread {
-    pub folder: String,
-    /// Outranks every default.
-    pub named: Option<String>,
-    /// Ranks below the project's own default.
-    pub carried: Option<Box<(String, Option<Selection>)>>,
     stage: Stage,
-    pub choice: Option<Box<Selection>>,
-    /// `None` until the user chooses: the mode of its machine's new threads.
-    pub mode: Option<RuntimeMode>,
-    pub plan: Option<bool>,
-    pub base: Option<String>,
 }
 
 impl UnstartedThread {
-    pub fn with(named: Option<String>, carried: Option<Box<(String, Option<Selection>)>>, folder: String) -> Self {
-        let stage = Stage::Typing;
-        Self { folder, named, carried, stage, choice: None, mode: None, plan: None, base: None }
-    }
-
-    pub fn named(agent: Option<String>, folder: String) -> Self {
-        Self::with(agent, None, folder)
-    }
-
-    pub fn carried(agent: Option<String>, selection: Option<Selection>, folder: String) -> Self {
-        Self::with(None, agent.map(|agent| Box::new((agent, selection))), folder)
-    }
-
     pub fn starting(&self) -> bool {
         matches!(self.stage, Stage::Starting { .. })
     }
@@ -117,7 +101,11 @@ impl UnstartedThread {
     }
 }
 
+#[derive(Default)]
 enum Stage {
+    #[default]
     Typing,
-    Starting { then_new: bool },
+    Starting {
+        then_new: bool,
+    },
 }
