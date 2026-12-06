@@ -3602,7 +3602,7 @@ impl Screen {
 
     fn done(&mut self, app: &App, kind: DialogKind, done: DialogOutcome) {
         match done {
-            DialogOutcome::Passed | DialogOutcome::Took | DialogOutcome::Draw => {}
+            DialogOutcome::Passed | DialogOutcome::Took => {}
             DialogOutcome::Close => self.put_away(app),
             DialogOutcome::Settings(said) => {
                 self.back_to_settings(app);

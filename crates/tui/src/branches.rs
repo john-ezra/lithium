@@ -242,7 +242,7 @@ impl Dialog for BranchPicker {
             return DialogOutcome::Passed;
         };
         match chose {
-            None => return DialogOutcome::Draw,
+            None => return DialogOutcome::Took,
             Some(BranchChoice::Back) => return DialogOutcome::Close,
             Some(BranchChoice::Branch(branch)) if self.base => start_from(around, branch.name),
             Some(BranchChoice::Branch(branch)) => {

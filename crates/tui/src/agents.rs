@@ -465,7 +465,7 @@ impl Dialog for Agents {
             }
             Some(AgentsChoice::Stop(thread)) if around.up(thread.machine) => {
                 around.send(thread.machine, ClientMessage::Stop { thread: thread.id });
-                DialogOutcome::Draw
+                DialogOutcome::Took
             }
             Some(AgentsChoice::StopSubagent(task)) => {
                 let (on, shown) = (around.on(), around.thread().map(|thread| thread.id));
@@ -475,13 +475,13 @@ impl Dialog for Agents {
                 if !sent {
                     self.not_stopped(task, "The daemon cannot be reached.");
                 }
-                DialogOutcome::Draw
+                DialogOutcome::Took
             }
             Some(AgentsChoice::Back) => {
                 around.close();
                 DialogOutcome::Took
             }
-            _ => DialogOutcome::Draw,
+            _ => DialogOutcome::Took,
         }
     }
 
