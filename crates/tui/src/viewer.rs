@@ -5,7 +5,7 @@
 //! and keeps no list of matches.
 
 use crate::click::Clicks;
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::feature::{Context, Feature, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
@@ -728,15 +728,11 @@ impl CompanionPane for FilePane {
         Reach::FILE
     }
 
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal, Command::Find])
-    }
-
     fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let done = match FilePane::key(self, app, key) {
             Some(ViewerRequest::Close) => return (true, PaneOutcome::Close),
             Some(ViewerRequest::Read) => {

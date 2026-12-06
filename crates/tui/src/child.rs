@@ -5,7 +5,7 @@
 
 use crate::asked::PendingRequest;
 use crate::click::{PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::feature::{Ask, At, Context, Feature, Model};
@@ -209,24 +209,8 @@ impl CompanionPane for ChildPane {
         if self.side_chat { Reach::SIDE_CHAT } else { Reach::CHILD }
     }
 
-    fn commands(&self) -> Vec<Command> {
-        // As on the page, choosing among the steps takes every key but the one that ends it.
-        if self.conversation().is_some_and(|conversation| conversation.borrow().chooses_steps()) {
-            return vec![Command::Steps];
-        }
-        let others: &[Command] = match self.side_chat {
-            true => &[
-                Command::Threads,
-                Command::Changes,
-                Command::Terminal,
-                Command::Steps,
-                Command::AddToChat,
-                Command::DeleteSideChat,
-                Command::Stop,
-            ],
-            false => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
-        };
-        companions::commands(None, others)
+    fn ending(&self) -> Option<Command> {
+        self.conversation()?.borrow().ending()
     }
 
     fn focus(&self, _app: &App) {
@@ -240,7 +224,7 @@ impl CompanionPane for ChildPane {
         Some(if deletes && self.delete(around) { PaneOutcome::Nothing } else { PaneOutcome::Draw })
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let mut cx = At::new(around, self.id.machine);
         match self.side_chat {
             true => self.side_chat_key(app, key, &mut cx),

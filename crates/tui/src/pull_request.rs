@@ -1240,14 +1240,6 @@ impl CompanionPane for PullRequestPane {
         Reach::PULL_REQUEST
     }
 
-    fn opened_by(&self) -> Option<Command> {
-        Some(Command::PullRequest)
-    }
-
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(self.opened_by(), &[Command::Threads, Command::Changes, Command::Terminal])
-    }
-
     fn engaged(&mut self, app: &App, around: &companions::PaneSurroundings) {
         self.read_again(app, around);
     }
@@ -1260,12 +1252,8 @@ impl CompanionPane for PullRequestPane {
         &mut self,
         app: &App,
         key: &KeyEvent,
-        back: bool,
         around: &mut companions::PaneSurroundings,
     ) -> (bool, PaneOutcome) {
-        if back {
-            return (true, PaneOutcome::Close);
-        }
         let watch = self.watch(around);
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {

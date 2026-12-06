@@ -2,7 +2,7 @@
 //! thread's next message.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
@@ -130,11 +130,7 @@ impl Changes {
     }
 
     /// Says whether it took the key: one it does not, while a comment is written, is the comment's to type.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> (bool, Option<ChangesRequest>) {
-        if back {
-            self.stop_writing();
-            return (true, Some(ChangesRequest::Back));
-        }
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
         if self.writes() {
             return self.write_key(key);
         }
@@ -321,22 +317,14 @@ impl CompanionPane for Changes {
         Reach::CHANGES
     }
 
-    fn opened_by(&self) -> Option<Command> {
-        Some(Command::Changes)
-    }
-
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(self.opened_by(), &[Command::Threads, Command::Terminal])
-    }
-
     fn engaged(&mut self, app: &App, around: &PaneSurroundings) {
         if let Some(thread) = around.shown_id() {
             self.read(app, thread, around);
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        let (took, asked) = Changes::key(self, app, key, back);
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
+        let (took, asked) = Changes::key(self, app, key);
         let done = match asked {
             Some(ChangesRequest::Back) => PaneOutcome::Close,
             Some(ChangesRequest::Read) => {

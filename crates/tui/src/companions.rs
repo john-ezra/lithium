@@ -32,12 +32,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// The screen's commands whose keys work in a pane besides those the table says reach its kind: the one that opened
-/// it, which closes it, and its own.
-pub fn commands(opened_by: Option<Command>, others: &[Command]) -> Vec<Command> {
-    opened_by.into_iter().chain(others.iter().copied()).collect()
-}
-
 pub trait CompanionPane {
     fn view(&self) -> &View;
 
@@ -49,13 +43,11 @@ pub trait CompanionPane {
     /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
     fn kind(&self) -> Reach;
 
-    /// The command whose key opens the pane, which closes it when pressed again.
-    fn opened_by(&self) -> Option<Command> {
+    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing, which alone
+    /// reaches it then.
+    fn ending(&self) -> Option<Command> {
         None
     }
-
-    /// The screen's commands whose keys work while the pane has the keys, as [`commands`] gathers them.
-    fn commands(&self) -> Vec<Command>;
 
     /// Once it is among the panes, as it reads what it shows.
     fn engaged(&mut self, _app: &App, _around: &PaneSurroundings) {}
@@ -68,8 +60,8 @@ pub trait CompanionPane {
         None
     }
 
-    /// Whether the pane took the key, and what then. `back` is the key of [`CompanionPane::opened_by`].
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome);
+    /// Whether the pane took the key, and what then.
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> (bool, PaneOutcome);
 
     fn point(
         &mut self,
@@ -136,8 +128,6 @@ pub enum PaneOutcome {
     DrawAll,
     /// The pane closes.
     Close,
-    /// Every terminal's pane closes, the terminals running on.
-    HideTerminals,
     /// The terminal's pane closes, and the keys go to the terminal beside it.
     CloseTerminal(TerminalNumber),
     Launch(Option<LauncherChoice>),

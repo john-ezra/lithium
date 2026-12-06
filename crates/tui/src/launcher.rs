@@ -1,10 +1,10 @@
 //! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, Reach};
+use crate::keys::{Hint, Reach};
 use crate::panes::Companion;
 use crate::window::Window;
 use opentui::input::KeyEvent;
@@ -135,11 +135,7 @@ impl CompanionPane for Launcher {
         Reach::LAUNCHER
     }
 
-    fn commands(&self) -> Vec<Command> {
-        companions::commands(None, &[Command::Threads, Command::Changes, Command::Terminal])
-    }
-
-    fn key(&mut self, _app: &App, key: &KeyEvent, _back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let launched = Launcher::key(self, key);
         (!key.matches("ctrl+c"), PaneOutcome::Launch(launched))
     }

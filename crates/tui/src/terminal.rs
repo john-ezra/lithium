@@ -3,7 +3,7 @@
 //! terminal takes.
 
 use crate::click::Clicks;
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
@@ -528,22 +528,6 @@ impl CompanionPane for TerminalPage {
         Reach::TERMINAL
     }
 
-    fn opened_by(&self) -> Option<Command> {
-        Some(Command::Terminal)
-    }
-
-    fn commands(&self) -> Vec<Command> {
-        let others = [
-            Command::TerminalNew,
-            Command::TerminalClose,
-            Command::TerminalScroll(Scroll::PageUp),
-            Command::TerminalScroll(Scroll::PageDown),
-            Command::TerminalScroll(Scroll::Top),
-            Command::TerminalScroll(Scroll::Bottom),
-        ];
-        companions::commands(self.opened_by(), &others)
-    }
-
     fn focus(&self, _app: &App) {
         TerminalPage::focus(self);
     }
@@ -557,12 +541,9 @@ impl CompanionPane for TerminalPage {
         })
     }
 
-    /// The terminal's escape is its shell's, and the key that showed the terminals hides them.
-    fn key(&mut self, _app: &App, key: &KeyEvent, back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        match back {
-            true => (true, PaneOutcome::HideTerminals),
-            false => (TerminalPage::key(self, key), PaneOutcome::Nothing),
-        }
+    /// The terminal's escape is its shell's.
+    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
+        (TerminalPage::key(self, key), PaneOutcome::Nothing)
     }
 
     fn paste(&mut self, _app: &App, text: &str) -> PaneOutcome {

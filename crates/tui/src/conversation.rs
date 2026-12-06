@@ -1936,6 +1936,16 @@ impl Conversation {
         self.links.is_some()
     }
 
+    /// While choosing among the steps or the links, the command whose key ends it, which alone reaches the
+    /// conversation then.
+    pub fn ending(&self) -> Option<Command> {
+        match () {
+            () if self.chooses_steps() => Some(Command::Steps),
+            () if self.chooses_links() => Some(Command::Links),
+            () => None,
+        }
+    }
+
     /// `None` while not choosing.
     pub fn links_hints(&self) -> Option<Vec<Hint>> {
         let (found, at) = self.links.as_ref()?;

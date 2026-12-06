@@ -703,20 +703,23 @@ fn keeps_the_list(command: Command) -> bool {
     column || keys::entry_of(command).reach.holds(Reach::LIST)
 }
 
-/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, and those the pane
-/// lists.
+/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, or, while it is
+/// choosing, only the one that ends the choosing.
 struct Reaches {
     kind: Reach,
-    listed: Vec<Command>,
+    ending: Option<Command>,
 }
 
 impl Reaches {
     fn of(pane: &dyn CompanionPane) -> Self {
-        Self { kind: pane.kind(), listed: pane.commands() }
+        Self { kind: pane.kind(), ending: pane.ending() }
     }
 
     fn pane(&self, command: Command) -> bool {
-        keys::entry_of(command).reach.holds(self.kind) || self.listed.contains(&command)
+        match self.ending {
+            Some(ending) => command == ending,
+            None => keys::entry_of(command).reach.holds(self.kind),
+        }
     }
 }
 
@@ -1791,13 +1794,10 @@ impl Screen {
             self.pane_done(app, companion, asks, done);
             return true;
         }
-        let (opened_by, reaches) = (pane.opened_by(), Reaches::of(pane));
-        // The key that opened it closes it whether the daemon can be reached or not.
-        let works = |command| reaches.pane(command).then(|| Some(command) == opened_by || self.works(app, command));
-        let pressed = self.pressed(key, works);
-        let back = opened_by.is_some_and(|opened_by| pressed == KeyResolution::Runs(opened_by));
+        let reaches = Reaches::of(pane);
+        let pressed = self.pressed(key, |command| reaches.pane(command).then(|| self.works(app, command)));
         match pressed {
-            KeyResolution::Runs(command) if !back => {
+            KeyResolution::Runs(command) => {
                 self.run(app, command);
                 return true;
             }
@@ -1807,7 +1807,7 @@ impl Screen {
         }
         let (companions, mut around) = self.lend_panes();
         let Some(pane) = companions.get_mut(companion) else { return false };
-        let (took, done) = pane.key(app, key, back, &mut around);
+        let (took, done) = pane.key(app, key, &mut around);
         let asks = around.asks;
         self.pane_done(app, companion, asks, done);
         took
@@ -1827,7 +1827,6 @@ impl Screen {
             PaneOutcome::Draw => self.draw_companion(app, companion),
             PaneOutcome::DrawAll => self.draw_companions(app),
             PaneOutcome::Close => self.close_companion(app, companion),
-            PaneOutcome::HideTerminals => self.hide_terminals(app),
             PaneOutcome::CloseTerminal(number) => self.close_one_terminal(app, number),
             PaneOutcome::Launch(launched) => self.launch(app, launched),
             PaneOutcome::Edit(path, line) => {
@@ -1931,7 +1930,6 @@ impl Screen {
             PageContents::Thread(conversation) => Some(conversation.borrow()),
             PageContents::New(_) => None,
         };
-        let views = self.has_views();
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let choosing = self.to_start();
         let takes = thread.as_ref().is_some_and(|conversation| conversation.thread().allows(Action::Send));
@@ -1947,10 +1945,6 @@ impl Screen {
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
-            Command::Changes => self.has_changes(),
-            Command::PullRequest => views && self.current_pull_request().is_some(),
-            Command::Terminal => views,
-            Command::TerminalNew => in_terminal && reachable,
             Command::TerminalClose => in_terminal,
             // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
             Command::TerminalScroll(_) => self.terminal_with_keys().is_some_and(TerminalPage::has_history),
@@ -2008,6 +2002,10 @@ impl Screen {
     fn leaves_the_list(&self, command: Command) -> bool {
         let either = keys::entry_of(command).place == CommandPlace::PageOrList;
         self.over.column() == Some(Column::Threads) && either && !self.lists(command) && !keeps_the_list(command)
+    }
+
+    fn in_terminal(&self) -> bool {
+        matches!(self.keys_in(), Some(Companion::Terminal(_)))
     }
 
     fn panes_have_the_screen(&self) -> bool {
@@ -2113,24 +2111,6 @@ impl Screen {
                     self.ask_daemon(machine, ClientMessage::NoProject, PendingRequest::NoProject);
                 }
             }
-            Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
-            Command::Terminal if !self.companions.terminals().is_empty() => self.hide_terminals(app),
-            Command::Changes => {
-                if self.shown_id().is_some() && self.reachable() {
-                    self.engage(app, Companion::Changes);
-                    self.open_companion(app, Companion::Changes);
-                }
-            }
-            Command::Terminal => self.show_terminals(app),
-            Command::TerminalNew => self.open_terminal(app, self.next_terminal()),
-            Command::PullRequest => {
-                if let Some(id) = self.current_pull_request() {
-                    match self.panes.shows(Companion::PullRequest(id)) {
-                        true => self.close_companion(app, Companion::PullRequest(id)),
-                        false => self.open_pull_request(app, id),
-                    }
-                }
-            }
             Command::TerminalClose => self.close_terminal(app),
             Command::TerminalScroll(scroll) => {
                 if let Some(page) = self.terminal_with_keys() {
@@ -2218,6 +2198,14 @@ impl Screen {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
             }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
+            // A pane's own key closes it whether the daemon can be reached or not.
+            Command::Changes => self.keys_in() == Some(Companion::Changes) || self.has_changes(),
+            Command::PullRequest => {
+                let in_one = matches!(self.keys_in(), Some(Companion::PullRequest(_)));
+                in_one || (self.has_views() && self.current_pull_request().is_some())
+            }
+            Command::Terminal => self.in_terminal() || self.has_views(),
+            Command::TerminalNew => self.in_terminal() && self.reachable(),
             _ => false,
         }
     }
@@ -2259,6 +2247,28 @@ impl Screen {
                 }
                 None => {}
             },
+            Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
+            Command::Changes => {
+                if self.shown_id().is_some() && self.reachable() {
+                    self.engage(app, Companion::Changes);
+                    self.open_companion(app, Companion::Changes);
+                }
+            }
+            Command::PullRequest => match self.keys_in() {
+                // The one that has the keys, which may not be the thread's latest.
+                Some(pane @ Companion::PullRequest(_)) => self.close_companion(app, pane),
+                _ => {
+                    if let Some(id) = self.current_pull_request() {
+                        match self.panes.shows(Companion::PullRequest(id)) {
+                            true => self.close_companion(app, Companion::PullRequest(id)),
+                            false => self.open_pull_request(app, id),
+                        }
+                    }
+                }
+            },
+            Command::Terminal if !self.companions.terminals().is_empty() => self.hide_terminals(app),
+            Command::Terminal => self.show_terminals(app),
+            Command::TerminalNew => self.open_terminal(app, self.next_terminal()),
             _ => {}
         }
     }
