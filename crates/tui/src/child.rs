@@ -240,13 +240,6 @@ impl CompanionPane for ChildPane {
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
         self.draw_around(app, around, drawing);
     }
-
-    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
-        match self.side_chat {
-            true => PaneOutcome::Draft(self.id, self.writing.text()),
-            false => PaneOutcome::Nothing,
-        }
-    }
 }
 
 impl ChildPane {
