@@ -3216,7 +3216,8 @@ impl Screen {
         self.foot.visible(!covered);
         self.others_row.height(given.notice).visible(given.notice > 0);
         self.cue_row.height(given.cue).visible(given.cue > 0);
-        self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
+        let branch = self.new_shown().map(|new| new.branch.clone()).unwrap_or_default();
+        self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 }, &branch);
         self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
         let composer = if given.message > 0 { given.message + page::BOX_ROWS + given.footer } else { 0 };
         let over = height.saturating_sub(given.bar + composer + strip + below);
@@ -3369,7 +3370,6 @@ impl Screen {
                 Some(ThreadAt::new(machine, conversation.thread().id))
             }
             Showing::New(_) => {
-                self.choice.reset();
                 self.body.add(&self.hero);
                 None
             }
@@ -5337,7 +5337,6 @@ impl Screen {
         let agent = thread.read().agent.clone();
         let Some(EndedStart { then_new, leave }) = self.shown.end_start() else { return self.show_child(app, id) };
         let folder = self.daemons.unsent().new_thread().folder.clone();
-        self.choice.reset();
         let children = self.children_on(machine);
         let conversation = Conversation::new(
             app,
@@ -7853,6 +7852,32 @@ mod tests {
         };
         assert_eq!((thread, text.as_str(), attachments.len()), (ThreadId(9), "Hello", 1));
         assert_eq!(attachments[0].bytes, Bytes(pasted.into_bytes()));
+    }
+
+    /// A thread made on a branch other than the one the box shows looks right until the user finds their work there.
+    #[test]
+    fn a_new_worktree_starts_on_the_branch_its_box_shows_after_its_page_comes_back_from_a_thread_let_go() {
+        let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
+        app.press("alt+l");
+        app.press("n");
+        in_repository(&app);
+        app.press("alt+w");
+        app.type_text("feat/login");
+        palette_open(&app, "Earlier question", 1);
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(1), "test", PROJECT) }).unwrap();
+        settled(&app);
+        app.proxy().send(DaemonMessage::Gone { thread: ThreadId(1) }).unwrap();
+        settled(&app);
+        app.press("alt+w");
+        let shown = choice(&settled(&app));
+        app.press("tab");
+        app.type_text("Hello");
+        app.press("enter");
+
+        let sent = unnamed(&sent.borrow()).pop();
+        let branch = shown.strip_prefix("in a new worktree on branch ").unwrap_or_else(|| panic!("{shown}"));
+        let named = (branch != "named by the daemon").then_some(branch);
+        assert_eq!(sent, Some(start_in_worktree(named, Some("main"))), "the box showed {shown:?}");
     }
 
     #[test]
