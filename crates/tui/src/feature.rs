@@ -9,7 +9,7 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
-use crate::dialogs::DialogKind;
+use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
@@ -17,7 +17,7 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Action, BranchList, ClientMessage, DaemonMessage, GitStanding, Project, Selection, SendId, Thread,
+    Action, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, Project, Selection, SendId, Thread,
 };
 use opentui::prelude::App;
 use std::sync::Arc;
@@ -74,22 +74,13 @@ pub struct Model<'a> {
     daemons: &'a Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    keys: Keyed,
-}
-
-/// Where the keys are, as told to the feature asked.
-#[derive(Clone, Copy, Default)]
-pub struct Keyed {
-    /// The feature asked has them, and nothing covers it.
-    pub here: bool,
-    /// A pane beside the page has them, or has them again once the projects list goes; none does under a dialog.
-    pub pane: bool,
+    has_keys: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
-        Self { daemons, on, shown, keys }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
+        Self { daemons, on, shown, has_keys }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -108,11 +99,7 @@ impl<'a> Model<'a> {
 
     /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
-        self.keys.here
-    }
-
-    pub fn pane_has_keys(&self) -> bool {
-        self.keys.pane
+        self.has_keys
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -296,8 +283,22 @@ pub enum Ask {
         machine: Machine,
         folder: String,
     },
-    /// The command runs, where it applies.
+    /// The command runs where it works: in the list, or else on the page, whichever a dialog or column showing over them
+    /// covers, though one that works anywhere runs over what covers them.
     Run(Command),
+    /// The page shows the thread, opening it, and where `find` names a message, find shows the words there.
+    Found {
+        thread: ThreadAt,
+        find: Option<(String, ItemId)>,
+    },
+    /// A new thread in the folder, with `text` in its box.
+    New {
+        machine: Machine,
+        folder: String,
+        text: Option<String>,
+    },
+    /// The dialog the opening names shows what it says, covering the page first where it does not show.
+    OpenDialog(DialogOpen),
 }
 
 /// Lent to a feature for one call.
@@ -371,14 +372,14 @@ pub struct Lent<'a> {
     daemons: &'a mut Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    keys: Keyed,
+    has_keys: bool,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
-    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
-        Self { daemons, on, shown, keys, asks: Vec::new() }
+    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
+        Self { daemons, on, shown, has_keys, asks: Vec::new() }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -388,7 +389,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.keys)
+        Model::new(self.daemons, self.on, self.shown, self.has_keys)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
