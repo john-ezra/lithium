@@ -175,12 +175,6 @@ pub enum DialogOutcome {
     /// The dialog goes, and the command runs where it was opened.
     Run(Command),
     OpenSettings(Section),
-    /// The new thread moves to the machine.
-    RunOn(Machine),
-    /// The new thread starts in a new worktree, or not.
-    Worktree(bool),
-    /// The new thread moves to the project.
-    MoveTo(ProjectAt),
     /// The new worktree starts from the branch.
     Base(String),
     /// The folder shown switches to the branch, named `shown` until the daemon answers.

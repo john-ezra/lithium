@@ -37,7 +37,6 @@ use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
 use crate::page;
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
-use crate::projects;
 use crate::pull_request::{self, PullRequestId};
 use crate::recall::Direction;
 use crate::search::{self, KeysOrigin, capitalized};
@@ -1969,8 +1968,6 @@ impl Screen {
                 !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
             }
             Command::Git => thread.is_some() && !self.alone(),
-            Command::Project => matches!(&*self.shown, PageContents::New(new) if !new.starting()),
-            Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
             Command::Back => !self.starting() && self.step_to(true).is_some(),
@@ -2167,16 +2164,7 @@ impl Screen {
                 self.list_chose(app, chosen);
             }
             Command::Git => self.show_actions(app),
-            Command::Project => self.show_project_picker(app),
-            Command::Host => self.show_run_context(app),
             Command::Branch => self.show_branch_picker(app),
-            Command::CycleHost => {
-                let machines = self.run_on();
-                let at = machines.iter().position(|(machine, _)| *machine == self.on).unwrap_or_default();
-                if let Some((machine, folder)) = machines.into_iter().cycle().nth(at + 1) {
-                    self.move_new(app, machine, folder);
-                }
-            }
             Command::Issues => self.show_issues(app, Issues::show),
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
@@ -2410,6 +2398,12 @@ impl Screen {
                 Ask::NewHere => self.new_in_project(app),
                 Ask::Refresh => self.refresh(app),
                 Ask::ShowWorktree(on) => self.choice.show(on, &self.message_box.message),
+                Ask::NewMoved(machine) => self.new_moved(app, machine),
+                Ask::Run(command) => {
+                    if self.works(app, command) {
+                        self.run(app, command);
+                    }
+                }
             }
         }
     }
@@ -2957,7 +2951,7 @@ impl Screen {
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
         let host = key(Command::Host);
-        let shows_machine = self.on != Machine::HERE || self.run_on().len() > 1;
+        let shows_machine = self.on != Machine::HERE || self.model().run_on().len() > 1;
         let (mut left, mut right) = (Vec::new(), Vec::new());
         if shows_machine {
             left.extend(label(&self.machines.name(self.on), theme.muted, "", host, 0));
@@ -3080,46 +3074,10 @@ impl Screen {
         }
     }
 
-    fn run_on(&self) -> Vec<(Machine, String)> {
-        let Some(new) = self.new_shown() else { return Vec::new() };
-        if new.folder.is_empty() {
-            return Vec::new();
-        }
-        let mut machines: Vec<(Machine, String)> = match self.alone() {
-            true => {
-                let scratch = |machine| Some((machine, self.offered(machine)?.scratch.clone()?));
-                self.machines.all().into_iter().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
-            }
-            false => self.list.group_folders(self.on, &new.folder),
-        };
-        machines.retain(|(machine, _)| *machine != self.on);
-        machines.push((self.on, new.folder.clone()));
-        let name = |machine: Machine| self.machines.name(machine).to_lowercase();
-        machines.sort_by_key(|(machine, _)| (*machine != Machine::HERE, name(*machine)));
-        machines
-    }
-
-    fn show_run_context(&mut self, app: &App) {
-        let machines = self.run_on().into_iter().map(|(machine, _)| (machine, self.machines.name(machine).to_owned()));
-        let (machines, on) = (machines.collect(), self.on);
-        let worktree = self.offers_workspace().then(|| self.wants_worktree());
-        self.cover_with_chooser(app, None, ChooserSubject::RunOn { machines, on, worktree });
-    }
-
     /// The project the new thread shown is in, which is none while it has no folder.
     fn new_project(&self) -> Option<ProjectAt> {
         let new = self.new_shown()?;
         self.list.project_in(self.on, &new.folder).map(|project| ProjectAt::new(self.on, project.id))
-    }
-
-    /// With no project to choose, the headline adds one, as T3 Code's does.
-    fn show_project_picker(&mut self, app: &App) {
-        if !projects::any_to_choose(&self.list.pickable(self.on, None)) {
-            return self.run(app, Command::AddProject);
-        }
-        self.cover(app, DialogKind::Projects);
-        self.dialogs.borrow_mut().projects.show();
-        self.draw_over(app);
     }
 
     /// What was typed stays in the box, as T3 Code moves a draft.
@@ -3129,6 +3087,11 @@ impl Screen {
             return;
         }
         self.daemons.move_new(machine, folder);
+        self.new_moved(app, machine);
+    }
+
+    /// The page follows the new thread it shows to the machine it moved to.
+    fn new_moved(&mut self, app: &App, machine: Machine) {
         // A place chosen by hand no longer follows the default one.
         self.homing = false;
         // The menu's commands are the old daemon's, offered in its folder.
@@ -3742,26 +3705,6 @@ impl Screen {
                 }
                 if self.works(app, Command::Settings) {
                     self.open_settings(app, Some(section));
-                }
-            }
-            DialogOutcome::RunOn(machine) => {
-                self.reveal(app);
-                if let Some((machine, folder)) = self.run_on().into_iter().find(|(listed, _)| *listed == machine) {
-                    self.move_new(app, machine, folder);
-                }
-            }
-            DialogOutcome::Worktree(worktree) => {
-                self.reveal(app);
-                if self.wants_worktree() != worktree && self.works(app, Command::Worktree) {
-                    self.run(app, Command::Worktree);
-                }
-            }
-            DialogOutcome::MoveTo(project) => {
-                self.reveal(app);
-                if let Some(folder) =
-                    self.list.on(project.machine).project(project.id).map(|found| found.folder.clone())
-                {
-                    self.move_new(app, project.machine, folder);
                 }
             }
             DialogOutcome::Base(branch) => {

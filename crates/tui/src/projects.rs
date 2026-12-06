@@ -1,8 +1,10 @@
 //! A new thread's project picker, as T3 Code's headline drops one down from the project it names.
 
+use crate::chooser;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -21,10 +23,6 @@ const ASKS: &str = "Search projects...";
 /// T3 Code's picker leaves out the folder of threads without a project.
 fn choosable(project: &PickableProject) -> bool {
     project.key != GroupKey::NoProject
-}
-
-pub fn any_to_choose(offered: &[PickableProject]) -> bool {
-    offered.iter().any(choosable)
 }
 
 const KEYS: &[Hint] =
@@ -192,6 +190,10 @@ impl Dialog for ProjectPicker {
         true
     }
 
+    fn shown(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
+        self.show();
+    }
+
     fn hide(&mut self) {
         self.view.visible(false);
     }
@@ -202,7 +204,13 @@ impl Dialog for ProjectPicker {
         match chose {
             None => DialogOutcome::Draw,
             Some(ProjectChoice::Back) => DialogOutcome::Close,
-            Some(ProjectChoice::Project(project)) => DialogOutcome::MoveTo(project),
+            Some(ProjectChoice::Project(project)) => {
+                around.close();
+                if let Some(found) = around.model().project(project) {
+                    chooser::move_new(around, project.machine, found.folder);
+                }
+                DialogOutcome::Took
+            }
             Some(ProjectChoice::Add) => DialogOutcome::Run(Command::AddProject),
         }
     }
@@ -215,5 +223,27 @@ impl Dialog for ProjectPicker {
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let offered = around.list().pickable(around.on(), around.new_project());
         ProjectPicker::draw(self, app, &offered);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for ProjectPicker {
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        model.shown().is_none() && !model.unsent().starting()
+    }
+
+    /// With no project to choose, the headline adds one, as T3 Code's does.
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        match cx.model().any_project() {
+            true => cx.cover(DialogKind::Projects),
+            false => cx.queue(Ask::Run(Command::AddProject)),
+        }
     }
 }

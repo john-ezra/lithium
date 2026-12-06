@@ -564,11 +564,16 @@ impl Dialog for Chooser {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         let Some(command) = self.opening.take() else { return };
         let model = around.model();
-        let Some((selection, agent)) = choosing(&model) else { return };
         let (on, offered) = (model.on(), model.offered(model.on()));
-        let subject = match command {
-            Command::Mode => ChooserSubject::Mode { agent, selection },
-            _ => {
+        let subject = match (command, choosing(&model)) {
+            (Command::Host, _) => {
+                let machines = model.run_on().into_iter().map(|(machine, _)| (machine, model.machine_name(machine)));
+                let worktree = model.offers_worktree().then(|| wants_worktree(&model));
+                ChooserSubject::RunOn { machines: machines.collect(), on, worktree }
+            }
+            (_, None) => return,
+            (Command::Mode, Some((selection, agent))) => ChooserSubject::Mode { agent, selection },
+            (_, Some((selection, agent))) => {
                 let (agents, reported) = match model.shown().and_then(|id| model.thread(id)) {
                     Some(thread) => (vec![agent.clone()], thread.settings.model.as_deref().map(str::to_owned)),
                     None => (
@@ -603,8 +608,22 @@ impl Dialog for Chooser {
                 around.queue(Ask::Refresh);
                 DialogOutcome::Took
             }
-            Some(ChooserChoice::Machine(machine)) => DialogOutcome::RunOn(machine),
-            Some(ChooserChoice::Worktree(worktree)) => DialogOutcome::Worktree(worktree),
+            Some(ChooserChoice::Machine(machine)) => {
+                around.close();
+                let run_on = around.model().run_on();
+                if let Some((machine, folder)) = run_on.into_iter().find(|(listed, _)| *listed == machine) {
+                    move_new(around, machine, folder);
+                }
+                DialogOutcome::Took
+            }
+            Some(ChooserChoice::Worktree(worktree)) => {
+                around.close();
+                let model = around.model();
+                if wants_worktree(&model) != worktree && self.available(app, Command::Worktree, &model) {
+                    want_worktree(around, worktree);
+                }
+                DialogOutcome::Took
+            }
             Some(ChooserChoice::Back) if self.defaults.take().is_some() => DialogOutcome::Settings(None),
             Some(ChooserChoice::Back) => DialogOutcome::Close,
             Some(ChooserChoice::Defaults(defaults)) => {
@@ -643,6 +662,7 @@ impl Feature for Chooser {
                 choosing(model).is_some() && (model.shown().is_none() || model.allows(Action::Send))
             }
             Command::Worktree => !model.unsent().starting() && model.offers_worktree(),
+            Command::Host | Command::CycleHost => !model.unsent().starting() && model.run_on().len() > 1,
             _ => false,
         }
     }
@@ -655,15 +675,25 @@ impl Feature for Chooser {
     }
 
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
-        if command == Command::Worktree {
-            let wants = !wants_worktree(&cx.model());
-            cx.daemons().unsent_mut().want_worktree(wants);
-            cx.queue(Ask::ShowWorktree(wants));
-            return cx.queue(Ask::Refresh);
-        }
-        if choosing(&cx.model()).is_some() {
-            self.opening = Some(command);
-            cx.cover(DialogKind::Chooser);
+        match command {
+            Command::Worktree => want_worktree(cx, !wants_worktree(&cx.model())),
+            Command::CycleHost => {
+                let model = cx.model();
+                let machines = model.run_on();
+                let at = machines.iter().position(|(machine, _)| *machine == model.on()).unwrap_or_default();
+                if let Some((machine, folder)) = machines.into_iter().cycle().nth(at + 1) {
+                    move_new(cx, machine, folder);
+                }
+            }
+            Command::Host => {
+                self.opening = Some(command);
+                cx.cover(DialogKind::Chooser);
+            }
+            _ if choosing(&cx.model()).is_some() => {
+                self.opening = Some(command);
+                cx.cover(DialogKind::Chooser);
+            }
+            _ => {}
         }
     }
 }
@@ -676,6 +706,24 @@ fn choosing(model: &feature::Model) -> Option<(Selection, String)> {
 
 fn wants_worktree(model: &feature::Model) -> bool {
     model.shown().is_none() && model.unsent().new_thread().worktree
+}
+
+fn want_worktree(cx: &mut (impl Context + ?Sized), wants: bool) {
+    cx.daemons().unsent_mut().want_worktree(wants);
+    cx.queue(Ask::ShowWorktree(wants));
+    cx.queue(Ask::Refresh);
+}
+
+/// The new thread the page shows moves to `folder` on `machine`, keeping what was typed, as T3 Code moves a draft, and
+/// the page follows it. Not where it is already, nor while it starts.
+pub fn move_new(cx: &mut (impl Context + ?Sized), machine: Machine, folder: String) {
+    let model = cx.model();
+    let here = (model.on(), model.unsent().new_thread().folder.clone());
+    if model.shown().is_some() || model.unsent().starting() || (machine, folder.as_str()) == (here.0, here.1.as_str()) {
+        return;
+    }
+    cx.daemons().move_new(machine, folder);
+    cx.queue(Ask::NewMoved(machine));
 }
 
 /// The thread shown takes the choice from its next message, or the new thread takes the part chosen.

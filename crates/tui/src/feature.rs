@@ -14,10 +14,10 @@ use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, Selection, Thread};
+use lithium_protocol::{Action, ClientMessage, DaemonMessage, Project, Selection, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -161,6 +161,27 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Where the new thread the page shows could run, with its folder on each machine; nothing for a thread.
+    pub fn run_on(&self) -> Vec<(Machine, String)> {
+        if self.shown.is_some() {
+            return Vec::new();
+        }
+        self.daemons.run_on(self.on)
+    }
+
+    pub fn machine_name(&self, machine: Machine) -> String {
+        self.daemons.machines().name(machine)
+    }
+
+    pub fn project(&self, at: ProjectAt) -> Option<Project> {
+        self.daemons.project(at)
+    }
+
+    /// Whether any machine has a project to choose.
+    pub fn any_project(&self) -> bool {
+        self.daemons.any_project()
+    }
+
     /// Whether the page shows a new thread that can start in a new worktree.
     pub fn offers_worktree(&self) -> bool {
         self.shown.is_none() && self.daemons.offers_worktree(self.on)
@@ -229,6 +250,10 @@ pub enum Ask {
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
+    /// The new thread the page shows moved to the machine, and the page follows it there.
+    NewMoved(Machine),
+    /// The command runs, where it applies.
+    Run(Command),
 }
 
 /// Lent to a feature for one call.

@@ -927,18 +927,6 @@ impl List {
         projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
     }
 
-    pub fn group_folders(&self, machine: Machine, folder: &str) -> Vec<(Machine, String)> {
-        let at = self.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
-        let Some(group) = at.and_then(|(at, _)| self.group(self.key_of(*at)?)) else { return Vec::new() };
-        let mut folders: Vec<(Machine, String)> = Vec::new();
-        for (at, project) in group.members() {
-            if folders.iter().all(|(listed, _)| *listed != at.machine) {
-                folders.push((at.machine, project.folder.clone()));
-            }
-        }
-        folders
-    }
-
     pub fn choose_project(&mut self, id: ProjectAt) {
         self.cursor = self.key_of(id).map(Spot::Project);
     }

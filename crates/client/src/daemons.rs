@@ -7,10 +7,10 @@
 use crate::catch_up::same;
 use crate::comments::{self, MessageContext};
 use crate::drafts::Drafts;
-use crate::group::Grouping;
+use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_request};
-use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
+use crate::machine::{self, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread;
 use crate::unsent::{
@@ -920,9 +920,65 @@ impl Daemons {
     /// Of the project the new thread on `machine` is in, if any.
     fn new_defaults(&self, machine: Machine) -> Defaults {
         let folder = &self.unsent.new_thread().folder;
-        let projects = self.each.get(&machine).map(|daemon| daemon.projects.values());
-        let project = projects.and_then(|mut projects| projects.find(|project| project.folder == *folder));
-        project.map(|project| project.defaults.clone()).unwrap_or_default()
+        let project = self.projects().find(|(at, project)| at.machine == machine && project.folder == *folder);
+        project.map(|(_, project)| project.defaults.clone()).unwrap_or_default()
+    }
+
+    /// Every machine's, as its daemon last listed them.
+    fn projects(&self) -> impl Iterator<Item = (ProjectAt, &Project)> {
+        let each = self.each.iter();
+        each.flat_map(|(machine, daemon)| {
+            daemon.projects.values().map(|project| (ProjectAt::new(*machine, project.id), project))
+        })
+    }
+
+    pub fn project(&self, at: ProjectAt) -> Option<Project> {
+        self.each.get(&at.machine)?.projects.get(&at.id).cloned()
+    }
+
+    /// Whether any machine has a project besides the one it keeps threads without a project in.
+    pub fn any_project(&self) -> bool {
+        self.projects().any(|(at, project)| self.grouping.key_of(at, &project.folder) != GroupKey::NoProject)
+    }
+
+    /// Where the new thread on `machine` could run instead: each machine with a project of the same repository, or,
+    /// out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s own
+    /// among them, this machine first and the rest by name.
+    pub fn run_on(&self, machine: Machine) -> Vec<(Machine, String)> {
+        let folder = self.unsent.new_thread().folder.clone();
+        if folder.is_empty() {
+            return Vec::new();
+        }
+        let mut machines: Vec<(Machine, String)> = match self.offers.scratch_is(machine, &folder) {
+            true => {
+                let scratch = |machine| Some((machine, self.offered(machine)?.scratch?));
+                self.machines.all().into_iter().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
+            }
+            false => self.group_folders(machine, &folder),
+        };
+        machines.retain(|(other, _)| *other != machine);
+        machines.push((machine, folder));
+        let name = |machine: Machine| self.machines.name(machine).to_lowercase();
+        machines.sort_by_key(|(machine, _)| (*machine != Machine::HERE, name(*machine)));
+        machines
+    }
+
+    /// The folder of each machine's project in the group of the one in `folder` on `machine`, the first of each by
+    /// where it is.
+    fn group_folders(&self, machine: Machine, folder: &str) -> Vec<(Machine, String)> {
+        let found = self.projects().find(|(at, project)| at.machine == machine && project.folder == folder);
+        let Some((at, _)) = found else { return Vec::new() };
+        let key = self.grouping.key_of(at, folder);
+        let mut members: Vec<(ProjectAt, &Project)> =
+            self.projects().filter(|(at, project)| self.grouping.key_of(*at, &project.folder) == key).collect();
+        members.sort_unstable_by_key(|(at, _)| *at);
+        let mut folders: Vec<(Machine, String)> = Vec::new();
+        for (at, project) in members {
+            if folders.iter().all(|(listed, _)| *listed != at.machine) {
+                folders.push((at.machine, project.folder.clone()));
+            }
+        }
+        folders
     }
 
     /// What the thread's next message would run on: what was chosen for it here, or else what the last message waiting
