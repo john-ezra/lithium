@@ -18,7 +18,6 @@ pub enum PendingRequest {
         from: Option<Machine>,
     },
     Delete(ThreadId),
-    NoProject,
     SetActions,
 }
 

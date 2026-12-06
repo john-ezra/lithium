@@ -261,9 +261,9 @@ const fn in_list(entry: CommandEntry) -> CommandEntry {
 pub const COMMANDS: &[CommandEntry] = &[
     owned(Owner::Shell, unlisted(entry(Command::Palette, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     owned(Owner::Shell, reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"])))),
-    in_list(entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
+    in_list(owned(Owner::List, entry(Command::NewThread, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
     owned(Owner::MessageBox, first(entry(Command::NewLocal, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
-    in_list(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
+    in_list(owned(Owner::List, entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]))),
     owned(Owner::Conversation, reaching(Reach::SIDE_CHAT, on_button(after_find(entry(Command::Stop, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]))))),
     owned(Owner::MessageBox, first(entry(Command::Kept, "composer.restoreKept", &["alt+r"], CommandPlace::PageOrList, "kept", "Put back what was kept", &["kept", "draft", "restore"]))),
     owned(Owner::MessageBox, after_find(unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], CommandPlace::Page, "queue", "Queue message", &["queue", "send later"])))),

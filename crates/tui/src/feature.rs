@@ -212,6 +212,11 @@ impl<'a> Model<'a> {
         self.daemons.run_on(self.on)
     }
 
+    /// Where a thread without a project would start, as one can only once the page's new thread is not starting.
+    pub fn starts_alone(&self) -> Option<Machine> {
+        if self.starting { None } else { self.daemons.starts_alone(self.on) }
+    }
+
     pub fn machine_name(&self, machine: Machine) -> String {
         self.daemons.machines().name(machine)
     }
