@@ -22,3 +22,9 @@ pub use lithium_protocol::{
     ThreadNotLoaded, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload, Verdict, Writer,
     checks_standing, folded,
 };
+
+/// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the
+/// list above, since a schedule's [`RunStatus`] has the same name.
+pub mod runs {
+    pub use lithium_protocol::runs::{Run, RunStatus, is_message};
+}
