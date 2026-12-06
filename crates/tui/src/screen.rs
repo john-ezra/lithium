@@ -6057,7 +6057,7 @@ impl Screen {
     }
 
     fn ask_repositories(&mut self, machine: Machine) {
-        let ticket = self.daemons.request(machine, ClientMessage::Repositories);
+        let ticket = self.daemons.ask_repositories(machine);
         self.list.asking_repositories(machine, ticket);
     }
 

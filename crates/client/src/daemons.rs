@@ -7,6 +7,7 @@
 use crate::catch_up::same;
 use crate::comments::{self, MessageContext};
 use crate::drafts::Drafts;
+use crate::group::Grouping;
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_request};
 use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
@@ -39,6 +40,7 @@ pub struct Daemons {
     /// while asking, so that a view reading the session can ask through it.
     asked: RefCell<HashMap<Machine, HashMap<RequestId, Awaited>>>,
     unsent: Unsent,
+    grouping: Grouping,
 }
 
 #[derive(Default)]
@@ -232,6 +234,11 @@ impl Offers {
         self.0.borrow().get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
     }
 
+    /// Whether `folder` is the one the machine's daemon keeps threads without a project in.
+    pub fn scratch_is(&self, machine: Machine, folder: &str) -> bool {
+        self.0.borrow().get(&machine).and_then(|offer| offer.scratch.as_deref()) == Some(folder)
+    }
+
     fn change<T>(&self, machine: Machine, change: impl FnOnce(&mut DaemonOffer) -> T) -> T {
         change(self.0.borrow_mut().entry(machine).or_default())
     }
@@ -312,11 +319,13 @@ impl Daemons {
     /// `inbox` is the one `transport` tells what it hears.
     /// `drafts` keeps each thread's draft past the app.
     pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines, drafts: Drafts) -> Self {
+        let offers = Offers::default();
         Self {
             transport: RefCell::new(transport),
             inbox,
             each: HashMap::new(),
-            offers: Offers::default(),
+            grouping: Grouping::new(offers.clone()),
+            offers,
             models: Catalog::default(),
             machines,
             asked: RefCell::default(),
@@ -603,9 +612,15 @@ impl Daemons {
             | DaemonMessage::NoFile { .. }
             | DaemonMessage::Linear { .. }
             | DaemonMessage::ScheduleActed { .. }
-            | DaemonMessage::Repositories { .. }
             | DaemonMessage::Terminal { .. } => match request {
                 Some(request) => ReceiveOutcome::Requested(Ticket::of(request)),
+                None => ReceiveOutcome::Nothing,
+            },
+            DaemonMessage::Repositories { projects } => match request {
+                Some(request) => {
+                    self.grouping.answered(machine, Ticket::of(request), projects);
+                    ReceiveOutcome::Requested(Ticket::of(request))
+                }
                 None => ReceiveOutcome::Nothing,
             },
             // Of another machine's daemon's pairings, which this one has no say in.
@@ -1195,6 +1210,7 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
+        self.grouping.forget(machine);
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
@@ -1230,6 +1246,19 @@ impl Daemons {
     }
 
     /// Shared with whatever names a machine.
+    /// Which projects are one, as the daemons last said.
+    pub fn grouping(&self) -> Grouping {
+        self.grouping.clone()
+    }
+
+    /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
+    /// The ticket is the one its answer comes back under.
+    pub fn ask_repositories(&self, machine: Machine) -> Option<Ticket> {
+        let ticket = self.request(machine, ClientMessage::Repositories);
+        self.grouping.asking(machine, ticket);
+        ticket
+    }
+
     pub fn machines(&self) -> Machines {
         self.machines.clone()
     }
