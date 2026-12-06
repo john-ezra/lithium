@@ -873,7 +873,7 @@ impl List {
     }
 
     fn group(&self, key: GroupKey) -> Option<Group<'_>> {
-        self.groups().into_iter().find(|group| group.key == key)
+        group::group(&self.projects, &self.grouping, key)
     }
 
     fn acts_on(&self, key: GroupKey, machine: Machine) -> Option<(ProjectAt, &Project)> {

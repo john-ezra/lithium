@@ -133,3 +133,11 @@ pub fn groups<'a>(projects: &'a HashMap<ProjectAt, Project>, grouping: &Grouping
     groups.sort_unstable_by(Group::comes_before);
     groups
 }
+
+/// The group of that key, gathered alone, as [`groups`] would hold it.
+pub fn group<'a>(projects: &'a HashMap<ProjectAt, Project>, grouping: &Grouping, key: GroupKey) -> Option<Group<'a>> {
+    let of_it = projects.iter().filter(|(at, project)| grouping.key_of(**at, project) == key);
+    let mut members: Vec<_> = of_it.map(|(at, project)| (*at, project)).collect();
+    members.sort_unstable_by_key(|(at, _)| *at);
+    (!members.is_empty()).then_some(Group { key, members })
+}
