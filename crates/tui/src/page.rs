@@ -203,7 +203,8 @@ pub struct Page {
 
 /// What the page draws from that is worked out by the shell, once for each time it is drawn.
 pub struct PageFacts {
-    /// The key of each command the page names, where the command works and its key is its own.
+    /// The key of each command [`Page::named_commands`] gives and of [`Self::halts`], where the command works and its
+    /// key is its own.
     pub keys: HashMap<Command, String>,
     /// The command the table puts on the send button that stands in for sending now, as stopping a turn does.
     pub halts: Option<Command>,

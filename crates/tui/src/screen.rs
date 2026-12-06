@@ -2171,7 +2171,7 @@ impl Screen {
         }
     }
 
-    /// What the page draws from of the screen's.
+    /// What the page draws from that only the screen knows.
     fn page_facts(&self, app: &App, detailed: bool) -> PageFacts {
         let works = |command| self.works(app, command);
         let bindings = self.keys.borrow();
