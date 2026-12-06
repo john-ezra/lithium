@@ -4,7 +4,6 @@
 use crate::companions::Opened;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
-use lithium_client::daemons::SubmittedMessage;
 use lithium_client::machine::Machine;
 use lithium_protocol::{ProjectId, ThreadId};
 use std::cell::RefCell;
@@ -12,27 +11,20 @@ use std::rc::Weak;
 
 pub enum PendingRequest {
     Thread(ThreadId),
-    Start,
     /// Whose answers go to the feature `by`, through [`crate::feature::Feature::heard`]: from the daemon on `from`, or,
     /// with none, from the group.
     Heard {
         by: Instance,
         from: Option<Machine>,
     },
-    SideChat(Box<SideChatStart>),
+    /// Beside that thread.
+    SideChat(ThreadId),
     Delete(ThreadId),
     NoProject,
     SetDefaults,
     SetActions,
     RemoveProject(ProjectId),
     ChangeAccount,
-}
-
-/// A side chat asked for beside `parent`, with the message it is sent first, as T3 Code sends it before showing the side
-/// chat.
-pub struct SideChatStart {
-    pub parent: ThreadId,
-    pub first: Option<SubmittedMessage>,
 }
 
 /// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.
