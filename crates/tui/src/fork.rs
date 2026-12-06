@@ -12,7 +12,7 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, ItemId, SendId, Thread, ThreadId};
+use lithium_protocol::{Action, DaemonMessage, ItemId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -172,11 +172,11 @@ impl Dialog for Fork {
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Fork::key(self, app, key, back) {
             Some(ForkChoice::Fork { thread, reply }) => {
-                let send_id = SendId::new().expect("the system has randomness");
-                let fork = ClientMessage::Fork { thread, reply, send_id };
+                let at = ThreadAt::new(around.on(), thread);
                 if around.reachable()
-                    && let Some(ticket) = around.ask(around.on(), fork)
+                    && let Ok(ticket) = around.daemons().fork_thread(at, reply)
                 {
+                    around.hear(ticket);
                     self.asked.push((ticket, thread));
                 }
                 DialogOutcome::Close

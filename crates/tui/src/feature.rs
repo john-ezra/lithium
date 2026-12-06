@@ -445,23 +445,6 @@ pub trait Context {
         self.model().daemons.send(machine, message)
     }
 
-    /// Of a message the daemon answers once, the ticket its answer comes back to [`Feature::heard`] under, once handed
-    /// to the link.
-    fn ask(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
-        let ticket = self.model().daemons.ask(machine, message)?;
-        self.queue(Ask::Hear(ticket, Some(machine)));
-        Some(ticket)
-    }
-
-    /// The ticket the request's answer comes back to [`Feature::heard`] under, once handed to the link. Only its first
-    /// answer comes, as most requests are answered once; one answered as it goes asks for each answer after with
-    /// [`Context::keep_hearing`].
-    fn request(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
-        let ticket = self.model().daemons.request(machine, message)?;
-        self.queue(Ask::Hear(ticket, Some(machine)));
-        Some(ticket)
-    }
-
     /// The next answer under the ticket a command gave out comes to [`Feature::heard`], or, should the link to its
     /// machine drop first, [`Answer::Dropped`].
     fn hear(&mut self, ticket: Ticket) {
@@ -480,8 +463,8 @@ pub trait Context {
         self.queue(Ask::StopHearing(ticket));
     }
 
-    /// As [`Context::ask`], and the project shows as being removed, wherever it is read, until the daemon answers.
-    /// `named` is the name it shows by, which the removal is said under.
+    /// The ticket its answer comes back to [`Feature::heard`] under, once handed to the link, and the project shows as being
+    /// removed, wherever it is read, until the daemon answers. `named` is the name it shows by, which the removal is said under.
     fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
         let ticket = self.model().daemons.remove_project(project, named)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
