@@ -15,8 +15,9 @@ use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
+use lithium_protocol::{Action, ClientMessage, DaemonMessage, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -126,6 +127,26 @@ impl<'a> Model<'a> {
     pub fn unsettled(&self, id: ThreadAt) -> bool {
         self.daemons.unsettled(id)
     }
+
+    /// As the copy of the thread shown says; nothing where no thread shows.
+    pub fn allows(&self, action: Action) -> bool {
+        self.shown.and_then(|id| self.thread(id)).is_some_and(|thread| thread.allows(action))
+    }
+
+    /// What is typed and kept that no daemon has taken.
+    pub fn unsent(&self) -> &'a Unsent {
+        self.daemons.unsent()
+    }
+
+    /// Whose draft the page's box holds.
+    pub fn page(&self) -> DraftOf {
+        self.shown.map_or(DraftOf::New, DraftOf::Thread)
+    }
+
+    /// What the page's box holds, as the library has it.
+    pub fn draft(&self) -> Arc<Draft> {
+        self.unsent().draft(self.page())
+    }
 }
 
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
@@ -160,16 +181,31 @@ pub enum Ask {
     },
     /// Said on the page, under its bar.
     Note(String),
-    /// What the page's message box holds changed, as though typed.
+    /// What the page's message box holds changed, as though typed, and the panes that show what goes with it are drawn
+    /// again.
     Typed,
     /// What comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with none,
     /// from the group.
     Hear(Ticket, Option<Machine>),
+    /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
+    /// thread's page follows once it has.
+    Start {
+        then_new: bool,
+    },
+    /// The project of the page shown is the one last used.
+    UseProject,
+    /// What the page says under its bar goes.
+    ClearNotes,
+    /// A new thread's page, in the project of the page shown.
+    NewHere,
 }
 
 /// Lent to a feature for one call.
 pub trait Context {
     fn model(&self) -> Model<'_>;
+
+    /// Changes what the library holds through its commands.
+    fn daemons(&mut self) -> &mut Daemons;
 
     fn queue(&mut self, ask: Ask);
 
@@ -224,13 +260,17 @@ pub trait Context {
 
 /// A context of its own, for a feature lent out of the screen while the screen holds it.
 pub struct Lent<'a> {
-    model: Model<'a>,
+    daemons: &'a mut Daemons,
+    on: Machine,
+    shown: Option<ThreadAt>,
+    has_keys: bool,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
-    pub fn new(model: Model<'a>) -> Self {
-        Self { model, asks: Vec::new() }
+    /// As [`Model::new`].
+    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
+        Self { daemons, on, shown, has_keys, asks: Vec::new() }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -240,7 +280,11 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        self.model
+        Model::new(self.daemons, self.on, self.shown, self.has_keys)
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.daemons
     }
 
     fn queue(&mut self, ask: Ask) {
@@ -263,6 +307,10 @@ impl<'c> At<'c> {
 impl Context for At<'_> {
     fn model(&self) -> Model<'_> {
         self.around.model().at(self.on)
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.around.daemons()
     }
 
     fn queue(&mut self, ask: Ask) {

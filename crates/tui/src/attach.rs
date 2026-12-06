@@ -4,6 +4,7 @@
 
 use lithium_protocol::{Attachment, Bytes, Upload};
 use opentui::native::ClipboardOutcome;
+use opentui::prelude::App;
 use std::path::{Path, PathBuf};
 
 const MIB: usize = 1024 * 1024;
@@ -237,4 +238,14 @@ fn clipboard(outcome: ClipboardOutcome) -> Result<(String, Vec<u8>), String> {
         }
     };
     Err(format!("No image was attached: {why}."))
+}
+
+/// What the clipboard held, as [`clip`] asked for it.
+pub struct Clipped(pub ClipboardOutcome);
+
+/// The clipboard's image is asked for, and comes back to the app as [`Clipped`].
+pub fn clip(app: &App) {
+    app.read_clipboard_as(&CLIPBOARD_IMAGES, |cx, outcome| {
+        let _ = cx.app().proxy().send(Clipped(outcome));
+    });
 }

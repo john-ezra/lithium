@@ -32,7 +32,7 @@ use crate::list::{
 };
 use crate::machines_page;
 use crate::menu;
-use crate::message_box::MessageBox;
+use crate::message_box::{self, MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
 use crate::page;
@@ -58,7 +58,7 @@ use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
-use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp, Whose};
+use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, Defaults, GitStanding, Head, ItemId,
@@ -66,7 +66,7 @@ use lithium_protocol::{
     TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
-use opentui::native::{ClipboardOutcome, WrapMode};
+use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, Ref, RefCell};
@@ -83,14 +83,14 @@ macro_rules! around {
     ($screen:ident, $keys_in:expr) => {
         companions::PaneSurroundings {
             on: $screen.on,
+            page: $screen.daemons.unsent().draft(page_of($screen.on, &$screen.shown)),
             shown: &$screen.shown,
-            daemons: &$screen.daemons,
+            daemons: &mut $screen.daemons,
             list: &$screen.list,
             panes: &$screen.panes,
             keys_in: $keys_in,
             now: &*$screen.now,
             home: $screen.home.as_deref(),
-            page: $screen.daemons.unsent().draft(page_of($screen.on, &$screen.shown)),
             asks: Vec::new(),
         }
     };
@@ -169,7 +169,8 @@ pub fn build(
     let clicks = Clicks::default();
     let footer = composer::Row::new(app, &clicks);
     footer.view.padding_edge(Edge::Top, page::FOOTER_ROWS - 1);
-    let message_box = MessageBox::new(app, message.clone(), &lane, &clicks, [&subagent_bar, &footer.view]);
+    let message_box =
+        MessageBox::new(app, message.clone(), &lane, &clicks, [&subagent_bar, &footer.view], home.clone());
     let composer =
         View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box.view);
     let strip = composer::Row::new(app, &clicks);
@@ -483,7 +484,10 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, Clipped(outcome): &Clipped| screen.borrow_mut().clipped(cx.app(), outcome.clone())
+        move |cx, attach::Clipped(outcome): &attach::Clipped| {
+            let outcome = outcome.clone();
+            screen.borrow_mut().box_acts(cx.app(), |message_box, cx| message_box.clipped(outcome, cx));
+        }
     });
     app.on_message({
         let screen = screen.clone();
@@ -611,7 +615,10 @@ pub fn build(
             }
         }
     });
-    message.on_submit(move |cx, text| screen.borrow_mut().send_typed(cx.app(), text, SendMode::Steering));
+    message.on_submit(move |cx, _| {
+        let app = cx.app();
+        screen.borrow_mut().box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
+    });
     message.focus();
 }
 
@@ -653,8 +660,6 @@ enum FollowUp {
     Press(KeyEvent),
     Draw,
 }
-
-struct Clipped(ClipboardOutcome);
 
 /// Sent once [`REWIND_WITHIN`] has passed since a rewind of a thread to before a message was asked.
 struct RewindLate(ThreadAt, ItemId);
@@ -872,13 +877,6 @@ fn ordered(command: Command, order: PageOrder) -> bool {
 
 /// As tmux's resize-pane keys with alt move an edge.
 const RESIZE_STEP: u16 = 5;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SendMode {
-    Steering,
-    Queued,
-    ThenNew,
-}
 
 const RUNS_ALONE: &str = "Runs on its own";
 
@@ -1491,8 +1489,12 @@ impl Screen {
         };
         // As T3 Code lets a side chat command win over a request that would take the words as its answer.
         let text = self.message_box.text();
-        if key.matches("enter") && self.editing().is_none() && self.side_chats() && side_command(&text).is_some() {
-            self.send_typed(app, &text, SendMode::Steering);
+        if key.matches("enter")
+            && self.editing().is_none()
+            && self.side_chats()
+            && message_box::side_command(&text).is_some()
+        {
+            self.box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
             return true;
         }
         let words = key.matches("enter") && !text.trim().is_empty();
@@ -1502,7 +1504,8 @@ impl Screen {
             return true;
         }
         let conversation = conversation.clone();
-        let mut cx = Lent::new(self.model());
+        let shown = self.shown_id();
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true);
         let took = conversation.borrow_mut().key(app, key, &mut cx);
         let asks = cx.done();
         let direction = match () {
@@ -1719,7 +1722,8 @@ impl Screen {
         }
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let conversation = conversation.clone();
-        let mut cx = Lent::new(self.model());
+        let shown = self.shown_id();
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true);
         let took = conversation.borrow_mut().point(app, row, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
@@ -1927,7 +1931,6 @@ impl Screen {
             PageContents::New(_) => None,
         };
         let views = self.has_views();
-        let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let choosing = self.to_start();
         let takes = thread.as_ref().is_some_and(|conversation| conversation.thread().allows(Action::Send));
         if self.lists(command) {
@@ -1942,7 +1945,6 @@ impl Screen {
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
-            Command::Kept => self.daemons.unsent().kept_count() > 0,
             Command::Changes => self.has_changes(),
             Command::PullRequest => views && self.current_pull_request().is_some(),
             Command::Terminal => views,
@@ -1960,7 +1962,6 @@ impl Screen {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
             }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
-            Command::SideChat => self.side_chats(),
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
                 self.columns.details > 0 && previous()
@@ -1981,11 +1982,6 @@ impl Screen {
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
-            Command::Image => self.message_box.attaching(editing),
-            Command::Queue => reachable && takes && !editing,
-            Command::SendNow | Command::EditQueued => reachable && takes,
-            Command::SendInBackground => reachable && choosing && self.typed_any(),
-            Command::SendAndNew => reachable && takes && !editing && self.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),
@@ -2115,7 +2111,6 @@ impl Screen {
                     }
                 }
             }
-            Command::Kept => self.take_kept(app),
             Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone() {
@@ -2172,10 +2167,6 @@ impl Screen {
                     page.scroll(scroll);
                 }
             }
-            Command::SideChat => {
-                let text = self.message_box.text();
-                self.start_side_chat(app, &text);
-            }
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
                 self.draw(app);
@@ -2205,23 +2196,6 @@ impl Screen {
                 }
             }
             Command::Issues => self.show_issues(app, Issues::show),
-            Command::Image => Self::clip(app),
-            Command::EditQueued => {
-                let Some(shown) = self.shown_id() else { return };
-                if let Some(text) = self.daemons.edit_next(shown) {
-                    self.edit_shown(app, &text);
-                    self.refresh(app);
-                }
-            }
-            Command::SendNow => self.send_now(app),
-            Command::Queue => {
-                let text = self.message_box.text();
-                self.send_typed(app, &text, SendMode::Queued);
-            }
-            Command::SendAndNew | Command::SendInBackground => {
-                let text = self.message_box.text();
-                self.send_typed(app, &text, SendMode::ThenNew);
-            }
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
                     self.stepping = Some(to);
@@ -2356,7 +2330,7 @@ impl Screen {
     fn act_in(&mut self, app: &App, instance: &Instance, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) -> bool {
         let Some(pane) = self.placing(instance) else { return false };
         let (shown, has_keys) = (self.shown_id(), self.has_keys(instance));
-        let mut cx = Lent::new(Model::new(&self.daemons, self.on, shown, has_keys));
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys);
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -2384,6 +2358,16 @@ impl Screen {
             self.draw_again(app, instance, pane);
         }
         acted
+    }
+
+    /// Lends the message box a context as it takes what is typed in it or what it asked for, and draws it again.
+    fn box_acts(&mut self, app: &App, act: impl FnOnce(&mut MessageBox, &mut dyn Context)) {
+        let (shown, has_keys) = (self.shown_id(), self.has_keys(&Instance::MessageBox));
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys);
+        act(&mut self.message_box, &mut cx);
+        let asks = cx.done();
+        self.carry_out(app, &Instance::MessageBox, asks);
+        self.draw_again(app, &Instance::MessageBox, None);
     }
 
     /// What the feature itself shows, and the page's bar and keys, which name what it can do.
@@ -2430,10 +2414,17 @@ impl Screen {
                     self.note(note);
                     self.refresh(app);
                 }
-                Ask::Typed => self.follow_box(app, false),
+                Ask::Typed => {
+                    self.follow_box(app, false);
+                    self.draw_companions(app);
+                }
                 Ask::Hear(ticket, machine) => {
                     self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
                 }
+                Ask::Start { then_new } => self.start_new(app, then_new),
+                Ask::UseProject => self.use_project(),
+                Ask::ClearNotes => self.notes.clear(),
+                Ask::NewHere => self.new_in_project(app),
             }
         }
     }
@@ -2482,20 +2473,6 @@ impl Screen {
         self.history_at = self.history.len() - 1;
     }
 
-    fn clip(app: &App) {
-        app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
-            let _ = cx.app().proxy().send(Clipped(outcome));
-        });
-    }
-
-    fn clipped(&mut self, app: &App, outcome: ClipboardOutcome) {
-        match attach::clipboard_image(outcome, &self.page().files) {
-            Ok(file) => self.daemons.unsent_mut().attach(page_of(self.on, &self.shown), vec![file]),
-            Err(why) => self.note(why),
-        }
-        self.refresh(app);
-    }
-
     /// Says whether it attached the text, or what it named, in place of typing it in.
     fn paste(&mut self, app: &App, text: &str) -> bool {
         if self.editing().is_some() {
@@ -2503,7 +2480,7 @@ impl Screen {
         }
         // A terminal's paste carries only text, so with an image on the clipboard some send an empty paste.
         if text.is_empty() {
-            Self::clip(app);
+            attach::clip(app);
             return true;
         }
         let files = match attach::pasted(text, &self.page().files, self.home.as_deref()) {
@@ -2568,9 +2545,13 @@ impl Screen {
     /// page's, for the thread it shows or a new one, and each side chat's pane's.
     fn follow_typed(&mut self, app: &App) {
         let typed = self.message_box.text();
-        self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), &typed);
+        let page = page_of(self.on, &self.shown);
+        self.daemons.unsent_mut().type_in(page, &typed);
         if let PageContents::Thread(conversation) = &*self.shown {
-            conversation.borrow_mut().set_typed(app, typed);
+            let editing = self.daemons.unsent().draft(page).edit.as_ref().map(|edit| edit.message);
+            let mut conversation = conversation.borrow_mut();
+            conversation.set_editing(app, editing);
+            conversation.set_typed(app, typed);
         }
         let panes = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
         let panes: Vec<_> =
@@ -2803,8 +2784,9 @@ impl Screen {
         self.others.set_text(said.unwrap_or_default());
         self.lay_out(app, about.as_deref(), notice, cued, session);
         if !self.companions.terminals().is_empty() {
-            let (around, drawing) = (self.pane_surroundings(), self.drawing(app));
-            for page in self.companions.terminals().values() {
+            let drawing = self.drawing(app);
+            let (companions, around) = self.lend_panes();
+            for page in companions.terminals().values() {
                 page.draw_around(app, &around, &drawing);
             }
         }
@@ -3229,19 +3211,8 @@ impl Screen {
             None if !self.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
             None => None,
         };
-        let kept = self.daemons.unsent().next_kept().map(|whose| {
-            let whose = self.whose(app, &whose);
-            let more = match self.daemons.unsent().kept_count() - 1 {
-                0 => String::new(),
-                1 => " 1 more is kept after it.".to_owned(),
-                more => format!(" {more} more are kept after it."),
-            };
-            let puts = match self.keys.borrow().key_of(Command::Kept, |command| self.works(app, command)) {
-                Some(key) => format!(" {key} puts it in the box."),
-                None => String::new(),
-            };
-            format!("Kept: what you had typed for {whose}.{puts}{more}")
-        });
+        let key = || self.keys.borrow().key_of(Command::Kept, |command| self.works(app, command));
+        let kept = self.message_box.kept_said(app, self.daemons.unsent(), key);
         let about: Vec<String> =
             link.into_iter().chain(self.list.not_listed(app)).chain(self.notes.iter().cloned()).chain(kept).collect();
         (!about.is_empty()).then(|| about.join("\n"))
@@ -4169,7 +4140,7 @@ impl Screen {
     }
 
     fn side_chats(&self) -> bool {
-        self.reachable() && !self.starting() && self.shown_allows(Action::SideChat)
+        message_box::side_chats(&self.model())
     }
 
     /// As the copy of the thread shown says; nothing where no thread shows.
@@ -4200,19 +4171,6 @@ impl Screen {
     fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
         let delete = ClientMessage::Delete { thread: id.id, remove_worktree: false };
         self.up(id.machine) && self.ask_daemon(id.machine, delete, PendingRequest::Delete(id.id))
-    }
-
-    /// Starts a side chat beside the thread shown, with `text`, and what the box carries, as its first message. The box
-    /// empties, as what it held was that message or the command that asked for the side chat.
-    fn start_side_chat(&mut self, app: &App, text: &str) {
-        let Some(parent) = self.shown_id().filter(|_| self.side_chats()) else { return };
-        match self.daemons.side_chat(parent, text) {
-            Ok(Some(ticket)) => _ = self.asked.insert(ticket, PendingRequest::SideChat(parent.id)),
-            Ok(None) => return self.note("Cannot start a side chat: the daemon cannot be reached.".to_owned()),
-            Err(error) => return self.note(format!("Not started, as the system gave nothing to name it by: {error}.")),
-        }
-        self.show_page_draft();
-        self.refresh(app);
     }
 
     fn rewinding_shown(&self) -> bool {
@@ -4527,8 +4485,10 @@ impl Screen {
                 && let Ok(mut screen) = screen.try_borrow_mut()
             {
                 screen.follow_typed(cx.app());
-                if let Some(pane) = screen.companions.children().get(&id) {
-                    pane.draw_around(cx.app(), &screen.pane_surroundings(), &screen.drawing(cx.app()));
+                let drawing = screen.drawing(cx.app());
+                let (companions, around) = screen.lend_panes();
+                if let Some(pane) = companions.children().get(&id) {
+                    pane.draw_around(cx.app(), &around, &drawing);
                 }
             }
         });
@@ -5045,11 +5005,6 @@ impl Screen {
         }
     }
 
-    /// What a pane reaches of the screen.
-    fn pane_surroundings(&self) -> companions::PaneSurroundings<'_> {
-        around!(self, self.keys_in())
-    }
-
     /// The panes, with what each reaches of the screen around them.
     fn lend_panes(&mut self) -> (&mut Companions, companions::PaneSurroundings<'_>) {
         let keys_in = self.keys_in();
@@ -5299,13 +5254,6 @@ impl Screen {
         let machine = id.machine;
         let Some(thread) = self.daemons.copy(id) else { return };
         match asked {
-            Some(PendingRequest::SideChat(parent)) => {
-                match self.shown_id() == Some(ThreadAt::new(machine, parent)) {
-                    true => self.open_beside(app, id),
-                    false => self.show_child(app, id),
-                }
-                self.refresh(app);
-            }
             _ if self.wanted == Some(id) => self.show_thread(app, machine, thread),
             _ => self.show_child(app, id),
         }
@@ -5510,12 +5458,6 @@ impl Screen {
     /// A thread followed before the link dropped that the daemon will not open again is one it no longer has.
     fn refused(&mut self, app: &App, machine: Machine, asked: PendingRequest, reason: &str) {
         match asked {
-            PendingRequest::SideChat(parent) => {
-                self.note(format!("Cannot start a side chat: {}", shown_reason(app, reason)));
-                // The library put its first message back in the parent's box.
-                self.show_draft(DraftOf::Thread(ThreadAt::new(machine, parent)));
-                self.refresh(app);
-            }
             PendingRequest::Thread(id) => {
                 let id = ThreadAt::new(machine, id);
                 self.unopened(app, id, reason);
@@ -5640,60 +5582,30 @@ impl Screen {
         self.daemons.thread(id).is_some_and(|thread| thread.holds_queue())
     }
 
-    fn send_typed(&mut self, app: &App, text: &str, how: SendMode) {
-        let empty = text.trim().is_empty() && (!self.page().carries() || self.editing().is_some());
-        if !self.reachable() || self.starting() || self.rewinding_shown() || self.unplaced() {
-            return;
+    /// The project of the page shown is the one a new thread starts in where nothing else says. A thread without a
+    /// project is in none to come back to.
+    fn use_project(&mut self) {
+        if !self.alone() {
+            let used = LastProject { machine: self.machines.paired_name(self.on), folder: self.project_here().0 };
+            self.interface.use_project(used);
         }
-        if let Some(shown) =
-            self.shown_id().filter(|shown| empty && self.editing().is_none() && self.holds_queue(*shown))
-        {
-            return self.resume(app, shown);
-        }
-        if empty {
-            return;
-        }
-        if self.editing().is_some() {
-            return self.end_edit(app, EditEnd::Saved);
-        }
-        if let Some(rest) = side_command(text).filter(|_| self.side_chats()) {
-            return self.start_side_chat(app, rest);
-        }
+    }
+
+    /// The new thread the page shows starts, with what its box holds as its first message.
+    fn start_new(&mut self, app: &App, then_new: bool) {
         if let Some(why) = self.start_waits(app) {
             self.note(why);
             return self.refresh(app);
         }
-        let alone = self.alone();
-        // A thread without a project is in none to come back to.
-        let used = (!alone)
-            .then(|| LastProject { machine: self.machines.paired_name(self.on), folder: self.project_here().0 });
-        self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), text);
-        let defaults = self.new_defaults();
-        // The library sends what is not taken, the connection having ended, again on the next.
-        let sent = match self.shown.parts() {
-            PageContentsMut::New(new) => {
-                self.daemons.start(self.on, defaults, alone).map(|()| new.start(how == SendMode::ThenNew))
-            }
-            PageContentsMut::Thread(conversation) => {
-                let (thread, running) = {
-                    let conversation = conversation.borrow();
-                    (conversation.thread().id, conversation.thread().running_turn)
-                };
-                let steer = running.filter(|_| how != SendMode::Queued);
-                self.daemons.send_draft(ThreadAt::new(self.on, thread), steer)
-            }
-        };
-        match sent {
+        let (alone, defaults) = (self.alone(), self.new_defaults());
+        let PageContentsMut::New(new) = self.shown.parts() else { return };
+        // The library asks again of the next connection where this one ends first.
+        match self.daemons.start(self.on, defaults, alone).map(|()| new.start(then_new)) {
             Ok(()) => {
-                if let Some(used) = used {
-                    self.interface.use_project(used);
-                }
+                self.use_project();
                 self.empty_box();
                 self.notes.clear();
                 self.draw_companions(app);
-                if how == SendMode::ThenNew && self.shown_id().is_some() {
-                    self.new_in_project(app);
-                }
             }
             Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
         }
@@ -5779,33 +5691,17 @@ impl Screen {
         if !self.reachable() || choosing || self.editing().is_none() {
             return false;
         }
-        if key.matches("enter") {
-            let text = self.message_box.text();
-            self.send_typed(app, &text, SendMode::Queued);
-        } else if key.matches("escape") {
-            self.end_edit(app, EditEnd::Cancelled);
-        } else if key.matches("ctrl+x") {
-            self.end_edit(app, EditEnd::Removed);
-        } else {
-            return false;
-        }
+        let how = match () {
+            () if key.matches("enter") => None,
+            () if key.matches("escape") => Some(EditEnd::Cancelled),
+            () if key.matches("ctrl+x") => Some(EditEnd::Removed),
+            () => return false,
+        };
+        self.box_acts(app, |message_box, cx| match how {
+            Some(how) => message_box.end_edit(how, cx),
+            None => message_box.send(SendMode::Queued, cx),
+        });
         true
-    }
-
-    fn send_now(&mut self, app: &App) {
-        let Some(id) = self.shown_id() else { return };
-        if let Some(text) = self.daemons.send_now(id) {
-            self.edit_shown(app, &text);
-            self.refresh(app);
-        }
-    }
-
-    fn end_edit(&mut self, app: &App, how: EditEnd) {
-        let Some(id) = self.shown_id() else { return };
-        self.follow_typed(app);
-        let Some(text) = self.daemons.end_edit(id, how) else { return };
-        self.edit_shown(app, &text);
-        self.refresh(app);
     }
 
     fn follow_edit(&mut self, app: &App) {
@@ -5874,50 +5770,6 @@ impl Screen {
 
     fn show_page_draft(&mut self) {
         self.show_draft(self.page_draft());
-    }
-
-    fn take_kept(&mut self, app: &App) {
-        let Some(whose) = self.daemons.unsent_mut().take_kept(page_of(self.on, &self.shown)) else { return };
-        self.show_page_draft();
-        self.note(format!("In the box: what you had typed for {}.", self.whose(app, &whose)));
-        self.refresh(app);
-    }
-
-    /// What a kept message was typed for, as the note that keeps it says.
-    fn whose(&self, app: &App, whose: &Whose) -> String {
-        match whose {
-            Whose::Gone { on, title, folder, agent, why, .. } => match one_line(app, title) {
-                title if title.is_empty() => {
-                    let place = self.place_of(app, on.as_deref(), folder, Some(agent));
-                    format!("the new thread in {place}, which the daemon no longer has ({why})")
-                }
-                title => {
-                    let folder = self.folder_on(app, on.as_deref(), folder);
-                    format!("the thread “{title}”, in {folder}, which the daemon no longer has ({why})")
-                }
-            },
-            Whose::Unstarted { on, folder, agent, .. } => {
-                let place = self.place_of(app, on.as_deref(), folder, agent.as_deref());
-                format!("a new thread in {place}, which was not started")
-            }
-        }
-    }
-
-    /// `on` names the machine where it is not this one.
-    fn place_of(&self, app: &App, on: Option<&str>, folder: &str, agent: Option<&str>) -> String {
-        let folder = self.folder_on(app, on, folder);
-        match agent {
-            Some(agent) => format!("{folder}, on {}", one_line(app, agent)),
-            None => folder,
-        }
-    }
-
-    fn folder_on(&self, app: &App, on: Option<&str>, folder: &str) -> String {
-        let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
-        match on {
-            Some(name) => format!("{folder} on {}", one_line(app, name)),
-            None => folder,
-        }
     }
 
     fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &OrganizeAction, reason: &str) {
@@ -6005,7 +5857,6 @@ impl Screen {
             unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
         for asked in unanswered {
             if let PendingRequest::Thread(_)
-            | PendingRequest::SideChat(_)
             | PendingRequest::AddProject(_)
             | PendingRequest::NoProject
             | PendingRequest::RenameProject
@@ -6346,6 +6197,10 @@ impl Context for Screen {
         Screen::model(self)
     }
 
+    fn daemons(&mut self) -> &mut Daemons {
+        &mut self.daemons
+    }
+
     fn queue(&mut self, ask: Ask) {
         self.queued.push(ask);
     }
@@ -6472,12 +6327,6 @@ fn page_of(on: Machine, shown: &Page) -> DraftOf {
         PageContents::Thread(conversation) => DraftOf::Thread(ThreadAt::new(on, conversation.borrow().thread().id)),
         PageContents::New(_) => DraftOf::New,
     }
-}
-
-fn side_command(text: &str) -> Option<&str> {
-    let rest = text.trim_start().strip_prefix('/')?;
-    let (name, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
-    (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw")).then(|| after.trim())
 }
 
 #[cfg(test)]

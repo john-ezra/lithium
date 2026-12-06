@@ -306,6 +306,11 @@ impl Unsent {
         self.new_thread.clone()
     }
 
+    /// Whether the new thread was sent and is not yet made.
+    pub fn starting(&self) -> bool {
+        self.starting.is_some()
+    }
+
     /// The page shows a new thread starting with `new`, whose box holds what it held.
     pub fn open_new(&mut self, new: NewThread) {
         self.new_thread = Arc::new(new);

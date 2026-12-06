@@ -5,21 +5,22 @@
 use crate::attach;
 use crate::click::Clicks;
 use crate::conversation::Conversation;
-use crate::feature::Feature;
-use crate::fit::cut_end;
+use crate::feature::{Answer, Ask, Context, Feature, Model};
+use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Command, Hint};
 use crate::menu::{self, Menu, MenuKeyOutcome};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::Ticket;
+use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::unsent::Draft;
-use lithium_protocol::ClientMessage;
+use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
+use lithium_protocol::{Action, ClientMessage, DaemonMessage};
 use opentui::input::KeyEvent;
-use opentui::native::{EditorQuery, WrapMode};
+use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,6 +30,17 @@ pub const MESSAGE_LINES: u16 = 8;
 pub const PLACEHOLDER: &str = "Message the agent";
 
 const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
+
+/// How what the box holds is sent to the thread shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SendMode {
+    /// Joining the turn that runs, if one does.
+    Steering,
+    /// Waiting for a turn of its own.
+    Queued,
+    /// And then a new thread's page in the same project.
+    ThenNew,
+}
 
 pub struct MessageBox {
     /// Frames the box's text, what goes with it, and the rows the page puts below it.
@@ -40,10 +52,21 @@ pub struct MessageBox {
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Said once, wherever the thread's page shows next.
     notes: HashMap<ThreadAt, Vec<String>>,
+    /// Folders under it are named from it.
+    home: Option<String>,
+    /// Side chats asked for, each beside the thread it was asked from.
+    side_chats: Vec<(Ticket, ThreadAt)>,
 }
 
 impl MessageBox {
-    pub fn new(app: &App, message: Textarea, room: &Room, clicks: &Clicks, below: [&View; 2]) -> Self {
+    pub fn new(
+        app: &App,
+        message: Textarea,
+        room: &Room,
+        clicks: &Clicks,
+        below: [&View; 2],
+        home: Option<String>,
+    ) -> Self {
         let tray = Text::new(app, "").wrap(WrapMode::None).visible(false);
         let view = theme::block(app).padding_y(1).child(&tray).child(&message);
         for row in below {
@@ -57,6 +80,8 @@ impl MessageBox {
             menu_rows: Cell::new(0),
             recalled: None,
             notes: HashMap::new(),
+            home,
+            side_chats: Vec::new(),
         }
     }
 
@@ -218,4 +243,232 @@ impl MessageBox {
     }
 }
 
-impl Feature for MessageBox {}
+impl MessageBox {
+    /// What the box holds goes to the thread shown as `how` says, or to the new thread, which starts with it. Where the
+    /// box holds an edit of a waiting message, the edit is saved; where nothing, a queue held is resumed; and where a
+    /// side chat command, a side chat starts.
+    pub fn send(&mut self, how: SendMode, cx: &mut dyn Context) {
+        let model = cx.model();
+        let (text, draft) = (self.text(), model.draft());
+        let editing = draft.edit.is_some();
+        let empty = text.trim().is_empty() && (!draft.carries() || editing);
+        let rewinding = model.shown().is_some_and(|shown| model.rewinding(shown));
+        let unplaced = model.shown().is_none() && model.unsent().new_thread().folder.is_empty();
+        if !model.reachable() || model.unsent().starting() || rewinding || unplaced {
+            return;
+        }
+        let Some(id) = model.shown() else {
+            if !empty {
+                cx.daemons().unsent_mut().type_in(DraftOf::New, &text);
+                cx.queue(Ask::Start { then_new: how == SendMode::ThenNew });
+            }
+            return;
+        };
+        let thread = model.thread(id);
+        if empty && !editing && thread.as_ref().is_some_and(|thread| thread.holds_queue()) {
+            cx.send(id.machine, ClientMessage::Resume { thread: id.id });
+            return;
+        }
+        if empty {
+            return;
+        }
+        if editing {
+            return self.end_edit(EditEnd::Saved, cx);
+        }
+        if let Some(rest) = side_command(&text).filter(|_| side_chats(&model)) {
+            return self.side_chat(rest, cx);
+        }
+        let steer = thread.and_then(|thread| thread.running_turn).filter(|_| how != SendMode::Queued);
+        cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), &text);
+        // The library sends what is not taken, the connection having ended, again on the next.
+        match cx.daemons().send_draft(id, steer) {
+            Ok(()) => {
+                self.message.set_text("");
+                cx.queue(Ask::UseProject);
+                cx.queue(Ask::Typed);
+                cx.queue(Ask::ClearNotes);
+                if how == SendMode::ThenNew {
+                    cx.queue(Ask::NewHere);
+                }
+            }
+            Err(error) => cx.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
+        }
+    }
+
+    /// The edit of a waiting message the box holds ends as `how` says, and the box holds again what it held before.
+    pub fn end_edit(&mut self, how: EditEnd, cx: &mut dyn Context) {
+        let Some(id) = cx.model().shown() else { return };
+        cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), &self.text());
+        if let Some(text) = cx.daemons().end_edit(id, how) {
+            self.message.set_text(text);
+        }
+    }
+
+    /// A side chat beside the thread shown, `text` and what the box carries its first message.
+    fn side_chat(&mut self, text: &str, cx: &mut dyn Context) {
+        let model = cx.model();
+        let Some(parent) = model.shown().filter(|_| side_chats(&model)) else { return };
+        match cx.daemons().side_chat(parent, text) {
+            Ok(Some(ticket)) => {
+                self.side_chats.push((ticket, parent));
+                cx.queue(Ask::Hear(ticket, Some(parent.machine)));
+            }
+            Ok(None) => return cx.note("Cannot start a side chat: the daemon cannot be reached.".to_owned()),
+            Err(error) => return cx.note(format!("Not started, as the system gave nothing to name it by: {error}.")),
+        }
+        self.show_draft(cx);
+    }
+
+    /// The box shows what the library holds for it.
+    fn show_draft(&mut self, cx: &mut dyn Context) {
+        let draft = cx.model().draft();
+        self.show(draft.shown());
+        cx.queue(Ask::Typed);
+    }
+
+    /// An image the clipboard held, as asked by [`attach::clip`], goes with the box's message.
+    pub fn clipped(&mut self, outcome: ClipboardOutcome, cx: &mut dyn Context) {
+        let model = cx.model();
+        let page = model.page();
+        match attach::clipboard_image(outcome, &model.draft().files) {
+            Ok(file) => cx.daemons().unsent_mut().attach(page, vec![file]),
+            Err(why) => cx.note(why),
+        }
+    }
+
+    /// What the page says of the oldest message kept, with `key` naming the key that puts it in the box.
+    pub fn kept_said(&self, app: &App, unsent: &Unsent, key: impl FnOnce() -> Option<String>) -> Option<String> {
+        let whose = self.whose(app, &unsent.next_kept()?);
+        let more = match unsent.kept_count() - 1 {
+            0 => String::new(),
+            1 => " 1 more is kept after it.".to_owned(),
+            more => format!(" {more} more are kept after it."),
+        };
+        let puts = key().map(|key| format!(" {key} puts it in the box.")).unwrap_or_default();
+        Some(format!("Kept: what you had typed for {whose}.{puts}{more}"))
+    }
+
+    /// What a kept message was typed for, as the note that keeps it says.
+    fn whose(&self, app: &App, whose: &Whose) -> String {
+        match whose {
+            Whose::Gone { on, title, folder, agent, why, .. } => match one_line(app, title) {
+                title if title.is_empty() => {
+                    let place = self.place_of(app, on.as_deref(), folder, Some(agent));
+                    format!("the new thread in {place}, which the daemon no longer has ({why})")
+                }
+                title => {
+                    let folder = self.folder_on(app, on.as_deref(), folder);
+                    format!("the thread “{title}”, in {folder}, which the daemon no longer has ({why})")
+                }
+            },
+            Whose::Unstarted { on, folder, agent, .. } => {
+                let place = self.place_of(app, on.as_deref(), folder, agent.as_deref());
+                format!("a new thread in {place}, which was not started")
+            }
+        }
+    }
+
+    /// `on` names the machine where it is not this one.
+    fn place_of(&self, app: &App, on: Option<&str>, folder: &str, agent: Option<&str>) -> String {
+        let folder = self.folder_on(app, on, folder);
+        match agent {
+            Some(agent) => format!("{folder}, on {}", one_line(app, agent)),
+            None => folder,
+        }
+    }
+
+    fn folder_on(&self, app: &App, on: Option<&str>, folder: &str) -> String {
+        let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
+        match on {
+            Some(name) => format!("{folder} on {}", one_line(app, name)),
+            None => folder,
+        }
+    }
+}
+
+impl Feature for MessageBox {
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        let editing = || model.draft().edit.is_some();
+        let takes = || model.reachable() && model.allows(Action::Send);
+        let typed_any = || !self.text().trim().is_empty() || model.draft().carries();
+        match command {
+            Command::Kept => model.unsent().kept_count() > 0,
+            Command::Queue => takes() && !editing(),
+            Command::SendNow | Command::EditQueued => takes(),
+            Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
+            Command::SendAndNew => takes() && !editing() && typed_any(),
+            Command::Image => self.attaching(editing()),
+            Command::SideChat => side_chats(model),
+            _ => false,
+        }
+    }
+
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+        let shown = cx.model().shown();
+        match command {
+            Command::Kept => {
+                let page = cx.model().page();
+                let Some(whose) = cx.daemons().unsent_mut().take_kept(page) else { return };
+                self.show_draft(cx);
+                cx.note(format!("In the box: what you had typed for {}.", self.whose(app, &whose)));
+            }
+            Command::Queue => self.send(SendMode::Queued, cx),
+            Command::SendAndNew | Command::SendInBackground => self.send(SendMode::ThenNew, cx),
+            Command::SendNow => {
+                if let Some(text) = shown.and_then(|shown| cx.daemons().send_now(shown)) {
+                    self.message.set_text(text);
+                }
+            }
+            Command::EditQueued => {
+                if let Some(text) = shown.and_then(|shown| cx.daemons().edit_next(shown)) {
+                    self.message.set_text(text);
+                }
+            }
+            Command::Image => attach::clip(app),
+            Command::SideChat => {
+                let text = self.text();
+                self.side_chat(&text, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else { return };
+        let (_, parent) = self.side_chats.remove(at);
+        let refused = match answer {
+            Answer::Said(DaemonMessage::Opened { thread }) => {
+                if cx.model().shown() == Some(parent) {
+                    cx.queue(Ask::OpenBeside(ThreadAt::new(machine, thread.id)));
+                }
+                return;
+            }
+            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
+            Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Dropped => DROPPED,
+        };
+        cx.note(format!("Cannot start a side chat: {}", shown_reason(app, refused)));
+        // The library put its first message back in the parent's box.
+        if cx.model().shown() == Some(parent) {
+            self.show_draft(cx);
+        }
+    }
+}
+
+/// Whether a side chat can start beside the thread shown.
+pub fn side_chats(model: &Model) -> bool {
+    model.reachable() && !model.unsent().starting() && model.allows(Action::SideChat)
+}
+
+/// Whether the page shows a new thread that can be started, placed and not yet sent.
+fn to_start(model: &Model) -> bool {
+    model.shown().is_none() && !model.unsent().starting() && !model.unsent().new_thread().folder.is_empty()
+}
+
+/// What follows `/side` or `/btw`, which ask for a side chat.
+pub fn side_command(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let (name, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+    (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw")).then(|| after.trim())
+}

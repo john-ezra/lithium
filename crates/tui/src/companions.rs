@@ -180,7 +180,7 @@ pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
     pub on: Machine,
     pub shown: &'a PageContents,
-    pub daemons: &'a Daemons,
+    pub daemons: &'a mut Daemons,
     pub list: &'a List,
     /// The pane that has the keys, where nothing shows over the panes.
     pub keys_in: Option<Companion>,
@@ -195,6 +195,10 @@ pub struct PaneSurroundings<'a> {
 impl Context for PaneSurroundings<'_> {
     fn model(&self) -> Model<'_> {
         Model::new(self.daemons, self.on, self.shown_id(), true)
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.daemons
     }
 
     fn queue(&mut self, ask: Ask) {
