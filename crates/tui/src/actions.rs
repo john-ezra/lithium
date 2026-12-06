@@ -14,7 +14,7 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, GitAct, GitAction, GitStatus, PullRequestState};
+use lithium_protocol::{DaemonMessage, GitAct, GitAction, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -160,7 +160,10 @@ impl Actions {
 
     fn read_status(&mut self, thread: ThreadAt, cx: &mut dyn Context) {
         self.let_go_of_reading(cx);
-        self.asked = cx.request(thread.machine, ClientMessage::GitStatus { thread: thread.id });
+        self.asked = cx.daemons().git_status(thread).ok();
+        if let Some(ticket) = self.asked {
+            cx.hear(ticket);
+        }
         self.reading = self.asked.is_some();
         if !self.reading {
             self.read = GitStatusRead::Unavailable(DROPPED.to_owned());
@@ -175,9 +178,12 @@ impl Actions {
     }
 
     fn act(&mut self, thread: ThreadAt, act: GitAct, cx: &mut dyn Context) {
-        match cx.request(thread.machine, ClientMessage::GitAct { thread: thread.id, act }) {
-            Some(ticket) => self.running = Some((ticket, None)),
-            None => self.said = Some(ActReport::failed(DROPPED)),
+        match cx.daemons().act_on_git(thread, act) {
+            Ok(ticket) => {
+                cx.hear(ticket);
+                self.running = Some((ticket, None));
+            }
+            Err(_) => self.said = Some(ActReport::failed(DROPPED)),
         }
     }
 

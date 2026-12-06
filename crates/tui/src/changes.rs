@@ -14,7 +14,7 @@ use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, Since};
+use lithium_protocol::{DaemonMessage, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -393,9 +393,10 @@ impl Changes {
         if let Some(replaced) = self.asked.take() {
             cx.stop_hearing(replaced);
         }
-        self.asked = cx.request(thread.machine, ClientMessage::Diff { thread: thread.id, turn });
-        if self.asked.is_none() {
-            self.unanswered(app, DROPPED);
+        self.asked = cx.daemons().diff_thread(thread, turn).ok();
+        match self.asked {
+            Some(ticket) => cx.hear(ticket),
+            None => self.unanswered(app, DROPPED),
         }
     }
 }
