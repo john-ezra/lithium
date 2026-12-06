@@ -1,6 +1,6 @@
 //! The panes beside the thread's: its changes, its terminals, its children, the pull requests it links, the files it
-//! links to, and the launcher that opens any of them. Each keeps what it shows, reads what it needs of the screen and
-//! talks to the daemon through [`PaneSurroundings`], draws with what only the screen as a whole can say in
+//! links to, and the launcher that opens any of them. Each keeps what it shows, reads what it needs from the model and
+//! acts through the context [`PaneSurroundings`], draws with what only the screen as a whole can say in
 //! [`PaneDrawFacts`], and asks through that context for whatever it wants done to the screen. Where they are laid out
 //! is the screen's, in [`Panes`], since the thread's own pane is laid out among them.
 
@@ -20,17 +20,14 @@ use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
 use lithium_client::daemons::Daemons;
-use lithium_client::link::down_word;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::unsent::Draft;
-use lithium_protocol::{TerminalNumber, Thread, ThreadEvent};
+use lithium_protocol::{TerminalNumber, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
-use std::cell::{Ref, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub trait CompanionPane {
     fn view(&self) -> &View;
@@ -74,7 +71,7 @@ pub trait CompanionPane {
     /// Before it is drawn among the panes, which may have given it another room.
     fn placed(&mut self, _around: &mut PaneSurroundings) {}
 
-    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts);
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts);
 
     /// Of a pane that owns commands.
     fn feature(&self) -> Option<&dyn Feature> {
@@ -92,36 +89,26 @@ pub trait CompanionPane {
     fn reconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
 }
 
-/// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
-/// other than the panes, so that a pane can be lent it while the panes are held. It is the context a pane acts through
-/// in every hook that takes it mutably; [`Companions`] files what the pane asks under the pane's opening, and the screen
-/// carries it out once the panes are back.
+/// The context a pane acts through, in every hook that takes it mutably. Made of the screen's parts other than the
+/// panes, so that a pane can be lent it while the panes are held; [`Companions`] files what the pane asks under the
+/// pane's opening, and the screen carries it out once the panes are back.
 pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
-    pub on: Machine,
-    pub shown: &'a PageContents,
-    pub daemons: &'a mut Daemons,
-    pub list: &'a List,
+    on: Machine,
+    shown: &'a PageContents,
+    daemons: &'a mut Daemons,
+    list: &'a List,
     /// The pane that has the keys, where nothing shows over the panes.
-    pub keys_in: Option<Companion>,
-    pub now: &'a dyn Fn() -> u64,
-    pub home: Option<&'a str>,
-    /// What the page's box holds, whose contexts go with the thread's next message.
-    pub page: Arc<Draft>,
-    pub asked: PaneAsks,
+    keys_in: Option<Companion>,
+    now: &'a dyn Fn() -> u64,
+    asked: PaneAsks,
 }
 
 /// What the panes lent the surroundings asked, each under the opening of the pane that asked it.
 #[derive(Default)]
-pub struct PaneAsks {
+struct PaneAsks {
     by: Option<Opened>,
     asks: Vec<(Opened, Ask)>,
-}
-
-impl PaneAsks {
-    pub fn done(self) -> Vec<(Opened, Ask)> {
-        self.asks
-    }
 }
 
 impl Context for PaneSurroundings<'_> {
@@ -147,7 +134,23 @@ impl Context for PaneSurroundings<'_> {
     }
 }
 
-impl PaneSurroundings<'_> {
+impl<'a> PaneSurroundings<'a> {
+    pub fn new(
+        on: Machine,
+        shown: &'a PageContents,
+        daemons: &'a mut Daemons,
+        list: &'a List,
+        keys_in: Option<Companion>,
+        now: &'a dyn Fn() -> u64,
+    ) -> Self {
+        Self { on, shown, daemons, list, keys_in, now, asked: PaneAsks::default() }
+    }
+
+    /// What the panes asked, each under the opening of the pane that asked it.
+    pub fn done(self) -> Vec<(Opened, Ask)> {
+        self.asked.asks
+    }
+
     /// What the pane asks meanwhile is filed under `by`.
     fn lent_to<R>(&mut self, by: Opened, lent: impl FnOnce(&mut Self) -> R) -> R {
         let was = self.asked.by.replace(by);
@@ -156,39 +159,11 @@ impl PaneSurroundings<'_> {
         made
     }
 
-    pub fn conversation(&self) -> Option<Ref<'_, Conversation>> {
+    fn shown_id(&self) -> Option<ThreadAt> {
         match self.shown {
-            PageContents::Thread(conversation) => Some(conversation.borrow()),
+            PageContents::Thread(conversation) => Some(ThreadAt::new(self.on, conversation.borrow().thread().id)),
             PageContents::New(_) => None,
         }
-    }
-
-    /// Read from the copy the daemons are followed by.
-    pub fn thread(&self) -> Option<Arc<Thread>> {
-        self.daemons.thread(self.shown_id()?)
-    }
-
-    pub fn shown_id(&self) -> Option<ThreadAt> {
-        Some(ThreadAt::new(self.on, self.conversation()?.thread().id))
-    }
-
-    /// Whether the daemon of the page can be told of the thread shown.
-    pub fn reachable(&self) -> bool {
-        self.daemons.up(self.on) && self.shown_id().is_none_or(|id| self.daemons.follows(id))
-    }
-
-    /// What a pane says of that daemon while the link to it is down.
-    pub fn down(&self, machine: Machine) -> Option<&'static str> {
-        self.daemons.down(machine).as_ref().map(down_word)
-    }
-
-    /// Seconds since the Unix epoch.
-    pub fn now(&self) -> u64 {
-        (self.now)()
-    }
-
-    pub fn has_keys(&self, companion: Companion) -> bool {
-        self.keys_in == Some(companion)
     }
 }
 
@@ -201,6 +176,9 @@ pub struct PaneDrawFacts {
     pub offers: Vec<Offer>,
     /// How many terminals' panes are open.
     pub terminals: usize,
+    /// How the list names each child's pane open, and the agent it runs on, as only the list has a thread's name and
+    /// whose it is before the thread has loaded.
+    pub named: HashMap<ThreadAt, (String, String)>,
 }
 
 impl PaneDrawFacts {
@@ -246,12 +224,14 @@ pub struct Companions {
     files: HashMap<FileId, FilePane>,
     keys: Rc<RefCell<Keys>>,
     clicks: Clicks,
+    /// The interface's, by which a terminal's pane shows its folder.
+    home: Option<String>,
     /// Where each pane's view is added as it opens.
     main: Option<View>,
 }
 
 impl Companions {
-    pub fn new(app: &App, height: u16, keys: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, height: u16, keys: &Rc<RefCell<Keys>>, clicks: &Clicks, home: Option<String>) -> Self {
         let changes = Changes::new(app, &Room::new(0, height), KeysLine::new(keys, clicks), clicks);
         let launcher = Launcher::new(app, &Room::new(0, height), clicks);
         Self {
@@ -267,6 +247,7 @@ impl Companions {
             files: HashMap::new(),
             keys: keys.clone(),
             clicks: clicks.clone(),
+            home,
             main: None,
         }
     }
@@ -388,7 +369,7 @@ impl Companions {
                 Some(view)
             }
             Companion::Terminal(number) => {
-                let page = TerminalPage::new(app, number, &self.clicks);
+                let page = TerminalPage::new(app, number, &self.clicks, self.home.clone());
                 let view = page.view.clone();
                 self.terminals.insert(number, page);
                 Some(view)
@@ -451,11 +432,23 @@ impl Companions {
 
     /// Each terminal of `id` follows again, asking through the context lent it.
     pub fn follow_again(&mut self, id: ThreadAt, around: &mut PaneSurroundings) {
+        self.each_terminal(around, |page, around| page.follow_again(id.id, id.machine, around));
+    }
+
+    pub fn draw_terminals(&mut self, app: &App, around: &mut PaneSurroundings, drawing: &PaneDrawFacts) {
+        self.each_terminal(around, |page, around| page.draw(app, &around.model(), drawing));
+    }
+
+    fn each_terminal(
+        &mut self,
+        around: &mut PaneSurroundings,
+        mut lent: impl FnMut(&mut TerminalPage, &mut PaneSurroundings),
+    ) {
         for (number, page) in &mut self.terminals {
             let companion = Companion::Terminal(*number);
             if let Some(serial) = self.opened.get(&companion) {
                 let by = Opened { companion, serial: *serial };
-                around.lent_to(by, |around| page.follow_again(id.id, id.machine, around));
+                around.lent_to(by, |around| lent(page, around));
             }
         }
     }

@@ -14,7 +14,6 @@ use crate::highlight;
 use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::links::Target;
-use crate::panes::Companion;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
@@ -751,7 +750,7 @@ impl CompanionPane for FilePane {
             }
             Some(ViewerRequest::Read) => self.read(app, around),
             Some(ViewerRequest::Edit(line)) => {
-                if around.thread().is_none() {
+                if around.model().thread_shown().is_none() {
                     return true;
                 }
                 let target = Target::File { path: self.id.path(), line: Some(line) };
@@ -769,14 +768,13 @@ impl CompanionPane for FilePane {
     }
 
     /// Its bar names the file from the thread's folder where it is inside it.
-    fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts) {
-        let lit = around.has_keys(Companion::File(self.id));
+    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let others = [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
         let path = self.id.path();
-        let folder = around.thread().map(|thread| format!("{}/", thread.folder)).unwrap_or_default();
+        let folder = model.thread_shown().map(|thread| format!("{}/", thread.folder)).unwrap_or_default();
         let title = path.strip_prefix(&folder).unwrap_or(&path).to_owned();
-        let edits = around.on == Machine::HERE;
-        FilePane::draw(self, app, &title, around.down(around.on), lit, edits, others);
+        let edits = model.on() == Machine::HERE;
+        FilePane::draw(self, app, &title, model.down(model.on()), model.has_keys(), edits, others);
     }
 
     fn feature(&self) -> Option<&dyn Feature> {
