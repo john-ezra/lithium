@@ -6,7 +6,7 @@
 
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
@@ -739,23 +739,23 @@ impl CompanionPane for FilePane {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         match FilePane::key(self, app, key) {
             Some(ViewerRequest::Close) => {
                 around.close();
-                return true;
+                return Keyed::Took;
             }
             Some(ViewerRequest::Read) => self.read(app, around),
             Some(ViewerRequest::Edit(line)) => {
                 if around.model().thread_shown().is_none() {
-                    return true;
+                    return Keyed::Took;
                 }
                 let target = Target::File { path: self.id.path(), line: Some(line) };
                 around.queue(Ask::Follow { target, elsewhere: true });
             }
             None => {}
         }
-        !key.matches("ctrl+c")
+        Keyed::of(!key.matches("ctrl+c"))
     }
 
     fn paste(&mut self, app: &App, text: &str, _: &mut PaneSurroundings) {

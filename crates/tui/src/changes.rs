@@ -4,7 +4,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
-use crate::feature::{Answer, Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -314,13 +314,10 @@ impl CompanionPane for Changes {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         let (took, asked) = Changes::key(self, app, key);
         match asked {
-            Some(ChangesRequest::Back) => {
-                around.close();
-                return took && !key.matches("ctrl+c");
-            }
+            Some(ChangesRequest::Back) => around.close(),
             Some(ChangesRequest::Read) => {
                 let model = around.model();
                 if let Some(thread) = model.shown().filter(|_| model.reachable()) {
@@ -338,7 +335,7 @@ impl CompanionPane for Changes {
             }
             None => {}
         }
-        took && !key.matches("ctrl+c")
+        Keyed::of(took && !key.matches("ctrl+c"))
     }
 
     fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {

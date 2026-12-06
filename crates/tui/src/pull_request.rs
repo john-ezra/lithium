@@ -8,7 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
-use crate::feature::{Answer, Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -1252,7 +1252,7 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::focus(self, app);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> Keyed {
         let watch = self.watch(&around.model());
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
@@ -1260,12 +1260,12 @@ impl CompanionPane for PullRequestPane {
             Some(PullRequestPaneRequest::Changes) => self.read_changes(app, None, around),
             Some(PullRequestPaneRequest::Close) => {
                 around.close();
-                return true;
+                return Keyed::Took;
             }
             Some(PullRequestPaneRequest::Act(act)) => self.act(app, act, around),
             None => self.read_more(app, around),
         }
-        took
+        Keyed::of(took)
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut companions::PaneSurroundings) -> Option<PointerAction> {

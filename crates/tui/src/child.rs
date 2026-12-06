@@ -7,7 +7,7 @@ use crate::click::{PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
-use crate::feature::{Ask, At, Context, Feature, Model};
+use crate::feature::{Ask, At, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, entry_of};
@@ -226,11 +226,11 @@ impl CompanionPane for ChildPane {
         true
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         let mut cx = At::new(around, self.id.machine);
         match self.side_chat {
             true => self.side_chat_key(app, key, &mut cx),
-            false => self.child_key(app, key, &mut cx),
+            false => Keyed::of(self.child_key(app, key, &mut cx)),
         }
     }
 
@@ -394,25 +394,23 @@ impl ChildPane {
     }
 
     /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
-    fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+    fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
         let text = self.writing.text();
         let conversation = self.conversation().cloned();
-        let took = conversation.as_ref().is_some_and(|conversation| conversation.borrow_mut().key(app, key, cx));
+        let keyed =
+            conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));
         let steer = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
         let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         match () {
-            () if took => {}
+            () if keyed.took() => {}
             () if key.matches("enter") => self.send(&text, steer, cx),
             () if key.matches("escape") => match finding {
                 Some(finding) => finding.borrow_mut().end_find(app),
-                None => {
-                    cx.close();
-                    return true;
-                }
+                None => cx.close(),
             },
-            () => return false,
+            () => return keyed,
         }
-        true
+        Keyed::Took
     }
 
     /// It takes no message: Enter opens it as the thread shown, which does.

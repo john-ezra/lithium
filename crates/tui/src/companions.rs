@@ -8,7 +8,7 @@ use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
-use crate::feature::{Ask, Context, Feature, Model};
+use crate::feature::{Ask, Context, Feature, Keyed, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
@@ -56,8 +56,7 @@ pub trait CompanionPane {
         false
     }
 
-    /// Whether the pane took the key.
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool;
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed;
 
     fn point(&mut self, _app: &App, _row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
         None

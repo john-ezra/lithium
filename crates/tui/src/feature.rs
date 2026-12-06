@@ -293,6 +293,31 @@ impl<'a> Model<'a> {
     }
 }
 
+/// What became of a key a feature was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keyed {
+    Took,
+    /// The key goes on, and nothing the feature shows changed.
+    Passed,
+    /// The key goes on, though it changed what the feature shows, as a key a choosing does not use ends the choosing.
+    Changed,
+}
+
+impl Keyed {
+    pub fn of(took: bool) -> Self {
+        if took { Self::Took } else { Self::Passed }
+    }
+
+    pub fn took(self) -> bool {
+        self == Self::Took
+    }
+
+    /// Whether what the feature shows is drawn again.
+    pub fn changed(self) -> bool {
+        self != Self::Passed
+    }
+}
+
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
 pub enum Ask {
     /// The feature asking goes from the screen: its dialog is put away, where it is the one showing, or its pane

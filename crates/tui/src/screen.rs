@@ -1501,7 +1501,7 @@ impl Screen {
             self.open(app, parent);
             return Some(true);
         }
-        self.page_acts(app, &conversation, |conversation, cx| conversation.key(app, key, cx)).then_some(true)
+        self.page_acts(app, &conversation, |conversation, cx| conversation.key(app, key, cx).took()).then_some(true)
     }
 
     fn typing_key(&mut self, app: &App, key: &KeyEvent) -> bool {
@@ -1745,7 +1745,7 @@ impl Screen {
         took.then_some(PointerAction::Marked)
     }
 
-    /// The pane is drawn again only where it took the key, since a running terminal leaves its keys to its emulator.
+    /// The pane is drawn again only where the key changed it, since a running terminal leaves its keys to its emulator.
     fn pane_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
         let (answered, _) = self.lend_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.answer(app, key, around))
@@ -1770,13 +1770,14 @@ impl Screen {
             KeyResolution::Idle if self.moves(key) => return true,
             _ => {}
         }
-        let (taken, _) = self.lend_panes(app, |companions, around| {
+        let (keyed, _) = self.lend_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.key(app, key, around))
         });
-        if taken == Some(true) {
+        let Some(keyed) = keyed else { return false };
+        if keyed.changed() {
             self.marks.pane(app, companion);
         }
-        taken.unwrap_or(false)
+        keyed.took()
     }
 
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> KeyResolution {
@@ -8792,6 +8793,27 @@ mod tests {
         let delete = ClientMessage::Delete { thread: ThreadId(2), remove_worktree: false };
         assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
         assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
+    }
+
+    /// A key a side chat's choosing does not use ends the choosing and goes on, so its keys line names the side chat's
+    /// own keys again: still naming the choosing's, it would offer enter to copy where enter sends what the box holds.
+    #[test]
+    fn a_key_that_ends_a_side_chats_choosing_names_its_own_keys_again() {
+        let (app, _) = screen_of_height(30);
+        app.press("ctrl+alt+a");
+        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+        let side_chat =
+            Thread { id: ThreadId(2), started_by: None, forked_from: Some(from), ended: None, seen: None, ..earlier() };
+        app.proxy().send(DaemonMessage::Opened { thread: side_chat }).unwrap();
+        settled(&app);
+
+        app.press("alt+v");
+        let choosing = settled(&app);
+        app.press("left");
+        let ended = settled(&app);
+
+        assert!(choosing.contains("enter copy"), "{choosing}");
+        assert!(!ended.contains("enter copy") && ended.contains("enter send"), "{ended}");
     }
 
     /// The sidebar names its keys as it takes the keyboard, so a row right-clicked low in it is scrolled clear of them

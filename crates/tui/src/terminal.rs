@@ -5,7 +5,7 @@
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
-use crate::feature::{Answer, Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
@@ -565,8 +565,8 @@ impl CompanionPane for TerminalPage {
     }
 
     /// The terminal's escape is its shell's.
-    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> bool {
-        TerminalPage::key(self, key)
+    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> Keyed {
+        Keyed::of(TerminalPage::key(self, key))
     }
 
     fn paste(&mut self, _app: &App, text: &str, _around: &mut PaneSurroundings) {
