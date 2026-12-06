@@ -433,7 +433,8 @@ impl ChildPane {
     pub fn named(&self, list: &List, on: Machine) -> (String, String) {
         let conversation = self.conversation().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        match (thread.as_deref(), list.summary(self.id)) {
+        let listed = list.read();
+        match (thread.as_deref(), listed.threads.get(&self.id)) {
             (Some(thread), _) => (list.titled(on, thread), thread.agent.clone()),
             (None, Some(summary)) => (list.titled_for(on, &summary.title, summary.parent), summary.agent.clone()),
             (None, None) => (String::new(), String::new()),

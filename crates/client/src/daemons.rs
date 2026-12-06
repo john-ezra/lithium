@@ -350,7 +350,8 @@ pub enum ReceiveOutcome {
     /// box.
     NotStarted(String),
     /// This machine's daemon listed the group again. Machines that joined are linked to, and those that went are
-    /// these, each unlinked and still known, by its name too, until [`Daemons::forget`] forgets it.
+    /// these, each unlinked and gone from the thread list, and still known, by its name too, until
+    /// [`Daemons::forget`] forgets it.
     Paired(Vec<Gone>),
 }
 
@@ -815,22 +816,22 @@ impl Daemons {
         self.changed.push_back(Change::Project(ProjectAt::new(machine, project.id)));
     }
 
+    /// Told as a change whether or not it was listed, as every message the list is told is.
     fn unlist(&mut self, machine: Machine, thread: ThreadId) {
-        if self.list.change(|list| list.unlist(machine, thread)) {
-            self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread)));
-        }
+        self.list.change(|list| list.unlist(machine, thread));
+        self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread)));
     }
 
     fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
-        if self.list.change(|list| list.unlist_project(machine, project)) {
-            self.changed.push_back(Change::Project(ProjectAt::new(machine, project)));
-        }
+        self.list.change(|list| list.unlist_project(machine, project));
+        self.changed.push_back(Change::Project(ProjectAt::new(machine, project)));
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
         let disconnected = Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false };
         let dropped = self.disconnected(machine, disconnected.clone());
+        self.list.change(|list| list.forget(machine));
         Gone { machine, disconnected, dropped }
     }
 
@@ -1523,7 +1524,6 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
-        self.list.change(|list| list.forget(machine));
         self.grouping.forget(machine);
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
