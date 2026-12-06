@@ -83,7 +83,7 @@ pub struct Model<'a> {
 pub struct Keyed {
     /// The feature asked has them, and nothing covers it.
     pub here: bool,
-    /// A pane beside the page has them, which none does while something covers the page.
+    /// A pane beside the page has them, or has them again once the projects list goes; none does under a dialog.
     pub pane: bool,
 }
 

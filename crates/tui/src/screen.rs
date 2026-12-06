@@ -2258,7 +2258,7 @@ impl Screen {
         let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
         // A pane answers only for the commands whose keys reach it, which the page otherwise answers for.
         let pane = || {
-            let pane = self.keys_in()?;
+            let pane = self.keyed_pane()?;
             let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(shown).pane(command));
             reaches.then(|| self.companions.opened(pane).map(Instance::Pane)).flatten()
         };
@@ -2311,7 +2311,7 @@ impl Screen {
             Instance::MessageBox => keys == Some(Pane::Thread),
             Instance::Dialog(kind) => self.over.dialog == Some(*kind),
         };
-        Keyed { here, pane: self.keys_in().is_some() }
+        Keyed { here, pane: self.keyed_pane().is_some() }
     }
 
     /// `None` where the owner is not there to answer: no conversation shown, or a pane without the keys.
@@ -4875,6 +4875,17 @@ impl Screen {
             }
         }
         views.chain(others).filter(|offer| !self.panes.shows(offer.companion)).collect()
+    }
+
+    /// The pane with the keys, or, under the projects list, the one that has them again once the list goes: what a
+    /// command run from the list acts on.
+    fn keyed_pane(&self) -> Option<Companion> {
+        match self.panes.keys() {
+            Pane::Companion(companion) if self.over.is_none() || self.over.column() == Some(Column::Threads) => {
+                Some(companion)
+            }
+            _ => None,
+        }
     }
 
     fn keys_in(&self) -> Option<Companion> {
