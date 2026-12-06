@@ -18,7 +18,6 @@ pub enum PendingRequest {
         from: Option<Machine>,
     },
     Delete(ThreadId),
-    SetActions,
 }
 
 /// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.
