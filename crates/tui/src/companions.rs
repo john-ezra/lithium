@@ -19,11 +19,11 @@ use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
-use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::daemons::Daemons;
 use lithium_client::link::down_word;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::Draft;
-use lithium_protocol::{DaemonMessage, TerminalNumber, Thread, ThreadEvent};
+use lithium_protocol::{TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::{Ref, RefCell};
@@ -68,18 +68,6 @@ pub trait CompanionPane {
 
     fn paste(&mut self, _app: &App, _text: &str, _around: &mut PaneSurroundings) {}
 
-    /// What the daemon of the page answers under `ticket`: whether it is this pane's.
-    fn receive(
-        &mut self,
-        _app: &App,
-        _machine: Machine,
-        _ticket: Ticket,
-        _message: &DaemonMessage,
-        _around: &mut PaneSurroundings,
-    ) -> bool {
-        false
-    }
-
     /// What happened to the thread shown.
     fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &mut PaneSurroundings) {}
 
@@ -99,9 +87,6 @@ pub trait CompanionPane {
 
     /// Once it is no longer among the panes.
     fn released(&mut self, _around: &mut PaneSurroundings) {}
-
-    /// The link to the daemon of the page has dropped, which answers nothing it was asked.
-    fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
 
     /// The daemon of the page can be asked again.
     fn reconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
@@ -190,10 +175,6 @@ impl PaneSurroundings<'_> {
     /// Whether the daemon of the page can be told of the thread shown.
     pub fn reachable(&self) -> bool {
         self.daemons.up(self.on) && self.shown_id().is_none_or(|id| self.daemons.follows(id))
-    }
-
-    pub fn up(&self, machine: Machine) -> bool {
-        self.daemons.up(machine)
     }
 
     /// What a pane says of that daemon while the link to it is down.
@@ -451,34 +432,10 @@ impl Companions {
         }
     }
 
-    /// The pane the daemon's answer is for, and what then.
-    pub fn receive(
-        &mut self,
-        app: &App,
-        machine: Machine,
-        ticket: Ticket,
-        message: &DaemonMessage,
-        around: &mut PaneSurroundings,
-    ) {
-        for companion in self.every() {
-            let receive =
-                |pane: &mut dyn CompanionPane, around: &mut _| pane.receive(app, machine, ticket, message, around);
-            if self.lend(companion, around, receive) == Some(true) {
-                return;
-            }
-        }
-    }
-
     /// What happened to the thread shown, for each pane it concerns.
     pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut PaneSurroundings) {
         for companion in self.every() {
             self.lend(companion, around, |pane, around| pane.event(app, event, around));
-        }
-    }
-
-    pub fn disconnected(&mut self, app: &App, around: &mut PaneSurroundings) {
-        for companion in self.every() {
-            self.lend(companion, around, |pane, around| pane.disconnected(app, around));
         }
     }
 
@@ -492,8 +449,15 @@ impl Companions {
         &self.terminals
     }
 
-    pub fn terminals_mut(&mut self) -> impl Iterator<Item = &mut TerminalPage> {
-        self.terminals.values_mut()
+    /// Each terminal of `id` follows again, asking through the context lent it.
+    pub fn follow_again(&mut self, id: ThreadAt, around: &mut PaneSurroundings) {
+        for (number, page) in &mut self.terminals {
+            let companion = Companion::Terminal(*number);
+            if let Some(serial) = self.opened.get(&companion) {
+                let by = Opened { companion, serial: *serial };
+                around.lent_to(by, |around| page.follow_again(id.id, id.machine, around));
+            }
+        }
     }
 
     pub fn children(&self) -> &HashMap<ThreadAt, ChildPane> {

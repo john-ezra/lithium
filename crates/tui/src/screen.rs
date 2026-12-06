@@ -1212,10 +1212,6 @@ impl Screen {
     /// Answers to what was sent under a ticket, in whatever order they come.
     fn requested(&mut self, app: &App, machine: Machine, ticket: Ticket, message: &DaemonMessage) {
         match message {
-            // A terminal's.
-            DaemonMessage::Terminal { .. } => {
-                self.with_panes(app, |companions, around| companions.receive(app, machine, ticket, message, around));
-            }
             DaemonMessage::Browsed { listed, .. } => {
                 if self.list.browsed(machine, ticket, listed.clone()) {
                     self.list_changed(app);
@@ -4964,14 +4960,11 @@ impl Screen {
 
     /// A thread followed when the link dropped, followed again on the new connection.
     fn reopened(&mut self, app: &App, id: ThreadAt) {
-        let machine = id.machine;
         let Some(running) = self.daemons.thread(id).map(|thread| thread.terminals.clone()) else { return };
         self.install(app, id);
         if let Some(conversation) = self.conversation_of(id) {
             conversation.borrow_mut().set_reachable(app, true);
-            for page in self.companions.terminals_mut() {
-                page.follow_again(id.id, |asked| self.daemons.request(machine, asked));
-            }
+            self.with_panes(app, |companions, around| companions.follow_again(id, around));
         }
         // A terminal pane kept while the link was down that never opened is gone with its shell, as one
         // restored then would have been.
@@ -5433,11 +5426,10 @@ impl Screen {
                 self.refused(app, machine, asked, DROPPED);
             }
         }
-        if self.on == machine {
-            self.with_panes(app, |companions, around| companions.disconnected(app, around));
-            if let PageContents::Thread(conversation) = &*self.shown {
-                conversation.borrow_mut().set_reachable(app, false);
-            }
+        if self.on == machine
+            && let PageContents::Thread(conversation) = &*self.shown
+        {
+            conversation.borrow_mut().set_reachable(app, false);
         }
         for (_, conversation) in self.children_shown().filter(|(id, _)| id.machine == machine) {
             conversation.borrow_mut().set_reachable(app, false);
