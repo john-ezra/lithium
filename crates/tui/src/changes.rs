@@ -6,7 +6,7 @@ use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSur
 use crate::diff_view::{DiffView, MarkRequest};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::panes::Companion;
 use crate::theme::Themed;
@@ -315,6 +315,10 @@ impl CompanionPane for Changes {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here, in the changes", self.named.all())
+    }
+
+    fn kind(&self) -> Reach {
+        Reach::CHANGES
     }
 
     fn opened_by(&self) -> Option<Command> {

@@ -10,11 +10,11 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
 use crate::feature::{Ask, Context, Feature, Model};
 use crate::frame::Room;
-use crate::keys::{self, Command, Hint, Keys};
+use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, LauncherChoice, Offer};
 use crate::list::List;
-use crate::panes::{Companion, PaneDirection, Panes};
+use crate::panes::{Companion, Panes};
 use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
@@ -32,28 +32,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// They work in every pane, the terminal too.
-const PANE_COMMANDS: [Command; 14] = [
-    Command::NextPane,
-    Command::PreviousPane,
-    Command::SplitRight,
-    Command::SplitDown,
-    Command::ClosePane,
-    Command::ZoomPane,
-    Command::ResizePane(PaneDirection::Left),
-    Command::ResizePane(PaneDirection::Right),
-    Command::ResizePane(PaneDirection::Up),
-    Command::ResizePane(PaneDirection::Down),
-    Command::Focus(PaneDirection::Left),
-    Command::Focus(PaneDirection::Right),
-    Command::Focus(PaneDirection::Up),
-    Command::Focus(PaneDirection::Down),
-];
-
-/// The screen's commands whose keys work in a pane: the one that opened it, which closes it, those of every pane, and
-/// its own.
+/// The screen's commands whose keys work in a pane besides those the table says reach its kind: the one that opened
+/// it, which closes it, and its own.
 pub fn commands(opened_by: Option<Command>, others: &[Command]) -> Vec<Command> {
-    opened_by.into_iter().chain(PANE_COMMANDS).chain(others.iter().copied()).collect()
+    opened_by.into_iter().chain(others.iter().copied()).collect()
 }
 
 pub trait CompanionPane {
@@ -63,6 +45,9 @@ pub trait CompanionPane {
 
     /// Where the keys view says the keys are while this has them, and the pane's own.
     fn keys(&self) -> (&'static str, Vec<Hint>);
+
+    /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
+    fn kind(&self) -> Reach;
 
     /// The command whose key opens the pane, which closes it when pressed again.
     fn opened_by(&self) -> Option<Command> {

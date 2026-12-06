@@ -9,7 +9,7 @@ use crate::attach;
 use crate::child::ChildPane;
 use crate::chooser::{self, ChooserSubject, Part};
 use crate::click::{Click, Clicks, PointerAction, RowClick};
-use crate::companions::{self, Companions, PaneDrawFacts};
+use crate::companions::{self, CompanionPane, Companions, PaneDrawFacts};
 use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
@@ -22,7 +22,7 @@ use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
 use crate::issues::{self, Issues};
-use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed};
+use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
 use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, LauncherChoice, Offer};
 use crate::limits::{self, Form, LimitsText};
@@ -695,6 +695,29 @@ enum PageMoveOn {
 enum Seat {
     Keys,
     Page,
+}
+
+/// Whether a command of the page runs from the list without the page taking the keys back first.
+fn keeps_the_list(command: Command) -> bool {
+    let column = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+    column || keys::entry_of(command).reach.holds(Reach::LIST)
+}
+
+/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, and those the pane
+/// lists.
+struct Reaches {
+    kind: Reach,
+    listed: Vec<Command>,
+}
+
+impl Reaches {
+    fn of(pane: &dyn CompanionPane) -> Self {
+        Self { kind: pane.kind(), listed: pane.commands() }
+    }
+
+    fn pane(&self, command: Command) -> bool {
+        keys::entry_of(command).reach.holds(self.kind) || self.listed.contains(&command)
+    }
 }
 
 /// Where the keys go from what has them.
@@ -1653,7 +1676,8 @@ impl Screen {
         if matches!(key.code, KeyCode::Other(_)) {
             return true;
         }
-        if self.command_key(app, key, |command| matches!(command, Command::Focus(_))) != KeyResolution::Unbound {
+        let reaches = |command| keys::entry_of(command).reach.holds(Reach::DETAILS);
+        if self.command_key(app, key, reaches) != KeyResolution::Unbound {
             return true;
         }
         match () {
@@ -1719,17 +1743,10 @@ impl Screen {
         let dialog = self.over.dialog;
         let listing = self.over.column() == Some(Column::Threads);
         let shown_by = dialog.and_then(|kind| self.dialogs.borrow().get(kind).opened_by());
-        let others: &[Command] = match listing {
-            true => &[
-                Command::ThreadsColumn,
-                Command::DetailsColumn,
-                Command::Settings,
-                Command::Focus(PaneDirection::Right),
-            ],
-            // The list's own key that gives the page back is among its commands.
-            false => &[],
-        };
-        let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
+        // The list's own key that gives the page back is among its commands.
+        let others =
+            keys::COMMANDS.iter().map(|entry| entry.command).filter(|command| listing && keeps_the_list(*command));
+        let commands: Vec<Command> = shown_by.into_iter().chain(others).collect();
         // A question the list asks takes every key itself.
         let asks = self.list.asks_the_user();
         let pressed = self.pressed(key, |command| match listing {
@@ -1774,10 +1791,9 @@ impl Screen {
             self.pane_done(app, companion, asks, done);
             return true;
         }
-        let (opened_by, commands) = (pane.opened_by(), pane.commands());
+        let (opened_by, reaches) = (pane.opened_by(), Reaches::of(pane));
         // The key that opened it closes it whether the daemon can be reached or not.
-        let works =
-            |command| commands.contains(&command).then(|| Some(command) == opened_by || self.works(app, command));
+        let works = |command| reaches.pane(command).then(|| Some(command) == opened_by || self.works(app, command));
         let pressed = self.pressed(key, works);
         let back = opened_by.is_some_and(|opened_by| pressed == KeyResolution::Runs(opened_by));
         match pressed {
@@ -1938,16 +1954,6 @@ impl Screen {
             Command::TerminalClose => in_terminal,
             // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
             Command::TerminalScroll(_) => self.terminal_with_keys().is_some_and(TerminalPage::has_history),
-            Command::SplitRight | Command::SplitDown => self.panes_have_the_screen() && views,
-            // In the terminal its key closes the shell, and the thread's pane is never closed.
-            Command::ClosePane => self.keys_in().is_some_and(|companion| !matches!(companion, Companion::Terminal(_))),
-            // Only where the panes show side by side, zoomed or not.
-            Command::ResizePane(_) => {
-                let (middle, height) = self.panes_room(app);
-                let fits = frame::fits(self.panes.tree(), middle, height);
-                self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
-            }
-            Command::Focus(toward) => self.focus_to(toward).is_some(),
             Command::SideChat => self.side_chats(),
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
@@ -2000,10 +2006,8 @@ impl Screen {
 
     /// Whether a command of the page gives the page the keys back before it runs from the list.
     fn leaves_the_list(&self, command: Command) -> bool {
-        let stays =
-            matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings | Command::Focus(_));
         let either = keys::entry_of(command).place == CommandPlace::PageOrList;
-        self.over.column() == Some(Column::Threads) && either && !self.lists(command) && !stays
+        self.over.column() == Some(Column::Threads) && either && !self.lists(command) && !keeps_the_list(command)
     }
 
     fn panes_have_the_screen(&self) -> bool {
@@ -2127,32 +2131,6 @@ impl Screen {
                     }
                 }
             }
-            Command::SplitRight => self.split(app, Axis::Across),
-            Command::SplitDown => self.split(app, Axis::Down),
-            Command::ClosePane => {
-                if let Some(companion) = self.keys_in() {
-                    self.close_companion(app, companion);
-                }
-            }
-            Command::ResizePane(toward) => {
-                let (middle, height) = self.panes_room(app);
-                if self.panes.resize(toward, RESIZE_STEP, middle, height) {
-                    self.reveal(app);
-                }
-            }
-            Command::Focus(toward) => match self.focus_to(toward) {
-                Some(Focus::List) => self.show_list(app),
-                Some(Focus::Pane(pane)) => self.keys_to(app, pane),
-                Some(Focus::Panes(edge)) => {
-                    self.panes.give(self.laid.entered(edge, self.panes.keys()));
-                    self.reveal(app);
-                }
-                Some(Focus::Details) => {
-                    self.details.mark();
-                    self.cover_column(app, Column::Details);
-                }
-                None => {}
-            },
             Command::TerminalClose => self.close_terminal(app),
             Command::TerminalScroll(scroll) => {
                 if let Some(page) = self.terminal_with_keys() {
@@ -2225,11 +2203,21 @@ impl Screen {
     }
 
     /// The layout's, which is the shell's own.
-    fn shell_works(&self, _app: &App, command: Command) -> bool {
+    fn shell_works(&self, app: &App, command: Command) -> bool {
         match command {
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
+            Command::SplitRight | Command::SplitDown => self.panes_have_the_screen() && self.has_views(),
+            // In the terminal its key closes the shell, and the thread's pane is never closed.
+            Command::ClosePane => self.keys_in().is_some_and(|companion| !matches!(companion, Companion::Terminal(_))),
+            // Only where the panes show side by side, zoomed or not.
+            Command::ResizePane(_) => {
+                let (middle, height) = self.panes_room(app);
+                let fits = frame::fits(self.panes.tree(), middle, height);
+                self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
+            }
+            Command::Focus(toward) => self.focus_to(toward).is_some(),
             _ => false,
         }
     }
@@ -2245,6 +2233,32 @@ impl Screen {
                 self.panes.zoom();
                 self.reveal(app);
             }
+            Command::SplitRight => self.split(app, Axis::Across),
+            Command::SplitDown => self.split(app, Axis::Down),
+            Command::ClosePane => {
+                if let Some(companion) = self.keys_in() {
+                    self.close_companion(app, companion);
+                }
+            }
+            Command::ResizePane(toward) => {
+                let (middle, height) = self.panes_room(app);
+                if self.panes.resize(toward, RESIZE_STEP, middle, height) {
+                    self.reveal(app);
+                }
+            }
+            Command::Focus(toward) => match self.focus_to(toward) {
+                Some(Focus::List) => self.show_list(app),
+                Some(Focus::Pane(pane)) => self.keys_to(app, pane),
+                Some(Focus::Panes(edge)) => {
+                    self.panes.give(self.laid.entered(edge, self.panes.keys()));
+                    self.reveal(app);
+                }
+                Some(Focus::Details) => {
+                    self.details.mark();
+                    self.cover_column(app, Column::Details);
+                }
+                None => {}
+            },
             _ => {}
         }
     }
@@ -2273,8 +2287,8 @@ impl Screen {
         // A pane lets through only the commands it lists, which the page then answers for.
         let pane = || {
             let pane = self.keys_in()?;
-            let lists = self.companions.get(pane).is_some_and(|shown| shown.commands().contains(&command));
-            lists.then_some(Instance::Pane(pane))
+            let reaches = self.companions.get(pane).is_some_and(|shown| Reaches::of(shown).pane(command));
+            reaches.then_some(Instance::Pane(pane))
         };
         match (owner, seat) {
             (Owner::Screen | Owner::Shell, _) => None,

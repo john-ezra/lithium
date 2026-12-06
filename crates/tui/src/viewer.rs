@@ -11,7 +11,7 @@ use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::links;
 use crate::panes::Companion;
@@ -722,6 +722,10 @@ impl CompanionPane for FilePane {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here, in the file", self.named.all())
+    }
+
+    fn kind(&self) -> Reach {
+        Reach::FILE
     }
 
     fn commands(&self) -> Vec<Command> {

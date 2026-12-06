@@ -121,6 +121,42 @@ pub enum Placed {
     Button,
 }
 
+/// Where a command's key reaches besides the page: the list and the details column while they have the keys, and the
+/// panes of some kinds while one has them. A pane is one kind of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach(u16);
+
+impl Reach {
+    pub const NOWHERE: Self = Self(0);
+    pub const LIST: Self = Self(1);
+    pub const DETAILS: Self = Self(1 << 1);
+    pub const CHANGES: Self = Self(1 << 2);
+    pub const LAUNCHER: Self = Self(1 << 3);
+    pub const TERMINAL: Self = Self(1 << 4);
+    /// A subagent's own conversation.
+    pub const CHILD: Self = Self(1 << 5);
+    pub const SIDE_CHAT: Self = Self(1 << 6);
+    pub const PULL_REQUEST: Self = Self(1 << 7);
+    pub const FILE: Self = Self(1 << 8);
+    /// Every pane, the terminal's too.
+    pub const PANES: Self = Self::CHANGES
+        .and(Self::LAUNCHER)
+        .and(Self::TERMINAL)
+        .and(Self::CHILD)
+        .and(Self::SIDE_CHAT)
+        .and(Self::PULL_REQUEST)
+        .and(Self::FILE);
+
+    pub const fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether the key reaches what has the keys, which is `there`.
+    pub fn holds(self, there: Self) -> bool {
+        there != Self::NOWHERE && self.0 & there.0 == there.0
+    }
+}
+
 pub struct CommandEntry {
     pub command: Command,
     /// The command's name in a keybindings file.
@@ -137,6 +173,7 @@ pub struct CommandEntry {
     /// `None` for those the page's own keys do not reach in turn: those that work anywhere, the list's, and the panes'.
     pub page_order: Option<PageOrder>,
     pub placed: Placed,
+    pub reach: Reach,
 }
 
 impl CommandEntry {
@@ -167,6 +204,7 @@ const fn entry(
         owner: Owner::Screen,
         page_order: None,
         placed: Placed::Nowhere,
+        reach: Reach::NOWHERE,
     }
 }
 
@@ -192,6 +230,10 @@ const fn after_find(entry: CommandEntry) -> CommandEntry {
 
 const fn on_button(entry: CommandEntry) -> CommandEntry {
     CommandEntry { placed: Placed::Button, ..entry }
+}
+
+const fn reaching(reach: Reach, entry: CommandEntry) -> CommandEntry {
+    CommandEntry { reach, ..entry }
 }
 
 /// In the order the palette lists them.
@@ -227,27 +269,27 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::Branch, "composer.branch", &["alt+j"], CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),
     first(entry(Command::Worktree, "composer.workspace", &["alt+w"], CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"])),
     first(entry(Command::Terminal, "terminal.toggle", &["alt+t"], CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"])),
-    first(entry(Command::SplitRight, "pane.splitRight", &["alt+\\"], CommandPlace::PageOrList, "split", "Split pane left and right", &["split", "pane", "new", "side by side", "vertical"])),
-    first(entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+\\"], CommandPlace::PageOrList, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"])),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::SplitRight, "pane.splitRight", &["alt+\\"], CommandPlace::PageOrList, "split", "Split pane left and right", &["split", "pane", "new", "side by side", "vertical"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+\\"], CommandPlace::PageOrList, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"])))),
     // Before the terminal's own close, which takes its key in the terminal.
-    first(entry(Command::ClosePane, "rightPanel.close", &["alt+x"], CommandPlace::PageOrList, "close pane", "Close pane", &["close", "pane"])),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::ClosePane, "rightPanel.close", &["alt+x"], CommandPlace::PageOrList, "close pane", "Close pane", &["close", "pane"])))),
     unlisted(entry(Command::TerminalNew, "terminal.new", &["alt+n"], CommandPlace::Page, "new terminal", "New terminal", &["terminal", "shell", "new", "split"])),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["alt+x"], CommandPlace::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
     unlisted(entry(Command::TerminalScroll(Scroll::PageUp), "terminal.scrollPageUp", &["shift+pageup"], CommandPlace::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"])),
     unlisted(entry(Command::TerminalScroll(Scroll::PageDown), "terminal.scrollPageDown", &["shift+pagedown"], CommandPlace::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"])),
     unlisted(entry(Command::TerminalScroll(Scroll::Top), "terminal.scrollToTop", &["ctrl+shift+home"], CommandPlace::Page, "start", "Scroll terminal to its start", &["terminal", "scroll", "history", "top"])),
     unlisted(entry(Command::TerminalScroll(Scroll::Bottom), "terminal.scrollToBottom", &["ctrl+shift+end"], CommandPlace::Page, "latest", "Scroll terminal to its latest output", &["terminal", "scroll", "history", "bottom"])),
-    owned(Owner::Shell, first(entry(Command::ZoomPane, "rightPanel.toggleMaximized", &["alt+z"], CommandPlace::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]))),
-    first(entry(Command::ResizePane(PaneDirection::Left), "pane.resizeLeft", &["ctrl+alt+left"], CommandPlace::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"])),
-    first(entry(Command::ResizePane(PaneDirection::Right), "pane.resizeRight", &["ctrl+alt+right"], CommandPlace::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"])),
-    first(entry(Command::ResizePane(PaneDirection::Up), "pane.resizeUp", &["ctrl+alt+up"], CommandPlace::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"])),
-    first(entry(Command::ResizePane(PaneDirection::Down), "pane.resizeDown", &["ctrl+alt+down"], CommandPlace::PageOrList, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"])),
-    first(entry(Command::Focus(PaneDirection::Left), "workspace.focusLeft", &["alt+left"], CommandPlace::PageOrList, "left", "Focus left", &["focus", "pane", "column", "projects", "left", "switch", "navigation"])),
-    first(entry(Command::Focus(PaneDirection::Right), "workspace.focusRight", &["alt+right"], CommandPlace::PageOrList, "right", "Focus right", &["focus", "pane", "column", "details", "right", "switch", "navigation"])),
-    first(entry(Command::Focus(PaneDirection::Up), "workspace.focusUp", &["alt+up"], CommandPlace::PageOrList, "up", "Focus pane above", &["focus", "pane", "above", "up", "switch", "navigation"])),
-    first(entry(Command::Focus(PaneDirection::Down), "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"])),
-    owned(Owner::Shell, first(entry(Command::NextPane, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
-    owned(Owner::Shell, first(entry(Command::PreviousPane, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::ZoomPane, "rightPanel.toggleMaximized", &["alt+z"], CommandPlace::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Left), "pane.resizeLeft", &["ctrl+alt+left"], CommandPlace::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Right), "pane.resizeRight", &["ctrl+alt+right"], CommandPlace::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Up), "pane.resizeUp", &["ctrl+alt+up"], CommandPlace::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Down), "pane.resizeDown", &["ctrl+alt+down"], CommandPlace::PageOrList, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"])))),
+    owned(Owner::Shell, reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Left), "workspace.focusLeft", &["alt+left"], CommandPlace::PageOrList, "left", "Focus left", &["focus", "pane", "column", "projects", "left", "switch", "navigation"])))),
+    owned(Owner::Shell, reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Right), "workspace.focusRight", &["alt+right"], CommandPlace::PageOrList, "right", "Focus right", &["focus", "pane", "column", "details", "right", "switch", "navigation"])))),
+    owned(Owner::Shell, reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Up), "workspace.focusUp", &["alt+up"], CommandPlace::PageOrList, "up", "Focus pane above", &["focus", "pane", "above", "up", "switch", "navigation"])))),
+    owned(Owner::Shell, reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Down), "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::NextPane, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"])))),
+    owned(Owner::Shell, reaching(Reach::PANES, first(entry(Command::PreviousPane, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"])))),
     owned(Owner::Conversation, after_find(entry(Command::Steps, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages and steps", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard"]))),
     owned(Owner::Conversation, after_find(entry(Command::Links, "thread.links", &["alt+u"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]))),
     first(entry(Command::Git, "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),

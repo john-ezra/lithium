@@ -10,7 +10,7 @@ use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::limits::duration;
 use crate::list::standing_word;
@@ -1234,6 +1234,10 @@ impl CompanionPane for PullRequestPane {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here, in the pull request", self.named.all())
+    }
+
+    fn kind(&self) -> Reach {
+        Reach::PULL_REQUEST
     }
 
     fn opened_by(&self) -> Option<Command> {

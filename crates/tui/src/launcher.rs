@@ -4,7 +4,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
-use crate::keys::{Command, Hint};
+use crate::keys::{Command, Hint, Reach};
 use crate::panes::Companion;
 use crate::window::Window;
 use opentui::input::KeyEvent;
@@ -129,6 +129,10 @@ impl CompanionPane for Launcher {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here, in the new pane", Vec::new())
+    }
+
+    fn kind(&self) -> Reach {
+        Reach::LAUNCHER
     }
 
     fn commands(&self) -> Vec<Command> {

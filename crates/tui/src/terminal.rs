@@ -7,7 +7,7 @@ use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSur
 use crate::confirm::Confirm;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, key_named};
+use crate::keys::{Command, Hint, Reach, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
 use crate::panes::Companion;
@@ -522,6 +522,10 @@ impl CompanionPane for TerminalPage {
     /// Its keys are its shell's.
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here", Vec::new())
+    }
+
+    fn kind(&self) -> Reach {
+        Reach::TERMINAL
     }
 
     fn opened_by(&self) -> Option<Command> {

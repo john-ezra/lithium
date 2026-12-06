@@ -11,7 +11,7 @@ use crate::conversation::Conversation;
 use crate::feature::{Ask, At, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of};
+use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::ThreadStanding;
 use crate::page;
@@ -203,6 +203,10 @@ impl CompanionPane for ChildPane {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         ("Here, in the agent's pane", self.named.all())
+    }
+
+    fn kind(&self) -> Reach {
+        if self.side_chat { Reach::SIDE_CHAT } else { Reach::CHILD }
     }
 
     fn commands(&self) -> Vec<Command> {
