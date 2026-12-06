@@ -237,18 +237,11 @@ impl PageFacts {
     }
 }
 
-/// The keys the commands the page names are bound to.
-pub const NAMED: [Command; 9] = [
-    Command::Project,
-    Command::NewWithoutProject,
-    Command::Kept,
-    Command::Model,
-    Command::Effort,
-    Command::Mode,
-    Command::Host,
-    Command::Worktree,
-    Command::Branch,
-];
+/// The commands whose keys every page names.
+const NAMED: [Command; 5] = [Command::Project, Command::Kept, Command::Model, Command::Effort, Command::Mode];
+
+/// Those a new thread's page names besides, for where and how the thread starts.
+const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
 
 /// Whether the page has the keys, and so names its own on its keys line.
 pub enum Keyed {
@@ -477,6 +470,12 @@ impl Page {
 
     /// The thread's pane is `width` wide on a screen `height` tall. A pane beside that covers it leaves the page only
     /// the rows of its bar and its session row, `covered_to`.
+    /// The commands whose keys the page names for what it shows, which [`PageFacts::keys`] carries.
+    pub fn named_commands(&self) -> impl Iterator<Item = Command> + use<> {
+        let new = matches!(*self.shown, PageContents::New(_));
+        NAMED.into_iter().chain(NAMED_NEW.into_iter().filter(move |_| new))
+    }
+
     pub fn place(&self, width: u16, height: u16, covered_to: Option<u16>) {
         self.room.set(width, height);
         self.fit_lane();

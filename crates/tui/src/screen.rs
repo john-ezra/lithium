@@ -31,7 +31,7 @@ use crate::menu;
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
-use crate::page::{self, Asking, Keyed, Page, PageFacts};
+use crate::page::{Asking, Keyed, Page, PageFacts};
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::pull_request::{self, PullRequestId};
 use crate::recall::Direction;
@@ -2177,7 +2177,7 @@ impl Screen {
         let bindings = self.keys.borrow();
         let on_button = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::Button);
         let halts = on_button.map(|entry| entry.command).find(|command| self.names(app, *command).is_some());
-        let named = page::NAMED.into_iter().chain(halts);
+        let named = self.page.named_commands().chain(halts);
         let keys = named.filter_map(|command| Some((command, bindings.key_of(command, works)?))).collect();
         // Under a dialog, the key reaches no page.
         let reached = |command| bindings.key_of(command, works).filter(|_| self.stack().dialog().is_none());
