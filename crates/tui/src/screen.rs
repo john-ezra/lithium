@@ -15,7 +15,7 @@ use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrol
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, Standing};
+use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner, SaidIn, Standing};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -1924,7 +1924,7 @@ impl Screen {
             _ if self.shows_list_first(command) => {
                 // As it will be once shown, with the keys and over the page.
                 let listed = Some(Listed::Projects(self.list.chosen_project()));
-                let standing = Standing { listed, over: None, ..self.standing() };
+                let standing = Standing { listed, ..self.standing() };
                 let model = Model::new(&self.daemons, self.on, self.shown_id(), true).standing(standing);
                 !self.starting() && self.list.available(app, command, &model)
             }
@@ -2250,7 +2250,7 @@ impl Screen {
     }
 
     fn standing(&self) -> Standing {
-        Standing { starting: self.starting(), listed: self.listed(), over: self.over.dialog }
+        Standing { starting: self.starting(), listed: self.listed() }
     }
 
     fn listed(&self) -> Option<Listed> {
@@ -2480,9 +2480,17 @@ impl Screen {
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
                 Ask::ChooseDefaults(project) => self.show_defaults(app, project),
-                Ask::ListSays(said) => {
+                Ask::Say(SaidIn::List, said) => {
                     self.list.tell(said);
                     self.list_changed(app);
+                }
+                Ask::Say(SaidIn::Settings, said) if self.over.dialog == Some(DialogKind::Settings) => {
+                    self.dialogs.borrow_mut().settings.tell(&said);
+                    self.draw_over(app);
+                }
+                Ask::Say(SaidIn::Settings, said) => {
+                    self.note(said);
+                    self.refresh(app);
                 }
                 Ask::Start { then_new } => self.start_new(app, then_new),
                 Ask::UseProject => self.use_project(),

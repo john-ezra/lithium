@@ -59,14 +59,12 @@ pub enum DialogKind {
 pub enum DialogOpen {
     /// At the section.
     Settings(Section),
-    /// Saying this, where it shows already.
-    SettingsSays(String),
 }
 
 impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
-            Self::Settings(_) | Self::SettingsSays(_) => DialogKind::Settings,
+            Self::Settings(_) => DialogKind::Settings,
         }
     }
 }
@@ -252,10 +250,6 @@ impl Dialogs {
             DialogOpen::Settings(section) => {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)
-            }
-            DialogOpen::SettingsSays(said) => {
-                self.settings.tell(&said);
-                DialogOutcome::Draw
             }
         }
     }

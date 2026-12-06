@@ -3,8 +3,8 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOpen, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Ask, Context, Feature, SaidIn};
 use crate::fit::{cut_end, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
@@ -245,7 +245,7 @@ impl Dialog for SetupPage {
 }
 
 /// It owns no command yet, but hears whether the daemon kept a setup command saved, and says why not in Settings, which
-/// the page goes back to on saving, or, once Settings no longer shows, on the page.
+/// the page goes back to on saving.
 impl Feature for SetupPage {
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.saving.iter().position(|asked| *asked == ticket) else { return };
@@ -256,9 +256,6 @@ impl Feature for SetupPage {
             _ => return,
         };
         let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
-        match cx.model().over() {
-            Some(DialogKind::Settings) => cx.queue(Ask::OpenDialog(DialogOpen::SettingsSays(said))),
-            _ => cx.note(said),
-        }
+        cx.queue(Ask::Say(SaidIn::Settings, said));
     }
 }

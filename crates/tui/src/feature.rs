@@ -85,8 +85,6 @@ pub struct Standing {
     pub starting: bool,
     /// What the projects list shows, where it has the keys.
     pub listed: Option<Listed>,
-    /// The dialog over the page, where one shows.
-    pub over: Option<DialogKind>,
 }
 
 /// What the projects list shows, where it has the keys.
@@ -133,11 +131,6 @@ impl<'a> Model<'a> {
 
     pub fn listed(&self) -> Option<Listed> {
         self.standing.listed
-    }
-
-    /// The dialog over the page, where one shows.
-    pub fn over(&self) -> Option<DialogKind> {
-        self.standing.over
     }
 
     /// Whether this client asked to remove the project, and the daemon has yet to answer.
@@ -306,8 +299,8 @@ pub enum Ask {
     Enter(ProjectAt),
     /// The chooser shows over what shows, choosing the project's defaults for its new threads.
     ChooseDefaults(ProjectAt),
-    /// The projects list says this, as it does what it was told of its own.
-    ListSays(String),
+    /// Said in the place's own notice line, where the shell puts it as [`SaidIn`] says.
+    Say(SaidIn, String),
     /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
     /// thread's page follows once it has.
     Start {
@@ -346,6 +339,15 @@ pub enum Ask {
     },
     /// The dialog the opening names shows what it says, covering the page first where it does not show.
     OpenDialog(DialogOpen),
+}
+
+/// A place with a notice line of its own, which a feature that is elsewhere says something in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaidIn {
+    /// The projects list's status line, whether or not the list shows.
+    List,
+    /// Settings' notice line where Settings shows, and else a note on the page.
+    Settings,
 }
 
 /// Lent to a feature for one call.
