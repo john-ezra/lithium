@@ -1142,6 +1142,7 @@ impl Screen {
             DaemonMessage::Project { project } => self.project_answered(app, machine, asked, project.clone()),
             DaemonMessage::ProjectRemoved { project } => {
                 self.project_gone(app, ProjectAt::new(machine, *project));
+                self.list.remove_project(ProjectAt::new(machine, *project));
                 match asked {
                     Some(PendingRequest::RemoveProject(asked)) if asked == *project => {
                         self.list.removed(ProjectAt::new(machine, asked));
@@ -8769,6 +8770,33 @@ mod tests {
         let shown = settled(&app);
 
         assert_eq!(above_box(&shown), "another thread is asking · alt+l", "{shown}");
+    }
+
+    #[test]
+    fn a_project_removed_from_the_list_while_the_page_drafts_in_it_leaves_the_page_out_of_it() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+        let projects = vec![project(PROJECT)];
+        let listed =
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: vec![] };
+        app.proxy().send(listed).unwrap();
+        settled(&app);
+        app.press("alt+l");
+        app.press("d");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        app.press("escape");
+        let id = project_of(PROJECT);
+        app.proxy().send(DaemonMessage::ProjectRemoved { project: id }).unwrap();
+        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        let shown = settled(&app);
+        app.type_text("hello");
+        app.press("enter");
+
+        assert!(sent.borrow().contains(&ClientMessage::RemoveProject { project: id }), "{shown}");
+        let starts_in =
+            |message: &ClientMessage| matches!(message, ClientMessage::Start { folder, .. } if folder == PROJECT);
+        assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
     }
 
     #[test]
