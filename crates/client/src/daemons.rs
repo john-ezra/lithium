@@ -438,7 +438,6 @@ impl Daemons {
     }
 
     /// Of a command the daemon does not answer, once handed to the link.
-    #[expect(dead_code, reason = "the first command the daemon does not answer uses it")]
     pub(crate) fn tell(&self, machine: Machine, message: ClientMessage) -> Result<(), NotSent> {
         self.send(machine, message).then_some(()).ok_or(NotSent::Down)
     }
