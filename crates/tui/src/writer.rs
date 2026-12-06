@@ -7,7 +7,7 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::daemons::Offers;
+use lithium_client::daemons::{Offers, WriterOffer};
 use lithium_client::machine::Machine;
 use lithium_client::models::Catalog;
 use lithium_protocol::{Account, ClientMessage, Model, ModelList, ModelOption, OptionValue, Options, Writer};
@@ -98,8 +98,8 @@ impl WriterPage {
         self.writer.as_ref().map(|writer| writer.agent.clone())
     }
 
-    fn show(&mut self, app: &App, told: Option<(Writer, Vec<String>)>, machine: Option<String>) {
-        let (writer, writers) = told.unzip();
+    fn show(&mut self, app: &App, told: Option<WriterOffer>, machine: Option<String>) {
+        let (writer, writers) = told.map(|told| (told.writer, told.writers)).unzip();
         (self.writer, self.writers, self.machine) = (writer, writers.unwrap_or_default(), machine);
         self.heard.clear();
         self.cursor = self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone()));
@@ -259,7 +259,7 @@ impl Dialog for WriterPage {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.on = around.on();
         let told = around.writer(self.on);
-        if let Some((writer, _)) = &told
+        if let Some(WriterOffer { writer, .. }) = &told
             && around.up(self.on)
         {
             around.send(self.on, ClientMessage::Models { agent: writer.agent.clone() });

@@ -19,7 +19,7 @@ pub enum GroupKey {
 
 /// By the number [`Grouping`] gave it as it first heard the name, so that a key stays a value an app can copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Repository(usize);
+pub struct Repository(u64);
 
 /// Clones share the one record, so that a view reading the grouping reads it as the daemons last said.
 #[derive(Clone)]
@@ -71,7 +71,7 @@ impl Grouping {
         record.repositories.retain(|at, _| at.machine != machine);
         for ProjectRepository { project, repository } in projects {
             let Some(repository) = repository else { continue };
-            let next = Repository(record.named.len());
+            let next = Repository(record.named.len() as u64);
             let repository = *record.named.entry(repository.clone()).or_insert(next);
             record.repositories.insert(ProjectAt::new(machine, *project), repository);
         }

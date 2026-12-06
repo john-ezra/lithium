@@ -1,7 +1,7 @@
 //! What the user typed and no daemon has taken, held by the library with no app around it: a stand-in link records what
 //! is sent, and what the daemon says is heard as the links would hear it.
 
-use lithium_client::comments::{Comment, MessageContext, QuotedLine};
+use lithium_client::comments::{Comment, MessageContext, QuotedLine, Rows, Sign};
 use lithium_client::daemons::Daemons;
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
@@ -99,8 +99,8 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     let folder = Folder(std::env::temp_dir().join(format!("lithium-unsent-{}", std::process::id())));
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let thread = Thread { started_by: Some(SendId::new().unwrap()), ..Thread::new(id.id, "test", PROJECT) };
-    let line = QuotedLine { sign: '+', old: None, new: Some(2), text: "    run();".to_owned() };
-    let comment = Comment::new("src/lib.rs", "Changes", (1, 1), &[line], "Call it once").unwrap();
+    let line = QuotedLine { sign: Sign::Added, old: None, new: Some(2), text: "    run();".to_owned() };
+    let comment = Comment::new("src/lib.rs", "Changes", Rows { first: 1, last: 1 }, &[line], "Call it once").unwrap();
     let opened = || {
         let mut client = Client::new(Drafts::in_state(&folder.0));
         client.daemons.follow(id, thread.clone());

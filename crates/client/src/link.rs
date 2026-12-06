@@ -65,11 +65,6 @@ pub struct Disconnected {
     pub retrying: bool,
 }
 
-/// What a view of what the daemon has says of it while the link is down.
-pub fn down_word(disconnected: &Disconnected) -> &'static str {
-    if disconnected.retrying { "reconnecting" } else { "disconnected" }
-}
-
 /// The new connection follows no thread and not the list. What the app sends after it hears this goes over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnected;

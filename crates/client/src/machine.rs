@@ -29,6 +29,13 @@ impl ThreadAt {
     }
 }
 
+/// A folder on one of the machines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderAt {
+    pub machine: Machine,
+    pub folder: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectAt {
     pub machine: Machine,
@@ -85,7 +92,7 @@ pub fn linked_to(members: &[Member]) -> Vec<String> {
     members.iter().filter(|member| !member.off && member.can_be_dialed()).map(|member| member.name.clone()).collect()
 }
 
-pub const THIS_MACHINE: &str = "this machine";
+pub(crate) const THIS_MACHINE: &str = "this machine";
 
 /// Clones share the one registry, so whatever names a machine names it as the daemon last listed the group.
 #[derive(Clone, Debug)]
@@ -98,7 +105,7 @@ struct Registry {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct MachinesChange {
+pub(crate) struct MachinesChange {
     pub came: Vec<(Machine, String)>,
     pub went: Vec<(Machine, String)>,
 }
@@ -117,7 +124,7 @@ impl Machines {
 
     /// A machine that went stays named until it is forgotten, so that whoever cleans up after it can still say which
     /// machine it was.
-    pub fn pair_with(&self, mut linked: Vec<String>) -> MachinesChange {
+    pub(crate) fn pair_with(&self, mut linked: Vec<String>) -> MachinesChange {
         let mut registry = self.0.borrow_mut();
         let mut went = Vec::new();
         for (machine, held) in registry.named.iter().skip(1) {

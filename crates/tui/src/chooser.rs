@@ -9,7 +9,7 @@ use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::machine::{FolderAt, Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_protocol::{
     Action, ClientMessage, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
@@ -572,7 +572,7 @@ impl Dialog for Chooser {
         let (on, offered) = (model.on(), model.offered(model.on()));
         let subject = match (command, choosing(&model)) {
             (Command::Host, _) => {
-                let machines = model.run_on().into_iter().map(|(machine, _)| (machine, model.machine_name(machine)));
+                let machines = model.run_on().into_iter().map(|at| (at.machine, model.machine_name(at.machine)));
                 let worktree = model.offers_worktree().then(|| wants_worktree(&model));
                 ChooserSubject::RunOn { machines: machines.collect(), on, worktree }
             }
@@ -615,7 +615,7 @@ impl Dialog for Chooser {
             Some(ChooserChoice::Machine(machine)) => {
                 around.close();
                 let run_on = around.model().run_on();
-                if let Some((machine, folder)) = run_on.into_iter().find(|(listed, _)| *listed == machine) {
+                if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == machine) {
                     around.queue(Ask::MoveNew { machine, folder });
                 }
                 DialogOutcome::Took
@@ -684,8 +684,8 @@ impl Feature for Chooser {
             Command::CycleHost => {
                 let model = cx.model();
                 let machines = model.run_on();
-                let at = machines.iter().position(|(machine, _)| *machine == model.on()).unwrap_or_default();
-                if let Some((machine, folder)) = machines.into_iter().cycle().nth(at + 1) {
+                let at = machines.iter().position(|at| at.machine == model.on()).unwrap_or_default();
+                if let Some(FolderAt { machine, folder }) = machines.into_iter().cycle().nth(at + 1) {
                     cx.queue(Ask::MoveNew { machine, folder });
                 }
             }

@@ -11,7 +11,7 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::theme;
 use crate::window::Window;
-use lithium_client::comments::{Comment, Point, QuotedLine, Side};
+use lithium_client::comments::{Comment, Point, QuotedLine, Rows, Side, Sign};
 use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -252,7 +252,8 @@ impl DiffView {
     pub fn comment(&self, section: &str, text: &str) -> Option<Comment> {
         let (file, lines, marked) = (self.chosen_file()?, self.chosen_lines()?, self.marked()?);
         let quoted: Vec<QuotedLine> = lines[marked.clone()].iter().map(quoted).collect();
-        Comment::new(&file.path, section, (*marked.start(), *marked.end()), &quoted, text)
+        let rows = Rows { first: *marked.start() as u64, last: *marked.end() as u64 };
+        Comment::new(&file.path, section, rows, &quoted, text)
     }
 
     /// Where it is about lines this diff no longer shows, `None`.
@@ -1004,9 +1005,9 @@ fn numbered<'a>(hunked: &[HunkLine<'a>]) -> Vec<NumberedLine<'a>> {
 
 fn quoted(line: &NumberedLine) -> QuotedLine {
     let sign = match line.kind {
-        Kind::Added => '+',
-        Kind::Removed => '-',
-        Kind::Context | Kind::Note => ' ',
+        Kind::Added => Sign::Added,
+        Kind::Removed => Sign::Removed,
+        Kind::Context | Kind::Note => Sign::Unchanged,
     };
     QuotedLine { sign, old: line.old, new: line.new, text: line.text.to_owned() }
 }

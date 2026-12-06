@@ -43,18 +43,18 @@ use crate::visibility;
 use crate::waker::Wake;
 use lithium_client::comments::{self, MessageContext};
 use lithium_client::daemons::{
-    DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, ThreadCopy, Ticket,
+    DaemonOffer, Daemons, DroppedConnection, Gone, Notice, ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
 };
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{DROPPED, Disconnected, Transport, down_word};
+use lithium_client::link::{DROPPED, Disconnected, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::new_thread::NewThread;
+use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Project, Reply, Selection,
-    SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
+    SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -161,7 +161,7 @@ pub fn build(
     let page = Page::new(app, shown, room, lane, &clicks, named, home.clone());
     if let PageContents::Thread(conversation) = &*page.shown {
         let at = ThreadAt::new(on, conversation.borrow().thread().id);
-        page.message_box.show(daemons.unsent().draft(DraftOf::Thread(at)).shown());
+        page.message_box.show(&daemons.unsent().draft(DraftOf::Thread(at)).shown());
     }
     let details = Details::new(app, &beside, &clicks);
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
@@ -2029,7 +2029,7 @@ impl Screen {
     /// still hold the page it is leaving.
     fn show_typed(&mut self, app: &App) {
         let unsent = self.daemons.unsent();
-        let typed = |of| unsent.draft(of).shown().to_owned();
+        let typed = |of| unsent.draft(of).shown();
         let page = typed(self.page.draft_of(self.on));
         if let PageContents::Thread(conversation) = &*self.page.shown {
             conversation.borrow_mut().set_typed(app, page);
@@ -2374,7 +2374,7 @@ impl Screen {
             Some(id) => {
                 self.page.notes = self.page.message_box.take_notes(id);
                 self.take_up_edit(app, id);
-                self.daemons.unsent().draft(DraftOf::Thread(id)).shown().to_owned()
+                self.daemons.unsent().draft(DraftOf::Thread(id)).shown()
             }
             None => self.daemons.unsent().draft(DraftOf::New).text.clone(),
         };
@@ -2901,7 +2901,7 @@ impl Screen {
             named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
         }
         if self.stack().dialog() == Some(DialogKind::Settings) {
-            let writer = self.offered(self.on).and_then(|offered| Some(offered.writer.as_ref()?.0.agent.clone()));
+            let writer = self.offered(self.on).and_then(|offered| Some(offered.writer.as_ref()?.writer.agent.clone()));
             named.extend(writer.map(|agent| (self.on, agent)));
             let projects = self.machines.all().into_iter().flat_map(|machine| {
                 let defaults =
@@ -3864,7 +3864,7 @@ impl Screen {
             }
             PageContents::New(_) => {
                 let new = self.daemons.unsent().new_thread();
-                (new.folder.clone(), new.named.clone().or_else(|| Some(new.carried.as_ref()?.0.clone())), None)
+                (new.folder.clone(), new.named.clone().or_else(|| Some(new.carried.as_ref()?.agent.clone())), None)
             }
         }
     }
@@ -4087,7 +4087,7 @@ impl Screen {
         app: &App,
         besides: Option<ProjectAt>,
         named: Option<String>,
-        carried: Option<(String, Option<Selection>)>,
+        carried: Option<Carried>,
     ) -> bool {
         let home = self.home(besides);
         let (machine, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
@@ -4180,7 +4180,7 @@ impl Screen {
         match text {
             Some(text) => {
                 // Its contexts went with the message as first sent.
-                self.put_in_box(DraftOf::Thread(id), vec![comments::typed(text).to_owned()], Vec::new(), Vec::new());
+                self.put_in_box(DraftOf::Thread(id), vec![comments::typed(text)], Vec::new(), Vec::new());
                 self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
             }
             None => self.tell(id, &format!("Not removed: {reason}.")),
@@ -4292,7 +4292,7 @@ impl Screen {
             return;
         };
         let of = DraftOf::Thread(id);
-        if self.box_on_screen(id) && self.daemons.unsent().draft(of).shown() == words {
+        if self.box_on_screen(id) && self.daemons.unsent().draft(of).shown() == *words {
             self.daemons.unsent_mut().type_in(of, "");
             self.show_draft(of);
         }
@@ -4318,7 +4318,7 @@ impl Screen {
 
     /// The box on screen that holds what is typed for `of` shows what the library holds of it.
     fn show_draft(&mut self, of: DraftOf) {
-        let text = self.daemons.unsent().draft(of).shown().to_owned();
+        let text = self.daemons.unsent().draft(of).shown();
         if of == self.page.draft_of(self.on) {
             if self.page.message_box.text() != text {
                 self.page.message_box.message.set_text(text);
@@ -4383,7 +4383,7 @@ impl Screen {
         disconnected: &Disconnected,
         DroppedConnection { unanswered, given_back, start_given_back }: DroppedConnection,
     ) {
-        self.list.set_down(machine, Some(down_word(disconnected)));
+        self.list.set_down(machine, Some(feature::down_word(disconnected)));
         self.list.unlist(machine);
         for thread in given_back {
             self.given_back(app, ThreadAt::new(machine, thread));
@@ -4708,7 +4708,7 @@ impl DialogSurroundings for Screen {
     }
 
     fn down(&self) -> Option<&'static str> {
-        self.daemons.down(self.on).as_ref().map(down_word)
+        self.daemons.down(self.on).as_ref().map(feature::down_word)
     }
 
     fn now(&self) -> u64 {
@@ -4747,7 +4747,7 @@ impl DialogSurroundings for Screen {
         self.agents_of()
     }
 
-    fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)> {
+    fn writer(&self, machine: Machine) -> Option<WriterOffer> {
         self.offered(machine).and_then(|offered| offered.writer)
     }
 
@@ -4771,7 +4771,7 @@ impl DialogSurroundings for Screen {
             visibility: self.visibility.chosen(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
-            writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|(writer, _)| writer),
+            writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
             accounts: offered.map(|offered| offered.accounts).unwrap_or_default(),
             projects: projects.collect(),
         }
