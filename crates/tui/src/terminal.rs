@@ -5,6 +5,7 @@
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
@@ -535,10 +536,11 @@ impl CompanionPane for TerminalPage {
     fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         let closes = TerminalPage::answer(self, key)?;
         let close = self.close().filter(|_| closes);
-        Some(match close.is_some_and(|close| around.daemons.send(around.on, close)) {
-            true => PaneOutcome::CloseTerminal(self.number),
-            false => PaneOutcome::Draw,
-        })
+        match close.is_some_and(|close| around.send(around.model().on(), close)) {
+            true => around.close(),
+            false => around.draw(),
+        }
+        Some(PaneOutcome::Nothing)
     }
 
     /// The terminal's escape is its shell's.
@@ -568,7 +570,8 @@ impl CompanionPane for TerminalPage {
         if around.has_keys(Companion::Terminal(self.number)) {
             TerminalPage::focus(self);
         }
-        Some(PaneOutcome::DrawAll)
+        around.draw_panes();
+        Some(PaneOutcome::Nothing)
     }
 
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
@@ -596,8 +599,47 @@ impl CompanionPane for TerminalPage {
         }
     }
 
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+
     fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {
         TerminalPage::disconnected(self);
+    }
+}
+
+impl Feature for TerminalPage {
+    fn available(&self, _app: &App, command: Command, _model: &Model) -> bool {
+        match command {
+            Command::TerminalClose => true,
+            // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
+            Command::TerminalScroll(_) => self.has_history(),
+            _ => false,
+        }
+    }
+
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+        match command {
+            Command::TerminalClose => {
+                let model = cx.model();
+                let (on, reachable) = (model.on(), model.reachable());
+                if !self.may_run() {
+                    // Its history goes with it, as the question for one that runs says.
+                    if let Some(close) = self.close().filter(|_| reachable) {
+                        cx.send(on, close);
+                    }
+                    cx.close();
+                } else if reachable {
+                    self.ask_to_close(app);
+                }
+            }
+            Command::TerminalScroll(scroll) => self.scroll(scroll),
+            _ => {}
+        }
     }
 }
 

@@ -1843,7 +1843,6 @@ impl Screen {
             PaneOutcome::Draw => self.draw_companion(app, companion),
             PaneOutcome::DrawAll => self.draw_companions(app),
             PaneOutcome::Close => self.close_companion(app, companion),
-            PaneOutcome::CloseTerminal(number) => self.close_one_terminal(app, number),
             PaneOutcome::Launch(launched) => self.launch(app, launched),
             PaneOutcome::Edit(path, line) => {
                 self.edit(app, path, line);
@@ -1960,9 +1959,6 @@ impl Screen {
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Kept => self.daemons.unsent().kept_count() > 0,
-            Command::TerminalClose => in_terminal,
-            // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
-            Command::TerminalScroll(_) => self.terminal_with_keys().is_some_and(TerminalPage::has_history),
             Command::SideChat => self.side_chats(),
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
@@ -2126,12 +2122,6 @@ impl Screen {
                 }
             }
             Command::Kept => self.take_kept(app),
-            Command::TerminalClose => self.close_terminal(app),
-            Command::TerminalScroll(scroll) => {
-                if let Some(page) = self.terminal_with_keys() {
-                    page.scroll(scroll);
-                }
-            }
             Command::SideChat => {
                 let text = self.message_box.text();
                 self.start_side_chat(app, &text);
@@ -2454,7 +2444,7 @@ impl Screen {
                 Ask::Close => match from {
                     Instance::Dialog(kind) if self.over.dialog == Some(*kind) => self.put_away(app),
                     Instance::Pane(opened) if self.companions.opened(opened.companion) == Some(*opened) => {
-                        self.close_companion(app, opened.companion);
+                        self.close_itself(app, opened.companion);
                     }
                     _ => {}
                 },
@@ -2480,6 +2470,11 @@ impl Screen {
                 Ask::Hear(ticket, machine) => {
                     self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
                 }
+                Ask::Draw => match from {
+                    Instance::Pane(opened) => self.draw_companion(app, opened.companion),
+                    instance => self.draw_again(app, instance, None),
+                },
+                Ask::DrawPanes => self.draw_companions(app),
             }
         }
     }
@@ -4486,25 +4481,10 @@ impl Screen {
     }
 
     /// One that has ended closes at once, as T3 Code closes it once its shell exits.
-    fn close_terminal(&mut self, app: &App) {
-        let Some(Companion::Terminal(number)) = self.keys_in() else { return };
-        let reachable = self.reachable();
-        let Some(page) = self.companions.terminal_mut(number) else { return };
-        if !page.may_run() {
-            // Its history goes with it, as the question for one that runs says.
-            if let Some(close) = page.close().filter(|_| reachable) {
-                self.daemons.send(self.on, close);
-            }
-            return self.close_one_terminal(app, number);
-        }
-        if reachable {
-            page.ask_to_close(app);
-            self.draw_companion(app, Companion::Terminal(number));
-        }
-    }
-
-    /// As T3 Code gives the keys to the terminal after it among those open, or else to the one before.
-    fn close_one_terminal(&mut self, app: &App, number: TerminalNumber) {
+    /// A pane closing itself gives the keys as T3 Code does: a terminal to the terminal after it among those open, or
+    /// else to the one before, and any other to the pane beside it.
+    fn close_itself(&mut self, app: &App, companion: Companion) {
+        let Companion::Terminal(number) = companion else { return self.close_companion(app, companion) };
         let terminal = |companion| match companion {
             Companion::Terminal(number) => Some(number),
             _ => None,
@@ -4516,11 +4496,6 @@ impl Screen {
         if let Some(next) = next {
             self.keys_to(app, Pane::Companion(Companion::Terminal(next)));
         }
-    }
-
-    fn terminal_with_keys(&self) -> Option<&TerminalPage> {
-        let Some(Companion::Terminal(number)) = self.keys_in() else { return None };
-        self.companions.terminals().get(&number)
     }
 
     /// As T3 Code opens a subagent in its panel unless asked for its main view.

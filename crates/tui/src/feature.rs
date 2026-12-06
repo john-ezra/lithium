@@ -184,6 +184,10 @@ pub enum Ask {
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.
     Hear(Ticket, Option<Machine>),
+    /// What the feature asking shows is drawn again: only its pane, where it is one.
+    Draw,
+    /// Every pane beside the page is placed and drawn again.
+    DrawPanes,
 }
 
 /// Lent to a feature for one call.
@@ -245,6 +249,14 @@ pub trait Context {
 
     fn note(&mut self, note: String) {
         self.queue(Ask::Note(note));
+    }
+
+    fn draw(&mut self) {
+        self.queue(Ask::Draw);
+    }
+
+    fn draw_panes(&mut self) {
+        self.queue(Ask::DrawPanes);
     }
 }
 

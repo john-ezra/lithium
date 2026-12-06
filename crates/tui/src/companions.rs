@@ -126,8 +126,6 @@ pub enum PaneOutcome {
     DrawAll,
     /// The pane closes.
     Close,
-    /// The terminal's pane closes, and the keys go to the terminal beside it.
-    CloseTerminal(TerminalNumber),
     Launch(Option<LauncherChoice>),
     /// The file opens in the editor at the line, and its pane is drawn again.
     Edit(PathBuf, u32),
@@ -532,10 +530,6 @@ impl Companions {
 
     pub fn terminals_mut(&mut self) -> impl Iterator<Item = &mut TerminalPage> {
         self.terminals.values_mut()
-    }
-
-    pub fn terminal_mut(&mut self, number: TerminalNumber) -> Option<&mut TerminalPage> {
-        self.terminals.get_mut(&number)
     }
 
     pub fn children(&self) -> &HashMap<ThreadAt, ChildPane> {
