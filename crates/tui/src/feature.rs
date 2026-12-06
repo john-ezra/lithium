@@ -14,7 +14,7 @@ use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{ClientMessage, DaemonMessage, SendId, Thread};
 use opentui::prelude::App;
@@ -174,6 +174,9 @@ pub enum Ask {
     Tell(ThreadAt, String),
     /// What is kept for a thread deleted, named by the message that started it, goes: its draft and its panes.
     Forget(SendId),
+    /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
+    /// there, and else the page shows the project's newest thread, or a new thread in it.
+    Enter(ProjectAt),
 }
 
 /// Lent to a feature for one call.

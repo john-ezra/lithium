@@ -44,11 +44,6 @@ pub enum ListChoice {
         agent: Option<String>,
         folder: String,
     },
-    Back,
-    Add {
-        machine: Machine,
-        folder: String,
-    },
     Defaults(ProjectAt),
     LeftArchive,
     /// The command is the list's, and runs as every feature's does, through the shell.
@@ -85,6 +80,15 @@ enum Awaiting {
     RemoveProject(ProjectAt),
     /// With the thread's title, which the project takes.
     TurnIntoProject(String),
+    /// With the folder as typed, to ask for again where the daemon does not add it.
+    AddProject(String),
+}
+
+/// What the page shows, as the list last saw it, which a folder typed from `.` starts from.
+struct Page {
+    machine: Machine,
+    project: Option<ProjectAt>,
+    folder: String,
 }
 
 /// What can be done to the thread under the mark, which goes when the mark leaves it.
@@ -144,6 +148,7 @@ pub struct List {
     settled_open: bool,
     here: Option<ThreadAt>,
     drafting: Option<ProjectAt>,
+    page: Page,
     covered: bool,
     /// Seconds since the Unix epoch, by the machine's clock.
     now: Box<dyn Fn() -> u64>,
@@ -662,6 +667,7 @@ impl List {
             settled_open: false,
             here: None,
             drafting: None,
+            page: Page { machine: Machine::HERE, project: None, folder: String::new() },
             covered: false,
             now: Box::new(now),
             window,
@@ -1080,6 +1086,7 @@ impl List {
         self.here = here.thread;
         let drafting = here.thread.is_none().then(|| self.project_in(here.machine, here.folder)).flatten();
         self.drafting = drafting.map(|project| ProjectAt::new(here.machine, project.id));
+        self.page = Page { machine: here.machine, project: here.project, folder: here.folder.to_owned() };
     }
 
     pub fn show_archived(&mut self) {
@@ -1271,10 +1278,6 @@ impl List {
         self.say(format!("Project created: {}", one_line(app, title)));
     }
 
-    pub fn add_again(&mut self, machine: Machine, folder: &str, here: &PageContext) {
-        self.ask_folder(machine, folder, here);
-    }
-
     fn order(&self) -> Vec<Spot> {
         self.rows().iter().map(Row::spot).collect()
     }
@@ -1283,8 +1286,26 @@ impl List {
         self.thread_rows(here).get(usize::from(row).checked_sub(1)?).copied()
     }
 
+    /// Whether [`List::nth_thread`] finds one, counted as [`rows`] lists them without listing them, since it is asked
+    /// whenever its key is.
+    pub fn has_nth_thread(&self, row: u8, here: Option<ThreadAt>) -> bool {
+        let (family, here) = (self.family(), self.row_shown(here));
+        let listed = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
+            let place = thread.place;
+            let in_project = self.projects.contains_key(&ProjectAt::new(at.machine, thread.project));
+            let shelved_away = place.settled.is_some() && !self.settled_open && Some(**at) != here;
+            family.parent(**at).is_none() && place.archived.is_none() && in_project && !shelved_away
+        };
+        usize::from(row).checked_sub(1).is_some_and(|nth| self.threads.iter().filter(listed).nth(nth).is_some())
+    }
+
+    /// The thread the list takes the page to show, as it last saw the page.
+    pub fn here(&self) -> Option<ThreadAt> {
+        self.here
+    }
+
     /// The threads listed after `thread`'s row, on round from the top, for the page to go on to once it settles.
-    pub fn after(&self, thread: ThreadAt) -> Vec<ThreadAt> {
+    fn after(&self, thread: ThreadAt) -> Vec<ThreadAt> {
         let mut threads = self.thread_rows(Some(thread));
         let row = self.row_shown(Some(thread));
         let Some(at) = threads.iter().position(|listed| Some(*listed) == row) else { return Vec::new() };
@@ -1293,7 +1314,7 @@ impl List {
         threads
     }
 
-    pub fn first_open(&self, among: &[ThreadAt]) -> Option<ThreadAt> {
+    fn first_open(&self, among: &[ThreadAt]) -> Option<ThreadAt> {
         let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
         among.iter().copied().find(|at| self.threads.get(at).is_some_and(open))
     }
@@ -1367,7 +1388,15 @@ impl List {
         matches!(self.asking, Some(ListPrompt::Folder(_) | ListPrompt::Name(_)))
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, here: &PageContext, cx: &mut dyn Context) -> Option<ListChoice> {
+    /// `elsewhere` is the command of the shell's that the key runs, if one does, which the list gives it to run.
+    pub fn key(
+        &mut self,
+        app: &App,
+        key: &KeyEvent,
+        here: &PageContext,
+        elsewhere: Option<Command>,
+        cx: &mut dyn Context,
+    ) -> Option<ListChoice> {
         if self.confirming.is_some() {
             self.confirm(app, key, cx);
             return None;
@@ -1392,7 +1421,7 @@ impl List {
             return Some(ListChoice::LeftArchive);
         }
         if key.matches("escape") {
-            return self.run(app, Command::Threads, here);
+            return Some(ListChoice::Run(Command::Threads));
         }
         if key.matches("enter") && !self.archive {
             return match self.chosen(app) {
@@ -1409,7 +1438,7 @@ impl List {
         let pressed = bindings.borrow().pressed(
             key,
             CommandPlace::List,
-            |command| Some(self.works(app, command, here)),
+            |command| Some(Some(command) == elsewhere || self.works(app, command, here)),
             |_| false,
         );
         match pressed {
@@ -1474,15 +1503,12 @@ impl List {
         let project = matches!(chosen, Some(Spot::Project(_)));
         let shown = !self.archive;
         match command {
-            Command::Threads => true,
-            Command::AddProject => shown,
             Command::Settings => shown,
             Command::NewWithoutProject => here.alone,
             Command::NewThread => {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
             Command::Defaults => shown && project,
-            Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
             command if entry_of(command).owner == Owner::List => self.offers(app, command),
             _ => false,
         }
@@ -1510,6 +1536,7 @@ impl List {
             }
             Command::Delete => thread.is_some() || (shown && project),
             Command::ThreadActions => thread.is_some(),
+            Command::AddProject => shown,
             _ => false,
         }
     }
@@ -1518,7 +1545,6 @@ impl List {
         let thread = self.chosen_thread(app).map(|(_, thread)| thread);
         let project = matches!(self.chosen(app), Some(Spot::Project(_)));
         match command {
-            Command::Threads => "Hide projects",
             Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
             Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
             Command::Delete if project => "Remove project",
@@ -1536,16 +1562,7 @@ impl List {
             folder: folder.to_owned(),
         };
         match (command, chosen) {
-            (command, _) if entry_of(command).owner == Owner::List => Some(ListChoice::Run(command)),
-            (Command::Threads, _) => Some(ListChoice::Back),
-            (Command::AddProject, _) => {
-                match self.can_add_on()[..] {
-                    [only] => self.ask_folder(only, ADD_FROM, here),
-                    _ => self.asking = Some(ListPrompt::Machine(Machine::HERE)),
-                }
-                None
-            }
-            (Command::Jump(row), _) => self.nth_thread(row, self.here).map(ListChoice::Open),
+            (command, _) if entry_of(command).owner != Owner::Screen => Some(ListChoice::Run(command)),
             (Command::NewThread, Some(Spot::Thread(id))) => {
                 let thread = self.threads.get(&id)?;
                 let project = self.projects.get(&ProjectAt::new(id.machine, thread.project));
@@ -1635,11 +1652,11 @@ impl List {
         (machines, place)
     }
 
-    fn choose_machine(&mut self, key: &KeyEvent, at: Machine, here: &PageContext) -> Option<ListChoice> {
+    fn choose_machine(&mut self, key: &KeyEvent, at: Machine) -> Option<ListChoice> {
         let (machines, place) = self.machine_choices(at);
         let by = match () {
             () if key.matches("enter") => {
-                self.ask_folder(machines[place], ADD_FROM, here);
+                self.ask_folder(machines[place], ADD_FROM);
                 return None;
             }
             () if key.matches("up") => -1,
@@ -1667,7 +1684,7 @@ impl List {
         let value = self.input.value();
         let (typed, title) = (value.trim(), value.trim().to_owned());
         let chosen = match &mut asking {
-            ListPrompt::Machine(at) => return self.choose_machine(key, *at, here),
+            ListPrompt::Machine(at) => return self.choose_machine(key, *at),
             ListPrompt::Actions(actions) => return self.act(app, key, *actions, here),
             ListPrompt::Folder(browser) => {
                 let machine = browser.machine();
@@ -1677,10 +1694,14 @@ impl List {
                         self.input.set_value(&value);
                         Err(None)
                     }
-                    Step::Adds(path) => self
-                        .folder_from(machine, &path, here)
-                        .map(|folder| Some(ListChoice::Add { machine, folder }))
-                        .map_err(Some),
+                    Step::Adds(path) => match self.folder_from(machine, &path) {
+                        Ok(folder) => {
+                            self.hide_question(app);
+                            self.add(machine, folder, cx);
+                            return None;
+                        }
+                        Err(why) => Err(Some(why)),
+                    },
                 }
             }
             ListPrompt::Name(Target::Thread(_)) if typed.is_empty() => {
@@ -1712,28 +1733,29 @@ impl List {
     }
 
     /// Any path not from `.` goes as typed: only the daemon knows its home directory.
-    fn folder_from(&self, machine: Machine, typed: &str, here: &PageContext) -> Result<String, String> {
+    fn folder_from(&self, machine: Machine, typed: &str) -> Result<String, String> {
         let typed = typed.trim();
         let relative = matches!(typed, "." | "..") || typed.starts_with("./") || typed.starts_with("../");
         if !relative {
             return Ok(typed.to_owned());
         }
-        let from = self.start_from(machine, here).ok_or(NEEDS_PROJECT)?;
+        let from = self.start_from(machine).ok_or(NEEDS_PROJECT)?;
         Ok(format!("{}/{typed}", from.trim_end_matches('/')))
     }
 
-    fn start_from(&self, machine: Machine, here: &PageContext) -> Option<&str> {
-        let project = match here.machine == machine {
+    fn start_from(&self, machine: Machine) -> Option<&str> {
+        let page = &self.page;
+        let project = match page.machine == machine {
             true => {
-                here.project.and_then(|id| self.projects.get(&id)).or_else(|| self.project_in(machine, here.folder))
+                page.project.and_then(|id| self.projects.get(&id)).or_else(|| self.project_in(machine, &page.folder))
             }
             false => None,
         };
         project.map(|project| project.folder.as_str())
     }
 
-    fn ask_folder(&mut self, machine: Machine, value: &str, here: &PageContext) {
-        let from = self.start_from(machine, here).map(str::to_owned);
+    fn ask_folder(&mut self, machine: Machine, value: &str) {
+        let from = self.start_from(machine).map(str::to_owned);
         self.asked.to_first();
         self.ask(ListPrompt::Folder(Browser::new(machine, from)), value);
     }
@@ -2542,7 +2564,7 @@ fn capitalized(word: &str) -> String {
 }
 
 /// What settling or un-settling it, as the one command does, asks of its daemon to allow.
-pub(crate) fn settling(thread: &ThreadSummary) -> Action {
+fn settling(thread: &ThreadSummary) -> Action {
     if thread.place.settled.is_some() { Action::Unsettle } else { Action::Settle }
 }
 
@@ -2725,6 +2747,21 @@ impl List {
         }
     }
 
+    fn add(&mut self, machine: Machine, folder: String, cx: &mut dyn Context) {
+        match cx.ask(machine, ClientMessage::AddProject { folder: folder.clone() }) {
+            Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::AddProject(folder)),
+            None => self.tell("Not added, as the daemon could not be reached.".to_owned()),
+        }
+    }
+
+    /// Where the daemon does not add it, it is asked for again as typed while the list has the keys.
+    fn not_added(&mut self, app: &App, machine: Machine, folder: &str, reason: &str, cx: &mut dyn Context) {
+        self.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
+        if cx.model().has_keys() {
+            self.ask_folder(machine, folder);
+        }
+    }
+
     fn ask_removal(&mut self, app: &App, project: ProjectAt, cx: &mut dyn Context) {
         match cx.ask(project.machine, ClientMessage::RemoveProject { project: project.id }) {
             Some(ticket) => {
@@ -2775,6 +2812,10 @@ impl Feature for List {
             }
             _ if !self.offers(app, command) => {}
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
+            (Command::AddProject, _) => match self.can_add_on()[..] {
+                [only] => self.ask_folder(only, ADD_FROM),
+                _ => self.asking = Some(ListPrompt::Machine(Machine::HERE)),
+            },
             (Command::Rename, Some(Spot::Project(key))) => {
                 let Some((id, project)) = self.acts_on(key, cx.model().on()) else { return };
                 let title = project.title.clone();
@@ -2789,7 +2830,7 @@ impl Feature for List {
         }
     }
 
-    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(awaited) = self.awaiting.remove(&ticket) else { return };
         match (awaited, answer) {
             (Awaiting::Organize { thread, change, leaving }, Answer::Said(DaemonMessage::Organized { thread: id }))
@@ -2847,6 +2888,15 @@ impl Feature for List {
             (Awaiting::TurnIntoProject(_), Answer::Said(DaemonMessage::Refused { reason })) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));
             }
+            (Awaiting::AddProject(_), Answer::Said(DaemonMessage::Project { project })) => {
+                if cx.model().has_keys() {
+                    cx.queue(Ask::Enter(ProjectAt::new(machine, project.id)));
+                }
+            }
+            (Awaiting::AddProject(folder), Answer::Said(DaemonMessage::Refused { reason })) => {
+                self.not_added(app, machine, &folder, reason, cx);
+            }
+            (Awaiting::AddProject(folder), Answer::Dropped) => self.not_added(app, machine, &folder, DROPPED, cx),
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
             }

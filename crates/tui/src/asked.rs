@@ -21,7 +21,6 @@ pub enum PendingRequest {
     },
     SideChat(Box<SideChatStart>),
     Delete(ThreadId),
-    AddProject(String),
     NoProject,
     SetDefaults,
     SetActions,
