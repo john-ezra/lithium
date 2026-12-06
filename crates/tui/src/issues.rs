@@ -15,8 +15,8 @@ use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
-    ThreadId,
+    ClientMessage, DaemonMessage, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus,
+    ProjectId, TeamIssues, ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
@@ -176,7 +176,8 @@ impl Issues {
                 self.said = Some(status.clone());
                 self.failed = None;
                 if status.account.is_some() && !status.bindings.is_empty() {
-                    return self.send(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }, cx);
+                    self.send(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }, cx);
+                    return;
                 }
                 self.listed = Some(Vec::new());
             }
@@ -561,7 +562,7 @@ pub fn badge(links: &[IssueLink]) -> String {
 
 impl Issues {
     /// What the screen does once the dialog has asked something, of the user's key or the daemon's answer.
-    pub fn asked(&mut self, asked: Option<IssuesRequest>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn asked(&mut self, asked: Option<IssuesRequest>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match asked {
             Some(IssuesRequest::Back) if self.shows_key() => DialogOutcome::Settings(None),
             Some(IssuesRequest::Back) => DialogOutcome::Close,
