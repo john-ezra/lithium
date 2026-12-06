@@ -237,8 +237,6 @@ pub enum Ask {
     Cover(DialogKind),
     /// The page shows the thread, opening it.
     Open(ThreadAt),
-    /// The thread shows in a pane beside the page.
-    OpenBeside(ThreadAt),
     /// The page shows the thread, which the daemons hold a copy of.
     Show(ThreadAt),
     /// A link chosen: shown beside the thread, or with `elsewhere` in the user's editor or browser.

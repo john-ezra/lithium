@@ -11,6 +11,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::menu::{self, Menu, MenuKeyOutcome};
 use crate::page;
+use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
 use lithium_client::comments::MessageContext;
@@ -442,7 +443,7 @@ impl Feature for MessageBox {
         let refused = match answer {
             Answer::Said(DaemonMessage::Opened { thread }) => {
                 if cx.model().shown() == Some(parent) {
-                    cx.queue(Ask::OpenBeside(ThreadAt::new(machine, thread.id)));
+                    cx.queue(Ask::OpenPane(Companion::Child(ThreadAt::new(machine, thread.id))));
                 }
                 return;
             }

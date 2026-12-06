@@ -6,6 +6,7 @@ use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
+use crate::panes::Companion;
 use crate::window::Window;
 use lithium_client::machine::ThreadAt;
 use lithium_protocol::ClientMessage;
@@ -459,7 +460,7 @@ impl Dialog for Agents {
                 DialogOutcome::Took
             }
             Some(AgentsChoice::OpenBeside(thread)) => {
-                around.queue(Ask::OpenBeside(thread));
+                around.queue(Ask::OpenPane(Companion::Child(thread)));
                 DialogOutcome::Took
             }
             Some(AgentsChoice::Stop(thread)) if around.up(thread.machine) => {

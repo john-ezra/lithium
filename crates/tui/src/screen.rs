@@ -2339,7 +2339,6 @@ impl Screen {
                 },
                 Ask::Cover(kind) => self.cover(app, kind),
                 Ask::Open(id) => self.open(app, id),
-                Ask::OpenBeside(id) => self.open_beside(app, id),
                 Ask::Show(id) => {
                     if let Some(thread) = self.daemons.copy(id) {
                         self.show_thread(app, id.machine, thread);
