@@ -5,9 +5,10 @@
 
 use crate::actions::Line as Row;
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome};
+use crate::companions::{self, CompanionPane, PaneDrawFacts};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
+use crate::feature::Context;
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -1248,28 +1249,27 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::focus(self, app);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> bool {
         let watch = self.watch(around);
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
             Some(PullRequestPaneRequest::Read) => self.read_again(app, around),
             Some(PullRequestPaneRequest::Changes) => self.read_changes(app, None, around),
-            Some(PullRequestPaneRequest::Close) => return (true, PaneOutcome::Close),
+            Some(PullRequestPaneRequest::Close) => {
+                around.close();
+                return true;
+            }
             Some(PullRequestPaneRequest::Act(act)) => self.act(app, act, around),
             None => self.read_more(app, around),
         }
-        (took, PaneOutcome::Draw)
+        around.draw();
+        took
     }
 
-    fn point(
-        &mut self,
-        app: &App,
-        row: RowClick,
-        around: &mut companions::PaneSurroundings,
-    ) -> (Option<PointerAction>, PaneOutcome) {
+    fn point(&mut self, app: &App, row: RowClick, around: &mut companions::PaneSurroundings) -> Option<PointerAction> {
         let pointed = PullRequestPane::point(self, row);
         self.read_more(app, around);
-        (pointed, PaneOutcome::Nothing)
+        pointed
     }
 
     fn receive(
@@ -1279,8 +1279,8 @@ impl CompanionPane for PullRequestPane {
         ticket: Ticket,
         message: &DaemonMessage,
         around: &mut companions::PaneSurroundings,
-    ) -> Option<PaneOutcome> {
-        match message {
+    ) -> bool {
+        let heard = match message {
             DaemonMessage::PullRequest { pull_request, .. } => {
                 self.read_answered(app, ticket, Ok(pull_request), around)
             }
@@ -1291,33 +1291,35 @@ impl CompanionPane for PullRequestPane {
             DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), around),
             DaemonMessage::PullRequestActed { acted, .. } => self.acted_open(app, ticket, Ok(acted), around),
             DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_open(app, ticket, Err(reason), around),
-            _ => None,
+            _ => false,
+        };
+        if heard {
+            around.draw();
         }
+        heard
     }
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
     /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) -> PaneOutcome {
+    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) {
         match event {
             ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
                 if PullRequestId::named(host, repository, *number) == self.id =>
             {
                 self.synced(app, snapshot, around);
-                PaneOutcome::Nothing
             }
             ThreadEvent::PullRequestFound { found: Some(found) }
                 if let Some(snapshot) = &found.snapshot
                     && PullRequestId::of(found) == self.id =>
             {
                 self.synced(app, snapshot, around);
-                PaneOutcome::Nothing
             }
             ThreadEvent::PullRequestWatched { host, repository, number, .. }
                 if PullRequestId::named(host, repository, *number) == self.id =>
             {
-                PaneOutcome::Draw
+                around.draw();
             }
-            _ => PaneOutcome::Nothing,
+            _ => {}
         }
     }
 
@@ -1416,12 +1418,12 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<&PullRequestDetail, &String>,
         around: &companions::PaneSurroundings,
-    ) -> Option<PaneOutcome> {
-        let moved = self.answered(app, ticket, said.map_err(String::as_str))?;
+    ) -> bool {
+        let Some(moved) = self.answered(app, ticket, said.map_err(String::as_str)) else { return false };
         if moved {
             self.read_changes(app, None, around);
         }
-        Some(PaneOutcome::Draw)
+        true
     }
 
     fn changes_read(
@@ -1430,12 +1432,12 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<(&Diff, Option<u32>), &String>,
         around: &companions::PaneSurroundings,
-    ) -> Option<PaneOutcome> {
+    ) -> bool {
         if !self.changes_answered(app, ticket, said.map_err(String::as_str)) {
-            return None;
+            return false;
         }
         self.read_more(app, around);
-        Some(PaneOutcome::Draw)
+        true
     }
 
     fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, around: &companions::PaneSurroundings) {
@@ -1469,13 +1471,13 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<&PullRequestActOutcome, &String>,
         around: &companions::PaneSurroundings,
-    ) -> Option<PaneOutcome> {
+    ) -> bool {
         if !self.acted(app, ticket, said.map_err(String::as_str)) {
-            return None;
+            return false;
         }
         self.read_again(app, around);
         self.refocus(app, around);
-        Some(PaneOutcome::Draw)
+        true
     }
 
     /// Closed, it takes the answer to its act, and shows it when it opens again.

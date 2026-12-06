@@ -12,10 +12,12 @@
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
+use crate::panes::Companion;
+use lithium_client::comments::Comment;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -188,6 +190,19 @@ pub enum Ask {
     Draw,
     /// Every pane beside the page is placed and drawn again.
     DrawPanes,
+    /// The comment goes on the page's next message.
+    Comment(Comment),
+    /// The comment comes off the page's next message.
+    Uncomment(Comment),
+    /// What is typed goes to the thread as the user's message, joining the turn `steer` while it runs. Nothing typed
+    /// lets go a queue the thread holds.
+    Send {
+        thread: ThreadAt,
+        text: String,
+        steer: Option<ItemId>,
+    },
+    /// The pane shows beside the page, opening it.
+    OpenPane(Companion),
 }
 
 /// Lent to a feature for one call.

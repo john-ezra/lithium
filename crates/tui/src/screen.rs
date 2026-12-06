@@ -23,7 +23,7 @@ use crate::interface::{Interface, LastProject};
 use crate::issues;
 use crate::keys::{self, Command, CommandEntry, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
 use crate::keys_line::{self, KeysLine};
-use crate::launcher::{Aside, LauncherChoice, Offer};
+use crate::launcher::{Aside, Offer};
 use crate::limits::{self, Form, LimitsText};
 use crate::links::{self, Target};
 use crate::list::{
@@ -523,11 +523,10 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
-            if let Some(companion) = screen.keys_in()
-                && let Some(pane) = screen.companions.get_mut(companion)
-            {
-                let done = pane.paste(cx.app(), text);
-                screen.companion_done(cx.app(), companion, done);
+            if let Some(companion) = screen.keys_in() {
+                screen.with_panes(cx.app(), |companions, around| {
+                    companions.lend(companion, around, |pane, around| pane.paste(cx.app(), text, around))
+                });
             }
             if let Some(kind) = screen.over.dialog {
                 screen.drive(cx.app(), kind, |dialogs, _| dialogs.get_mut(kind).paste(cx.app(), text));
@@ -1220,11 +1219,7 @@ impl Screen {
             | DaemonMessage::PullRequestActed { .. }
             | DaemonMessage::PullRequestNotActed { .. }
             | DaemonMessage::Terminal { .. } => {
-                let heard = self
-                    .with_panes(app, |companions, around| companions.receive(app, machine, ticket, message, around));
-                if let Some((companion, done)) = heard {
-                    self.companion_done(app, companion, done);
-                }
+                self.with_panes(app, |companions, around| companions.receive(app, machine, ticket, message, around));
             }
             DaemonMessage::Browsed { listed, .. } => {
                 if self.list.browsed(machine, ticket, listed.clone()) {
@@ -1298,10 +1293,7 @@ impl Screen {
                 self.follow_edit(app);
                 self.answer_taken(ThreadAt::new(machine, *thread), event);
                 self.refresh(app);
-                for (companion, done) in self.with_panes(app, |companions, around| companions.event(app, event, around))
-                {
-                    self.companion_done(app, companion, done);
-                }
+                self.with_panes(app, |companions, around| companions.event(app, event, around));
                 if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event {
                     self.draw_if(app, DialogKind::Issues);
                 }
@@ -1741,11 +1733,9 @@ impl Screen {
             return None;
         }
         let Some(companion) = self.keys_in() else { return self.point_page(app, row) };
-        let (pointed, done) = self.with_panes(app, |companions, around| {
+        self.with_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.point(app, row, around))
-        })?;
-        self.companion_done(app, companion, done);
-        pointed
+        })?
     }
 
     fn point_page(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {
@@ -1809,11 +1799,8 @@ impl Screen {
         });
         match answered {
             None => return false,
-            Some(Some(done)) => {
-                self.companion_done(app, companion, done);
-                return true;
-            }
-            Some(None) => {}
+            Some(true) => return true,
+            Some(false) => {}
         }
         let Some(pane) = self.companions.get(companion) else { return false };
         let reaches = Reaches::of(pane);
@@ -1830,42 +1817,11 @@ impl Screen {
         let taken = self.with_panes(app, |companions, around| {
             companions.lend(companion, around, |pane, around| pane.key(app, key, around))
         });
-        let Some((took, done)) = taken else { return false };
-        self.companion_done(app, companion, done);
-        took
+        taken.unwrap_or(false)
     }
 
     /// What a pane wants done once it has taken a key, a click, or what the daemon said.
-    fn companion_done(&mut self, app: &App, companion: Companion, done: companions::PaneOutcome) {
-        use companions::PaneOutcome;
-        match done {
-            PaneOutcome::Nothing => {}
-            PaneOutcome::Draw => self.draw_companion(app, companion),
-            PaneOutcome::DrawAll => self.draw_companions(app),
-            PaneOutcome::Close => self.close_companion(app, companion),
-            PaneOutcome::Launch(launched) => self.launch(app, launched),
-            PaneOutcome::Edit(path, line) => {
-                self.edit(app, path, line);
-                self.draw_companion(app, companion);
-            }
-            PaneOutcome::Comment(comment) => {
-                self.daemons.unsent_mut().comment(page_of(self.on, &self.shown), comment);
-                self.refresh(app);
-                self.draw_companions(app);
-            }
-            PaneOutcome::Uncomment(comment) => {
-                self.daemons.unsent_mut().uncomment(page_of(self.on, &self.shown), &comment);
-                self.refresh(app);
-                self.draw_companions(app);
-            }
-            PaneOutcome::Send { thread, typed, running } => {
-                self.send_side_chat(app, thread, &typed, running);
-                self.draw_companions(app);
-            }
-        }
-    }
-
-    fn send_side_chat(&mut self, app: &App, id: ThreadAt, typed: &str, running: Option<ItemId>) {
+    fn send_to(&mut self, app: &App, id: ThreadAt, typed: &str, running: Option<ItemId>) {
         if !self.up(id.machine) || !self.daemons.follows(id) {
             return;
         }
@@ -2253,12 +2209,7 @@ impl Screen {
                 None => {}
             },
             Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
-            Command::Changes => {
-                if self.shown_id().is_some() && self.reachable() {
-                    self.engage(app, Companion::Changes);
-                    self.open_companion(app, Companion::Changes);
-                }
-            }
+            Command::Changes => self.open_pane(app, Companion::Changes),
             Command::PullRequest => match had_keys {
                 // The one that had the keys, which may not be the thread's latest.
                 Some(pane @ Companion::PullRequest(_)) => self.close_companion(app, pane),
@@ -2475,6 +2426,16 @@ impl Screen {
                     instance => self.draw_again(app, instance, None),
                 },
                 Ask::DrawPanes => self.draw_companions(app),
+                Ask::Comment(comment) => {
+                    self.daemons.unsent_mut().comment(page_of(self.on, &self.shown), comment);
+                    self.refresh(app);
+                }
+                Ask::Uncomment(comment) => {
+                    self.daemons.unsent_mut().uncomment(page_of(self.on, &self.shown), &comment);
+                    self.refresh(app);
+                }
+                Ask::Send { thread, text, steer } => self.send_to(app, thread, &text, steer),
+                Ask::OpenPane(companion) => self.open_pane(app, companion),
             }
         }
     }
@@ -4497,6 +4458,23 @@ impl Screen {
         }
     }
 
+    fn open_pane(&mut self, app: &App, companion: Companion) {
+        match companion {
+            Companion::Changes => {
+                if self.shown_id().is_some() && self.reachable() {
+                    self.engage(app, Companion::Changes);
+                    self.open_companion(app, Companion::Changes);
+                }
+            }
+            Companion::Terminal(number) => self.open_terminal(app, number),
+            Companion::Child(id) => self.open_beside(app, id),
+            Companion::PullRequest(id) => self.open_pull_request(app, id),
+            Companion::File(id) => self.open_file(app, id, None),
+            // Opened by splitting a pane, which it then fills.
+            Companion::Launcher => {}
+        }
+    }
+
     /// As T3 Code opens a subagent in its panel unless asked for its main view.
     fn open_beside(&mut self, app: &App, id: ThreadAt) {
         let companion = Companion::Child(id);
@@ -4894,18 +4872,6 @@ impl Screen {
             }
         }
         views.chain(others).filter(|offer| !self.panes.shows(offer.companion)).collect()
-    }
-
-    fn launch(&mut self, app: &App, launched: Option<LauncherChoice>) {
-        match launched {
-            Some(LauncherChoice::Back) => self.close_companion(app, Companion::Launcher),
-            Some(LauncherChoice::Chose(Companion::Changes)) => self.run(app, Command::Changes),
-            Some(LauncherChoice::Chose(Companion::Terminal(number))) => self.open_terminal(app, number),
-            Some(LauncherChoice::Chose(Companion::Child(id))) => self.open_beside(app, id),
-            Some(LauncherChoice::Chose(Companion::PullRequest(id))) => self.open_pull_request(app, id),
-            Some(LauncherChoice::Chose(Companion::File(id))) => self.open_file(app, id, None),
-            Some(LauncherChoice::Chose(Companion::Launcher)) | None => self.draw_companions(app),
-        }
     }
 
     fn keys_in(&self) -> Option<Companion> {

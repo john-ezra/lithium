@@ -3,7 +3,7 @@
 //! terminal takes.
 
 use crate::click::Clicks;
-use crate::companions::{CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
@@ -533,24 +533,23 @@ impl CompanionPane for TerminalPage {
         TerminalPage::focus(self);
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Option<PaneOutcome> {
-        let closes = TerminalPage::answer(self, key)?;
+    fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+        let Some(closes) = TerminalPage::answer(self, key) else { return false };
         let close = self.close().filter(|_| closes);
         match close.is_some_and(|close| around.send(around.model().on(), close)) {
             true => around.close(),
             false => around.draw(),
         }
-        Some(PaneOutcome::Nothing)
+        true
     }
 
     /// The terminal's escape is its shell's.
-    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
-        (TerminalPage::key(self, key), PaneOutcome::Nothing)
+    fn key(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> bool {
+        TerminalPage::key(self, key)
     }
 
-    fn paste(&mut self, _app: &App, text: &str) -> PaneOutcome {
+    fn paste(&mut self, _app: &App, text: &str, _around: &mut PaneSurroundings) {
         TerminalPage::paste(self, text);
-        PaneOutcome::Nothing
     }
 
     fn receive(
@@ -560,10 +559,10 @@ impl CompanionPane for TerminalPage {
         ticket: Ticket,
         message: &DaemonMessage,
         around: &mut PaneSurroundings,
-    ) -> Option<PaneOutcome> {
-        let DaemonMessage::Terminal { thread, event, .. } = message else { return None };
+    ) -> bool {
+        let DaemonMessage::Terminal { thread, event, .. } = message else { return false };
         if machine != around.on || !self.follows(*thread, ticket) {
-            return None;
+            return false;
         }
         self.take(app, event);
         // The terminal can take the keys only once the daemon has sent it something.
@@ -571,7 +570,7 @@ impl CompanionPane for TerminalPage {
             TerminalPage::focus(self);
         }
         around.draw_panes();
-        Some(PaneOutcome::Nothing)
+        true
     }
 
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
