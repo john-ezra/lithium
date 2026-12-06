@@ -4,9 +4,10 @@
 
 use crate::fit::printable_line;
 use crate::list::runs;
+use lithium_client::data::ThreadSummary;
 use lithium_client::files::write_whole;
 use lithium_client::link::Link;
-use lithium_protocol::{Home, RESTART_PENDING, started_as};
+use lithium_client::local::{Home, RESTART_PENDING, started_as};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -267,7 +268,7 @@ fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, Str
     serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
 }
 
-fn at_work(threads: &[lithium_protocol::ThreadSummary]) -> String {
+fn at_work(threads: &[ThreadSummary]) -> String {
     let at_work: Vec<String> = threads
         .iter()
         .filter(|thread| runs(thread.state))
