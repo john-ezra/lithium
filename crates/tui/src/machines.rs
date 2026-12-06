@@ -91,14 +91,22 @@ pub fn paired(name: &str, address: SocketAddr) -> String {
     format!("Paired: {} is in this machine's group, dialed at {address}.", printable_line(name))
 }
 
+pub fn forgot(name: &str) -> String {
+    format!(
+        "Removed {} from the group, for every machine in it: it keeps a group of itself alone.",
+        printable_line(name)
+    )
+}
+
+pub fn revoked(code: u64) -> String {
+    format!("Revoked code {code}: no machine can pair with it.")
+}
+
 pub fn done(request: &MachinesRequest) -> Option<String> {
     match request {
         MachinesRequest::Pair { name, address, .. } => Some(paired(name, *address)),
-        MachinesRequest::Forget { name } => Some(format!(
-            "Removed {} from the group, for every machine in it: it keeps a group of itself alone.",
-            printable_line(name)
-        )),
-        MachinesRequest::Revoke { code } => Some(format!("Revoked code {code}: no machine can pair with it.")),
+        MachinesRequest::Forget { name } => Some(forgot(name)),
+        MachinesRequest::Revoke { code } => Some(revoked(*code)),
         _ => None,
     }
 }

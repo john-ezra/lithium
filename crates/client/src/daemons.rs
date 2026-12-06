@@ -117,16 +117,29 @@ impl std::error::Error for NotSent {}
 pub struct Ticket {
     request: u64,
     machine: Machine,
+    /// Asked on a connection of its own, which ends with its answer.
+    apart: bool,
 }
 
 impl Ticket {
     fn of(machine: Machine, request: RequestId) -> Self {
-        Self { request: request.0, machine }
+        Self { request: request.0, machine, apart: false }
+    }
+
+    /// Of the group, asked of this machine's daemon.
+    fn apart(request: RequestId) -> Self {
+        Self { request: request.0, machine: Machine::HERE, apart: true }
     }
 
     /// Whose daemon was asked; of the group, this machine's.
     pub fn machine(self) -> Machine {
         self.machine
+    }
+
+    /// The link whose drop ends the asking unanswered. The group's has none: each is asked on a connection of its own,
+    /// and a connection that fails is its answer.
+    pub fn link(self) -> Option<Machine> {
+        (!self.apart).then_some(self.machine)
     }
 }
 
@@ -433,7 +446,7 @@ impl Daemons {
                     Notice::Reconnected(machine)
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
-                    Notice::Machines { ticket: Ticket::of(Machine::HERE, RequestId(request)), answer }
+                    Notice::Machines { ticket: Ticket::apart(RequestId(request)), answer }
                 }
             });
         }
@@ -479,7 +492,8 @@ impl Daemons {
     /// Of a ticket whose answers are read, that they no longer are, as nothing waits on them. Any still to come is told
     /// as [`Notice::Said`], as an answer to a command whose answers are not read is.
     pub fn stop_reading(&mut self, ticket: Ticket) {
-        self.answered_if(ticket.machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
+        let Some(machine) = ticket.link() else { return };
+        self.answered_if(machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
     }
 
     /// Whether the request's answers are read into responses.
@@ -494,9 +508,11 @@ impl Daemons {
         self.send(machine, message).then_some(()).ok_or(NotSent::Down)
     }
 
-    /// Asks this machine's daemon about the group, on a connection of its own.
-    pub fn ask_machines(&self, asked: MachinesRequest) -> Ticket {
-        let ticket = Ticket::of(Machine::HERE, next_request());
+    /// Of a command about the group, asked of this machine's daemon on a connection of its own, the ticket its one
+    /// answer comes back under. It is always sent: a connection that cannot be made, or that ends before the daemon
+    /// answers, is told as that answer.
+    pub(crate) fn ask_group(&self, asked: MachinesRequest) -> Ticket {
+        let ticket = Ticket::apart(next_request());
         self.transport.borrow_mut().ask_machines(ticket.request, asked);
         ticket
     }
