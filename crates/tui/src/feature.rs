@@ -181,8 +181,8 @@ pub enum Ask {
     },
     /// Said on the page, under its bar.
     Note(String),
-    /// What the page's message box holds changed, as though typed, and the panes that show what goes with it are drawn
-    /// again.
+    /// What the page's message box holds changed, as though typed, and what shows what goes with it, the conversation's
+    /// mark of a message edited and the panes, is drawn again.
     Typed,
     /// What comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with none,
     /// from the group.

@@ -2415,6 +2415,7 @@ impl Screen {
                     self.refresh(app);
                 }
                 Ask::Typed => {
+                    self.mark_editing(app);
                     self.follow_box(app, false);
                     self.draw_companions(app);
                 }
@@ -2545,13 +2546,9 @@ impl Screen {
     /// page's, for the thread it shows or a new one, and each side chat's pane's.
     fn follow_typed(&mut self, app: &App) {
         let typed = self.message_box.text();
-        let page = page_of(self.on, &self.shown);
-        self.daemons.unsent_mut().type_in(page, &typed);
+        self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), &typed);
         if let PageContents::Thread(conversation) = &*self.shown {
-            let editing = self.daemons.unsent().draft(page).edit.as_ref().map(|edit| edit.message);
-            let mut conversation = conversation.borrow_mut();
-            conversation.set_editing(app, editing);
-            conversation.set_typed(app, typed);
+            conversation.borrow_mut().set_typed(app, typed);
         }
         let panes = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
         let panes: Vec<_> =
@@ -3486,12 +3483,17 @@ impl Screen {
 
     /// The page's box shows `text` for the edit of a waiting message begun or ended, which the conversation marks.
     fn edit_shown(&mut self, app: &App, text: &str) {
+        self.mark_editing(app);
+        self.message_box.message.set_text(text);
+    }
+
+    /// The conversation shown marks the waiting message its draft edits, if any.
+    fn mark_editing(&mut self, app: &App) {
         let Some(id) = self.shown_id() else { return };
         let editing = self.daemons.unsent().draft(DraftOf::Thread(id)).edit.as_ref().map(|edit| edit.message);
         if let PageContents::Thread(conversation) = &*self.shown {
             conversation.borrow_mut().set_editing(app, editing);
         }
-        self.message_box.message.set_text(text);
     }
 
     fn show_list(&mut self, app: &App) {

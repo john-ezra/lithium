@@ -300,8 +300,14 @@ impl MessageBox {
         let Some(id) = cx.model().shown() else { return };
         cx.daemons().unsent_mut().type_in(DraftOf::Thread(id), &self.text());
         if let Some(text) = cx.daemons().end_edit(id, how) {
-            self.message.set_text(text);
+            self.edit_shown(&text, cx);
         }
+    }
+
+    /// The box holds `text` for the edit of a waiting message begun or ended, which the conversation marks.
+    fn edit_shown(&mut self, text: &str, cx: &mut dyn Context) {
+        self.message.set_text(text);
+        cx.queue(Ask::Typed);
     }
 
     /// A side chat beside the thread shown, `text` and what the box carries its first message.
@@ -416,12 +422,12 @@ impl Feature for MessageBox {
             Command::SendAndNew | Command::SendInBackground => self.send(SendMode::ThenNew, cx),
             Command::SendNow => {
                 if let Some(text) = shown.and_then(|shown| cx.daemons().send_now(shown)) {
-                    self.message.set_text(text);
+                    self.edit_shown(&text, cx);
                 }
             }
             Command::EditQueued => {
                 if let Some(text) = shown.and_then(|shown| cx.daemons().edit_next(shown)) {
-                    self.message.set_text(text);
+                    self.edit_shown(&text, cx);
                 }
             }
             Command::Image => attach::clip(app),
