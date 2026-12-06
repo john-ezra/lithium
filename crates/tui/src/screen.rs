@@ -15,7 +15,7 @@ use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrol
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Lent, Model, Owner};
+use crate::feature::{self, Ask, Context, Feature, Keyed, Lent, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -80,18 +80,17 @@ use std::time::Duration;
 
 /// What a pane reaches of the screen: the screen's parts but the panes, so that the panes can be lent out beside it.
 macro_rules! around {
-    ($screen:ident, $keys_in:expr) => {
+    ($screen:ident) => {
         companions::PaneSurroundings {
             on: $screen.on,
             shown: &$screen.shown,
             daemons: &$screen.daemons,
             list: &$screen.list,
             panes: &$screen.panes,
-            keys_in: $keys_in,
+            keys_in: $screen.keys_in(),
             now: &*$screen.now,
             home: $screen.home.as_deref(),
             page: $screen.daemons.unsent().draft(page_of($screen.on, &$screen.shown)),
-            keys: $screen.page_keys(),
             asked: companions::PaneAsks::default(),
         }
     };
@@ -1930,7 +1929,8 @@ impl Screen {
             Owner::Screen => self.works_unmoved(app, command),
             Owner::Shell => self.shell_works(app, command),
             _ if self.shows_list_first(command) => {
-                let model = Model::new(&self.daemons, self.on, self.shown_id(), true);
+                // As it will be once shown, with the keys and over the page.
+                let model = Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: false });
                 !self.starting() && self.list.available(app, command, &model)
             }
             owner => {
@@ -2092,15 +2092,20 @@ impl Screen {
         if owner == Owner::Screen {
             return self.run_unmoved(app, command);
         }
+        // Found before the list goes, where [`Screen::works`] found it available.
+        let instance = self.instance(owner, command, Seat::Keys);
         if self.leaves_the_list(command) {
             self.reveal(app);
         }
         if self.shows_list_first(command) {
             self.show_list(app);
         }
-        match owner {
-            Owner::Shell => self.shell_run(app, command),
-            owner => self.act(app, owner, command, |feature, cx| feature.run(app, command, cx)),
+        match (owner, instance) {
+            (Owner::Shell, _) => self.shell_run(app, command),
+            (_, Some(instance)) => {
+                self.act_in(app, &instance, |feature, cx| feature.run(app, command, cx));
+            }
+            (_, None) => {}
         }
     }
 
@@ -2307,7 +2312,7 @@ impl Screen {
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id(), true)
+        Model::new(&self.daemons, self.on, self.shown_id(), Keyed { here: true, pane: self.keys_in().is_some() })
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -2320,7 +2325,7 @@ impl Screen {
     /// The feature that answers for `owner`'s `command`, as the keys or the page have them.
     fn instance(&self, owner: Owner, command: Command, seat: Seat) -> Option<Instance> {
         let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
-        // A pane lets through only the commands it lists, which the page then answers for.
+        // A pane with the keys answers for the commands it lists, and the page's conversation for the rest.
         let pane = || {
             let pane = self.keys_in()?;
             let lists = self.companions.get(pane).is_some_and(|shown| shown.commands().contains(&command));
@@ -2355,18 +2360,17 @@ impl Screen {
         }
     }
 
-    /// A feature on the page has the keys beneath the list or a dialog, as the page has them again once that goes.
-    fn has_keys(&self, instance: &Instance) -> bool {
-        let keys = self.page_keys();
-        match instance {
+    /// Where the keys are, told to the feature `instance` names.
+    fn keyed(&self, instance: &Instance) -> Keyed {
+        let keys = self.over.is_none().then(|| self.panes.keys());
+        let here = match instance {
             Instance::Conversation(conversation) => {
-                let Some(conversation) = conversation.upgrade() else { return false };
                 let keyed = match keys {
                     Some(Pane::Thread) => self.page_conversation(),
                     Some(Pane::Companion(Companion::Child(id))) => self.child(id).cloned(),
                     _ => None,
                 };
-                keyed.is_some_and(|keyed| Rc::ptr_eq(&keyed, &conversation))
+                keyed.zip(conversation.upgrade()).is_some_and(|(keyed, asked)| Rc::ptr_eq(&keyed, &asked))
             }
             Instance::Pane(opened) => {
                 keys == Some(Pane::Companion(opened.companion))
@@ -2375,12 +2379,8 @@ impl Screen {
             Instance::List => self.place() == CommandPlace::List,
             Instance::MessageBox => keys == Some(Pane::Thread),
             Instance::Dialog(kind) => self.over.dialog == Some(*kind),
-        }
-    }
-
-    /// Where the page's keys are, beneath the list or a dialog; `None` while the details have them.
-    fn page_keys(&self) -> Option<Pane> {
-        (self.over.beneath != Some(Column::Details)).then(|| self.panes.keys())
+        };
+        Keyed { here, pane: self.keys_in().is_some() }
     }
 
     /// `None` where the owner is not there to answer: no conversation shown, or a pane without the keys.
@@ -2393,20 +2393,13 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         let (on, _) = self.placing(&instance)?;
-        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance));
+        let model = Model::new(&self.daemons, on, self.shown_id(), self.keyed(&instance));
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
             Instance::Pane(opened) => self.companions.there(*opened)?.feature().map(|feature| read(feature, &model)),
             Instance::List => Some(read(&self.list, &model)),
             Instance::MessageBox => Some(read(&self.message_box, &model)),
             Instance::Dialog(kind) => self.dialogs.borrow().get(*kind).feature().map(|feature| read(feature, &model)),
-        }
-    }
-
-    /// Runs `command` in the feature that answers for `owner` where the keys are.
-    fn act(&mut self, app: &App, owner: Owner, command: Command, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) {
-        if let Some(instance) = self.instance(owner, command, Seat::Keys) {
-            self.act_in(app, &instance, act);
         }
     }
 
@@ -2418,8 +2411,8 @@ impl Screen {
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
         let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
-        let (shown, has_keys) = (self.shown_id(), self.has_keys(instance));
-        let mut cx = Lent::new(Model::new(&self.daemons, on, shown, has_keys));
+        let (shown, keyed) = (self.shown_id(), self.keyed(instance));
+        let mut cx = Lent::new(Model::new(&self.daemons, on, shown, keyed));
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -2488,9 +2481,6 @@ impl Screen {
                 Ask::Refer { thread, title } => {
                     self.daemons.unsent_mut().add_thread(page_of(self.on, &self.shown), thread.id, title);
                     self.keys_to(app, Pane::Thread);
-                }
-                Ask::Await { machine, message, awaited } => {
-                    self.ask_daemon(machine, message, awaited);
                 }
                 Ask::Note(note) => {
                     self.note(note);
@@ -5123,7 +5113,7 @@ impl Screen {
 
     /// What a pane reaches of the screen.
     fn pane_surroundings(&self) -> companions::PaneSurroundings<'_> {
-        around!(self, self.keys_in())
+        around!(self)
     }
 
     /// Lends the panes, with what each reaches of the screen around them, then carries out what each asked.
@@ -5132,8 +5122,7 @@ impl Screen {
         app: &App,
         lent: impl FnOnce(&mut Companions, &mut companions::PaneSurroundings) -> R,
     ) -> R {
-        let keys_in = self.keys_in();
-        let mut around = around!(self, keys_in);
+        let mut around = around!(self);
         let made = lent(&mut self.companions, &mut around);
         for (by, ask) in around.asked.done() {
             self.carry_out(app, &Instance::Pane(by), vec![ask]);
@@ -5245,7 +5234,7 @@ impl Screen {
             KeyResolution::Runs(command) => Some(command),
             KeyResolution::Idle | KeyResolution::Unbound => None,
         };
-        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&Instance::List)));
+        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id(), self.keyed(&Instance::List)));
         let chosen = self.list.key(app, key, &here, elsewhere, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::List, asks);

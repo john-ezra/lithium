@@ -30,7 +30,7 @@ pub enum PendingRequest {
 /// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.
 #[derive(Clone)]
 pub enum Instance {
-    /// Gone once neither the page nor a side chat's pane shows it.
+    /// The page's, gone once the page shows another; a side chat's is reached through its pane.
     Conversation(Weak<RefCell<Conversation>>),
     /// Gone with that opening of the pane, as [`Opened`] says.
     Pane(Opened),

@@ -3,12 +3,11 @@
 //! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
 //! never the thread shown.
 
-use crate::asked::PendingRequest;
 use crate::click::{PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
-use crate::feature::{Ask, At, Context, Feature, Model};
+use crate::feature::{Ask, At, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
@@ -290,6 +289,13 @@ impl Feature for ChildPane {
         }
     }
 
+    fn title(&self, app: &App, command: Command, model: &Model) -> &'static str {
+        match (command, self.conversation()) {
+            (Command::DeleteSideChat | Command::AddToChat, _) | (_, None) => entry_of(command).title,
+            (command, Some(conversation)) => conversation.borrow().title(app, command, &model.at(self.id.machine)),
+        }
+    }
+
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match command {
             // As T3 Code's side chat pane asks before it deletes one. One never used has nothing to lose, and closing its
@@ -322,14 +328,13 @@ impl ChildPane {
         (self.side_chat && said && parent == model.shown()).then(|| thread.title().into_owned())
     }
 
-    /// Whether its pane closes, as the daemon is asked, as T3 Code closes it once deleted.
+    /// Whether its pane closes, as the daemon is asked. Its answer comes to a pane gone, so is heard by none.
     fn delete(&self, cx: &mut dyn Context) -> bool {
-        if !cx.model().up(self.id.machine) {
+        let message = ClientMessage::Delete { thread: self.id.id, remove_worktree: false };
+        if !cx.model().up(self.id.machine) || cx.request(self.id.machine, message).is_none() {
             cx.note("Not deleted, as the daemon could not be reached.".to_owned());
             return false;
         }
-        let message = ClientMessage::Delete { thread: self.id.id, remove_worktree: false };
-        cx.queue(Ask::Await { machine: self.id.machine, message, awaited: PendingRequest::Delete(self.id.id) });
         cx.close();
         true
     }
@@ -406,7 +411,8 @@ impl ChildPane {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
                 let side_chat = self.side_chat;
-                let model = Model::new(around.daemons, self.id.machine, around.shown_id(), true);
+                let model =
+                    Model::new(around.daemons, self.id.machine, around.shown_id(), Keyed { here: true, pane: true });
                 let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
