@@ -17,6 +17,7 @@ pub mod files;
 pub mod group;
 pub mod inbox;
 pub mod link;
+pub mod local;
 pub mod machine;
 pub mod models;
 pub mod new_thread;

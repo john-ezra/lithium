@@ -1,0 +1,6 @@
+//! What finds this machine's daemon and the user's own places, and what every Lithium program does as it starts. The
+//! daemon must agree on each, which is why they come from the protocol.
+
+pub use lithium_protocol::{
+    Home, RESTART_PENDING, local_socket_path, log_panics_by_place_only, refuse_unread_settings, started_as,
+};
