@@ -555,15 +555,15 @@ impl Issues {
             Some(IssuesRequest::Back) => DialogOutcome::Close,
             Some(IssuesRequest::Ask(awaited, ask)) => {
                 self.send(awaited, ask, around);
-                DialogOutcome::Draw
+                DialogOutcome::Took
             }
             Some(IssuesRequest::Start { project, text }) => {
                 match around.list().on(self.on).project(project).map(|project| project.folder.clone()) {
                     Some(folder) => DialogOutcome::New { machine: self.on, folder, text: Some(text) },
-                    None => DialogOutcome::Draw,
+                    None => DialogOutcome::Took,
                 }
             }
-            None => DialogOutcome::Draw,
+            None => DialogOutcome::Took,
         }
     }
 }
@@ -647,7 +647,7 @@ impl Dialog for Issues {
         if self.stage == Stage::Key {
             self.typed.extend(text.chars().filter(|character| !character.is_control()));
         }
-        DialogOutcome::Draw
+        DialogOutcome::Took
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {

@@ -1638,9 +1638,9 @@ impl MachinesPage {
             Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
             Some(MachinesPageChoice::Ask(asks)) => {
                 self.send_asks(asks, around);
-                DialogOutcome::Draw
+                DialogOutcome::Took
             }
-            None => DialogOutcome::Draw,
+            None => DialogOutcome::Took,
         }
     }
 }
@@ -1709,7 +1709,7 @@ impl Dialog for MachinesPage {
         {
             typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
         }
-        DialogOutcome::Draw
+        DialogOutcome::Took
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {

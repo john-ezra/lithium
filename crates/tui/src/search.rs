@@ -751,7 +751,7 @@ impl Dialog for Search {
             }
             // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
             Some(SearchChoice::Open(_) | SearchChoice::Find { .. } | SearchChoice::Project(_)) if around.starting() => {
-                return DialogOutcome::Draw;
+                return DialogOutcome::Took;
             }
             Some(SearchChoice::Project(project)) => {
                 let list = around.list();
@@ -759,14 +759,14 @@ impl Dialog for Search {
                 match (list.newest_open_among(project), folder) {
                     (Some(thread), _) => Ask::Found { thread, find: None },
                     (None, Some(folder)) => Ask::New { machine: project.machine, folder, text: None },
-                    (None, None) => return DialogOutcome::Draw,
+                    (None, None) => return DialogOutcome::Took,
                 }
             }
             Some(SearchChoice::Open(id)) => Ask::Found { thread: ThreadAt::new(on, id), find: None },
             Some(SearchChoice::Find { thread, item, find }) => {
                 Ask::Found { thread: ThreadAt::new(on, thread), find: Some((find, item)) }
             }
-            None => return DialogOutcome::Draw,
+            None => return DialogOutcome::Took,
         };
         around.queue(ask);
         DialogOutcome::Took

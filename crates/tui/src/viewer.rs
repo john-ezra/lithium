@@ -6,7 +6,7 @@
 
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::feature::{Answer, Ask, Context, Feature, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
@@ -270,9 +270,9 @@ impl FilePane {
 
     /// Only the latest request's answer is taken. One that failed leaves no earlier read in place, since the file may
     /// be gone. `named` is the file's path, which says its language.
-    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&str, &str>, named: &str) -> bool {
+    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&str, &str>, named: &str) {
         if self.asked != Some(ticket) {
-            return false;
+            return;
         }
         (self.asked, self.read) = (None, Some(ticket));
         self.state = match said {
@@ -286,7 +286,6 @@ impl FilePane {
             Err(why) => State::Refused(format!("Cannot show it: {}", shown_reason(app, why))),
         };
         self.search(app);
-        true
     }
 
     /// Only what colors the file this pane last read.
@@ -705,7 +704,7 @@ impl Feature for FilePane {
         }
     }
 
-    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, _: &mut dyn Context) {
         if self.asked != Some(ticket) {
             return;
         }
@@ -715,9 +714,7 @@ impl Feature for FilePane {
             Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
-        if self.answered(app, ticket, said, &self.id.path()) {
-            cx.draw();
-        }
+        self.answered(app, ticket, said, &self.id.path());
     }
 }
 
@@ -742,29 +739,27 @@ impl CompanionPane for FilePane {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         match FilePane::key(self, app, key) {
             Some(ViewerRequest::Close) => {
                 around.close();
-                return true;
+                return Keyed::Took;
             }
             Some(ViewerRequest::Read) => self.read(app, around),
             Some(ViewerRequest::Edit(line)) => {
                 if around.model().thread_shown().is_none() {
-                    return true;
+                    return Keyed::Took;
                 }
                 let target = Target::File { path: self.id.path(), line: Some(line) };
                 around.queue(Ask::Follow { target, elsewhere: true });
             }
             None => {}
         }
-        around.draw();
-        !key.matches("ctrl+c")
+        Keyed::of(!key.matches("ctrl+c"))
     }
 
-    fn paste(&mut self, app: &App, text: &str, around: &mut PaneSurroundings) {
+    fn paste(&mut self, app: &App, text: &str, _: &mut PaneSurroundings) {
         FilePane::paste(self, app, text);
-        around.draw();
     }
 
     /// Its bar names the file from the thread's folder where it is inside it.

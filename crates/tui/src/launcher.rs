@@ -2,7 +2,7 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
-use crate::feature::{Ask, Context, Model};
+use crate::feature::{Ask, Context, Keyed, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Hint, Reach};
@@ -136,15 +136,15 @@ impl CompanionPane for Launcher {
         Reach::LAUNCHER
     }
 
-    fn key(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+    fn key(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         match Launcher::key(self, key) {
             Some(LauncherChoice::Back) => around.close(),
             Some(LauncherChoice::Chose(chosen)) if chosen != Companion::Launcher => {
                 around.queue(Ask::OpenPane(chosen));
             }
-            _ => around.draw_panes(),
+            _ => {}
         }
-        !key.matches("ctrl+c")
+        Keyed::of(!key.matches("ctrl+c"))
     }
 
     fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {

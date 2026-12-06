@@ -4,7 +4,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
-use crate::feature::{Answer, Ask, Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -314,13 +314,10 @@ impl CompanionPane for Changes {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         let (took, asked) = Changes::key(self, app, key);
         match asked {
-            Some(ChangesRequest::Back) => {
-                around.close();
-                return took && !key.matches("ctrl+c");
-            }
+            Some(ChangesRequest::Back) => around.close(),
             Some(ChangesRequest::Read) => {
                 let model = around.model();
                 if let Some(thread) = model.shown().filter(|_| model.reachable()) {
@@ -331,17 +328,14 @@ impl CompanionPane for Changes {
             Some(ChangesRequest::Comment(comment)) => {
                 let page = around.model().page();
                 around.daemons().unsent_mut().comment(page, comment);
-                around.queue(Ask::Refresh);
             }
             Some(ChangesRequest::Uncomment(comment)) => {
                 let page = around.model().page();
                 around.daemons().unsent_mut().uncomment(page, &comment);
-                around.queue(Ask::Refresh);
             }
             None => {}
         }
-        around.draw_panes();
-        took && !key.matches("ctrl+c")
+        Keyed::of(took && !key.matches("ctrl+c"))
     }
 
     fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
@@ -374,22 +368,17 @@ impl CompanionPane for Changes {
 
 impl Feature for Changes {
     /// Only the latest read's answer is taken.
-    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, _: &mut dyn Context) {
         if self.asked.take_if(|asked| *asked == ticket).is_none() {
             return;
         }
-        let taken = match answer {
-            Answer::Said(DaemonMessage::Diff { diff, .. }) => self.diff.answered(app, Ok(diff)),
-            Answer::Said(DaemonMessage::NoDiff { reason, .. }) => self.diff.answered(app, Err(reason)),
-            Answer::Said(_) | Answer::Machines(_) => false,
-            Answer::Dropped => {
-                self.unanswered(app, DROPPED);
-                false
-            }
+        let said = match answer {
+            Answer::Said(DaemonMessage::Diff { diff, .. }) => Ok(diff),
+            Answer::Said(DaemonMessage::NoDiff { reason, .. }) => Err(reason.as_str()),
+            Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Dropped => return self.unanswered(app, DROPPED),
         };
-        if taken {
-            cx.draw_panes();
-        }
+        self.diff.answered(app, said);
     }
 }
 

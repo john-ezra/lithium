@@ -240,11 +240,10 @@ impl Schedules {
     /// Of the daemon on `machine`, which the view follows once it has shown there.
     pub fn receive_tasks(&mut self, machine: Machine, tasks: Vec<ScheduledTask>, zone: String) -> DialogOutcome {
         self.machines.insert(machine, Some((tasks.clone(), zone.clone())));
-        if machine != self.on {
-            return DialogOutcome::Took;
+        if machine == self.on {
+            self.listed(tasks, &zone);
         }
-        self.listed(tasks, &zone);
-        DialogOutcome::Draw
+        DialogOutcome::Took
     }
 
     /// Whether its daemon is asked for the tasks, as the view has shown there.
@@ -826,7 +825,7 @@ impl Dialog for Schedules {
             }
             None => {}
         }
-        DialogOutcome::Draw
+        DialogOutcome::Took
     }
 
     /// A task takes the mark and no more, since each of the keys named does something else with it.

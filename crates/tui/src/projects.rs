@@ -201,7 +201,7 @@ impl Dialog for ProjectPicker {
         let offered = around.list().pickable(around.on(), around.new_project());
         let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return DialogOutcome::Passed };
         match chose {
-            None => DialogOutcome::Draw,
+            None => DialogOutcome::Took,
             Some(ProjectChoice::Back) => DialogOutcome::Close,
             Some(ProjectChoice::Project(project)) => {
                 around.close();

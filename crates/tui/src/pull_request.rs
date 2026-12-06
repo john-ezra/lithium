@@ -8,7 +8,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{self, CompanionPane, PaneDrawFacts};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
-use crate::feature::{Answer, Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
@@ -309,9 +309,9 @@ impl PullRequestPane {
     /// Only the latest request's answer is taken, which then says whether to read the changes again: they have been
     /// read, and the pull request has changed since it was last read, as T3 Code reads its code tab again when the pull
     /// request's time of change moves. One that failed leaves an earlier read in place.
-    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&PullRequestDetail, &str>) -> Option<bool> {
+    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&PullRequestDetail, &str>) -> bool {
         if self.asked != Some(ticket) {
-            return None;
+            return false;
         }
         self.asked = None;
         match said {
@@ -325,11 +325,11 @@ impl PullRequestPane {
                 {
                     self.asking = None;
                 }
-                Some(moved && self.reads_changes())
+                moved && self.reads_changes()
             }
             Err(why) => {
                 self.failed = Some(format!("Cannot read it: {}", shown_reason(app, why)));
-                Some(false)
+                false
             }
         }
     }
@@ -1252,7 +1252,7 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::focus(self, app);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> bool {
+    fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> Keyed {
         let watch = self.watch(&around.model());
         let (took, asked) = PullRequestPane::key(self, app, key, watch);
         match asked {
@@ -1260,13 +1260,12 @@ impl CompanionPane for PullRequestPane {
             Some(PullRequestPaneRequest::Changes) => self.read_changes(app, None, around),
             Some(PullRequestPaneRequest::Close) => {
                 around.close();
-                return true;
+                return Keyed::Took;
             }
             Some(PullRequestPaneRequest::Act(act)) => self.act(app, act, around),
             None => self.read_more(app, around),
         }
-        around.draw();
-        took
+        Keyed::of(took)
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut companions::PaneSurroundings) -> Option<PointerAction> {
@@ -1277,25 +1276,25 @@ impl CompanionPane for PullRequestPane {
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
     /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) {
+    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) -> bool {
         match event {
             ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
                 if PullRequestId::named(host, repository, *number) == self.id =>
             {
                 self.synced(app, snapshot, around);
+                true
             }
             ThreadEvent::PullRequestFound { found: Some(found) }
                 if let Some(snapshot) = &found.snapshot
                     && PullRequestId::of(found) == self.id =>
             {
                 self.synced(app, snapshot, around);
+                true
             }
-            ThreadEvent::PullRequestWatched { host, repository, number, .. }
-                if PullRequestId::named(host, repository, *number) == self.id =>
-            {
-                around.draw();
+            ThreadEvent::PullRequestWatched { host, repository, number, .. } => {
+                PullRequestId::named(host, repository, *number) == self.id
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -1360,17 +1359,14 @@ impl Feature for PullRequestPane {
             Answer::Machines(_) => return,
             Answer::Dropped => return self.dropped(app, ticket, cx),
         };
-        let heard = match message {
+        match message {
             DaemonMessage::PullRequest { pull_request, .. } => self.read_answered(app, ticket, Ok(pull_request), cx),
             DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), cx),
             DaemonMessage::PullRequestDiff { diff, more, .. } => self.changes_read(app, ticket, Ok((diff, *more)), cx),
             DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), cx),
             DaemonMessage::PullRequestActed { acted, .. } => self.acted_heard(app, ticket, Ok(acted), cx),
             DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_heard(app, ticket, Err(reason), cx),
-            _ => false,
-        };
-        if heard {
-            cx.draw();
+            _ => {}
         }
     }
 }
@@ -1441,12 +1437,10 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<&PullRequestDetail, &String>,
         cx: &mut dyn Context,
-    ) -> bool {
-        let Some(moved) = self.answered(app, ticket, said.map_err(String::as_str)) else { return false };
-        if moved {
+    ) {
+        if self.answered(app, ticket, said.map_err(String::as_str)) {
             self.read_changes(app, None, cx);
         }
-        true
     }
 
     fn changes_read(
@@ -1455,12 +1449,10 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<(&Diff, Option<u32>), &String>,
         cx: &mut dyn Context,
-    ) -> bool {
-        if !self.changes_answered(app, ticket, said.map_err(String::as_str)) {
-            return false;
+    ) {
+        if self.changes_answered(app, ticket, said.map_err(String::as_str)) {
+            self.read_more(app, cx);
         }
-        self.read_more(app, cx);
-        true
     }
 
     fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, cx: &mut dyn Context) {
@@ -1496,15 +1488,11 @@ impl PullRequestPane {
         ticket: Ticket,
         said: Result<&PullRequestActOutcome, &String>,
         cx: &mut dyn Context,
-    ) -> bool {
-        if !self.acted(app, ticket, said.map_err(String::as_str)) {
-            return false;
-        }
-        if self.among {
+    ) {
+        if self.acted(app, ticket, said.map_err(String::as_str)) && self.among {
             self.read_again(app, cx);
             self.refocus(app, &cx.model());
         }
-        true
     }
 
     /// The link dropped before the daemon answered. The pull request as last read stays, and is read again once the
