@@ -334,7 +334,7 @@ pub fn build(
             if screen.reachable()
                 && screen.companions.terminals().get(&typed.number).is_some_and(|page| page.takes(typed))
             {
-                screen.daemons.send(screen.on, typed.into());
+                let _ = typed.send(&screen.daemons, screen.on);
             }
         }
     });

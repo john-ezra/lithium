@@ -11,11 +11,10 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::list::ThreadStanding;
-use lithium_client::daemons::Ticket;
-use lithium_client::machine::Machine;
-use lithium_protocol::{
-    Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
-};
+use lithium_client::commands::terminal::TerminalAt;
+use lithium_client::daemons::{Daemons, NotSent, Ticket};
+use lithium_client::machine::{Machine, ThreadAt};
+use lithium_protocol::{DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -203,7 +202,11 @@ impl TerminalPage {
         if let Some(earlier) = self.following() {
             cx.stop_hearing(earlier);
         }
-        let following = cx.request(on, ClientMessage::OpenTerminal { thread, number: self.number, size: room });
+        let at = TerminalAt::new(ThreadAt::new(on, thread), self.number);
+        let following = cx.daemons().open_terminal(at, room).ok();
+        if let Some(following) = following {
+            cx.keep_hearing(following, on);
+        }
         let stage = match following {
             Some(_) => Stage::Opening(PendingInput::default()),
             None => Stage::Failed(OPENING_DROPPED.to_owned()),
@@ -222,13 +225,14 @@ impl TerminalPage {
             cx.stop_hearing(following);
         }
         if cx.model().up(on) {
-            cx.send(on, ClientMessage::LeaveTerminal { thread: shown.thread, number: self.number });
+            let _ = cx.daemons().leave_terminal(TerminalAt::new(ThreadAt::new(on, shown.thread), self.number));
         }
     }
 
-    pub fn close(&self) -> Option<ClientMessage> {
+    /// The terminal shown, on `on`.
+    fn at(&self, on: Machine) -> Option<TerminalAt> {
         let shown = self.shown.as_ref()?;
-        Some(ClientMessage::CloseTerminal { thread: shown.thread, number: self.number })
+        Some(TerminalAt::new(ThreadAt::new(on, shown.thread), self.number))
     }
 
     pub fn may_run(&self) -> bool {
@@ -262,7 +266,11 @@ impl TerminalPage {
         if let Some(earlier) = shown.following {
             cx.stop_hearing(earlier);
         }
-        let following = cx.request(on, ClientMessage::FollowTerminal { thread, number, terminal, size });
+        let at = TerminalAt::new(ThreadAt::new(on, thread), number);
+        let following = cx.daemons().follow_terminal(at, terminal, size).ok();
+        if let Some(following) = following {
+            cx.keep_hearing(following, on);
+        }
         (shown.stage, shown.following, shown.room) = (Stage::Following, following, size);
     }
 
@@ -294,14 +302,14 @@ impl TerminalPage {
         own && self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
     }
 
-    pub fn resized(&mut self) -> Option<ClientMessage> {
+    pub fn resized(&mut self) -> Option<TerminalSize> {
         let room = self.terminal_room()?;
         let shown = self.shown.as_mut().filter(|shown| matches!(shown.stage, Stage::Running))?;
         if shown.room == room {
             return None;
         }
         shown.room = room;
-        Some(ClientMessage::ResizeTerminal { thread: shown.thread, number: self.number, size: room })
+        Some(room)
     }
 
     /// Only what [`TerminalPage::follows`].
@@ -526,10 +534,13 @@ fn fit(emulator: &TerminalView, size: TerminalSize) {
     emulator.width(size.cols).height(size.rows);
 }
 
-impl From<&TerminalInput> for ClientMessage {
-    fn from(typed: &TerminalInput) -> Self {
-        let (thread, number, reply) = (typed.thread, typed.number, typed.reply);
-        ClientMessage::TerminalInput { thread, number, bytes: Bytes(typed.bytes.clone()), reply }
+impl TerminalInput {
+    pub fn send(&self, daemons: &Daemons, on: Machine) -> Result<(), NotSent> {
+        let at = TerminalAt::new(ThreadAt::new(on, self.thread), self.number);
+        match self.reply {
+            true => daemons.answer_terminal(at, self.bytes.clone()),
+            false => daemons.type_into_terminal(at, self.bytes.clone()),
+        }
     }
 }
 
@@ -557,8 +568,8 @@ impl CompanionPane for TerminalPage {
 
     fn answer(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
         let Some(closes) = TerminalPage::answer(self, key) else { return false };
-        let close = self.close().filter(|_| closes);
-        if close.is_some_and(|close| around.send(around.model().on(), close)) {
+        let close = self.at(around.model().on()).filter(|_| closes);
+        if close.is_some_and(|close| around.daemons().close_terminal(close).is_ok()) {
             around.close();
         }
         true
@@ -580,8 +591,8 @@ impl CompanionPane for TerminalPage {
         let Some(shown) = model.shown().filter(|_| model.reachable()) else { return };
         match self.thread() == Some(shown.id) {
             true => {
-                if let Some(resized) = self.resized() {
-                    around.send(shown.machine, resized);
+                if let Some(size) = self.resized() {
+                    let _ = around.daemons().resize_terminal(TerminalAt::new(shown, self.number), size);
                 }
             }
             false => self.open(shown.id, shown.machine, around),
@@ -638,8 +649,8 @@ impl Feature for TerminalPage {
                 // One that has ended closes at once, as T3 Code closes it once its shell exits.
                 if !self.may_run() {
                     // Its history goes with it, as the question for one that runs says.
-                    if let Some(close) = self.close().filter(|_| reachable) {
-                        cx.send(on, close);
+                    if let Some(close) = self.at(on).filter(|_| reachable) {
+                        let _ = cx.daemons().close_terminal(close);
                     }
                     cx.close();
                 } else if reachable {
