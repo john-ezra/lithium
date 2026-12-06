@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod files;
 pub mod git;
+pub mod linear;
 pub mod machines;
 pub mod project;
 pub mod pull_request;
