@@ -4480,7 +4480,6 @@ impl Screen {
             .fold(TerminalNumber(1), |next, number| if number == next { TerminalNumber(next.0 + 1) } else { next })
     }
 
-    /// One that has ended closes at once, as T3 Code closes it once its shell exits.
     /// A pane closing itself gives the keys as T3 Code does: a terminal to the terminal after it among those open, or
     /// else to the one before, and any other to the pane beside it.
     fn close_itself(&mut self, app: &App, companion: Companion) {
