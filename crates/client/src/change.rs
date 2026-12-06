@@ -1,10 +1,101 @@
 //! What changed of the copy the library holds, which an app reads again. A notice names what changed and carries none
 //! of it.
 
+use crate::machine::ThreadAt;
+use lithium_protocol::{ItemId, ThreadEvent};
+
 /// Of the copy, by the part that changed.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Change {}
+pub enum Change {
+    /// A thread followed, whose copy already holds the change.
+    Thread { at: ThreadAt, change: ThreadChange },
+}
 
-/// What changed of a thread followed.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ThreadChange {}
+/// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as
+/// one comes with every piece of a streamed reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadChange {
+    /// What an item already in the thread holds: its text, attachments, input, todos, or end.
+    Item(ItemId),
+    /// The item's request was answered, or one of its questions replied to: as [`ThreadChange::Item`], and the words
+    /// are the request's answer or the questions' last reply.
+    Answered(ItemId),
+    /// How far along the task with this id is, its end, or what it runs on.
+    Task(u32),
+    /// What the thread's setup printed.
+    Setup,
+    /// The thread went back to before this message, and what came after it is gone.
+    Rewound(ItemId),
+    /// The Linear issues it links.
+    Issues,
+    /// What the daemon last read of the pull request with this number, among those the thread links.
+    PullRequestSynced(u64),
+    /// The watch on the pull request with this number, which the thread links: begun, brought up to date, or ended.
+    PullRequestWatched(u64),
+    /// The pull request found on the thread's branch, or that none is, as the daemon last read it. The same pull
+    /// request may also be among those the thread links, whose copy is read apart from this one.
+    BranchPullRequest,
+    /// Anything else, which an app reads from the whole thread: items and tasks begun, its turn, the messages waiting,
+    /// its title, place, and settings, the pull requests it links, and the rest.
+    Other,
+}
+
+impl ThreadChange {
+    pub(crate) fn of(event: &ThreadEvent) -> Self {
+        match event {
+            ThreadEvent::TextAppended { item, .. }
+            | ThreadEvent::AttachmentAdded { item, .. }
+            | ThreadEvent::InputGiven { item, .. }
+            | ThreadEvent::TodosChanged { item, .. }
+            | ThreadEvent::ItemCompleted { item, .. }
+            | ThreadEvent::ItemFailed { item, .. } => Self::Item(*item),
+            ThreadEvent::Answered { item, .. } | ThreadEvent::Replied { item, .. } => Self::Answered(*item),
+            ThreadEvent::TaskEnded { task, .. }
+            | ThreadEvent::TaskProgressed { task, .. }
+            | ThreadEvent::TaskSelected { task, .. } => Self::Task(*task),
+            ThreadEvent::SetupPrinted { .. } => Self::Setup,
+            ThreadEvent::Rewound { message } => Self::Rewound(*message),
+            ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } => Self::Issues,
+            ThreadEvent::PullRequestSynced { number, .. } => Self::PullRequestSynced(*number),
+            ThreadEvent::PullRequestWatched { number, .. } => Self::PullRequestWatched(*number),
+            ThreadEvent::PullRequestFound { .. } => Self::BranchPullRequest,
+            ThreadEvent::MessageWaiting { .. }
+            | ThreadEvent::TurnStarted { .. }
+            | ThreadEvent::Steered { .. }
+            | ThreadEvent::WaitingEdited { .. }
+            | ThreadEvent::WaitingRemoved { .. }
+            | ThreadEvent::WaitingMoved { .. }
+            | ThreadEvent::Renamed { .. }
+            | ThreadEvent::Titled { .. }
+            | ThreadEvent::Titling { .. }
+            | ThreadEvent::Pinned { .. }
+            | ThreadEvent::Unpinned
+            | ThreadEvent::Settled { .. }
+            | ThreadEvent::Unsettled
+            | ThreadEvent::Archived { .. }
+            | ThreadEvent::Unarchived
+            | ThreadEvent::ProjectChanged { .. }
+            | ThreadEvent::Woke { .. }
+            | ThreadEvent::TurnCompleted { .. }
+            | ThreadEvent::ItemStarted { .. }
+            | ThreadEvent::Asked { .. }
+            | ThreadEvent::Questioned { .. }
+            | ThreadEvent::HeadChanged { .. }
+            | ThreadEvent::Terminal { .. }
+            | ThreadEvent::SettingsChanged { .. }
+            | ThreadEvent::LimitsChanged { .. }
+            | ThreadEvent::ContextChanged { .. }
+            | ThreadEvent::Starting { .. }
+            | ThreadEvent::Commands { .. }
+            | ThreadEvent::Selected { .. }
+            | ThreadEvent::TaskStarted { .. }
+            | ThreadEvent::TaskDelivered { .. }
+            | ThreadEvent::WakeWaiting { .. }
+            | ThreadEvent::Held { .. }
+            | ThreadEvent::Released { .. }
+            | ThreadEvent::Seen { .. }
+            | ThreadEvent::PullRequestLinked { .. }
+            | ThreadEvent::PullRequestUnlinked { .. } => Self::Other,
+        }
+    }
+}
