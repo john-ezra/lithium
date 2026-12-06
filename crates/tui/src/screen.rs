@@ -4758,7 +4758,8 @@ impl Screen {
         made
     }
 
-    /// Which commands work, for the keys the panes' bars name, and what the launcher offers where it shows.
+    /// Which commands work, for the keys the panes' bars name, what the launcher offers where it shows, and how the
+    /// list names each child's pane.
     fn drawing(&self, app: &App) -> PaneDrawFacts {
         // A pane names only keys that reach it, and only a command that can take a key in a pane can take one of those.
         let takes = keys::COMMANDS.iter().filter(|entry| takes_keys_in_panes(entry));
