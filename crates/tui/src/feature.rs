@@ -13,6 +13,7 @@ use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
+use lithium_client::change::Change;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
@@ -65,6 +66,12 @@ pub trait Feature {
 
     /// An answer to what the feature asked under `ticket`, of the daemon on `machine`.
     fn heard(&mut self, _app: &App, _ticket: Ticket, _machine: Machine, _answer: Answer, _cx: &mut dyn Context) {}
+
+    /// What changed of the library's copy, offered to every feature there is, whether or not it shows. Says whether
+    /// what the feature shows changed with it, which is then drawn again; most changes are of something else.
+    fn changed(&mut self, _app: &App, _change: &Change, _cx: &mut dyn Context) -> bool {
+        false
+    }
 }
 
 pub enum Answer<'a> {

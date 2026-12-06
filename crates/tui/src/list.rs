@@ -650,18 +650,6 @@ impl List {
         self.every_project = every;
     }
 
-    /// Of a change to the copy, after which the cursor keeps its place among the rows it was among.
-    pub fn changed(&mut self, change: &Change, shown: Option<ThreadAt>) {
-        match *change {
-            Change::List(_) => self.listed_anew(shown),
-            Change::Summary(id) => self.summary_changed(id),
-            Change::Project(id) => self.project_changed(id),
-            Change::Grouping(_) => self.regrouped(),
-            Change::NotLoaded(_) | Change::Thread { .. } => return,
-        }
-        self.see();
-    }
-
     fn listed_anew(&mut self, shown: Option<ThreadAt>) {
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
@@ -2904,6 +2892,19 @@ impl Feature for List {
             }
             _ => {}
         }
+    }
+
+    /// The cursor keeps its place among the rows it was among.
+    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        match *change {
+            Change::List(_) => self.listed_anew(cx.model().shown()),
+            Change::Summary(id) => self.summary_changed(id),
+            Change::Project(id) => self.project_changed(id),
+            Change::Grouping(_) => self.regrouped(),
+            Change::NotLoaded(_) | Change::Thread { .. } => return false,
+        }
+        self.see();
+        true
     }
 }
 
