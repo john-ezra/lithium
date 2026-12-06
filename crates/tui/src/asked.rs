@@ -1,15 +1,24 @@
 //! What the screen asked of a daemon, kept by the ticket the client library gave the asking, so that the answer the
 //! library hands back under that ticket finds what it answers.
 
-use crate::feature::Owner;
+use crate::conversation::Conversation;
+use crate::dialogs::DialogKind;
+use crate::panes::Companion;
 use lithium_client::daemons::SubmittedMessage;
+use lithium_client::machine::Machine;
 use lithium_protocol::{OrganizeAction, ProjectId, ThreadId};
+use std::cell::RefCell;
+use std::rc::Weak;
 
 pub enum PendingRequest {
     Thread(ThreadId),
     Start,
-    /// Whose answer goes to that feature, through [`crate::feature::Feature::heard`].
-    Heard(Owner),
+    /// Whose answers go to the feature `by`, through [`crate::feature::Feature::heard`]: from the daemon on `from`, or,
+    /// with none, from the group.
+    Heard {
+        by: Instance,
+        from: Option<Machine>,
+    },
     SideChat(Box<SideChatStart>),
     Delete(ThreadId),
     AddProject(String),
@@ -28,4 +37,16 @@ pub enum PendingRequest {
 pub struct SideChatStart {
     pub parent: ThreadId,
     pub first: Option<SubmittedMessage>,
+}
+
+/// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.
+#[derive(Clone)]
+pub enum Instance {
+    /// Gone once neither the page nor a side chat's pane shows it.
+    Conversation(Weak<RefCell<Conversation>>),
+    /// Gone once the pane closes.
+    Pane(Companion),
+    List,
+    MessageBox,
+    Dialog(DialogKind),
 }

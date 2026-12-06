@@ -147,7 +147,7 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     let queued = thread.running_turn.is_some() || thread.next_waiting().is_some();
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
     let sent = ClientMessage::Send { thread: id, text, send_id, selection: None, steer: None, attachments: Vec::new() };
-    link.tell(&sent).await.map_err(|error| error.to_string())?;
+    link.tell(sent).await.map_err(|error| error.to_string())?;
     let run = loop {
         if let Some(run) = run_of(&thread, send_id) {
             break run;
@@ -361,7 +361,7 @@ mod tests {
                 first: None,
                 send_id: SendId::new().unwrap(),
             };
-            link.tell(&start).await.unwrap();
+            link.tell(start).await.unwrap();
             loop {
                 if let DaemonMessage::Opened { thread } = link.next().await.unwrap() {
                     break thread.id;

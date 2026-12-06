@@ -20,7 +20,6 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::request::Request;
 use lithium_protocol::{
     Action, ClientMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository,
     PullRequestBadge, PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId,
@@ -1793,7 +1792,7 @@ impl List {
     }
 
     /// `request` answers `None` where the daemon could not be asked.
-    pub fn browse(&mut self, request: impl FnOnce(Machine, Request) -> Option<Ticket>) {
+    pub fn browse(&mut self, request: impl FnOnce(Machine, ClientMessage) -> Option<Ticket>) {
         if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
             browser.ask(&self.input.value(), request);
         }
@@ -2673,9 +2672,14 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     rows
 }
 
+/// Its commands act on the row chosen, so only while it has the keys.
 impl Feature for List {
-    fn available(&self, app: &App, command: Command, _: &Model) -> bool {
-        self.offers(app, command)
+    fn available(&self, app: &App, command: Command, model: &Model) -> bool {
+        model.has_keys() && self.offers(app, command)
+    }
+
+    fn title(&self, app: &App, command: Command, _: &Model) -> &'static str {
+        List::title(self, app, command)
     }
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {

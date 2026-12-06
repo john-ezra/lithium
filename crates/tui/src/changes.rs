@@ -14,8 +14,7 @@ use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::request::Request;
-use lithium_protocol::{DaemonMessage, Diff, ItemId, Since};
+use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -401,7 +400,7 @@ impl Changes {
             None => Vec::new(),
         };
         let turn = self.reading(thread, turns);
-        let ticket = around.request(thread.machine, Request::Diff { thread: thread.id, turn });
+        let ticket = around.daemons.request(thread.machine, ClientMessage::Diff { thread: thread.id, turn });
         self.asking(ticket);
         if ticket.is_none() {
             self.unanswered(app, DROPPED);
@@ -413,7 +412,9 @@ impl Changes {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{Change, ClientMessage, Contents, Cut, DaemonMessage, FileDiff, Lines, ThreadId};
+    use lithium_protocol::{
+        Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, FileDiff, Lines, RequestId, ThreadId,
+    };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -444,28 +445,24 @@ mod tests {
     fn shown(width: u16, height: u16, said: Result<Diff, &str>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, height, earlier());
         app.press("alt+c");
-        answer(&app, &sent, said);
+        answer(&app, said);
         (app, sent)
     }
 
-    fn asked(sent: &RefCell<Vec<ClientMessage>>) -> u64 {
-        let request = sent.borrow().iter().rev().find_map(|message| match message {
-            ClientMessage::Diff { request, .. } => Some(*request),
-            _ => None,
-        });
-        request.expect("the changes were asked for")
+    fn asked() -> RequestId {
+        request_of(|message| matches!(message, ClientMessage::Diff { .. }))
     }
 
-    fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, said: Result<Diff, &str>) -> String {
-        answer_to(app, asked(sent), said)
+    fn answer(app: &TestApp, said: Result<Diff, &str>) -> String {
+        answer_to(app, asked(), said)
     }
 
-    fn answer_to(app: &TestApp, request: u64, said: Result<Diff, &str>) -> String {
+    fn answer_to(app: &TestApp, request: RequestId, said: Result<Diff, &str>) -> String {
         let answer = match said {
-            Ok(diff) => DaemonMessage::Diff { thread: THREAD, request, diff },
-            Err(reason) => DaemonMessage::NoDiff { thread: THREAD, request, reason: reason.to_owned() },
+            Ok(diff) => DaemonMessage::Diff { thread: THREAD, diff },
+            Err(reason) => DaemonMessage::NoDiff { thread: THREAD, reason: reason.to_owned() },
         };
-        app.proxy().send(answer).unwrap();
+        app.proxy().send(DaemonLine::answer(request, answer)).unwrap();
         settled(app)
     }
 
@@ -475,7 +472,7 @@ mod tests {
         app.type_text("Half typed");
         settled(&app);
         app.press("alt+c");
-        answer(&app, &sent, Ok(changed()));
+        answer(&app, Ok(changed()));
         app.press("escape");
         let back = settled(&app);
         app.press("alt+c");
@@ -548,14 +545,14 @@ mod tests {
 
     #[test]
     fn only_the_answer_to_the_latest_request_shows() {
-        let (app, sent) = showing(COVERED, 24, earlier());
+        let (app, _) = showing(COVERED, 24, earlier());
         app.press("alt+c");
-        let first = asked(&sent);
+        let first = asked();
         app.press("r");
         let mut older = changed();
         older.files.truncate(1);
         let after_older = answer_to(&app, first, Ok(older));
-        let after_newer = answer(&app, &sent, Ok(changed()));
+        let after_newer = answer(&app, Ok(changed()));
         let late = answer_to(&app, first, Err("Git cannot tell what changed"));
 
         assert!(!after_older.contains("lib.rs"), "the answer to an older request showed:\n{after_older}");
@@ -565,16 +562,16 @@ mod tests {
 
     #[test]
     fn the_file_chosen_stays_chosen_by_its_path_when_the_changes_are_read_again() {
-        let (app, sent) = shown(COVERED, 24, Ok(changed()));
+        let (app, _) = shown(COVERED, 24, Ok(changed()));
         app.press("tab");
         app.press("r");
         let mut more = changed();
         more.files.insert(0, file("a-new-file.txt", Change::Untracked, Some((1, 0)), hunks("@@ -0,0 +1 @@\n+new\n")));
-        let again = answer(&app, &sent, Ok(more));
+        let again = answer(&app, Ok(more));
         app.press("r");
         let mut fewer = changed();
         fewer.files.remove(1);
-        let gone = answer(&app, &sent, Ok(fewer));
+        let gone = answer(&app, Ok(fewer));
 
         assert!(again.contains("› ? notes.txt"), "{again}");
         assert!(gone.contains("› A logo.png"), "{gone}");
@@ -632,9 +629,10 @@ mod tests {
 
     fn measure_changes(files: usize) {
         use std::time::{Duration, Instant};
-        let (app, sent) = showing(COVERED, 40, earlier());
+        let (app, _) = showing(COVERED, 40, earlier());
         let diff = five_thousand_lines(files);
-        let line = lithium_protocol::encode(&DaemonMessage::Diff { thread: THREAD, request: 0, diff });
+        let line =
+            lithium_protocol::encode(&DaemonLine::answer(RequestId(0), DaemonMessage::Diff { thread: THREAD, diff }));
         let line = String::from_utf8(line).unwrap();
         let timed = |act: &dyn Fn()| {
             let start = Instant::now();
@@ -652,17 +650,17 @@ mod tests {
         for _ in 0..20 {
             opening.push(timed(&|| {
                 app.press("alt+c");
-                let mut message: DaemonMessage = lithium_protocol::decode(line.trim_end()).unwrap();
-                if let DaemonMessage::Diff { request, .. } = &mut message {
-                    *request = asked(&sent);
-                }
-                app.proxy().send(message).unwrap();
+                let mut answer: DaemonLine = lithium_protocol::decode(line.trim_end()).unwrap();
+                answer.request = Some(asked());
+                app.proxy().send(answer).unwrap();
             }));
             app.press("escape");
             settled(&app);
         }
         app.press("alt+c");
-        app.proxy().send(lithium_protocol::decode::<DaemonMessage>(line.trim_end()).unwrap()).unwrap();
+        let mut answer: DaemonLine = lithium_protocol::decode(line.trim_end()).unwrap();
+        answer.request = Some(asked());
+        app.proxy().send(answer).unwrap();
         settled(&app);
         let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
         println!("The interface, for 5,000 lines changed {across}, an answer of {} bytes:", line.len());

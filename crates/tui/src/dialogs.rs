@@ -9,7 +9,7 @@ use crate::branches::BranchPicker;
 use crate::chooser::{Chooser, Part};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
-use crate::feature::{Context, Feature, Owner};
+use crate::feature::{Context, Feature};
 use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
@@ -23,11 +23,9 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
-use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_client::request::Request;
-use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -135,20 +133,14 @@ pub trait DialogSurroundings: Context {
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
-    /// Sends what the daemon answers in turn, and waits for that answer once sent.
-    fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
-    /// As [`DialogSurroundings::ask`], with the answer going to the feature `by`, under the ticket given.
-    fn ask_for(&mut self, machine: Machine, message: ClientMessage, by: Owner) -> Option<Ticket>;
-    /// The ticket its answers come back under, once sent.
-    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket>;
+    /// Sends what the daemon answers once, and waits for that answer once sent.
+    fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
     /// Rewinds the thread to before the message, giving up on hearing it was after a while; the message's words go back
     /// in the box once it has.
     fn rewind(&mut self, app: &App, thread: ThreadAt, message: ItemId, files: bool, prompt: String);
-    /// Asks this machine's daemon about the group, on a connection of its own.
-    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket;
 }
 
-/// What the daemon answers in turn to what a dialog asked of it.
+/// What a dialog asked of the daemon that it answers once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogRequest {
     SetDefaults,

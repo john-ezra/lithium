@@ -23,8 +23,7 @@ use lithium_client::comments::{Comment, MessageContext};
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::request::Request;
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
+use lithium_protocol::{DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::{Ref, RefCell};
@@ -175,7 +174,7 @@ pub enum PaneOutcome {
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
 /// other than the panes, so that a pane can be lent it while the panes are held. It is the context a pane acts through
-/// as it takes a key or a click.
+/// as it takes a key or a click, whose asks the screen carries out once the pane is back.
 pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
     pub on: Machine,
@@ -194,7 +193,7 @@ pub struct PaneSurroundings<'a> {
 
 impl Context for PaneSurroundings<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown_id())
+        Model::new(self.daemons, self.on, self.shown_id(), true)
     }
 
     fn queue(&mut self, ask: Ask) {
@@ -231,15 +230,6 @@ impl PaneSurroundings<'_> {
     /// What a pane says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
         self.daemons.down(machine).as_ref().map(down_word)
-    }
-
-    pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {
-        self.daemons.send(machine, message)
-    }
-
-    /// The ticket its answers come back under, once sent.
-    pub fn request(&self, machine: Machine, request: Request) -> Option<Ticket> {
-        self.daemons.request(machine, request)
     }
 
     /// Seconds since the Unix epoch.

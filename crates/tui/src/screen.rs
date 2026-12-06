@@ -4,7 +4,7 @@
 
 use crate::actions::Actions;
 use crate::agents::{self, Agent, Lineage};
-use crate::asked::{PendingRequest, SideChatStart};
+use crate::asked::{Instance, PendingRequest, SideChatStart};
 use crate::attach;
 use crate::child::ChildPane;
 use crate::chooser::{self, ChooserSubject, Part};
@@ -57,9 +57,7 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::request::Request;
-use lithium_protocol::machines::MachinesRequest;
-use lithium_protocol::machines::{MachinesAnswer, Member, UnusedCode};
+use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
     ItemId, ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice,
@@ -699,15 +697,6 @@ enum Seat {
     Page,
 }
 
-/// The feature that answers for an owner, as the screen stands.
-enum Held {
-    Page(Rc<RefCell<Conversation>>),
-    Pane(Companion),
-    List,
-    MessageBox,
-    Dialog(DialogKind),
-}
-
 /// Where the keys go from what has them.
 enum Focus {
     List,
@@ -1021,12 +1010,16 @@ impl Screen {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
                 Notice::Reconnected(machine) => self.reconnect(app, machine),
-                Notice::Machines { ticket, answer } => self.machines_answered(app, ticket, answer),
+                Notice::Machines { ticket, answer } => {
+                    if let Some(PendingRequest::Heard { by, .. }) = self.asked.remove(&ticket) {
+                        self.heard_by(app, &by, ticket, Machine::HERE, feature::Answer::Machines(&answer));
+                    }
+                }
             }
         }
     }
 
-    /// Whether the daemon was asked, which then answers in turn.
+    /// Whether the daemon was asked, which then answers once.
     fn ask_daemon(&mut self, machine: Machine, message: ClientMessage, asked: PendingRequest) -> bool {
         let Some(ticket) = self.daemons.ask(machine, message) else { return false };
         self.asked.insert(ticket, asked);
@@ -1054,13 +1047,28 @@ impl Screen {
             }
             ReceiveOutcome::Answered(ticket) => {
                 match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
-                    Some((ticket, PendingRequest::Heard(owner))) => {
-                        self.heard(app, owner, ticket, machine, feature::Answer::Said(message));
+                    Some((ticket, PendingRequest::Heard { by, .. })) => {
+                        self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
                     }
                     asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
                 }
             }
-            ReceiveOutcome::Requested(ticket) => self.requested(app, machine, ticket, message),
+            ReceiveOutcome::Requested(ticket) => {
+                let by = match self.asked.get(&ticket) {
+                    Some(PendingRequest::Heard { by, .. }) => Some(by.clone()),
+                    _ => None,
+                };
+                // Where the feature that asked is gone, or is not yet one, its answers go where they went before.
+                if !by.is_some_and(|by| self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message))) {
+                    self.asked.remove(&ticket);
+                    self.requested(app, machine, ticket, message);
+                }
+            }
+            ReceiveOutcome::NotRewound(id, rewound_to) => {
+                if let DaemonMessage::NotRewound { reason, .. } = message {
+                    self.rewound(app, id, rewound_to, Some(reason));
+                }
+            }
             ReceiveOutcome::Replaced(id) => self.install(app, id),
             ReceiveOutcome::Reopened(id) => self.reopened(app, id),
             ReceiveOutcome::Another(id, thread) => self.another(app, id, *thread),
@@ -1085,7 +1093,7 @@ impl Screen {
         self.visit();
     }
 
-    /// Answers to what was asked, in the order asked.
+    /// Answers to what was asked, each under the ticket of what it answers.
     fn answer_to(&mut self, app: &App, machine: Machine, asked: Option<PendingRequest>, message: &DaemonMessage) {
         match message {
             DaemonMessage::Opened { thread } => self.opened(app, ThreadAt::new(machine, thread.id), asked),
@@ -1211,6 +1219,7 @@ impl Screen {
             | DaemonMessage::Organized { .. }
             | DaemonMessage::AccountChanged { .. }
             | DaemonMessage::Deleted { .. }
+            | DaemonMessage::NotRewound { .. }
             | DaemonMessage::File { .. }
             | DaemonMessage::NoFile { .. }
             | DaemonMessage::Diff { .. }
@@ -1322,9 +1331,6 @@ impl Screen {
                 self.list_changed(app);
             }
             DaemonMessage::Gone { thread } => self.gone(app, ThreadAt::new(machine, *thread)),
-            DaemonMessage::NotRewound { thread, message, reason } => {
-                self.rewound(app, ThreadAt::new(machine, *thread), *message, Some(reason));
-            }
             DaemonMessage::NotStopped { thread, task, reason } => {
                 self.not_stopped(app, ThreadAt::new(machine, *thread), *task, reason)
             }
@@ -1496,7 +1502,7 @@ impl Screen {
         let recalls = !took && self.shown_allows(Action::Send);
         let recalled = recalls && direction.is_some_and(|direction| self.recall(direction));
         self.refresh(app);
-        self.carry_out(app, &Held::Page(conversation), asks);
+        self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
         took || recalled
     }
 
@@ -1705,7 +1711,7 @@ impl Screen {
         let mut cx = Lent::new(self.model());
         let took = conversation.borrow_mut().point(app, row, &mut cx);
         let asks = cx.done();
-        self.carry_out(app, &Held::Page(conversation), asks);
+        self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
         took.then_some(PointerAction::Marked)
     }
 
@@ -1791,9 +1797,9 @@ impl Screen {
         took
     }
 
-    /// What a pane asked as it took a key or a click, and then what it returned.
+    /// What a pane asked as it took a key or a click, then what it wants done.
     fn pane_done(&mut self, app: &App, companion: Companion, asks: Vec<Ask>, done: companions::PaneOutcome) {
-        self.carry_out(app, &Held::Pane(companion), asks);
+        self.carry_out(app, &Instance::Pane(companion), asks);
         self.companion_done(app, companion, done);
     }
 
@@ -1898,7 +1904,7 @@ impl Screen {
             Owner::Shell => self.shell_works(app, command),
             owner => {
                 let available = |feature: &dyn Feature, model: &Model| feature.available(app, command, model);
-                self.reading(owner, Some(command), Seat::Keys, available) == Some(true)
+                self.reading(owner, command, Seat::Keys, available) == Some(true)
             }
         }
     }
@@ -2062,7 +2068,7 @@ impl Screen {
         }
         match owner {
             Owner::Shell => self.shell_run(app, command),
-            owner => self.act(app, owner, Some(command), |feature, cx| feature.run(app, command, cx)),
+            owner => self.act(app, owner, command, |feature, cx| feature.run(app, command, cx)),
         }
     }
 
@@ -2247,96 +2253,146 @@ impl Screen {
     fn names(&self, app: &App, command: Command) -> Option<&'static str> {
         let owner = keys::entry_of(command).owner;
         let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, command, model);
-        self.reading(owner, Some(command), Seat::Page, hint).flatten()
+        self.reading(owner, command, Seat::Page, hint).flatten()
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id())
+        Model::new(&self.daemons, self.on, self.shown_id(), true)
     }
 
-    /// `None` where the owner is not there to answer: the list without the keys, or no conversation shown. Answers come
-    /// to the owner with no command asked of it.
-    fn held(&self, owner: Owner, command: Option<Command>, seat: Seat) -> Option<Held> {
-        let page = || match &*self.shown {
-            PageContents::Thread(conversation) => Some(Held::Page(conversation.clone())),
+    fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
+        match &*self.shown {
+            PageContents::Thread(conversation) => Some(conversation.clone()),
             PageContents::New(_) => None,
-        };
+        }
+    }
+
+    /// The feature that answers for `owner`'s `command`, as the keys or the page have them.
+    fn instance(&self, owner: Owner, command: Command, seat: Seat) -> Option<Instance> {
+        let page = || Some(Instance::Conversation(Rc::downgrade(&self.page_conversation()?)));
         // A pane lets through only the commands it lists, which the page then answers for.
         let pane = || {
             let pane = self.keys_in()?;
-            let lists = |command| self.companions.get(pane).is_some_and(|shown| shown.commands().contains(&command));
-            command.is_none_or(lists).then_some(Held::Pane(pane))
+            let lists = self.companions.get(pane).is_some_and(|shown| shown.commands().contains(&command));
+            lists.then_some(Instance::Pane(pane))
         };
         match (owner, seat) {
             (Owner::Screen | Owner::Shell, _) => None,
             (Owner::Conversation, Seat::Keys) => pane().or_else(page),
             (Owner::Conversation, Seat::Page) => page(),
             (Owner::Pane, _) => pane(),
-            (Owner::List, _) => (self.place() == CommandPlace::List).then_some(Held::List),
-            (Owner::MessageBox, _) => Some(Held::MessageBox),
-            (Owner::Dialog(kind), _) => Some(Held::Dialog(kind)),
+            (Owner::List, _) => Some(Instance::List),
+            (Owner::MessageBox, _) => Some(Instance::MessageBox),
+            (Owner::Dialog(kind), _) => Some(Instance::Dialog(kind)),
         }
     }
 
+    /// The pane the feature shows in, if it shows in one. `None` once it is gone, as a conversation is once the page
+    /// shows another.
+    fn placing(&self, instance: &Instance) -> Option<Option<Companion>> {
+        match instance {
+            Instance::Conversation(conversation) => {
+                let page = self.page_conversation()?;
+                Rc::ptr_eq(&page, &conversation.upgrade()?).then_some(None)
+            }
+            Instance::Pane(pane) => self.companions.get(*pane).map(|_| Some(*pane)),
+            Instance::List | Instance::MessageBox | Instance::Dialog(_) => Some(None),
+        }
+    }
+
+    fn has_keys(&self, instance: &Instance) -> bool {
+        match instance {
+            Instance::Conversation(_) => self.keys_in().is_none(),
+            Instance::Pane(pane) => self.keys_in() == Some(*pane),
+            Instance::List => self.place() == CommandPlace::List,
+            Instance::MessageBox => self.place() == CommandPlace::Page && self.keys_in().is_none(),
+            Instance::Dialog(kind) => self.over.dialog == Some(*kind),
+        }
+    }
+
+    /// `None` where the owner is not there to answer: no conversation shown, or a pane without the keys.
     fn reading<R>(
         &self,
         owner: Owner,
-        command: Option<Command>,
+        command: Command,
         seat: Seat,
         read: impl FnOnce(&dyn Feature, &Model) -> R,
     ) -> Option<R> {
-        let model = self.model();
-        match self.held(owner, command, seat)? {
-            Held::Page(conversation) => Some(read(&*conversation.borrow(), &model.focused(self.keys_in().is_none()))),
-            Held::Pane(pane) => self.companions.get(pane)?.feature().map(|feature| read(feature, &model)),
-            Held::List => Some(read(&self.list, &model)),
-            Held::MessageBox => Some(read(&self.message_box, &model)),
-            Held::Dialog(kind) => self.dialogs.borrow().get(kind).feature().map(|feature| read(feature, &model)),
+        let instance = self.instance(owner, command, seat)?;
+        self.placing(&instance)?;
+        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&instance));
+        match &instance {
+            Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
+            Instance::Pane(pane) => self.companions.get(*pane)?.feature().map(|feature| read(feature, &model)),
+            Instance::List => Some(read(&self.list, &model)),
+            Instance::MessageBox => Some(read(&self.message_box, &model)),
+            Instance::Dialog(kind) => self.dialogs.borrow().get(*kind).feature().map(|feature| read(feature, &model)),
         }
     }
 
-    /// Lends the owner a context, then carries out what it asked of the screen.
-    fn act(
-        &mut self,
-        app: &App,
-        owner: Owner,
-        command: Option<Command>,
-        act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
-    ) {
-        let Some(held) = self.held(owner, command, Seat::Keys) else { return };
-        let mut cx = Lent::new(Model::new(&self.daemons, self.on, self.shown_id()));
-        match &held {
-            Held::Page(conversation) => act(&mut *conversation.borrow_mut(), &mut cx),
-            Held::Pane(pane) => {
-                if let Some(feature) = self.companions.get_mut(*pane).and_then(|pane| pane.feature_mut()) {
-                    act(feature, &mut cx);
-                }
-            }
-            Held::List => act(&mut self.list, &mut cx),
-            Held::MessageBox => act(&mut self.message_box, &mut cx),
-            Held::Dialog(kind) => {
-                if let Some(feature) = self.dialogs.borrow_mut().get_mut(*kind).feature_mut() {
-                    act(feature, &mut cx);
-                }
-            }
+    /// Runs `command` in the feature that answers for `owner` where the keys are.
+    fn act(&mut self, app: &App, owner: Owner, command: Command, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) {
+        if let Some(instance) = self.instance(owner, command, Seat::Keys) {
+            self.act_in(app, &instance, act);
         }
+    }
+
+    /// Lends the feature a context, carries out what it asked of the screen, and draws it again. Says whether it acted,
+    /// which it does not once gone, nor where it is not yet a feature.
+    fn act_in(&mut self, app: &App, instance: &Instance, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) -> bool {
+        let Some(pane) = self.placing(instance) else { return false };
+        let (shown, has_keys) = (self.shown_id(), self.has_keys(instance));
+        let mut cx = Lent::new(Model::new(&self.daemons, self.on, shown, has_keys));
+        let acted = match instance {
+            Instance::Conversation(conversation) => {
+                conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
+            }
+            Instance::Pane(pane) => {
+                let feature = self.companions.get_mut(*pane).and_then(|pane| pane.feature_mut());
+                feature.map(|feature| act(feature, &mut cx)).is_some()
+            }
+            Instance::List => {
+                act(&mut self.list, &mut cx);
+                true
+            }
+            Instance::MessageBox => {
+                act(&mut self.message_box, &mut cx);
+                true
+            }
+            Instance::Dialog(kind) => {
+                let mut dialogs = self.dialogs.borrow_mut();
+                dialogs.get_mut(*kind).feature_mut().map(|feature| act(feature, &mut cx)).is_some()
+            }
+        };
         let asks = cx.done();
-        self.carry_out(app, &held, asks);
-        match held {
-            Held::List => self.list_changed(app),
-            _ => {
+        self.carry_out(app, instance, asks);
+        if acted {
+            self.draw_again(app, instance, pane);
+        }
+        acted
+    }
+
+    /// What the feature itself shows, and the page's bar and keys, which name what it can do.
+    fn draw_again(&mut self, app: &App, instance: &Instance, pane: Option<Companion>) {
+        match instance {
+            Instance::List => self.list_changed(app),
+            Instance::Dialog(kind) => self.draw_if(app, *kind),
+            Instance::Conversation(_) | Instance::Pane(_) | Instance::MessageBox => {
                 self.refresh(app);
-                self.draw_companions(app);
+                if let Some(pane) = pane {
+                    self.draw_companion(app, pane);
+                }
             }
         }
     }
 
-    fn carry_out(&mut self, app: &App, from: &Held, asks: Vec<Ask>) {
+    /// `from` is the feature that asked.
+    fn carry_out(&mut self, app: &App, from: &Instance, asks: Vec<Ask>) {
         for ask in asks {
             match ask {
                 Ask::Close => match from {
-                    Held::Dialog(_) => self.put_away(app),
-                    Held::Pane(pane) => self.close_companion(app, *pane),
+                    Instance::Dialog(kind) if self.over.dialog == Some(*kind) => self.put_away(app),
+                    Instance::Pane(pane) => self.close_companion(app, *pane),
                     _ => {}
                 },
                 Ask::Cover(kind) => self.cover(app, kind),
@@ -2360,14 +2416,25 @@ impl Screen {
                     self.note(note);
                     self.refresh(app);
                 }
-                Ask::Typed => self.follow_menu(false),
+                Ask::Typed => self.follow_box(app, false),
+                Ask::Hear(ticket, machine) => {
+                    self.asked.insert(ticket, PendingRequest::Heard { by: from.clone(), from: machine });
+                }
             }
         }
     }
 
-    /// The answer to what `owner` asked under `ticket`.
-    fn heard(&mut self, app: &App, owner: Owner, ticket: Ticket, machine: Machine, answer: feature::Answer) {
-        self.act(app, owner, None, |feature, cx| feature.heard(app, ticket, machine, answer, cx));
+    /// Gives what came back under `ticket` to the feature `by` that asked, wherever the keys are. Says whether it took
+    /// it, which it does not once gone, nor where it is not yet a feature.
+    fn heard_by(
+        &mut self,
+        app: &App,
+        by: &Instance,
+        ticket: Ticket,
+        machine: Machine,
+        answer: feature::Answer,
+    ) -> bool {
+        self.act_in(app, by, |feature, cx| feature.heard(app, ticket, machine, answer, cx))
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
@@ -3613,7 +3680,7 @@ impl Screen {
         let dialogs = Rc::clone(&self.dialogs);
         let made = lent(&mut dialogs.borrow_mut(), self);
         let asks = std::mem::take(&mut self.queued);
-        self.carry_out(app, &Held::Dialog(kind), asks);
+        self.carry_out(app, &Instance::Dialog(kind), asks);
         made
     }
 
@@ -3821,11 +3888,6 @@ impl Screen {
         self.drive(app, DialogKind::Issues, |dialogs, around| dialogs.issues.asked(Some(asked), around));
     }
 
-    fn machines_answered(&mut self, app: &App, ticket: Ticket, answer: Result<MachinesAnswer, String>) {
-        self.dialogs.borrow_mut().machines.answered(app, ticket, answer);
-        self.draw_if(app, DialogKind::Machines);
-    }
-
     fn machines_listed(
         &mut self,
         app: &App,
@@ -3847,6 +3909,8 @@ impl Screen {
         if let Some(machines_page::MachinesPageChoice::Ask(asks)) = listed {
             for asked in asks {
                 let ticket = self.daemons.ask_machines(asked.clone());
+                let by = Instance::Dialog(DialogKind::Machines);
+                self.asked.insert(ticket, PendingRequest::Heard { by, from: None });
                 self.dialogs.borrow_mut().machines.sent(asked, ticket);
             }
         }
@@ -5550,7 +5614,7 @@ impl Screen {
                 self.dialogs.borrow_mut().accounts.tell(app, reason);
                 self.draw_over(app);
             }
-            PendingRequest::ChangeAccount | PendingRequest::Heard(_) => {}
+            PendingRequest::ChangeAccount | PendingRequest::Heard { .. } => {}
         }
         self.list_changed(app);
     }
@@ -5976,12 +6040,22 @@ impl Screen {
                 self.start_refused(app, GAVE_UP.to_owned());
             }
         }
-        let unanswered: Vec<(Ticket, PendingRequest)> =
-            unanswered.into_iter().filter_map(|ticket| Some((ticket, self.asked.remove(&ticket)?))).collect();
-        for (ticket, asked) in unanswered {
-            if let PendingRequest::Heard(owner) = asked {
-                self.heard(app, owner, ticket, machine, feature::Answer::Dropped);
-            } else if let PendingRequest::Thread(_)
+        // A request's answers end with the link, as an asking's does, so each feature that asked either hears so.
+        let mut lost: Vec<(Ticket, Instance)> = (self.asked.iter())
+            .filter_map(|(ticket, asked)| match asked {
+                PendingRequest::Heard { by, from } if *from == Some(machine) => Some((*ticket, by.clone())),
+                _ => None,
+            })
+            .collect();
+        lost.sort_by_key(|(ticket, _)| *ticket);
+        for (ticket, by) in lost {
+            self.asked.remove(&ticket);
+            self.heard_by(app, &by, ticket, machine, feature::Answer::Dropped);
+        }
+        let unanswered: Vec<PendingRequest> =
+            unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
+        for asked in unanswered {
+            if let PendingRequest::Thread(_)
             | PendingRequest::SideChat(_)
             | PendingRequest::AddProject(_)
             | PendingRequest::NoProject
@@ -6114,6 +6188,12 @@ impl Screen {
     }
 
     fn command_title(&self, app: &App, command: Command) -> &'static str {
+        let entry = keys::entry_of(command);
+        if !matches!(entry.owner, Owner::Screen | Owner::Shell) {
+            let title =
+                self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+            return title.unwrap_or(entry.title);
+        }
         match command {
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
@@ -6258,7 +6338,7 @@ impl Screen {
     }
 
     fn ask_repositories(&mut self, machine: Machine) {
-        let ticket = self.daemons.request(machine, Request::Repositories);
+        let ticket = self.daemons.request(machine, ClientMessage::Repositories);
         self.list.asking_repositories(machine, ticket);
     }
 
@@ -6317,6 +6397,7 @@ impl Screen {
     }
 }
 
+/// The context of the dialog lent out, whose asks wait in `queued` until the dialogs are given back.
 impl Context for Screen {
     fn model(&self) -> Model<'_> {
         Screen::model(self)
@@ -6422,17 +6503,13 @@ impl DialogSurroundings for Screen {
         self.machines.named(name).and_then(|machine| self.daemons.down(machine))
     }
 
-    fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool {
+    fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool {
         let asked = match awaited {
             DialogRequest::SetDefaults => PendingRequest::SetDefaults,
             DialogRequest::SetActions => PendingRequest::SetActions,
             DialogRequest::ChangeAccount => PendingRequest::ChangeAccount,
         };
         self.ask_daemon(machine, message, asked)
-    }
-
-    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket> {
-        self.daemons.request(machine, request)
     }
 
     fn rewind(&mut self, app: &App, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
@@ -6442,16 +6519,6 @@ impl DialogSurroundings for Screen {
             });
             self.rewinding.insert((id, message), late);
         }
-    }
-
-    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
-        self.daemons.ask_machines(asked)
-    }
-
-    fn ask_for(&mut self, machine: Machine, message: ClientMessage, by: Owner) -> Option<Ticket> {
-        let ticket = self.daemons.ask(machine, message)?;
-        self.asked.insert(ticket, PendingRequest::Heard(by));
-        Some(ticket)
     }
 }
 
@@ -6480,9 +6547,10 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        AcceptedAnswers, Answer, Change, Contents, Diff, FileDiff, FileEntry, ForkedFrom, Head, ItemId, ItemKind,
-        Limit, LimitReading, Limits, Models, NewWorktree, ProjectRepository, Question, RemoteChild, Reply, RuntimeMode,
-        Setting, Settings, Since, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, UsedPercent, Window,
+        AcceptedAnswers, Answer, Change, Contents, DaemonLine, Diff, FileDiff, FileEntry, ForkedFrom, Head, ItemId,
+        ItemKind, Limit, LimitReading, Limits, Models, NewWorktree, ProjectRepository, Question, RemoteChild, Reply,
+        RequestId, RuntimeMode, Setting, Settings, Since, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary,
+        UsedPercent, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -6534,13 +6602,10 @@ mod tests {
         let directory = TestDirectory::new("drafts");
         let open = || starting_with(80, 20, StartPage::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
         let typed = |app: &TestApp| boxed(&settled(app)).contains("Half a thought");
-        let (first, sent) = open();
+        let (first, _) = open();
         first.type_text("Half a thought");
         first.press("alt+c");
-        let request = sent.borrow().iter().find_map(|message| match message {
-            ClientMessage::Diff { request, .. } => Some(*request),
-            _ => None,
-        });
+        let request = request_of(|message| matches!(message, ClientMessage::Diff { .. }));
         let hunks = Contents::Hunks("@@ -1,2 +1,3 @@\n fn main() {\n+    run();\n }\n".to_owned());
         let file = FileDiff {
             path: "src/lib.rs".to_owned(),
@@ -6550,7 +6615,7 @@ mod tests {
             contents: hunks,
         };
         let diff = Diff { since: Since::Started("abc1234".to_owned()), files: vec![file], cut: vec![] };
-        first.proxy().send(DaemonMessage::Diff { thread: THREAD, request: request.unwrap(), diff }).unwrap();
+        first.proxy().send(DaemonLine::answer(request, DaemonMessage::Diff { thread: THREAD, diff })).unwrap();
         settled(&first);
         for key in ["c", "down", "enter"] {
             first.press(key);
@@ -6611,14 +6676,11 @@ mod tests {
     fn enter_in_an_open_menu_mentions_the_file_and_sends_nothing() {
         let (app, sent) = screen();
         app.type_text("Read @mai");
-        let request = sent.borrow().iter().rev().find_map(|sent| match sent {
-            ClientMessage::Files { request, folder, query } if folder == "/home/someone/project" && query == "mai" => {
-                Some(*request)
-            }
-            _ => None,
-        });
+        let request = request_of(
+            |sent| matches!(sent, ClientMessage::Files { folder, query } if folder == "/home/someone/project" && query == "mai"),
+        );
         let entries = vec![FileEntry { path: "src/main.rs".to_owned(), folder: false }];
-        app.proxy().send(DaemonMessage::Files { request: request.unwrap(), entries, truncated: false }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Files { entries, truncated: false })).unwrap();
         settled(&app);
 
         app.press("enter");
@@ -6737,25 +6799,22 @@ mod tests {
         assert!(!keys.contains("alt+c"), "the default key is still named:\n{keys}");
     }
 
-    fn palette_open(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, title: &str, thread: u64) {
+    fn palette_open(app: &TestApp, title: &str, thread: u64) {
         use lithium_protocol::FoundThread;
         app.press("alt+k");
         app.type_text(title);
         app.advance(search::PAUSE);
-        let request = searched(sent).pop().expect("nothing was searched for");
+        let request = searched().pop().expect("nothing was searched for");
         let threads = vec![FoundThread { thread: ThreadId(thread), hint: None }];
-        app.proxy().send(DaemonMessage::Found { request, threads, messages: Vec::new() }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Found { threads, messages: Vec::new() })).unwrap();
         settled(app);
         app.press("enter");
     }
 
-    /// The number each search sent carries, in the order sent.
-    fn searched(sent: &RefCell<Vec<ClientMessage>>) -> Vec<u64> {
-        let numbered = |sent: &ClientMessage| match sent {
-            ClientMessage::Search { request, .. } => Some(*request),
-            _ => None,
-        };
-        sent.borrow().iter().filter_map(numbered).collect()
+    /// The id each search sent carries, in the order sent.
+    fn searched() -> Vec<RequestId> {
+        let searches = requests().into_iter().filter(|(_, sent)| matches!(sent, ClientMessage::Search { .. }));
+        searches.map(|(request, _)| request).collect()
     }
 
     fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
@@ -7943,7 +8002,7 @@ mod tests {
         app.paste(&pasted);
         app.type_text("Hello");
         app.press("enter");
-        palette_open(&app, &sent, "Earlier question", 1);
+        palette_open(&app, "Earlier question", 1);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(9), "test", PROJECT) }).unwrap();
         settled(&app);
 
@@ -7989,13 +8048,13 @@ mod tests {
         }
         settled(&app);
         let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
-            palette_open(app, &sent, "Fix the flaky test", 2);
+            palette_open(app, "Fix the flaky test", 2);
             app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(2), "test", PROJECT) }).unwrap();
             if let Some(meanwhile) = meanwhile {
                 app.proxy().send(event(meanwhile)).unwrap();
             }
             settled(app);
-            palette_open(app, &sent, "Earlier question", 1);
+            palette_open(app, "Earlier question", 1);
             settled(app)
         };
         app.type_text("draft");
@@ -8557,9 +8616,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let [first, last] = searched(&sent)[..] else { panic!("not searched twice: {asked:?}") };
-        app.proxy().send(DaemonMessage::Found { request: last, threads: found(4), messages: vec![message] }).unwrap();
-        app.proxy().send(DaemonMessage::Found { request: first, threads: found(2), messages: vec![stale] }).unwrap();
+        let [first, last] = searched()[..] else { panic!("not searched twice: {asked:?}") };
+        let said = DaemonMessage::Found { threads: found(4), messages: vec![message] };
+        app.proxy().send(DaemonLine::answer(last, said)).unwrap();
+        let said = DaemonMessage::Found { threads: found(2), messages: vec![stale] };
+        app.proxy().send(DaemonLine::answer(first, said)).unwrap();
         let shown = settled(&app);
         app.press("down");
         app.press("enter");
@@ -8911,7 +8972,8 @@ mod tests {
                 repository(&format!("{home}/lithium"), Some("github.com/someone/lithium")),
                 repository(&format!("{home}/notes"), None),
             ];
-            app.proxy().send(FromMachine { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
+            let said = DaemonLine::answer(request, DaemonMessage::Repositories { projects });
+            app.proxy().send(FromMachine { machine, said }).unwrap();
         }
         let grouped = settled(&app);
 
@@ -8962,9 +9024,8 @@ mod tests {
                 let project = project_of(&format!("{home}/lithium"));
                 let projects =
                     vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
-                app.proxy()
-                    .send(FromMachine { machine, said: DaemonMessage::Repositories { request, projects } })
-                    .unwrap();
+                let said = DaemonLine::answer(request, DaemonMessage::Repositories { projects });
+                app.proxy().send(FromMachine { machine, said }).unwrap();
             }
             app.press(opens);
             if opens == "alt+m" {
@@ -9086,8 +9147,9 @@ mod tests {
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
         app.proxy().send(FromMachine { machine: mini, said: list(projects_of(&far), far) }).unwrap();
         let answer = |answer| {
-            let Some((_, ClientMessage::Linear { request, .. })) = sent.borrow().last().cloned() else { panic!() };
-            app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
+            let Some((_, ClientMessage::Linear { .. })) = sent.borrow().last().cloned() else { panic!() };
+            let request = request_of(|asked| matches!(asked, ClientMessage::Linear { .. }));
+            app.proxy().send(DaemonLine::answer(request, DaemonMessage::Linear { answer })).unwrap();
             settled(&app)
         };
         app.press("alt+i");

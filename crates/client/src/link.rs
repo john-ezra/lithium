@@ -5,12 +5,13 @@
 use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project, Thread, ThreadId,
-    ThreadSummary, decode, encode,
+    ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project,
+    RequestId, Thread, ThreadId, ThreadSummary, decode, encode,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -31,6 +32,19 @@ const FIRST_WAIT: Duration = Duration::from_millis(250);
 
 const LONGEST_WAIT: Duration = Duration::from_secs(4);
 
+/// Drawn from for every request this process sends, over any connection, so that no two awaiting answers on one
+/// connection ever share an id, whoever sent them.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_request() -> RequestId {
+    RequestId(NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The line that asks, under an id of its own.
+pub(crate) fn asking(message: ClientMessage) -> ClientLine {
+    ClientLine { id: next_request(), message }
+}
+
 pub struct Link {
     lines: Lines<BufReader<OwnedReadHalf>>,
     /// Includes its hello.
@@ -38,9 +52,9 @@ pub struct Link {
     writer: OwnedWriteHalf,
     /// The name this machine knows the other by; `None` for this machine's own daemon.
     on: Option<String>,
-    /// Messages that came before the link was carried and answered nothing it asked, such as the list and its changes.
-    /// The app is handed them first, in order.
-    held: Vec<DaemonMessage>,
+    /// Lines that came before the link was carried and answered nothing it asked, such as the list and its changes. The
+    /// app is handed them first, in order.
+    held: Vec<DaemonLine>,
     listed: bool,
 }
 
@@ -69,7 +83,7 @@ pub struct MachinesReply {
 /// What is heard of a machine's daemon, in the order it happened.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Heard {
-    Said(Box<DaemonMessage>),
+    Said(Box<DaemonLine>),
     Dropped(Disconnected),
     Reconnected,
     /// The answer to [`Transport::ask_machines`], always of this machine's daemon.
@@ -91,8 +105,8 @@ pub trait Listener: Send + Sync {
 
 /// How [`crate::daemons::Daemons`] reaches the daemons: [`Links`], or a test's stand-in for them.
 pub trait Transport {
-    /// Whether a connection took the message; none takes one for a machine not linked to, or while its link is down.
-    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
+    /// Whether a connection took the line; none takes one for a machine not linked to, or while its link is down.
+    fn send(&mut self, machine: Machine, line: ClientLine) -> bool;
     fn link(&mut self, machine: Machine, name: &str);
     /// Nothing more is heard of it.
     fn unlink(&mut self, machine: Machine);
@@ -128,15 +142,15 @@ impl Links {
         let _on = self.runtime.enter();
         let carried = link.carry(machine, self.path.clone(), self.listener.clone());
         if !listed {
-            carried.outbox.send(ClientMessage::List);
+            carried.outbox.send(asking(ClientMessage::List));
         }
         self.carried.insert(machine, carried);
     }
 }
 
 impl Transport for Links {
-    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool {
-        self.carried.get(&machine).is_some_and(|carried| carried.outbox.send(message))
+    fn send(&mut self, machine: Machine, line: ClientLine) -> bool {
+        self.carried.get(&machine).is_some_and(|carried| carried.outbox.send(line))
     }
 
     fn link(&mut self, machine: Machine, name: &str) {
@@ -177,13 +191,13 @@ impl Transport for Links {
 struct Outbox(Arc<Mutex<Connections>>);
 
 struct Connections {
-    current: mpsc::UnboundedSender<ClientMessage>,
+    current: mpsc::UnboundedSender<ClientLine>,
     /// In the order made, each taken as the app hears of it.
-    parked: VecDeque<mpsc::UnboundedSender<ClientMessage>>,
+    parked: VecDeque<mpsc::UnboundedSender<ClientLine>>,
 }
 
 impl Outbox {
-    fn new(current: mpsc::UnboundedSender<ClientMessage>) -> Self {
+    fn new(current: mpsc::UnboundedSender<ClientLine>) -> Self {
         Self(Arc::new(Mutex::new(Connections { current, parked: VecDeque::new() })))
     }
 
@@ -191,11 +205,11 @@ impl Outbox {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn send(&self, message: ClientMessage) -> bool {
-        self.connections().current.send(message).is_ok()
+    fn send(&self, line: ClientLine) -> bool {
+        self.connections().current.send(line).is_ok()
     }
 
-    fn park(&self, connection: mpsc::UnboundedSender<ClientMessage>) {
+    fn park(&self, connection: mpsc::UnboundedSender<ClientLine>) {
         self.connections().parked.push_back(connection);
     }
 
@@ -395,19 +409,15 @@ impl Link {
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
-        match self
-            .ask_daemon(ClientMessage::Open { thread }, |answer| matches!(answer, DaemonMessage::Opened { .. }))
-            .await?
-        {
+        match self.ask_daemon(ClientMessage::Open { thread }).await?.message {
             DaemonMessage::Opened { thread } => Ok(thread),
-            _ => unreachable!("only an opened thread answers"),
+            _ => Err(answered_otherwise()),
         }
     }
 
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let listed =
-            self.ask_daemon(ClientMessage::List, |answer| matches!(answer, DaemonMessage::List { .. })).await?;
-        let DaemonMessage::List { projects, threads, .. } = &listed else { unreachable!("only a list answers") };
+        let listed = self.ask_daemon(ClientMessage::List).await?;
+        let DaemonMessage::List { projects, threads, .. } = &listed.message else { return Err(answered_otherwise()) };
         let listed_now = (projects.clone(), threads.clone());
         self.held.push(listed);
         self.listed = true;
@@ -420,45 +430,45 @@ impl Link {
     }
 
     pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
-        let asked = ClientMessage::AddProject { folder: folder.to_owned() };
-        match self.ask_daemon(asked, |answer| matches!(answer, DaemonMessage::Project { .. })).await? {
+        match self.ask_daemon(ClientMessage::AddProject { folder: folder.to_owned() }).await?.message {
             DaemonMessage::Project { project } => Ok(project),
-            _ => unreachable!("only a project answers"),
+            _ => Err(answered_otherwise()),
         }
     }
 
     /// Only for a link never carried; read what comes of it with [`Self::next`].
-    pub async fn tell(&mut self, message: &ClientMessage) -> io::Result<()> {
-        self.writer.write_all(&encode(message)).await
+    pub async fn tell(&mut self, message: ClientMessage) -> io::Result<()> {
+        self.writer.write_all(&encode(&asking(message))).await
     }
 
     /// Only for a link never carried. Held messages come first, in order.
     pub async fn next(&mut self) -> io::Result<DaemonMessage> {
         if !self.held.is_empty() {
-            return Ok(self.held.remove(0));
+            return Ok(self.held.remove(0).message);
         }
+        Ok(self.read().await?.message)
+    }
+
+    async fn read(&mut self) -> io::Result<DaemonLine> {
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
         decode(&line).map_err(|error| unreadable(self.received, error))
     }
 
-    /// Holds for the app every message that comes before the answer. A refusal answers whatever is asked.
-    async fn ask_daemon(
-        &mut self,
-        message: ClientMessage,
-        answers: impl Fn(&DaemonMessage) -> bool,
-    ) -> io::Result<DaemonMessage> {
-        self.writer.write_all(&encode(&message)).await?;
+    /// The first line answering the request, which holds for the app every line that comes before it.
+    async fn ask_daemon(&mut self, message: ClientMessage) -> io::Result<DaemonLine> {
+        let asked = asking(message);
+        self.writer.write_all(&encode(&asked)).await?;
         loop {
-            let line = next_line(&mut self.lines).await?;
-            self.received += 1;
-            match decode(&line).map_err(|error| unreadable(self.received, error))? {
-                DaemonMessage::Refused { reason } => {
-                    return Err(io::Error::other(format!("the daemon refused: {reason}")));
-                }
-                answer if answers(&answer) => return Ok(answer),
-                unasked => self.held.push(unasked),
+            let line = self.read().await?;
+            if line.request != Some(asked.id) {
+                self.held.push(line);
+                continue;
             }
+            if let DaemonMessage::Refused { reason } = &line.message {
+                return Err(io::Error::other(format!("the daemon refused: {reason}")));
+            }
+            return Ok(line);
         }
     }
 
@@ -488,11 +498,11 @@ impl Link {
     }
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
-    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, told: &Told) -> Option<String> {
+    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientLine>, told: &Told) -> Option<String> {
         let Self { mut lines, received, mut writer, .. } = self;
         let transmit = async {
-            while let Some(message) = queue.recv().await {
-                if let Err(error) = writer.write_all(&encode(&message)).await {
+            while let Some(line) = queue.recv().await {
+                if let Err(error) = writer.write_all(&encode(&line)).await {
                     return format!("the connection to the daemon failed: {error}");
                 }
             }
@@ -531,7 +541,7 @@ impl Backoff {
 }
 
 async fn keep(
-    mut link: Option<(Link, mpsc::UnboundedReceiver<ClientMessage>)>,
+    mut link: Option<(Link, mpsc::UnboundedReceiver<ClientLine>)>,
     path: PathBuf,
     on: Option<String>,
     outbox: Outbox,
@@ -597,6 +607,10 @@ async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<St
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection"))
 }
 
+fn answered_otherwise() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "the daemon answered with what was not asked")
+}
+
 /// Says where and how the line failed but not what it held, since the failure can reach stderr.
 fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
@@ -604,18 +618,18 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 
 async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &Told) -> Option<String> {
     loop {
-        let message = match lines.next_line().await {
+        let said = match lines.next_line().await {
             Ok(Some(line)) => {
                 received += 1;
-                match decode::<DaemonMessage>(&line) {
-                    Ok(message) => message,
+                match decode::<DaemonLine>(&line) {
+                    Ok(said) => said,
                     Err(error) => return Some(unreadable(received, error).to_string()),
                 }
             }
             Ok(None) => return Some("the daemon closed the connection".to_owned()),
             Err(error) => return Some(format!("the connection to the daemon failed: {error}")),
         };
-        match told.listener.hear(told.machine, Heard::Said(Box::new(message))) {
+        match told.listener.hear(told.machine, Heard::Said(Box::new(said))) {
             Hearing::Taken => {}
             Hearing::Ended => return None,
             // Dropping one message would leave the conversation silently wrong; a new connection catches up instead.

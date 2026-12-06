@@ -3,7 +3,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Context, Feature, Model, Owner};
+use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -175,7 +175,7 @@ impl Dialog for Fork {
                 let send_id = SendId::new().expect("the system has randomness");
                 let fork = ClientMessage::Fork { thread, reply, send_id };
                 if around.reachable()
-                    && let Some(ticket) = around.ask_for(around.on(), fork, Owner::Dialog(DialogKind::Fork))
+                    && let Some(ticket) = around.ask(around.on(), fork)
                 {
                     self.asked.push((ticket, thread));
                 }
@@ -226,7 +226,7 @@ impl Feature for Fork {
                 return;
             }
             Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
-            Answer::Said(_) => return,
+            Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => DROPPED,
         };
         cx.note(format!("Cannot fork: {}", shown_reason(app, refused)));
@@ -284,5 +284,23 @@ mod tests {
             .collect();
         assert_eq!(forks, [(THREAD, ItemId(1))]);
         assert!(shown.contains("Earlier question fork"), "{shown}");
+    }
+
+    /// The answer goes back to the feature that asked, wherever the keys have gone since.
+    #[test]
+    fn a_refusal_that_comes_once_the_keys_have_gone_to_the_list_is_said_on_the_page() {
+        let (app, _) = showing(100, 24, two_turns());
+        app.press("ctrl+alt+e");
+        settled(&app);
+        app.press("up");
+        app.press("enter");
+        app.press("alt+l");
+        settled(&app);
+        app.proxy().send(DaemonMessage::Refused { reason: "no reply to fork from".to_owned() }).unwrap();
+        settled(&app);
+        app.press("escape");
+        let shown = settled(&app);
+
+        assert!(shown.contains("Cannot fork: no reply to fork from"), "{shown}");
     }
 }
