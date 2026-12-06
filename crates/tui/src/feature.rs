@@ -462,6 +462,12 @@ pub trait Context {
         Some(ticket)
     }
 
+    /// The next answer under the ticket a command gave out comes to [`Feature::heard`], or, should the link to its
+    /// machine drop first, [`Answer::Dropped`].
+    fn hear(&mut self, ticket: Ticket) {
+        self.queue(Ask::Hear(ticket, Some(ticket.machine())));
+    }
+
     /// Asked in [`Feature::heard`] of a request that has more to answer: its next answer comes too, or, should the link
     /// drop first, [`Answer::Dropped`].
     fn keep_hearing(&mut self, ticket: Ticket, machine: Machine) {
