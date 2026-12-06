@@ -7,14 +7,14 @@
 use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation::{Conversation, ConversationKeyOutcome};
-use crate::feature::{Ask, Context, Feature, Model};
+use crate::conversation::Conversation;
+use crate::feature::{Ask, Context, Feature, Keyed, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, LauncherChoice, Offer};
 use crate::list::List;
-use crate::panes::{Companion, Pane, PaneDirection, Panes};
+use crate::panes::{Companion, PaneDirection, Panes};
 use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
@@ -154,8 +154,6 @@ pub enum PaneOutcome {
     HideTerminals,
     /// The terminal's pane closes, and the keys go to the terminal beside it.
     CloseTerminal(TerminalNumber),
-    /// The side chat is deleted, and its pane closes.
-    DeleteSideChat(ThreadAt),
     Launch(Option<LauncherChoice>),
     /// The file opens in the editor at the line, and its pane is drawn again.
     Edit(PathBuf, u32),
@@ -163,10 +161,6 @@ pub enum PaneOutcome {
     Comment(Comment),
     /// The comment comes off the thread's next message.
     Uncomment(Comment),
-    /// What a conversation of a thread on that machine did, after which every pane is drawn again.
-    Act(Machine, ConversationKeyOutcome),
-    /// The thread shows on the page, after which every pane is drawn again.
-    Open(ThreadAt),
     /// What is typed in the side chat's box is sent, steering the turn running, after which every pane is drawn again.
     Send {
         thread: ThreadAt,
@@ -192,8 +186,6 @@ pub struct PaneSurroundings<'a> {
     pub home: Option<&'a str>,
     /// What the page's box holds, whose contexts go with the thread's next message.
     pub page: Arc<Draft>,
-    /// Where the page's keys are, beneath the list or a dialog; `None` while the details have them.
-    pub keys: Option<Pane>,
     pub asked: PaneAsks,
 }
 
@@ -218,8 +210,8 @@ impl Context for PaneSurroundings<'_> {
             Some(Companion::Child(id)) => id.machine,
             _ => self.on,
         };
-        let has_keys = by.is_some_and(|by| self.keys == Some(Pane::Companion(by)));
-        Model::new(self.daemons, on, self.shown_id(), has_keys)
+        let keys = Keyed { here: by.is_some() && by == self.keys_in, pane: self.keys_in.is_some() };
+        Model::new(self.daemons, on, self.shown_id(), keys)
     }
 
     fn queue(&mut self, ask: Ask) {

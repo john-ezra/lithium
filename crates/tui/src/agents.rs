@@ -1,6 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -453,8 +454,14 @@ impl Dialog for Agents {
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Agents::key(self, key, back) {
-            Some(AgentsChoice::Open(thread)) => DialogOutcome::Open(thread),
-            Some(AgentsChoice::OpenBeside(thread)) => DialogOutcome::OpenBeside(thread),
+            Some(AgentsChoice::Open(thread)) => {
+                around.open(thread);
+                DialogOutcome::Took
+            }
+            Some(AgentsChoice::OpenBeside(thread)) => {
+                around.queue(Ask::OpenBeside(thread));
+                DialogOutcome::Took
+            }
             Some(AgentsChoice::Stop(thread)) if around.up(thread.machine) => {
                 around.send(thread.machine, ClientMessage::Stop { thread: thread.id });
                 DialogOutcome::Draw
@@ -469,9 +476,20 @@ impl Dialog for Agents {
                 }
                 DialogOutcome::Draw
             }
-            Some(AgentsChoice::Back) => DialogOutcome::Close,
+            Some(AgentsChoice::Back) => {
+                around.close();
+                DialogOutcome::Took
+            }
             _ => DialogOutcome::Draw,
         }
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
@@ -482,5 +500,15 @@ impl Dialog for Agents {
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let (title, agents) = around.agents().unwrap_or_default();
         Agents::draw(self, app, &title, agents);
+    }
+}
+
+impl Feature for Agents {
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        model.shown().is_some()
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        cx.cover(DialogKind::Agents);
     }
 }
