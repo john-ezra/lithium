@@ -77,8 +77,16 @@ pub struct Model<'a> {
     shown: Option<ThreadAt>,
     has_keys: bool,
     alone: bool,
-    starting: bool,
-    listed: Option<Listed>,
+    standing: Standing,
+}
+
+/// How the screen stands besides the thread shown.
+#[derive(Clone, Copy, Default)]
+pub struct Standing {
+    /// Whether the page's new thread is starting, holding its first message.
+    pub starting: bool,
+    /// What the projects list shows, where it has the keys.
+    pub listed: Option<Listed>,
 }
 
 /// What the projects list shows, where it has the keys.
@@ -92,13 +100,11 @@ pub enum Listed {
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
     pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
-        Self { daemons, on, shown, has_keys, alone, starting: false, listed: None }
+        Self { daemons, on, shown, has_keys, alone, standing: Standing::default() }
     }
 
-    /// As the screen stands besides the thread shown: whether the page's new thread is starting, and what the list
-    /// shows where it has the keys.
-    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
-        Self { starting, listed, ..self }
+    pub fn standing(self, standing: Standing) -> Self {
+        Self { standing, ..self }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -132,11 +138,11 @@ impl<'a> Model<'a> {
 
     /// Whether the page's new thread is starting, holding its first message.
     pub fn starting(&self) -> bool {
-        self.starting
+        self.standing.starting
     }
 
     pub fn listed(&self) -> Option<Listed> {
-        self.listed
+        self.standing.listed
     }
 
     /// Whether this client asked to remove the project, and the daemon has yet to answer.
@@ -214,7 +220,7 @@ impl<'a> Model<'a> {
 
     /// Where a thread without a project would start, as one can only once the page's new thread is not starting.
     pub fn starts_alone(&self) -> Option<Machine> {
-        if self.starting { None } else { self.daemons.starts_alone(self.on) }
+        if self.standing.starting { None } else { self.daemons.starts_alone(self.on) }
     }
 
     pub fn machine_name(&self, machine: Machine) -> String {
@@ -308,8 +314,8 @@ pub enum Ask {
     Enter(ProjectAt),
     /// The chooser shows over what shows, choosing the project's defaults for its new threads.
     ChooseDefaults(ProjectAt),
-    /// The projects list says this, as it does what it was told of its own.
-    ListSays(String),
+    /// Said in the place's own notice line, where the shell puts it as [`SaidIn`] says.
+    Say(SaidIn, String),
     /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
     /// thread's page follows once it has.
     Start {
@@ -356,6 +362,15 @@ pub enum Ask {
     OpenPane(Companion),
     /// Whatever more comes back under the ticket is no longer heard.
     StopHearing(Ticket),
+}
+
+/// A place with a notice line of its own, which a feature that is elsewhere says something in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaidIn {
+    /// The projects list's status line, whether or not the list shows.
+    List,
+    /// Settings' notice line where Settings shows, and else a note on the page.
+    Settings,
 }
 
 /// Lent to a feature for one call.
@@ -452,20 +467,18 @@ pub struct Lent<'a> {
     shown: Option<ThreadAt>,
     has_keys: bool,
     alone: bool,
-    starting: bool,
-    listed: Option<Listed>,
+    standing: Standing,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
     pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
-        Self { daemons, on, shown, has_keys, alone, starting: false, listed: None, asks: Vec::new() }
+        Self { daemons, on, shown, has_keys, alone, standing: Standing::default(), asks: Vec::new() }
     }
 
-    /// As [`Model::standing`].
-    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
-        Self { starting, listed, ..self }
+    pub fn standing(self, standing: Standing) -> Self {
+        Self { standing, ..self }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -475,7 +488,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.has_keys, self.alone).standing(self.starting, self.listed)
+        Model::new(self.daemons, self.on, self.shown, self.has_keys, self.alone).standing(self.standing)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
