@@ -19,7 +19,6 @@ pub enum PendingRequest {
     },
     Delete(ThreadId),
     NoProject,
-    SetActions,
 }
 
 /// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.

@@ -26,7 +26,7 @@ use crate::writer::WriterPage;
 use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_protocol::{ClientMessage, ItemId, Thread, Writer};
+use lithium_protocol::{ItemId, Thread, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
@@ -59,12 +59,14 @@ pub enum DialogKind {
 pub enum DialogOpen {
     /// At the section.
     Settings(Section),
+    /// Saying this.
+    SettingsSays(String),
 }
 
 impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
-            Self::Settings(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::SettingsSays(_) => DialogKind::Settings,
         }
     }
 }
@@ -145,17 +147,9 @@ pub trait DialogSurroundings: Context {
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
-    /// Sends what the daemon answers once, and waits for that answer once sent.
-    fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
     /// Rewinds the thread to before the message, giving up on hearing it was after a while; the message's words go back
     /// in the box once it has.
     fn rewind(&mut self, app: &App, thread: ThreadAt, message: ItemId, files: bool, prompt: String);
-}
-
-/// What a dialog asked of the daemon that it answers once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DialogRequest {
-    SetActions,
 }
 
 /// What the screen does once a dialog has taken a key or an answer.
@@ -258,6 +252,10 @@ impl Dialogs {
             DialogOpen::Settings(section) => {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)
+            }
+            DialogOpen::SettingsSays(said) => {
+                self.settings.tell(&said);
+                DialogOutcome::Draw
             }
         }
     }

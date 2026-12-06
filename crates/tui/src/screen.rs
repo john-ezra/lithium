@@ -14,7 +14,7 @@ use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
-use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
+use crate::dialogs::{DialogKind, DialogOutcome, DialogSurroundings, Dialogs};
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -5325,11 +5325,6 @@ impl Screen {
                     _ => self.note(said),
                 }
             }
-            PendingRequest::SetActions => {
-                let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
-                self.dialogs.borrow_mut().settings.tell(&said);
-                self.draw_over(app);
-            }
             PendingRequest::Heard { .. } => {}
         }
         self.list_changed(app);
@@ -5637,7 +5632,7 @@ impl Screen {
         let unanswered: Vec<PendingRequest> =
             unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
         for asked in unanswered {
-            if let PendingRequest::Thread(_) | PendingRequest::NoProject | PendingRequest::SetActions = asked {
+            if let PendingRequest::Thread(_) | PendingRequest::NoProject = asked {
                 self.refused(app, machine, asked, DROPPED);
             }
         }
@@ -6064,13 +6059,6 @@ impl DialogSurroundings for Screen {
 
     fn disconnected(&self, name: &str) -> Option<Disconnected> {
         self.machines.named(name).and_then(|machine| self.daemons.down(machine))
-    }
-
-    fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool {
-        let asked = match awaited {
-            DialogRequest::SetActions => PendingRequest::SetActions,
-        };
-        self.ask_daemon(machine, message, asked)
     }
 
     fn rewind(&mut self, app: &App, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
