@@ -1625,9 +1625,9 @@ impl List {
         self.ask(ListPrompt::Folder(Browser::new(machine, from)), value);
     }
 
-    pub fn browse(&mut self, daemons: &Daemons) {
+    pub fn browse(&mut self, cx: &mut dyn Context) {
         if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.ask(&self.input.value(), daemons);
+            browser.ask(&self.input.value(), cx.daemons());
         }
     }
 

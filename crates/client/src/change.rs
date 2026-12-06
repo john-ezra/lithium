@@ -2,7 +2,9 @@
 //! of it.
 
 /// Of the copy, by the part that changed.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Change {}
 
 /// What changed of a thread followed.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ThreadChange {}

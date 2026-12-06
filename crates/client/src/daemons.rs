@@ -458,6 +458,13 @@ impl Daemons {
         let outcome = self.receive(machine, request, &message);
         let message = Box::new(message);
         let Some(request) = read else { return Notice::Said { machine, message, outcome } };
+        // Read, an answer the library folds would never reach what folds it again outside the library, such as an app's
+        // list.
+        let folded = !matches!(outcome, ReceiveOutcome::Requested(_) | ReceiveOutcome::Nothing)
+            && !matches!(*message, DaemonMessage::Refused { .. });
+        if cfg!(debug_assertions) && folded {
+            panic!("a command whose answer is folded was sent to be read: {message:?}");
+        }
         match Response::read(message) {
             Ok(response) => {
                 if response.last() {
@@ -467,6 +474,12 @@ impl Daemons {
             }
             Err(message) => Notice::Said { machine, message, outcome },
         }
+    }
+
+    /// Of a ticket whose answers are read, that they no longer are, as nothing waits on them. Any still to come is told
+    /// as [`Notice::Said`], as an answer to a command whose answers are not read is.
+    pub fn stop_reading(&mut self, ticket: Ticket) {
+        self.answered_if(ticket.machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
     }
 
     /// Whether the request's answers are read into responses.
