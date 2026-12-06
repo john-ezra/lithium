@@ -133,7 +133,8 @@ pub struct Conversation {
     waiting: View,
     /// Oldest first.
     waiting_messages: Vec<WaitingRow>,
-    editing: Option<ActiveEdit>,
+    /// The waiting message the box edits, which the client library holds the edit of.
+    editing: Option<ItemId>,
     finding: Option<Finding>,
     linking: Rc<RefCell<LinkContext>>,
     /// While a link is chosen, those of the replies shown when choosing began, in the order they read, and which one.
@@ -516,7 +517,7 @@ impl Conversation {
             self.waiting.add(&view);
             self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, shown: None });
         }
-        let editing = self.editing.as_ref().map(|editing| editing.message);
+        let editing = self.editing;
         let (running, starting) = (thread.running_turn, thread.starting.as_deref());
         let given = thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
@@ -2003,54 +2004,15 @@ impl Conversation {
         self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
-    /// Edits the user's last waiting message, or while one is edited the one before it, returning the text for the box;
-    /// past the first, ends the edit and returns what the box held before it. `None` says no message of the user's
-    /// waits.
-    pub fn edit_next(&mut self, app: &App, typed: String) -> Option<String> {
-        let users = self.users_waiting();
-        let at = match &self.editing {
-            Some(editing) => users.iter().position(|id| *id == editing.message).and_then(|at| at.checked_sub(1)),
-            None => Some(users.len().checked_sub(1)?),
-        };
-        match at {
-            Some(at) => Some(self.edit(app, users[at], typed)),
-            None => self.end_edit(app).map(|editing| editing.draft),
+    pub fn set_editing(&mut self, app: &App, editing: Option<ItemId>) {
+        if self.editing != editing {
+            self.editing = editing;
+            self.add_new(app);
         }
     }
 
-    /// `draft` is what the box held before any edit.
-    fn edit(&mut self, app: &App, message: ItemId, draft: String) -> String {
-        let original =
-            self.thread.read().waiting.iter().find(|waiting| waiting.id == message).map(|waiting| waiting.text.clone());
-        let original = original.unwrap_or_default();
-        let draft = self.editing.take().map_or(draft, |editing| editing.draft);
-        self.editing = Some(ActiveEdit { message, original: original.clone(), draft });
-        self.add_new(app);
-        original
-    }
-
-    /// Takes up an edit that ended with an earlier page of the thread.
-    pub fn edit_again(&mut self, app: &App, editing: ActiveEdit) {
-        self.editing = Some(editing);
-        self.add_new(app);
-    }
-
-    pub fn end_edit(&mut self, app: &App) -> Option<ActiveEdit> {
-        let editing = self.editing.take();
-        self.add_new(app);
-        editing
-    }
-
-    pub fn editing(&self) -> Option<&ActiveEdit> {
-        self.editing.as_ref()
-    }
-
-    pub fn edit_gone(&mut self, app: &App) -> Option<ActiveEdit> {
-        let message = self.editing.as_ref()?.message;
-        if self.thread.read().users_waiting(message) {
-            return None;
-        }
-        self.end_edit(app)
+    pub fn editing(&self) -> Option<ItemId> {
+        self.editing
     }
 
     /// Says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as found
@@ -3306,14 +3268,6 @@ struct WaitingRow {
     label: Text,
     /// What it shows, whether as edited, and the label under it; none until it shows anything.
     shown: Option<(String, bool, String)>,
-}
-
-pub struct ActiveEdit {
-    pub message: ItemId,
-    /// As the edit began.
-    pub original: String,
-    /// Held again once the edit ends.
-    pub draft: String,
 }
 
 /// The line, and a space on each side of the child.

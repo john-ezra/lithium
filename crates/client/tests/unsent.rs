@@ -1,0 +1,137 @@
+//! What the user typed and no daemon has taken, held by the library with no app around it: a stand-in link records what
+//! is sent, and what the daemon says is heard as the links would hear it.
+
+use lithium_client::comments::{Comment, MessageContext, QuotedLine};
+use lithium_client::daemons::{Daemons, ReceiveOutcome};
+use lithium_client::drafts::Drafts;
+use lithium_client::inbox::{Inbox, Waker};
+use lithium_client::link::{Disconnected, Heard, Listener, Transport};
+use lithium_client::machine::{Machine, Machines, ThreadAt};
+use lithium_client::unsent::{DraftOf, StartChoice};
+use lithium_protocol::machines::MachinesRequest;
+use lithium_protocol::{ClientMessage, DaemonMessage, SendId, Thread, ThreadId};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const PROJECT: &str = "/work/project";
+
+struct Sent(Rc<RefCell<Vec<ClientMessage>>>);
+
+impl Transport for Sent {
+    fn send(&mut self, _: Machine, message: ClientMessage) -> bool {
+        self.0.borrow_mut().push(message);
+        true
+    }
+
+    fn link(&mut self, _: Machine, _: &str) {}
+
+    fn unlink(&mut self, _: Machine) {}
+
+    fn reconnected(&mut self, _: Machine) {}
+
+    fn ask_machines(&mut self, _: u64, _: MachinesRequest) {}
+}
+
+struct Asleep;
+
+impl Waker for Asleep {
+    fn wake(&self) -> bool {
+        true
+    }
+}
+
+struct Client {
+    daemons: Daemons,
+    inbox: Inbox,
+    sent: Rc<RefCell<Vec<ClientMessage>>>,
+}
+
+impl Client {
+    fn new(drafts: Drafts) -> Self {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let inbox = Inbox::new(Arc::new(Asleep));
+        let daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), drafts);
+        Self { daemons, inbox, sent }
+    }
+
+    /// Heard, and taken as an app takes it, each thread the library says it started given its first message.
+    fn hear(&mut self, heard: Heard) {
+        _ = self.inbox.hear(Machine::HERE, heard);
+        while let Some(notice) = self.daemons.next(None) {
+            if let lithium_client::daemons::Notice::Said { outcome: ReceiveOutcome::Started(id), .. } = notice {
+                self.daemons.started(id, None);
+            }
+        }
+    }
+}
+
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_once_the_link_is_back() {
+    let mut client = Client::new(Drafts::none());
+    client.daemons.unsent_mut().type_in(DraftOf::New, "Hello");
+    let choice = StartChoice {
+        folder: PROJECT.to_owned(),
+        agent: Some("test".to_owned()),
+        selection: None,
+        worktree: None,
+        alone: false,
+    };
+    client.daemons.start(Machine::HERE, choice).unwrap();
+    client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
+    client.hear(Heard::Reconnected);
+    client.hear(Heard::Said(Box::new(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) })));
+
+    let sent = client.sent.borrow();
+    let [start, ClientMessage::List, again, ClientMessage::Send { thread: ThreadId(7), text, .. }] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert!(matches!(start, ClientMessage::Start { .. }), "{start:?}");
+    assert_eq!(start, again, "the start was sent again by another name");
+    assert_eq!(text, "Hello");
+    assert!(client.daemons.unsent().draft(DraftOf::New).is_empty(), "the first message is back in the box");
+}
+
+/// A comment's words, file, and lines are what the agent is told the code is, and they are the user's own work.
+#[test]
+fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
+    let folder = Folder(std::env::temp_dir().join(format!("lithium-unsent-{}", std::process::id())));
+    let id = ThreadAt::new(Machine::HERE, ThreadId(3));
+    let thread = Thread { started_by: Some(SendId::new().unwrap()), ..Thread::new(id.id, "test", PROJECT) };
+    let line = QuotedLine { sign: '+', old: None, new: Some(2), text: "    run();".to_owned() };
+    let comment = Comment::new("src/lib.rs", "Changes", (1, 1), &[line], "Call it once").unwrap();
+    let opened = || {
+        let mut client = Client::new(Drafts::in_state(&folder.0));
+        client.daemons.follow(id, thread.clone());
+        client
+    };
+
+    let mut first = opened();
+    first.daemons.unsent_mut().type_in(DraftOf::Thread(id), "Half a thought");
+    first.daemons.unsent_mut().comment(DraftOf::Thread(id), comment.clone());
+    first.daemons.unsent().flush();
+    drop(first);
+    let mut again = opened();
+    let kept = again.daemons.unsent().draft(DraftOf::Thread(id)).clone();
+    again.daemons.send_draft(id, None).unwrap();
+    again.daemons.unsent().flush();
+    drop(again.daemons);
+    let reopened = opened().daemons.unsent().draft(DraftOf::Thread(id)).clone();
+
+    assert_eq!((kept.text.as_str(), &kept.contexts[..]), ("Half a thought", &[MessageContext::Comment(comment)][..]));
+    let sent = again.sent.borrow();
+    let [ClientMessage::Send { text, .. }] = &sent[..] else { panic!("{sent:?}") };
+    for told in ["Half a thought", "src/lib.rs", "Call it once", "+    run();"] {
+        assert!(text.contains(told), "{told:?} is not in what the agent is sent:\n{text}");
+    }
+    assert!(reopened.is_empty(), "what was sent is back: {reopened:?}");
+}

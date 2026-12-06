@@ -6,11 +6,15 @@
 
 use crate::catch_up::same;
 use crate::comments::{self, MessageContext};
+use crate::drafts::Drafts;
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport};
 use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
 use crate::models::Catalog;
 use crate::request::Request;
+use crate::unsent::{
+    Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
+};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, RememberedChoice, RuntimeMode, Selection,
@@ -35,6 +39,7 @@ pub struct Daemons {
     head_asked: Option<(Machine, String)>,
     /// The folder moving to another branch, with the name the branch shows by until the daemon answers.
     switching: Option<(Machine, String, String)>,
+    unsent: Unsent,
 }
 
 #[derive(Default)]
@@ -94,6 +99,10 @@ enum Awaited {
     Again(ThreadId),
     /// Answered by the account changing or by a refusal; the daemon tells every client of a change, asked or not.
     AccountChange,
+    /// Of the new thread held in [`Unsent`], whose first message is handed once the app says what it runs on.
+    Start,
+    /// Beside `parent`, with the message it is sent first, which goes back to the parent's box if it is not made.
+    SideChat(ThreadId, Option<SubmittedMessage>),
     Answer,
 }
 
@@ -105,7 +114,6 @@ impl Awaited {
             ClientMessage::ChangeAccount { .. } => Some(Awaited::AccountChange),
             ClientMessage::Start { .. }
             | ClientMessage::Fork { .. }
-            | ClientMessage::SideChat { .. }
             | ClientMessage::Delete { .. }
             | ClientMessage::AddProject { .. }
             | ClientMessage::NoProject
@@ -149,13 +157,16 @@ impl ThreadCopy {
 pub struct DroppedConnection {
     /// What the app asked that will not be answered, in the order asked.
     pub unanswered: Vec<Ticket>,
-    /// Where no connection is to come, what the daemon had yet to show it took, by thread in order of number.
-    pub unsent: Vec<(ThreadId, Vec<SubmittedMessage>)>,
+    /// Where no connection is to come, the threads whose drafts now hold again what the daemon had yet to show it
+    /// took, in order of number.
+    pub given_back: Vec<ThreadId>,
+    /// Where no connection is to come, the new thread's start, whose first message is back in the new thread's box.
+    pub start_given_back: bool,
 }
 
 /// Sent again under the same `send_id` to each new connection until the daemon shows it took it; the daemon drops a
 /// repeat.
-pub struct SubmittedMessage {
+pub(crate) struct SubmittedMessage {
     pub send_id: SendId,
     /// As typed, without its contexts.
     pub text: String,
@@ -261,6 +272,12 @@ pub enum ReceiveOutcome {
     Another(ThreadAt, Box<Thread>),
     /// A thread followed when the link dropped that the daemon would not open again, for this reason.
     NotReopened(ThreadAt, String),
+    /// The new thread held in [`Unsent`] was made, and is followed; its first message waits for
+    /// [`Daemons::started`].
+    Started(ThreadAt),
+    /// The daemon would not make the new thread, for this reason, and its first message is back in the new thread's
+    /// box.
+    NotStarted(String),
     /// This machine's daemon listed the group again. Machines that joined are linked to, and those that went are
     /// these, each unlinked and still known, by its name too, until [`Daemons::forget`] forgets it.
     Paired(Vec<Gone>),
@@ -303,7 +320,8 @@ pub enum Notice {
 
 impl Daemons {
     /// `inbox` is the one `transport` tells what it hears.
-    pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines) -> Self {
+    /// `drafts` keeps each thread's draft past the app.
+    pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines, drafts: Drafts) -> Self {
         Self {
             transport: RefCell::new(transport),
             inbox,
@@ -314,6 +332,7 @@ impl Daemons {
             next_ticket: Cell::new(0),
             head_asked: None,
             switching: None,
+            unsent: Unsent::new(drafts),
         }
     }
 
@@ -344,6 +363,7 @@ impl Daemons {
                 Heard::Reconnected => {
                     self.reconnected(machine);
                     self.follow_again(machine, shown.filter(|shown| shown.machine == machine).map(|shown| shown.id));
+                    self.ask_start(machine);
                     Notice::Reconnected(machine)
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
@@ -480,13 +500,33 @@ impl Daemons {
                 }
                 match daemon.followed.get(&thread.id) {
                     Some(held) => held.replace(thread),
-                    None => _ = daemon.followed.insert(thread.id, ThreadCopy::new(thread.clone())),
+                    None => {
+                        daemon.followed.insert(thread.id, ThreadCopy::new(thread.clone()));
+                        self.unsent.read(id, thread.started_by);
+                    }
                 }
-                ReceiveOutcome::Answered(asked.and_then(|asked| asked.ticket))
+                match asked {
+                    Some(Asked { awaited: Awaited::Start, .. }) => ReceiveOutcome::Started(id),
+                    Some(Asked { ticket, awaited: Awaited::SideChat(_, first) }) => {
+                        if let Some(first) = first {
+                            self.hand(id, first);
+                        }
+                        ReceiveOutcome::Answered(ticket)
+                    }
+                    asked => ReceiveOutcome::Answered(asked.and_then(|asked| asked.ticket)),
+                }
             }
             DaemonMessage::Refused { reason } => match self.asked_of(machine).pop_front() {
                 Some(Asked { awaited: Awaited::Again(thread), .. }) => {
                     ReceiveOutcome::NotReopened(ThreadAt::new(machine, thread), reason.clone())
+                }
+                Some(Asked { awaited: Awaited::Start, .. }) => {
+                    self.give_start_back();
+                    ReceiveOutcome::NotStarted(reason.clone())
+                }
+                Some(Asked { ticket, awaited: Awaited::SideChat(parent, first) }) => {
+                    self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
+                    ReceiveOutcome::Answered(ticket)
                 }
                 asked => ReceiveOutcome::Answered(asked.and_then(|asked| asked.ticket)),
             },
@@ -573,8 +613,54 @@ impl Daemons {
             false => daemon.submitted.drain().collect(),
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
-        let unanswered = std::mem::take(&mut daemon.asked).into_iter().filter_map(|asked| asked.ticket).collect();
-        DroppedConnection { unanswered, unsent }
+        let mut unanswered = Vec::new();
+        for Asked { ticket, awaited } in std::mem::take(&mut daemon.asked) {
+            if let Awaited::SideChat(parent, first) = awaited {
+                self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
+            }
+            unanswered.extend(ticket);
+        }
+        let given_back = unsent.into_iter().map(|(thread, unsent)| {
+            self.give_back(ThreadAt::new(machine, thread), unsent);
+            thread
+        });
+        let given_back = given_back.collect();
+        let start_given_back = !retrying && self.unsent.starting.as_ref().is_some_and(|start| start.machine == machine);
+        if start_given_back {
+            self.give_start_back();
+        }
+        DroppedConnection { unanswered, given_back, start_given_back }
+    }
+
+    /// Back in the thread's box, above what it holds.
+    fn give_back(&mut self, id: ThreadAt, unsent: Vec<SubmittedMessage>) {
+        let mut texts = Vec::new();
+        let (mut files, mut contexts) = (Vec::new(), Vec::new());
+        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
+            texts.push(text);
+            files.extend(sent_files);
+            contexts.extend(sent_contexts);
+        }
+        if !texts.is_empty() {
+            self.unsent.put(DraftOf::Thread(id), texts, files, contexts);
+        }
+    }
+
+    fn give_start_back(&mut self) {
+        let Some(Start { first, files, contexts, .. }) = self.unsent.starting.take() else { return };
+        self.unsent.put(DraftOf::New, vec![first], files, contexts);
+    }
+
+    /// The new thread is asked of the connection that came back, with the same identifiers, so that the daemon makes
+    /// it once.
+    fn ask_start(&mut self, machine: Machine) {
+        let Some(message) = self.unsent.starting.as_ref().filter(|start| start.machine == machine).map(Start::message)
+        else {
+            return;
+        };
+        if self.send(machine, message) {
+            self.asked_of(machine).push_back(Asked { ticket: None, awaited: Awaited::Start });
+        }
     }
 
     /// The new connection is asked for the list.
@@ -624,8 +710,10 @@ impl Daemons {
     pub fn follow(&mut self, id: ThreadAt, thread: Thread) -> ThreadCopy {
         let daemon = self.daemon(id.machine);
         daemon.following.insert(id.id);
+        let started_by = thread.started_by;
         let copy = ThreadCopy::new(thread);
         daemon.followed.insert(id.id, copy.clone());
+        self.unsent.read(id, started_by);
         copy
     }
 
@@ -645,7 +733,9 @@ impl Daemons {
     }
 
     pub fn hold(&mut self, id: ThreadAt, thread: Thread) {
+        let started_by = thread.started_by;
         self.daemon(id.machine).followed.insert(id.id, ThreadCopy::new(thread));
+        self.unsent.read(id, started_by);
     }
 
     /// Every thread a copy is held of.
@@ -674,17 +764,45 @@ impl Daemons {
         }
     }
 
-    /// Of a thread the daemon no longer has: the copy that was held, and what was sent to it that it had yet to show it
-    /// took.
-    pub fn let_go(&mut self, id: ThreadAt) -> (Option<ThreadCopy>, Vec<SubmittedMessage>) {
-        let Some(daemon) = self.each.get_mut(&id.machine) else { return (None, Vec::new()) };
+    /// Of a thread the daemon no longer has, for `why`, in words for the user: what was typed for it, and what was sent
+    /// to it that it had yet to show it took, are kept, and the copy that was held is returned.
+    pub fn let_go(&mut self, id: ThreadAt, why: String) -> Option<ThreadCopy> {
+        let daemon = self.each.get_mut(&id.machine)?;
         daemon.chosen.remove(&id.id);
         let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
-        (daemon.followed.remove(&id.id), unsent)
+        let held = daemon.followed.remove(&id.id);
+        let Draft { text, files: typed_files, contexts: typed_contexts, edit } = self.unsent.remove(id);
+        let mut texts = Vec::new();
+        let (mut files, mut contexts) = (Vec::new(), Vec::new());
+        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
+            texts.push(text);
+            files.extend(sent_files);
+            contexts.extend(sent_contexts);
+        }
+        texts.extend(edit.filter(Edit::changed).map(|edit| edit.typed));
+        texts.push(text);
+        files.extend(typed_files);
+        contexts.extend(typed_contexts);
+        texts.retain(|text| !text.is_empty());
+        if let Some(thread) = &held
+            && (!texts.is_empty() || !files.is_empty() || !contexts.is_empty())
+        {
+            let thread = thread.read();
+            let whose = Whose::Gone {
+                at: id,
+                on: self.machines.paired_name(id.machine),
+                title: thread.title().into_owned(),
+                folder: thread.folder.clone(),
+                agent: thread.agent.clone(),
+                why,
+            };
+            self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
+        }
+        held
     }
 
     /// Handed to the link, and sent again to each new connection until the daemon shows it took it.
-    pub fn hand(&mut self, id: ThreadAt, mut submitted: SubmittedMessage) {
+    fn hand(&mut self, id: ThreadAt, mut submitted: SubmittedMessage) {
         submitted.handed = self.send(id.machine, submitted.message(id.id));
         self.daemon(id.machine).submitted.entry(id.id).or_default().push(submitted);
     }
@@ -699,15 +817,87 @@ impl Daemons {
         steer: Option<ItemId>,
     ) -> io::Result<()> {
         let send_id = SendId::new()?;
+        self.submit_as(id, send_id, text.to_owned(), files, contexts, steer);
+        Ok(())
+    }
+
+    /// What the thread's box holds, sent as a message that joins `steer` while that turn runs, and otherwise waits
+    /// for its own. The box keeps an edit of a waiting message under way.
+    pub fn send_draft(&mut self, id: ThreadAt, steer: Option<ItemId>) -> io::Result<()> {
+        let send_id = SendId::new()?;
+        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::Thread(id));
+        self.submit_as(id, send_id, text, files, contexts, steer);
+        Ok(())
+    }
+
+    fn submit_as(
+        &mut self,
+        id: ThreadAt,
+        send_id: SendId,
+        text: String,
+        files: Vec<Upload>,
+        contexts: Vec<MessageContext>,
+        steer: Option<ItemId>,
+    ) {
         let selection = self.chosen(id);
-        let submitted =
-            SubmittedMessage { send_id, text: text.to_owned(), files, contexts, selection, steer, handed: false };
-        self.hand(id, submitted);
+        self.hand(id, SubmittedMessage { send_id, text, files, contexts, selection, steer, handed: false });
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
         if self.thread(id).is_some_and(|thread| thread.holds_queue()) {
             self.send(id.machine, ClientMessage::Resume { thread: id.id });
         }
+    }
+
+    /// A new thread on `machine`, with what the new thread's box holds as its first message, held until the daemon
+    /// makes it and asked again of each new connection until then.
+    pub fn start(&mut self, machine: Machine, choice: StartChoice) -> io::Result<()> {
+        let (send_id, first_id) = (SendId::new()?, SendId::new()?);
+        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        self.unsent.starting = Some(Start { machine, send_id, choice, first_id, first: text, files, contexts });
+        self.ask_start(machine);
         Ok(())
+    }
+
+    /// Of the thread [`ReceiveOutcome::Started`] made: it runs on the choice it was started with, or else on
+    /// `selection`, and its first message is handed to the daemon.
+    pub fn started(&mut self, id: ThreadAt, selection: Option<Selection>) {
+        let Some(Start { choice, first_id, first, files, contexts, .. }) = self.unsent.starting.take() else { return };
+        if let Some(selection) = choice.selection.or(selection) {
+            self.choose(id, selection);
+        }
+        let selection = self.chosen(id);
+        let (text, steer) = (first, None);
+        self.hand(id, SubmittedMessage { send_id: first_id, text, files, contexts, selection, steer, handed: false });
+    }
+
+    /// A side chat beside `parent`, its first message `text` with what the parent's box carries, unless the box holds
+    /// an edit of a waiting message. The box empties, as what it held was that message or the command that asked for
+    /// the side chat. `None` where the daemon could not be asked.
+    pub fn side_chat(&mut self, parent: ThreadAt, text: &str) -> io::Result<Option<Ticket>> {
+        let (send_id, first_id) = (SendId::new()?, SendId::new()?);
+        let of = DraftOf::Thread(parent);
+        let editing = self.unsent.edit(parent).is_some();
+        let Draft { files, contexts, .. } = Arc::unwrap_or_clone(self.unsent.draft(of));
+        let words = !editing && (!text.trim().is_empty() || !files.is_empty() || !contexts.is_empty());
+        let selection = self.chosen(parent);
+        let first = words.then(|| SubmittedMessage {
+            send_id: first_id,
+            text: text.to_owned(),
+            files,
+            contexts,
+            selection,
+            steer: None,
+            handed: false,
+        });
+        if !self.send(parent.machine, ClientMessage::SideChat { thread: parent.id, send_id }) {
+            return Ok(None);
+        }
+        let ticket = self.ticket();
+        self.asked_of(parent.machine)
+            .push_back(Asked { ticket: Some(ticket), awaited: Awaited::SideChat(parent.id, first) });
+        if !editing {
+            self.unsent.take(of);
+        }
+        Ok(Some(ticket))
     }
 
     /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it
@@ -720,16 +910,126 @@ impl Daemons {
         }
     }
 
-    /// The message the daemon could not keep, which is no longer sent.
-    pub fn not_kept(&mut self, id: ThreadAt, send_id: SendId) -> Option<SubmittedMessage> {
-        let submitted = self.each.get_mut(&id.machine)?.submitted.get_mut(&id.id)?;
-        let at = submitted.iter().position(|submitted| submitted.send_id == send_id)?;
-        Some(submitted.remove(at))
+    /// The message the daemon could not keep is no longer sent, and is back in the thread's box. Says whether there was
+    /// one.
+    pub fn not_kept(&mut self, id: ThreadAt, send_id: SendId) -> bool {
+        let Some(submitted) = self.each.get_mut(&id.machine).and_then(|daemon| daemon.submitted.get_mut(&id.id)) else {
+            return false;
+        };
+        let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return false };
+        let unsent = submitted.remove(at);
+        self.give_back(id, vec![unsent]);
+        true
     }
 
     /// Whether something sent to the thread awaits the daemon showing it took it.
     pub fn unsettled(&self, id: ThreadAt) -> bool {
         self.each.get(&id.machine).and_then(|daemon| daemon.submitted.get(&id.id)).is_some_and(|sent| !sent.is_empty())
+    }
+
+    /// What the user typed that no daemon has taken.
+    pub fn unsent(&self) -> &Unsent {
+        &self.unsent
+    }
+
+    pub fn unsent_mut(&mut self) -> &mut Unsent {
+        &mut self.unsent
+    }
+
+    /// The user's waiting messages, oldest first, each with its text as the daemon holds it.
+    fn users_waiting(&self, id: ThreadAt) -> Vec<(ItemId, String)> {
+        let Some(thread) = self.thread(id) else { return Vec::new() };
+        let users = thread.waiting.iter().filter(|waiting| thread.users_waiting(waiting.id));
+        users.map(|waiting| (waiting.id, waiting.text.clone())).collect()
+    }
+
+    /// The user's last waiting message, or while one is edited the one before it, is edited in the thread's box, which
+    /// then holds the text returned; past the first, the edit ends, and the box holds again what it held before the
+    /// edit. `None` where no message of the user's waits.
+    pub fn edit_next(&mut self, id: ThreadAt) -> Option<String> {
+        let users = self.users_waiting(id);
+        let at = match self.unsent.edit(id) {
+            Some(edit) => {
+                users.iter().position(|(message, _)| *message == edit.message).and_then(|at| at.checked_sub(1))
+            }
+            None => Some(users.len().checked_sub(1)?),
+        };
+        let Some((message, original)) = at.map(|at| users[at].clone()) else {
+            self.unsent.set_edit(id, None);
+            return Some(self.unsent.draft(DraftOf::Thread(id)).text.clone());
+        };
+        let typed = comments::typed(&original).to_owned();
+        self.unsent.set_edit(id, Some(Edit { message, original, typed: typed.clone() }));
+        Some(typed)
+    }
+
+    /// The edit of a waiting message under way in the thread's box ends as `how` says, the daemon asked to change the
+    /// message where it changed; the box then holds again the text returned, which it held before the edit. `None`
+    /// where no edit was under way.
+    pub fn end_edit(&mut self, id: ThreadAt, how: EditEnd) -> Option<String> {
+        let running = self.thread(id).and_then(|thread| thread.running_turn);
+        let Edit { message: item, original, typed } = self.unsent.set_edit(id, None)?;
+        let thread = id.id;
+        // The contexts it was sent with stay with it.
+        let text = typed.clone() + comments::split(&original).1;
+        if matches!(how, EditEnd::Saved | EditEnd::SentNow) && text != original && !typed.trim().is_empty() {
+            self.send(id.machine, ClientMessage::EditWaiting { thread, item, text });
+        }
+        match how {
+            EditEnd::Removed => _ = self.send(id.machine, ClientMessage::RemoveWaiting { thread, item }),
+            EditEnd::SentNow => {
+                if let Some(turn) = running {
+                    self.send(id.machine, ClientMessage::SendNow { thread, item, turn });
+                }
+            }
+            EditEnd::Saved | EditEnd::Cancelled => {}
+        }
+        Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
+    }
+
+    /// An edit whose message no longer waits ends, and the box holds the text returned: what it held before the edit,
+    /// unless that was nothing and the edit was changed. `None` while the edit's message waits, or with no edit.
+    pub fn edit_gone(&mut self, id: ThreadAt) -> Option<String> {
+        let message = self.unsent.edit(id)?.message;
+        if self.thread(id).is_none_or(|thread| thread.users_waiting(message)) {
+            return None;
+        }
+        let Edit { original, typed, .. } = self.unsent.set_edit(id, None)?;
+        let of = DraftOf::Thread(id);
+        if self.unsent.draft(of).text.is_empty() && typed != comments::typed(&original) {
+            self.unsent.type_in(of, &typed);
+        }
+        Some(self.unsent.draft(of).text.clone())
+    }
+
+    /// As a box comes back on screen holding an edit begun before: the edit goes on while its message waits, and
+    /// otherwise ends, its words above the draft where they changed anything.
+    pub fn take_up_edit(&mut self, id: ThreadAt) -> Option<EditTakenUp> {
+        let Edit { message, .. } = self.unsent.edit(id)?.clone();
+        if self.thread(id).is_some_and(|thread| thread.users_waiting(message)) {
+            return Some(EditTakenUp::Editing(message));
+        }
+        let edit = self.unsent.set_edit(id, None)?;
+        if !edit.changed() {
+            return Some(EditTakenUp::Ended);
+        }
+        let of = DraftOf::Thread(id);
+        let draft = self.unsent.draft(of).text.clone();
+        self.unsent.type_in(of, &above(vec![edit.typed], &draft));
+        Some(EditTakenUp::InBox)
+    }
+
+    /// The user's oldest waiting message joins the running turn; with an edit of a waiting message under way, that
+    /// message does, as the edit is saved, and the box holds again the text returned.
+    pub fn send_now(&mut self, id: ThreadAt) -> Option<String> {
+        if self.unsent.edit(id).is_some() {
+            return self.end_edit(id, EditEnd::SentNow);
+        }
+        let first = self.users_waiting(id).first().map(|(message, _)| *message);
+        if let (Some(item), Some(turn)) = (first, self.thread(id).and_then(|thread| thread.running_turn)) {
+            self.send(id.machine, ClientMessage::SendNow { thread: id.id, item, turn });
+        }
+        None
     }
 
     pub fn chosen(&self, id: ThreadAt) -> Option<Selection> {
@@ -772,6 +1072,7 @@ impl Daemons {
     /// Of a machine that went from the group, once the app has done what it does for it. Its number is never used
     /// again.
     pub fn forget(&mut self, machine: Machine) {
+        self.unsent.forget_machine(machine);
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
