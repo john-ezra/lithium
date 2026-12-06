@@ -13,11 +13,13 @@ use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{
+    NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
+};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
-use lithium_protocol::{
-    DaemonMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
-};
+use lithium_client::response::Response;
+use lithium_client::response::schedule::ScheduleResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -872,11 +874,11 @@ impl Dialog for Schedules {
 impl Feature for Schedules {
     fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
         let refused = match answer {
-            Answer::Said(DaemonMessage::ScheduleActed { refused }) => refused.as_deref(),
-            Answer::Dropped => Some(DROPPED),
+            Answer::Response(Response::Schedule(ScheduleResponse::Acted(acted))) => acted.err(),
+            Answer::Dropped => Some(DROPPED.to_owned()),
             _ => return,
         };
-        self.acted(ticket, refused);
+        self.acted(ticket, refused.as_deref());
     }
 }
 

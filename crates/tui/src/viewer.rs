@@ -15,9 +15,11 @@ use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
 use crate::links::Target;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::folded;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::Machine;
-use lithium_protocol::{DaemonMessage, folded};
+use lithium_client::response::Response;
+use lithium_client::response::files::FilesResponse;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -708,13 +710,12 @@ impl Feature for FilePane {
         if self.asked != Some(ticket) {
             return;
         }
-        let said = match answer {
-            Answer::Said(DaemonMessage::File { text, .. }) => Ok(text.as_str()),
-            Answer::Said(DaemonMessage::NoFile { reason, .. }) => Err(reason.as_str()),
+        let read = match answer {
+            Answer::Response(Response::Files(FilesResponse::File(read))) => read,
             Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
-        self.answered(app, ticket, said, &self.id.path());
+        self.answered(app, ticket, read.as_deref().map_err(String::as_str), &self.id.path());
     }
 }
 

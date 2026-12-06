@@ -22,9 +22,11 @@ use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
 use lithium_protocol::{
-    Action, CheckStatus, ChecksStanding, DaemonMessage, Diff, Discussion, MergeMethod, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    Action, CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
+    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
     PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
@@ -1360,19 +1362,22 @@ impl CompanionPane for PullRequestPane {
 impl Feature for PullRequestPane {
     /// Each part takes only the answer to its own latest request.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        let message = match answer {
-            Answer::Said(message) => message,
-            Answer::Response(_) | Answer::Machines(_) => return,
+        let response = match answer {
+            Answer::Response(Response::PullRequest(response)) => response,
+            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
             Answer::Dropped => return self.dropped(app, ticket, cx),
         };
-        match message {
-            DaemonMessage::PullRequest { pull_request, .. } => self.read_answered(app, ticket, Ok(pull_request), cx),
-            DaemonMessage::NoPullRequest { reason, .. } => self.read_answered(app, ticket, Err(reason), cx),
-            DaemonMessage::PullRequestDiff { diff, more, .. } => self.changes_read(app, ticket, Ok((diff, *more)), cx),
-            DaemonMessage::NoPullRequestDiff { reason, .. } => self.changes_read(app, ticket, Err(reason), cx),
-            DaemonMessage::PullRequestActed { acted, .. } => self.acted_heard(app, ticket, Ok(acted), cx),
-            DaemonMessage::PullRequestNotActed { reason, .. } => self.acted_heard(app, ticket, Err(reason), cx),
-            _ => {}
+        match response {
+            PullRequestResponse::Detail(read) => {
+                self.read_answered(app, ticket, read.as_deref().map_err(String::as_str), cx)
+            }
+            PullRequestResponse::Diff(read) => {
+                let read = read.as_ref().map(|DiffPage { diff, more }| (diff, *more)).map_err(String::as_str);
+                self.changes_read(app, ticket, read, cx);
+            }
+            PullRequestResponse::Acted(acted) => {
+                self.acted_heard(app, ticket, acted.as_ref().map_err(String::as_str), cx)
+            }
         }
     }
 }
@@ -1443,10 +1448,10 @@ impl PullRequestPane {
         &mut self,
         app: &App,
         ticket: Ticket,
-        said: Result<&PullRequestDetail, &String>,
+        said: Result<&PullRequestDetail, &str>,
         cx: &mut dyn Context,
     ) {
-        if self.answered(app, ticket, said.map_err(String::as_str)) {
+        if self.answered(app, ticket, said) {
             self.read_changes(app, None, cx);
         }
     }
@@ -1455,10 +1460,10 @@ impl PullRequestPane {
         &mut self,
         app: &App,
         ticket: Ticket,
-        said: Result<(&Diff, Option<u32>), &String>,
+        said: Result<(&Diff, Option<u32>), &str>,
         cx: &mut dyn Context,
     ) {
-        if self.changes_answered(app, ticket, said.map_err(String::as_str)) {
+        if self.changes_answered(app, ticket, said) {
             self.read_more(app, cx);
         }
     }
@@ -1495,10 +1500,10 @@ impl PullRequestPane {
         &mut self,
         app: &App,
         ticket: Ticket,
-        said: Result<&PullRequestActOutcome, &String>,
+        said: Result<&PullRequestActOutcome, &str>,
         cx: &mut dyn Context,
     ) {
-        if self.acted(app, ticket, said.map_err(String::as_str)) && self.among {
+        if self.acted(app, ticket, said) && self.among {
             self.read_again(app, cx);
             self.refocus(app, &cx.model());
         }

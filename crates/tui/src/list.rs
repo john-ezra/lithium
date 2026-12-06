@@ -22,6 +22,9 @@ use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::project::ProjectResponse;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_protocol::{
     Action, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
     PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
@@ -78,6 +81,10 @@ enum Awaiting {
     /// With the folder as typed, to ask for again where the daemon does not add it.
     AddProject(String),
     NoProject,
+    /// Of the thread whose deletion is being confirmed.
+    Worktree(ThreadAt),
+    /// The folder browser's, which tells its answers apart by their tickets.
+    Browse,
 }
 
 /// What the page shows, as the list last saw it, which a folder typed from `.` starts from.
@@ -1493,10 +1500,14 @@ impl List {
                 _ => None,
             };
             self.confirming = Some(confirmation);
-            if let Some(id) = asks
-                && cx.daemons().find_removable_worktree(id).is_err()
-            {
-                self.unasked();
+            if let Some(id) = asks {
+                match cx.daemons().find_removable_worktree(id) {
+                    Ok(ticket) => {
+                        cx.hear(ticket);
+                        self.awaiting.insert(ticket, Awaiting::Worktree(id));
+                    }
+                    Err(_) => self.unasked(),
+                }
             }
         }
     }
@@ -1626,8 +1637,11 @@ impl List {
     }
 
     pub fn browse(&mut self, cx: &mut dyn Context) {
-        if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.ask(&self.input.value(), cx.daemons());
+        if let Some(ListPrompt::Folder(browser)) = &mut self.asking
+            && let Some(ticket) = browser.ask(&self.input.value(), cx.daemons())
+        {
+            cx.hear(ticket);
+            self.awaiting.insert(ticket, Awaiting::Browse);
         }
     }
 
@@ -2833,6 +2847,12 @@ impl Feature for List {
             }
             (Awaiting::NoProject, Answer::Said(DaemonMessage::Refused { reason })) => self.not_alone(app, reason, cx),
             (Awaiting::NoProject, Answer::Dropped) => self.not_alone(app, DROPPED, cx),
+            (Awaiting::Worktree(thread), Answer::Response(Response::Thread(ThreadResponse::Worktree(removable)))) => {
+                self.offered(thread, removable);
+            }
+            (Awaiting::Browse, Answer::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
+                self.browsed(machine, ticket, listed);
+            }
             _ => {}
         }
     }
