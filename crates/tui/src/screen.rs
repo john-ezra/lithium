@@ -2184,15 +2184,12 @@ impl Screen {
     fn standing_changed(&mut self, app: &App, change: &Change) {
         match change {
             Change::Head(at) => {
-                if let Some(drawn) = self.page.switching_drawn() {
+                if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
                     let switching = self.daemons.switching(at.machine, &at.folder);
-                    let shown = at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder);
-                    if shown && switching.as_deref() != Some(drawn) {
-                        let note = still_switching(drawn);
+                    let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
+                    if let Some(note) = ended.map(still_switching) {
                         self.page.notes.retain(|shown| *shown != note);
                     }
-                }
-                if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
                     self.ask_branches_unknown();
                 }
                 self.marks.page(app);
