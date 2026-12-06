@@ -27,11 +27,13 @@ pub enum ThreadChange {
     Rewound(ItemId),
     /// The Linear issues it links.
     Issues,
-    /// What the daemon last read of the pull request with this number, among those the thread links or as the one
-    /// found on its branch.
+    /// What the daemon last read of the pull request with this number, among those the thread links.
     PullRequestSynced(u64),
     /// The watch on the pull request with this number, which the thread links: begun, brought up to date, or ended.
     PullRequestWatched(u64),
+    /// The pull request found on the thread's branch, or that none is, as the daemon last read it. The same pull
+    /// request may also be among those the thread links, whose copy is read apart from this one.
+    BranchPullRequest,
     /// Anything else, which an app reads from the whole thread: items and tasks begun, its turn, the messages waiting,
     /// its title, place, and settings, the pull requests it links, and the rest.
     Other,
@@ -54,10 +56,8 @@ impl ThreadChange {
             ThreadEvent::Rewound { message } => Self::Rewound(*message),
             ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } => Self::Issues,
             ThreadEvent::PullRequestSynced { number, .. } => Self::PullRequestSynced(*number),
-            ThreadEvent::PullRequestFound { found: Some(found) } if found.snapshot.is_some() => {
-                Self::PullRequestSynced(found.number)
-            }
             ThreadEvent::PullRequestWatched { number, .. } => Self::PullRequestWatched(*number),
+            ThreadEvent::PullRequestFound { .. } => Self::BranchPullRequest,
             ThreadEvent::MessageWaiting { .. }
             | ThreadEvent::TurnStarted { .. }
             | ThreadEvent::Steered { .. }
@@ -94,8 +94,7 @@ impl ThreadChange {
             | ThreadEvent::Released { .. }
             | ThreadEvent::Seen { .. }
             | ThreadEvent::PullRequestLinked { .. }
-            | ThreadEvent::PullRequestUnlinked { .. }
-            | ThreadEvent::PullRequestFound { .. } => Self::Other,
+            | ThreadEvent::PullRequestUnlinked { .. } => Self::Other,
         }
     }
 }

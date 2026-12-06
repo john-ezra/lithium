@@ -7,7 +7,7 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, SendId, Thread, ThreadId};
+use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, SendId, Thread, ThreadId};
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
 use std::collections::HashMap;
@@ -238,28 +238,30 @@ fn a_followed_thread_and_a_message_sent_while_the_daemon_is_down_carry_over_to_t
 }
 
 /// Drawn as an app draws a thread: each item once it begins, and again only where a change names it.
-struct Drawn(Vec<(ItemId, String)>);
+struct Drawn(Vec<(ItemId, ItemState, String)>);
 
 impl Drawn {
     fn of(thread: &Thread) -> Self {
-        Self(thread.items.iter().map(|item| (item.id, item.text.clone())).collect())
+        Self(thread.items.iter().map(drawn).collect())
     }
 
     fn redraw(&mut self, thread: &Thread, change: ThreadChange) {
         match change {
             ThreadChange::Item(id) | ThreadChange::Answered(id) => {
                 let item = thread.items.iter().find(|item| item.id == id).expect("a change names an item held");
-                let drawn = self.0.iter_mut().find(|(drawn, _)| *drawn == id).expect("a change names an item drawn");
-                drawn.1.clone_from(&item.text);
+                let at = self.0.iter().position(|(drawn, ..)| *drawn == id).expect("a change names an item drawn");
+                self.0[at] = drawn(item);
             }
             ThreadChange::Rewound(_) => *self = Self::of(thread),
             _ => {
-                for item in &thread.items[self.0.len()..] {
-                    self.0.push((item.id, item.text.clone()));
-                }
+                self.0.extend(thread.items[self.0.len()..].iter().map(drawn));
             }
         }
     }
+}
+
+fn drawn(item: &Item) -> (ItemId, ItemState, String) {
+    (item.id, item.state, item.text.clone())
 }
 
 #[test]
