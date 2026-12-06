@@ -8,13 +8,13 @@ use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
-use crate::feature::{Ask, Context, Feature, Model};
+use crate::feature::{Ask, Context, Feature, Keyed, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, LauncherChoice, Offer};
 use crate::list::List;
-use crate::panes::{Companion, Pane, Panes};
+use crate::panes::{Companion, Panes};
 use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
@@ -160,8 +160,6 @@ pub struct PaneSurroundings<'a> {
     pub home: Option<&'a str>,
     /// What the page's box holds, whose contexts go with the thread's next message.
     pub page: Arc<Draft>,
-    /// Where the page's keys are, beneath the list or a dialog; `None` while the details have them.
-    pub keys: Option<Pane>,
     pub asked: PaneAsks,
 }
 
@@ -186,9 +184,9 @@ impl Context for PaneSurroundings<'_> {
             Some(Companion::Child(id)) => id.machine,
             _ => self.on,
         };
-        let has_keys = by.is_some_and(|by| self.keys == Some(Pane::Companion(by)));
+        let keys = Keyed { here: by.is_some() && by == self.keys_in, pane: self.keys_in.is_some() };
         let alone = self.shown.alone(self.on, self.daemons, self.list);
-        Model::new(self.daemons, on, self.shown_id(), has_keys, alone)
+        Model::new(self.daemons, on, self.shown_id(), keys, alone)
     }
 
     fn queue(&mut self, ask: Ask) {

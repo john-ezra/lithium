@@ -9,7 +9,6 @@
 //! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
 //! through a context too, as they take keys and clicks.
 
-use crate::asked::PendingRequest;
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
@@ -26,7 +25,7 @@ pub enum Owner {
     Screen,
     /// The layout of the page and its panes, which is the shell's own.
     Shell,
-    /// The pane with the keys, where it lets the command through, and else the page's conversation.
+    /// The pane with the keys, where it lists the command, and else the page's conversation.
     Conversation,
     /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
@@ -73,19 +72,33 @@ pub struct Model<'a> {
     daemons: &'a Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    has_keys: bool,
+    keys: Keyed,
     alone: bool,
+}
+
+/// Where the keys are, as told to the feature asked.
+#[derive(Clone, Copy, Default)]
+pub struct Keyed {
+    /// The feature asked has them, and nothing covers it.
+    pub here: bool,
+    /// A pane beside the page has them, which none does while something covers the page.
+    pub pane: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
-        Self { daemons, on, shown, has_keys, alone }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed, alone: bool) -> Self {
+        Self { daemons, on, shown, keys, alone }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
     pub fn at(self, on: Machine) -> Self {
         Self { on, ..self }
+    }
+
+    /// As asked of a feature with the keys where they are.
+    pub fn keyed(self, keys: Keyed) -> Self {
+        Self { keys, ..self }
     }
 
     pub fn on(&self) -> Machine {
@@ -102,10 +115,13 @@ impl<'a> Model<'a> {
         self.alone
     }
 
-    /// Whether the feature asked has the keys, beneath the list or a dialog where one shows, as it has them again once
-    /// that goes.
+    /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
-        self.has_keys
+        self.keys.here
+    }
+
+    pub fn pane_has_keys(&self) -> bool {
+        self.keys.pane
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -159,12 +175,6 @@ pub enum Ask {
     Refer {
         thread: ThreadAt,
         title: String,
-    },
-    /// Sends what the daemon answers once, the answer going where `awaited` says.
-    Await {
-        machine: Machine,
-        message: ClientMessage,
-        awaited: PendingRequest,
     },
     /// Said on the page, under its bar.
     Note(String),
