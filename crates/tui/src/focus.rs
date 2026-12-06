@@ -54,10 +54,13 @@ impl Cover {
         self.dialog = dialog;
     }
 
-    /// The column takes the keys and the dialog goes: what they were.
+    /// The column takes the keys and the dialog goes: the dialog, and the column replaced. A column the dialog showed
+    /// over keeps its place as it gets the keys back, and so is not replaced.
     pub fn cover_column(&mut self, column: Column) -> (Option<DialogKind>, Option<Column>) {
         self.acting = false;
-        (self.dialog.take(), self.column.replace(column))
+        let dialog = self.dialog.take();
+        let replaced = self.column.replace(column).filter(|beneath| dialog.is_none() || *beneath != column);
+        (dialog, replaced)
     }
 
     pub fn take_column(&mut self) -> Option<Column> {

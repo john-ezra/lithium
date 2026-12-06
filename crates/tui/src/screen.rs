@@ -3477,14 +3477,13 @@ impl Screen {
 
     /// The column has the keys, and whatever showed over the page goes.
     fn cover_column(&mut self, app: &App, column: Column) {
-        let (dialog, beneath) = self.cover.cover_column(column);
+        let (dialog, replaced) = self.cover.cover_column(column);
         self.tell_showing(app);
         if let Some(dialog) = dialog {
             self.hide(app, dialog);
         }
-        // A column a dialog showed over keeps its place as it gets the keys back.
-        if let Some(beneath) = beneath.filter(|beneath| dialog.is_none() || *beneath != column) {
-            self.hide_column(beneath);
+        if let Some(replaced) = replaced {
+            self.hide_column(replaced);
         }
         app.blur();
         if column == Column::Threads {
