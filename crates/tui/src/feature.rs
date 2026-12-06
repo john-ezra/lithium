@@ -27,6 +27,7 @@ pub enum Owner {
     Conversation,
     /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
+    #[expect(dead_code, reason = "the message box's commands move to it in their own batch")]
     MessageBox,
     Dialog(DialogKind),
     /// The pane that has the keys.
@@ -127,6 +128,7 @@ pub enum Ask {
     /// Said on the page, under its bar.
     Note(String),
     /// What the page's message box holds changed, as though typed.
+    #[expect(dead_code, reason = "the message box's commands move to it in their own batch")]
     Typed,
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.

@@ -19,10 +19,11 @@ use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
-use lithium_client::comments::{Comment, MessageContext};
+use lithium_client::comments::Comment;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::unsent::Draft;
 use lithium_protocol::{DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -131,9 +132,7 @@ pub trait CompanionPane {
     }
 
     /// Once it is no longer among the panes.
-    fn released(&mut self, _around: &mut PaneSurroundings) -> PaneOutcome {
-        PaneOutcome::Nothing
-    }
+    fn released(&mut self, _around: &mut PaneSurroundings) {}
 
     /// The link to the daemon of the page has dropped, which answers nothing it was asked.
     fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {}
@@ -174,8 +173,6 @@ pub enum PaneOutcome {
         typed: String,
         running: Option<ItemId>,
     },
-    /// Kept as the side chat's draft, as its pane closes.
-    Draft(ThreadAt, String),
 }
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
@@ -193,8 +190,8 @@ pub struct PaneSurroundings<'a> {
     pub panes: &'a Panes,
     pub now: &'a dyn Fn() -> u64,
     pub home: Option<&'a str>,
-    /// Those on the thread's next message.
-    pub contexts: &'a [MessageContext],
+    /// What the page's box holds, whose contexts go with the thread's next message.
+    pub page: Arc<Draft>,
     /// Where the page's keys are, beneath the list or a dialog; `None` while the details have them.
     pub keys: Option<Pane>,
     pub asked: PaneAsks,
@@ -484,16 +481,16 @@ impl Companions {
     }
 
     /// Once it is no longer among the panes.
-    pub fn release(&mut self, companion: Companion, around: &mut PaneSurroundings) -> PaneOutcome {
+    pub fn release(&mut self, companion: Companion, around: &mut PaneSurroundings) {
         // Kept closed with its opening, so that the answer to what it asked still reaches it.
         if let Companion::PullRequest(id) = companion {
             if let Some(pane) = self.pull_requests.remove(&id) {
                 pane.view.detach();
                 self.pull_requests_closed.insert(id, pane);
             }
-            return PaneOutcome::Nothing;
+            return;
         }
-        let released = self.lend(companion, around, |pane, around| pane.released(around));
+        self.lend(companion, around, |pane, around| pane.released(around));
         let gone = match companion {
             Companion::Terminal(number) => self.terminals.remove(&number).map(|page| page.view),
             Companion::Child(id) => self.children.remove(&id).map(|pane| pane.view),
@@ -504,7 +501,6 @@ impl Companions {
             view.detach();
             self.opened.remove(&companion);
         }
-        released.unwrap_or(PaneOutcome::Nothing)
     }
 
     /// The pane the daemon's answer is for, and what then. A pull request's pane that is closed takes the answer to an

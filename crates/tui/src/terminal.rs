@@ -605,11 +605,10 @@ impl CompanionPane for TerminalPage {
     }
 
     /// It goes on in the daemon, which is told the interface no longer follows it.
-    fn released(&mut self, around: &mut PaneSurroundings) -> PaneOutcome {
+    fn released(&mut self, around: &mut PaneSurroundings) {
         if let Some(leave) = self.leave().filter(|_| around.up(around.on)) {
             around.daemons.send(around.on, leave);
         }
-        PaneOutcome::Nothing
     }
 
     fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {
