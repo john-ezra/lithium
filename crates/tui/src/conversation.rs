@@ -2268,8 +2268,7 @@ impl Feature for Conversation {
             Command::Stop => self.stopping(model).is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find => self.on_page(model),
-            // Its choosing takes the page's keys, which a pane beside it may hold instead.
-            Command::Links => self.on_page(model) && !model.pane_has_keys(),
+            Command::Links => self.on_page(model),
             _ => false,
         }
     }
