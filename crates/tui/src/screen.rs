@@ -702,6 +702,17 @@ fn keeps_the_list(entry: &CommandEntry) -> bool {
     column || entry.reach.holds(Reach::LIST)
 }
 
+/// Run by [`Screen::key`] before whatever has the keys hears the key, a pane included.
+fn runs_first(entry: &CommandEntry) -> bool {
+    entry.place == CommandPlace::Anywhere
+}
+
+/// Whether the command can take a key while a pane has the keys: one run first, or one whose key reaches a kind of
+/// pane.
+fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
+    runs_first(entry) || entry.reach.meets(Reach::PANES)
+}
+
 /// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
 /// choosing, as on the page, only the one that ends the choosing and those the page runs before it.
 struct Reaches {
@@ -1417,9 +1428,7 @@ impl Screen {
             }
             self.reveal(app);
         }
-        if let KeyResolution::Runs(_) =
-            self.command_key(app, key, |command| keys::entry_of(command).place == CommandPlace::Anywhere)
-        {
+        if let KeyResolution::Runs(_) = self.command_key(app, key, |command| runs_first(keys::entry_of(command))) {
             return true;
         }
         if !self.over.is_none() {
@@ -5042,9 +5051,9 @@ impl Screen {
 
     /// Which commands work, for the keys the panes' bars name, and what the launcher offers where it shows.
     fn drawing(&self, app: &App) -> PaneDrawFacts {
-        // A pane names only keys that reach it, and only a command whose key reaches it can take one of those there.
-        let reach = keys::COMMANDS.iter().filter(|entry| entry.reach.meets(Reach::PANES));
-        let works = reach.map(|entry| entry.command).filter(|command| self.works(app, *command));
+        // A pane names only keys that reach it, and only a command that can take a key in a pane can take one of those.
+        let takes = keys::COMMANDS.iter().filter(|entry| takes_keys_in_panes(entry));
+        let works = takes.map(|entry| entry.command).filter(|command| self.works(app, *command));
         PaneDrawFacts {
             keys: self.keys.clone(),
             works: works.collect(),
