@@ -3175,7 +3175,8 @@ impl Screen {
         let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
         let typed = self.message_box.rows_wanted(app, inside, words);
         let subagent = self.subagent_parent().is_some();
-        let tray = u16::from(!subagent && self.page().carries() && self.editing().is_none());
+        let page = self.page();
+        let tray = u16::from(!subagent && page.carries() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
         // no key while find is open, so it does not show then.
@@ -3228,7 +3229,7 @@ impl Screen {
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
         self.message_box.lay_out_menu(app, menu, composer + strip + below);
         let shows = !subagent && !unplaced;
-        self.message_box.lay_out(app, &self.page(), inside, given.message, tray, shows, given.footer);
+        self.message_box.lay_out(app, &page, inside, given.message, tray, shows, given.footer);
         self.subagent_bar.visible(subagent);
         self.footer.view.height(given.footer).visible(given.footer > 0);
         self.composer.visible(given.message > 0 && !unplaced);
