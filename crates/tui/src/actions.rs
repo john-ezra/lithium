@@ -2,7 +2,8 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -140,15 +141,14 @@ impl Actions {
         }
     }
 
-    /// Of the thread shown, whose folder's status the daemon is asked for.
-    pub fn show(&mut self, thread: ThreadAt, around: &mut dyn DialogSurroundings) {
+    /// Of the thread shown, whose folder's status the daemon is asked for once the dialog shows.
+    fn show(&mut self, thread: ThreadAt) {
         if self.thread != Some(thread) {
             (self.thread, self.running, self.said, self.stage) = (Some(thread), None, None, Stage::Menu);
             self.read = GitStatusRead::Reading;
             self.message.set_text("");
         }
         self.view.visible(true);
-        self.read_status(thread, around);
     }
 
     /// Once the daemon has said how Git went, where it says what was done is taken, the folder is read again.
@@ -836,7 +836,18 @@ impl Dialog for Actions {
         true
     }
 
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
+        if let Some(thread) = self.thread {
+            self.read_status(thread, around);
+        }
         Dialog::draw(self, app, around);
     }
 
@@ -880,6 +891,19 @@ impl Dialog for Actions {
         let folder = one_line(app, &folder_as_shown(&thread.folder, around.home()));
         let (down, reachable) = (around.down(), around.reachable());
         Actions::draw(self, app, &thread.title(), &folder, down, reachable);
+    }
+}
+
+impl Feature for Actions {
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        model.shown().is_some() && !model.alone()
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        let model = cx.model();
+        let Some(thread) = model.shown().filter(|_| model.reachable()) else { return };
+        self.show(thread);
+        cx.cover(DialogKind::Actions);
     }
 }
 

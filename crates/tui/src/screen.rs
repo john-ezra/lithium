@@ -21,7 +21,7 @@ use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrap
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
-use crate::issues::{self, Issues};
+use crate::issues;
 use crate::keys::{self, Command, CommandEntry, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
 use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, LauncherChoice, Offer};
@@ -1960,12 +1960,10 @@ impl Screen {
             Command::ThreadActionsCurrent => {
                 !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
             }
-            Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
             Command::Project => matches!(&*self.shown, PageContents::New(new) if new.starting().is_none()),
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
-            Command::Issues => reachable,
             Command::Image => self.message_box.attaching(editing),
             Command::Queue => reachable && takes && !editing,
             Command::SendNow | Command::EditQueued => reachable && takes,
@@ -2049,15 +2047,7 @@ impl Screen {
 
     /// A thread without a project is one whose project is its daemon's scratch folder.
     fn alone(&self) -> bool {
-        let offered = self.offered(self.on);
-        let Some(scratch) = offered.as_ref().and_then(|offered| offered.scratch.as_deref()) else { return false };
-        match &*self.shown {
-            PageContents::Thread(conversation) => {
-                let project = self.list.on(self.on).project(conversation.borrow().thread().project);
-                project.is_some_and(|project| project.folder == scratch)
-            }
-            PageContents::New(new) => new.folder == scratch,
-        }
+        self.shown.alone(self.on, &self.daemons.offers(), &self.list)
     }
 
     fn run(&mut self, app: &App, command: Command) {
@@ -2132,7 +2122,6 @@ impl Screen {
                 let chosen = self.shown_id().and_then(|id| self.list.settle(id));
                 self.list_chose(app, chosen);
             }
-            Command::Git => self.show_actions(app),
             Command::Worktree => {
                 self.choice.toggle(&self.message_box.message);
                 self.refresh(app);
@@ -2147,7 +2136,6 @@ impl Screen {
                     self.move_new(app, machine, folder);
                 }
             }
-            Command::Issues => self.show_issues(app, Issues::show),
             Command::Image => Self::clip(app),
             Command::EditQueued => {
                 let PageContents::Thread(conversation) = &*self.shown else { return };
@@ -2281,7 +2269,7 @@ impl Screen {
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id(), true)
+        Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone())
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -2344,7 +2332,7 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         self.placing(&instance)?;
-        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&instance));
+        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&instance), self.alone());
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
             Instance::Pane(pane) => self.companions.get(*pane)?.feature().map(|feature| read(feature, &model)),
@@ -2366,7 +2354,7 @@ impl Screen {
     fn act_in(&mut self, app: &App, instance: &Instance, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) -> bool {
         let Some(pane) = self.placing(instance) else { return false };
         let (shown, has_keys) = (self.shown_id(), self.has_keys(instance));
-        let mut cx = Lent::new(Model::new(&self.daemons, self.on, shown, has_keys));
+        let mut cx = Lent::new(Model::new(&self.daemons, self.on, shown, has_keys, self.alone()));
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -3838,7 +3826,10 @@ impl Screen {
         match apart {
             SeparatePage::Keys => self.show_search(app, DialogKind::Keys),
             SeparatePage::Schedules => self.cover(app, DialogKind::Schedules),
-            SeparatePage::Linear => self.show_issues(app, Issues::show_key),
+            SeparatePage::Linear => {
+                self.dialogs.borrow_mut().issues.show_key(self.on);
+                self.cover(app, DialogKind::Issues);
+            }
             SeparatePage::Machines => {
                 let asked = self.dialogs.borrow_mut().machines.open();
                 self.cover(app, DialogKind::Machines);
@@ -3900,16 +3891,6 @@ impl Screen {
 
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
         self.machines.several().then(|| one_line(app, &self.machines.name(machine)))
-    }
-
-    fn show_issues(&mut self, app: &App, show: fn(&mut Issues) -> issues::IssuesRequest) {
-        let asked = {
-            let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.issues.open_on(self.on);
-            show(&mut dialogs.issues)
-        };
-        self.cover(app, DialogKind::Issues);
-        self.drive(app, DialogKind::Issues, |dialogs, around| dialogs.issues.asked(Some(asked), around));
     }
 
     fn machines_listed(
@@ -4048,13 +4029,6 @@ impl Screen {
         };
         for agent in agents {
             self.daemons.send(on, ClientMessage::Models { agent });
-        }
-    }
-
-    fn show_actions(&mut self, app: &App) {
-        if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-            self.lend(app, DialogKind::Actions, |dialogs, around| dialogs.actions.show(thread, around));
-            self.cover(app, DialogKind::Actions);
         }
     }
 

@@ -401,7 +401,7 @@ impl ChildPane {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
                 let side_chat = self.side_chat;
-                let model = Model::new(around.daemons, self.id.machine, around.shown_id(), true);
+                let model = around.model().at(self.id.machine);
                 let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)

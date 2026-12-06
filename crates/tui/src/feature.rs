@@ -73,12 +73,13 @@ pub struct Model<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
+    alone: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool, alone: bool) -> Self {
+        Self { daemons, on, shown, has_keys, alone }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -93,6 +94,11 @@ impl<'a> Model<'a> {
     /// The thread the page shows, if it shows one.
     pub fn shown(&self) -> Option<ThreadAt> {
         self.shown
+    }
+
+    /// Whether the page is of no project, as a thread without one is.
+    pub fn alone(&self) -> bool {
+        self.alone
     }
 
     /// Whether the feature asked has the keys.

@@ -3,7 +3,8 @@
 use crate::actions::Line;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Context, Feature, Model};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::key_named;
@@ -113,26 +114,24 @@ impl Issues {
         }
     }
 
-    /// Of the daemon on `on`, forgetting what another said.
-    pub fn open_on(&mut self, on: Machine) {
+    /// Of the daemon on `on`, whom it asks how the connection stands once it shows.
+    pub fn show(&mut self, on: Machine) {
+        self.open(on, Stage::Issues);
+    }
+
+    /// At the key that connects Linear, of the daemon on `on`.
+    pub fn show_key(&mut self, on: Machine) {
+        self.open(on, Stage::Key);
+    }
+
+    /// Forgetting what another daemon said.
+    fn open(&mut self, on: Machine, stage: Stage) {
         if std::mem::replace(&mut self.on, on) != on {
             self.forget();
         }
-    }
-
-    pub fn show(&mut self) -> IssuesRequest {
-        self.shown(Stage::Issues)
-    }
-
-    pub fn show_key(&mut self) -> IssuesRequest {
-        self.shown(Stage::Key)
-    }
-
-    fn shown(&mut self, stage: Stage) -> IssuesRequest {
         self.view.visible(true);
         self.stage = stage;
         self.failed = None;
-        self.status_ask(LinearAsk::Status)
     }
 
     pub fn shows_key(&self) -> bool {
@@ -604,7 +603,17 @@ impl Dialog for Issues {
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
+        let asked = self.status_ask(LinearAsk::Status);
+        self.asked(Some(asked), around);
         Dialog::draw(self, app, around);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
     }
 
     fn hide(&mut self) {
@@ -648,6 +657,17 @@ impl Dialog for Issues {
         let here = IssuesContext { thread, linked: &linked, project, starts: !around.starting() };
         let machine = around.machine_named(app, self.on);
         Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
+    }
+}
+
+impl Feature for Issues {
+    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
+        model.reachable()
+    }
+
+    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
+        self.show(cx.model().on());
+        cx.cover(DialogKind::Issues);
     }
 }
 

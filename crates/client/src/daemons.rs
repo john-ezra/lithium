@@ -211,6 +211,11 @@ impl Offers {
         self.0.borrow().get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
     }
 
+    /// Whether `folder` is the machine's daemon's scratch folder, the project of threads without one.
+    pub fn is_scratch(&self, machine: Machine, folder: &str) -> bool {
+        self.0.borrow().get(&machine).is_some_and(|offer| offer.scratch.as_deref() == Some(folder))
+    }
+
     /// Whether the machine's daemon lets the user choose the agent's model and settings.
     pub fn chooses(&self, machine: Machine, agent: &str) -> bool {
         self.0.borrow().get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))

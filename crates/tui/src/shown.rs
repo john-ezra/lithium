@@ -2,7 +2,10 @@
 //! first message, so it keeps the page until that start is over: answered, refused, or given up.
 
 use crate::conversation::Conversation;
+use crate::list::List;
 use lithium_client::comments::{self, MessageContext};
+use lithium_client::daemons::Offers;
+use lithium_client::machine::Machine;
 use lithium_protocol::{ClientMessage, NewWorktree, RuntimeMode, Selection, SendId, Upload};
 use std::cell::RefCell;
 use std::io;
@@ -19,6 +22,18 @@ impl PageContents {
         match self {
             PageContents::New(new) => new.starting(),
             PageContents::Thread(_) => None,
+        }
+    }
+
+    /// Whether the page, on `on`, is of no project: its thread's project, or the new thread's folder, is the daemon's
+    /// scratch folder.
+    pub fn alone(&self, on: Machine, offers: &Offers, list: &List) -> bool {
+        match self {
+            PageContents::Thread(conversation) => {
+                let project = list.on(on).project(conversation.borrow().thread().project);
+                project.is_some_and(|project| offers.is_scratch(on, &project.folder))
+            }
+            PageContents::New(new) => offers.is_scratch(on, &new.folder),
         }
     }
 }

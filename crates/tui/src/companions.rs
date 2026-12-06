@@ -167,7 +167,8 @@ pub struct PaneSurroundings<'a> {
 
 impl Context for PaneSurroundings<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown_id(), true)
+        let alone = self.shown.alone(self.on, &self.daemons.offers(), self.list);
+        Model::new(self.daemons, self.on, self.shown_id(), true, alone)
     }
 
     fn queue(&mut self, ask: Ask) {
