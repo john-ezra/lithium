@@ -2,11 +2,11 @@
 //! machine's daemon runs through this machine's daemon. Only a daemon of this user's own account is used, since whoever
 //! serves the socket reads every message. Errors are in words for the user.
 
-use crate::machine::Machine;
+use crate::machine::{self, Machine};
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    RequestId, Thread, ThreadId, ThreadSummary, decode, encode,
+    RequestId, SendId, Thread, ThreadId, ThreadSummary, decode, encode,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -73,6 +73,17 @@ pub struct Reconnected;
 pub struct MachinesReply {
     pub request: u64,
     pub answer: Result<MachinesAnswer, String>,
+}
+
+/// What [`Link::follow`] heard of a thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Followed {
+    /// Folded into the thread.
+    Changed,
+    /// Deleted: nothing more of it comes.
+    Gone,
+    /// The thread does not hold the message sent under `send_id`.
+    NotKept { send_id: SendId, reason: String },
 }
 
 /// What is heard of a machine's daemon, in the order it happened.
@@ -428,6 +439,42 @@ impl Link {
         match self.ask_daemon(ClientMessage::AddProject { folder: folder.to_owned() }).await?.message {
             DaemonMessage::Project { project } => Ok(project),
             _ => Err(answered_otherwise()),
+        }
+    }
+
+    /// Only for a link made with [`Self::connect_for_machines`]. The members this machine links to, in the order the
+    /// interface lists them.
+    pub async fn linked_machines(&mut self) -> io::Result<Vec<String>> {
+        match self.ask(&MachinesRequest::List).await? {
+            MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members)),
+            _ => Err(answered_otherwise()),
+        }
+    }
+
+    /// Only for a link never carried, and to a thread it opened: what comes of it is read with [`Self::follow`].
+    pub async fn send_message(&mut self, thread: ThreadId, text: String, send_id: SendId) -> io::Result<()> {
+        let attachments = Vec::new();
+        self.tell(ClientMessage::Send { thread, text, send_id, selection: None, steer: None, attachments }).await
+    }
+
+    /// Only for a link never carried, and a thread it opened. Waits for the next word of the thread, folding it in.
+    pub async fn follow(&mut self, thread: &mut Thread) -> io::Result<Followed> {
+        loop {
+            match self.next().await? {
+                DaemonMessage::Event { thread: of, event } if of == thread.id => {
+                    thread.apply(&event);
+                    return Ok(Followed::Changed);
+                }
+                DaemonMessage::Snapshot { thread: now } if now.id == thread.id => {
+                    *thread = now;
+                    return Ok(Followed::Changed);
+                }
+                DaemonMessage::Gone { thread: of } if of == thread.id => return Ok(Followed::Gone),
+                DaemonMessage::NotKept { thread: of, send_id, reason } if of == thread.id => {
+                    return Ok(Followed::NotKept { send_id, reason });
+                }
+                _ => {}
+            }
         }
     }
 

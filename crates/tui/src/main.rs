@@ -74,14 +74,12 @@ mod worktree;
 mod writer;
 
 use interface::Interface;
+use lithium_client::data::{ProjectId, ThreadId, ThreadSummary};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
-use lithium_client::machine::{self, Machine, Machines};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{
-    Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
-};
+use lithium_client::local::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
+use lithium_client::machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
 use screen::StartPage;
@@ -371,11 +369,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 
 /// In the order the interface lists them.
 async fn paired(path: &Path) -> io::Result<Vec<String>> {
-    let mut link = Link::connect_for_machines(path).await?;
-    match link.ask(&MachinesRequest::List).await? {
-        MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members)),
-        _ => Err(io::Error::other("the daemon answered with what was not asked")),
-    }
+    Link::connect_for_machines(path).await?.linked_machines().await
 }
 
 /// The oldest, where T3 Code opens the least recently changed: Lithium does not keep when a thread last changed.
