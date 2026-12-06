@@ -5,7 +5,7 @@
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
-use crate::feature::{Context, Feature, Model};
+use crate::feature::{Answer, Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, key_named};
@@ -186,25 +186,42 @@ impl TerminalPage {
     }
 
     /// Whether what the daemon sends under `ticket` is this terminal's.
-    pub fn follows(&self, thread: ThreadId, ticket: Ticket) -> bool {
+    fn follows(&self, thread: ThreadId, ticket: Ticket) -> bool {
         self.shown.as_ref().is_some_and(|shown| shown.thread == thread && shown.following == Some(ticket))
     }
 
-    /// Not while the pane has no room, as the shell would take the size it is opened at.
-    pub fn open(&mut self, thread: ThreadId, request: impl FnOnce(ClientMessage) -> Option<Ticket>) {
+    fn following(&self) -> Option<Ticket> {
+        self.shown.as_ref().and_then(|shown| shown.following)
+    }
+
+    /// Not while the pane has no room, as the shell would take the size it is opened at. One the daemon could not be
+    /// asked for fails as the link dropping would have it.
+    fn open(&mut self, thread: ThreadId, on: Machine, cx: &mut dyn Context) {
         let Some(room) = self.terminal_room() else { return };
-        let following = request(ClientMessage::OpenTerminal { thread, number: self.number, size: room });
-        let stage = Stage::Opening(PendingInput::default());
+        if let Some(earlier) = self.following() {
+            cx.stop_hearing(earlier);
+        }
+        let following = cx.request(on, ClientMessage::OpenTerminal { thread, number: self.number, size: room });
+        let stage = match following {
+            Some(_) => Stage::Opening(PendingInput::default()),
+            None => Stage::Failed(OPENING_DROPPED.to_owned()),
+        };
         self.shown =
             Some(TerminalSession { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
     }
 
-    pub fn leave(&mut self) -> Option<ClientMessage> {
+    /// It goes on in the daemon, which is told the interface no longer follows it.
+    fn leave(&mut self, on: Machine, cx: &mut dyn Context) {
         self.area.clear();
-        let shown = self.shown.take()?;
-        Some(ClientMessage::LeaveTerminal { thread: shown.thread, number: self.number })
+        let Some(shown) = self.shown.take() else { return };
+        if let Some(following) = shown.following {
+            cx.stop_hearing(following);
+        }
+        if cx.model().up(on) {
+            cx.send(on, ClientMessage::LeaveTerminal { thread: shown.thread, number: self.number });
+        }
     }
 
     pub fn close(&self) -> Option<ClientMessage> {
@@ -231,20 +248,23 @@ impl TerminalPage {
         Some(closes == Some(true))
     }
 
-    /// Call only once the daemon has said that `thread` is the thread it holds. Follows the terminal it named before
-    /// and no other, so it starts none.
-    pub fn follow_again(&mut self, thread: ThreadId, request: impl FnOnce(ClientMessage) -> Option<Ticket>) {
+    /// Call only once the daemon on `on` has said that `thread` is the thread it holds. Follows the terminal it named
+    /// before and no other, so it starts none.
+    pub fn follow_again(&mut self, thread: ThreadId, on: Machine, cx: &mut dyn Context) {
         let (room, number) = (self.terminal_room(), self.number);
         let Some(shown) = self.shown.as_mut().filter(|shown| shown.thread == thread) else { return };
         let Some(terminal) = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following)) else {
             return;
         };
         let size = room.unwrap_or(shown.room);
-        let following = request(ClientMessage::FollowTerminal { thread, number, terminal, size });
+        if let Some(earlier) = shown.following {
+            cx.stop_hearing(earlier);
+        }
+        let following = cx.request(on, ClientMessage::FollowTerminal { thread, number, terminal, size });
         (shown.stage, shown.following, shown.room) = (Stage::Following, following, size);
     }
 
-    pub fn disconnected(&mut self) {
+    fn disconnected(&mut self) {
         let Some(shown) = &mut self.shown else { return };
         shown.closing = None;
         if matches!(shown.stage, Stage::Opening(_)) {
@@ -552,38 +572,18 @@ impl CompanionPane for TerminalPage {
         TerminalPage::paste(self, text);
     }
 
-    fn receive(
-        &mut self,
-        app: &App,
-        machine: Machine,
-        ticket: Ticket,
-        message: &DaemonMessage,
-        around: &mut PaneSurroundings,
-    ) -> bool {
-        let DaemonMessage::Terminal { thread, event, .. } = message else { return false };
-        if machine != around.on || !self.follows(*thread, ticket) {
-            return false;
-        }
-        self.take(app, event);
-        // The terminal can take the keys only once the daemon has sent it something.
-        if around.has_keys(Companion::Terminal(self.number)) {
-            TerminalPage::focus(self);
-        }
-        around.draw_panes();
-        true
-    }
-
     /// Only while the daemon can be told, so that a terminal it was not told of, or a new room, is asked for once it
     /// can be.
     fn placed(&mut self, around: &mut PaneSurroundings) {
-        let Some(shown) = around.shown_id().filter(|_| around.reachable()) else { return };
+        let model = around.model();
+        let Some(shown) = model.shown().filter(|_| model.reachable()) else { return };
         match self.thread() == Some(shown.id) {
             true => {
                 if let Some(resized) = self.resized() {
-                    around.daemons.send(around.on, resized);
+                    around.send(shown.machine, resized);
                 }
             }
-            false => self.open(shown.id, |asked| around.daemons.request(around.on, asked)),
+            false => self.open(shown.id, shown.machine, around),
         }
     }
 
@@ -591,11 +591,9 @@ impl CompanionPane for TerminalPage {
         self.draw_around(app, around, drawing);
     }
 
-    /// It goes on in the daemon, which is told the interface no longer follows it.
     fn released(&mut self, around: &mut PaneSurroundings) {
-        if let Some(leave) = self.leave().filter(|_| around.up(around.on)) {
-            around.daemons.send(around.on, leave);
-        }
+        let on = around.model().on();
+        self.leave(on, around);
     }
 
     fn feature(&self) -> Option<&dyn Feature> {
@@ -604,10 +602,6 @@ impl CompanionPane for TerminalPage {
 
     fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
         Some(self)
-    }
-
-    fn disconnected(&mut self, _app: &App, _around: &mut PaneSurroundings) {
-        TerminalPage::disconnected(self);
     }
 }
 
@@ -638,6 +632,25 @@ impl Feature for TerminalPage {
                 }
             }
             Command::TerminalScroll(scroll) => self.scroll(scroll),
+            _ => {}
+        }
+    }
+
+    /// Of its following, every message the daemon sends of the terminal, until the terminal ends or fails.
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        match answer {
+            Answer::Said(DaemonMessage::Terminal { thread, event, .. }) if self.follows(*thread, ticket) => {
+                self.take(app, event);
+                if !matches!(event, TerminalEvent::Ended | TerminalEvent::Failed { .. }) {
+                    cx.keep_hearing(ticket, machine);
+                }
+                // The terminal can take the keys only once the daemon has sent it something.
+                if cx.model().has_keys() {
+                    TerminalPage::focus(self);
+                }
+                cx.draw_panes();
+            }
+            Answer::Dropped if self.following() == Some(ticket) => self.disconnected(),
             _ => {}
         }
     }
