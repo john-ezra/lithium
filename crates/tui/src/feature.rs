@@ -12,10 +12,13 @@
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
-use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{ClientMessage, DaemonMessage, SendId, Thread};
+use lithium_protocol::{
+    Action, BranchList, ClientMessage, DaemonMessage, GitStanding, Project, Selection, SendId, Thread,
+};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -29,7 +32,6 @@ pub enum Owner {
     Conversation,
     /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
-    #[expect(dead_code, reason = "the message box's commands move to it in their own batch")]
     MessageBox,
     Dialog(DialogKind),
     /// The pane that has the keys.
@@ -139,6 +141,93 @@ impl<'a> Model<'a> {
     pub fn unsettled(&self, id: ThreadAt) -> bool {
         self.daemons.unsettled(id)
     }
+
+    /// As the copy of the thread shown says; nothing where no thread shows.
+    pub fn allows(&self, action: Action) -> bool {
+        self.shown.and_then(|id| self.thread(id)).is_some_and(|thread| thread.allows(action))
+    }
+
+    /// What is typed and kept that no daemon has taken.
+    pub fn unsent(&self) -> &'a Unsent {
+        self.daemons.unsent()
+    }
+
+    /// Whose draft the page's box holds.
+    pub fn page(&self) -> DraftOf {
+        self.shown.map_or(DraftOf::New, DraftOf::Thread)
+    }
+
+    /// What the page's box holds, as the library has it.
+    pub fn draft(&self) -> Arc<Draft> {
+        self.unsent().draft(self.page())
+    }
+
+    /// What the daemon on the machine offers to run.
+    pub fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
+        self.daemons.offered(machine)
+    }
+
+    /// The agent of the thread shown, or the one the new thread would start on.
+    pub fn agent(&self) -> Option<String> {
+        match self.shown {
+            Some(id) => self.thread(id).map(|thread| thread.agent.clone()),
+            None => self.daemons.new_agent(self.on),
+        }
+    }
+
+    /// Where the new thread the page shows could run, with its folder on each machine; nothing for a thread.
+    pub fn run_on(&self) -> Vec<(Machine, String)> {
+        if self.shown.is_some() {
+            return Vec::new();
+        }
+        self.daemons.run_on(self.on)
+    }
+
+    pub fn machine_name(&self, machine: Machine) -> String {
+        self.daemons.machines().name(machine)
+    }
+
+    pub fn project(&self, at: ProjectAt) -> Option<Project> {
+        self.daemons.project(at)
+    }
+
+    /// Whether any machine has a project to choose.
+    pub fn any_project(&self) -> bool {
+        self.daemons.any_project()
+    }
+
+    /// Whether the page shows a new thread that can start in a new worktree.
+    pub fn offers_worktree(&self) -> bool {
+        self.shown.is_none() && self.daemons.offers_worktree(self.on)
+    }
+
+    /// Where the folder on the page's machine stands in Git, as its daemon last said.
+    pub fn head(&self, folder: &str) -> Option<GitStanding> {
+        self.daemons.head(self.on, folder)
+    }
+
+    /// The branches of the folder on the page's machine.
+    pub fn branches(&self, folder: &str) -> Option<BranchList> {
+        self.daemons.branches(self.on, folder)
+    }
+
+    /// The branch the folder on the page's machine is moving to, by the name it shows by until the daemon answers.
+    pub fn switching(&self, folder: &str) -> Option<String> {
+        self.daemons.switching(self.on, folder)
+    }
+
+    /// The branch the new thread's worktree would start from.
+    pub fn new_base(&self) -> Option<String> {
+        self.daemons.new_base(self.on)
+    }
+
+    /// What the next message of the thread shown would run on, or what the new thread would.
+    pub fn selection(&self) -> Option<Selection> {
+        match self.shown {
+            Some(id) => self.daemons.selection(id),
+            None => self.daemons.new_selection(self.on),
+        }
+    }
 }
 
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
@@ -167,8 +256,8 @@ pub enum Ask {
     },
     /// Said on the page, under its bar.
     Note(String),
-    /// What the page's message box holds changed, as though typed.
-    #[expect(dead_code, reason = "the message box's commands move to it in their own batch")]
+    /// What the page's message box holds changed, as though typed, and what shows what goes with it, the conversation's
+    /// mark of a message edited and the panes, is drawn again.
     Typed,
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
     /// none, from the group.
@@ -185,11 +274,38 @@ pub enum Ask {
     /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
     /// there, and else the page shows the project's newest thread, or a new thread in it.
     Enter(ProjectAt),
+    /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
+    /// thread's page follows once it has.
+    Start {
+        then_new: bool,
+    },
+    /// The project of the page shown is the one last used.
+    UseProject,
+    /// What the page says under its bar goes.
+    ClearNotes,
+    /// A new thread's page, in the project of the page shown.
+    NewHere,
+    /// The page is drawn again, as something it shows changed.
+    Refresh,
+    /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
+    /// message box takes the keyboard.
+    ShowWorktree(bool),
+    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, as T3 Code moves a draft,
+    /// and the page follows it there. Not where it is already, nor while it starts.
+    MoveNew {
+        machine: Machine,
+        folder: String,
+    },
+    /// The command runs, where it applies.
+    Run(Command),
 }
 
 /// Lent to a feature for one call.
 pub trait Context {
     fn model(&self) -> Model<'_>;
+
+    /// Changes what the library holds through its commands.
+    fn daemons(&mut self) -> &mut Daemons;
 
     fn queue(&mut self, ask: Ask);
 
@@ -252,13 +368,17 @@ pub trait Context {
 
 /// A context of its own, for a feature lent out of the screen while the screen holds it.
 pub struct Lent<'a> {
-    model: Model<'a>,
+    daemons: &'a mut Daemons,
+    on: Machine,
+    shown: Option<ThreadAt>,
+    keys: Keyed,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
-    pub fn new(model: Model<'a>) -> Self {
-        Self { model, asks: Vec::new() }
+    /// As [`Model::new`].
+    pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
+        Self { daemons, on, shown, keys, asks: Vec::new() }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -268,7 +388,11 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        self.model
+        Model::new(self.daemons, self.on, self.shown, self.keys)
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.daemons
     }
 
     fn queue(&mut self, ask: Ask) {
@@ -291,6 +415,10 @@ impl<'c> At<'c> {
 impl Context for At<'_> {
     fn model(&self) -> Model<'_> {
         self.around.model().at(self.on)
+    }
+
+    fn daemons(&mut self) -> &mut Daemons {
+        self.around.daemons()
     }
 
     fn queue(&mut self, ask: Ask) {

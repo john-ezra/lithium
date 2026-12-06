@@ -48,10 +48,11 @@ impl Page {
         std::mem::replace(&mut self.0, shown)
     }
 
-    pub fn parts(&mut self) -> PageContentsMut<'_> {
+    /// The new thread the page shows, open to change, though its start ends only by [`Page::end_start`].
+    pub fn new_mut(&mut self) -> Option<&mut UnstartedThread> {
         match &mut self.0 {
-            PageContents::Thread(conversation) => PageContentsMut::Thread(conversation),
-            PageContents::New(new) => PageContentsMut::New(new),
+            PageContents::Thread(_) => None,
+            PageContents::New(new) => Some(new),
         }
     }
 
@@ -69,12 +70,6 @@ impl Deref for Page {
     fn deref(&self) -> &PageContents {
         &self.0
     }
-}
-
-/// What the page shows, open to change, though neither replaced nor its start ended but by [`Page`].
-pub enum PageContentsMut<'a> {
-    Thread(&'a Rc<RefCell<Conversation>>),
-    New(&'a mut UnstartedThread),
 }
 
 pub struct EndedStart {
