@@ -577,7 +577,7 @@ pub fn build(
     });
     message.on_change({
         let screen = screen.clone();
-        move |cx, _| screen.borrow_mut().follow_box(cx.app(), true)
+        move |cx, _| screen.borrow_mut().typed(cx.app())
     });
     message.on_cursor_change({
         let screen = screen.clone();
@@ -1298,7 +1298,7 @@ impl Screen {
                 if let Some(conversation) = self.child(id) {
                     conversation.borrow_mut().apply(app, event);
                     self.answer_taken(id, event);
-                    self.follow_typed(app);
+                    self.show_typed(app);
                     self.draw_companion(app, Companion::Child(id));
                 }
                 if let ThreadEvent::Rewound { message } = event {
@@ -1455,6 +1455,7 @@ impl Screen {
             return self.companion_key(app, companion, key);
         }
         if let Some(chooser) = (!self.find.is_open()).then(|| self.message_box.menu_key(key)).flatten() {
+            self.take_box();
             if chooser {
                 self.show_models(app, false);
             }
@@ -1879,7 +1880,6 @@ impl Screen {
                 self.send_side_chat(app, thread, &typed, running);
                 self.draw_companions(app);
             }
-            PaneOutcome::Draft(id, text) => self.daemons.unsent_mut().type_in(DraftOf::Thread(id), &text),
         }
     }
 
@@ -1895,9 +1895,8 @@ impl Screen {
         }
         match self.daemons.submit(id, typed, Vec::new(), Vec::new(), running) {
             Ok(()) => {
-                if let Some(pane) = self.companions.children().get(&id) {
-                    pane.writing.set_text("");
-                }
+                self.daemons.unsent_mut().type_in(DraftOf::Thread(id), "");
+                self.show_draft(DraftOf::Thread(id));
             }
             Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
         }
@@ -2385,8 +2384,21 @@ impl Screen {
         if !self.message_box.recall(id, conversation, direction) {
             return false;
         }
+        self.take_box();
         self.follow_menu(false);
         true
+    }
+
+    /// The user changed the page's box, which holds the draft of the page shown.
+    fn typed(&mut self, app: &App) {
+        self.take_box();
+        self.follow_box(app, true);
+    }
+
+    /// Of a change to the page's box that no change handler reports: one a key the screen handles made.
+    fn take_box(&mut self) {
+        let (of, typed) = (self.page_draft(), self.message_box.text());
+        self.daemons.unsent_mut().type_in(of, &typed);
     }
 
     fn follow_box(&mut self, app: &App, edited: bool) {
@@ -2423,27 +2435,27 @@ impl Screen {
         })
     }
 
-    /// What each box on screen holds is its thread's draft, and is what its conversation answers a request with: the
-    /// page's, for the thread it shows or a new one, and each side chat's pane's.
-    fn follow_typed(&mut self, app: &App) {
-        let typed = self.message_box.text();
-        self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), &typed);
+    /// Each conversation with a box on screen answers a request with its draft: the page's, and each side chat's
+    /// pane's. Only the boxes' change handlers and the library's commands change a draft, never this, as a box may
+    /// still hold the page it is leaving.
+    fn show_typed(&mut self, app: &App) {
+        let unsent = self.daemons.unsent();
+        let typed = |of| unsent.draft(of).shown().to_owned();
+        let page = typed(self.page_draft());
         if let PageContents::Thread(conversation) = &*self.shown {
-            conversation.borrow_mut().set_typed(app, typed);
+            conversation.borrow_mut().set_typed(app, page);
         }
-        let panes = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
-        let panes: Vec<_> =
-            panes.filter_map(|(id, pane)| Some((*id, pane.conversation()?.clone(), pane.writing.text()))).collect();
-        for (id, conversation, typed) in panes {
-            self.daemons.unsent_mut().type_in(DraftOf::Thread(id), &typed);
-            conversation.borrow_mut().set_typed(app, typed);
+        for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
+            if let Some(conversation) = pane.conversation() {
+                conversation.borrow_mut().set_typed(app, typed(DraftOf::Thread(*id)));
+            }
         }
     }
 
     fn refresh(&mut self, app: &App) {
         let theme = app.theme();
         self.apply_theme(app);
-        self.follow_typed(app);
+        self.show_typed(app);
         let width = usize::from(self.room.width());
         let (title, project, branch, agent, state, (running, stops), (scrolls, away), queue) = match &*self.shown {
             PageContents::Thread(conversation) => {
@@ -3360,7 +3372,6 @@ impl Screen {
     fn leave_for(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         self.homing = false;
         let listed = self.over.column() == Some(Column::Threads);
-        self.follow_typed(app);
         let left = self.shown_id();
         self.body.clear();
         let showing = match &shown {
@@ -3431,7 +3442,7 @@ impl Screen {
         if let PageContents::Thread(conversation) = &*self.shown {
             conversation.borrow_mut().set_editing(app, editing);
         }
-        self.message_box.message.set_text(text);
+        self.message_box.show(text);
     }
 
     fn show_list(&mut self, app: &App) {
@@ -3663,8 +3674,9 @@ impl Screen {
                 if self.show_page(app, machine, Showing::New(Box::new(new)))
                     && let Some(text) = text
                 {
-                    self.message_box.message.set_text(&text);
-                    self.follow_box(app, false);
+                    self.daemons.unsent_mut().type_in(DraftOf::New, &text);
+                    self.show_page_draft();
+                    self.refresh(app);
                 }
             }
             DialogOutcome::Run(command) => {
@@ -4525,7 +4537,9 @@ impl Screen {
             if let Some(screen) = this.upgrade()
                 && let Ok(mut screen) = screen.try_borrow_mut()
             {
-                screen.follow_typed(cx.app());
+                let Some(typed) = screen.companions.children().get(&id).map(|pane| pane.writing.text()) else { return };
+                screen.daemons.unsent_mut().type_in(DraftOf::Thread(id), &typed);
+                screen.show_typed(cx.app());
                 if let Some(pane) = screen.companions.children().get(&id) {
                     pane.draw_around(cx.app(), &screen.pane_surroundings(), &screen.drawing(cx.app()));
                 }
@@ -4819,9 +4833,7 @@ impl Screen {
 
     fn release_companion(&mut self, companion: Companion) {
         let (companions, around) = self.lend_panes();
-        if let companions::PaneOutcome::Draft(id, text) = companions.release(companion, &around) {
-            self.daemons.unsent_mut().type_in(DraftOf::Thread(id), &text);
-        }
+        companions.release(companion, &around);
     }
 
     fn split(&mut self, app: &App, axis: Axis) {
@@ -5824,7 +5836,6 @@ impl Screen {
 
     fn end_edit(&mut self, app: &App, how: EditEnd) {
         let Some(id) = self.shown_id() else { return };
-        self.follow_typed(app);
         let Some(text) = self.daemons.end_edit(id, how) else { return };
         self.edit_shown(app, &text);
         self.refresh(app);
@@ -5966,7 +5977,6 @@ impl Screen {
     /// For a thread the daemon no longer has. `why` is in words for the user. What was typed for it, and what it had
     /// yet to take, the library keeps.
     fn let_go(&mut self, app: &App, id: ThreadAt, why: String) {
-        self.follow_typed(app);
         self.daemons.let_go(id, why.clone());
         match self.conversation_of(id).zip(self.shown.leave()) {
             Some((conversation, leave)) => {
@@ -7570,6 +7580,26 @@ mod tests {
     }
 
     #[test]
+    fn a_threads_draft_outlasts_switching_to_it_from_a_thread_with_a_pane_open() {
+        let (app, _) = listing(200, 30, threads());
+        app.type_text("Half a thought");
+        app.press("alt+l");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
+        settled(&app);
+        app.type_text("For the notes");
+        app.press("alt+c");
+        app.press("alt+left");
+        app.press("alt+-");
+        let back = settled(&app);
+        app.press("alt+=");
+        let forward = settled(&app);
+
+        assert!(boxed(&back).contains("Half a thought") && !back.contains("For the notes"), "{back}");
+        assert!(boxed(&forward).contains("For the notes") && !forward.contains("Half a thought"), "{forward}");
+    }
+
+    #[test]
     fn while_another_thread_asks_the_thread_shown_says_so_above_its_message_box() {
         let alone = vec![summary(1, PROJECT, "Earlier question", ThreadState::Asking)];
         let (app, _) = listing(80, 24, alone);
@@ -7666,6 +7696,30 @@ mod tests {
         assert_eq!(rows(&started_thread)[0], "Hello · test working", "{started_thread}");
         let send = |text: &str| message(ThreadId(7), text);
         assert_eq!(unnamed(&sent.borrow())[1..], [send("Hello"), send("And then")]);
+    }
+
+    #[test]
+    fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_later_new_threads() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        let directory = TestDirectory::new("starting");
+        let shot = directory.0.join("shot.png");
+        std::fs::write(&shot, b"\x89PNG pixels").unwrap();
+        app.type_text("Hello");
+        app.press("enter");
+        app.type_text("And then");
+        app.paste(&shot.display().to_string());
+        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
+        settled(&app);
+        app.press("enter");
+        let sent_then = unnamed(&sent.borrow()).last().cloned();
+        app.press("alt+l");
+        app.press("n");
+        let new = settled(&app);
+
+        let Some(ClientMessage::Send { thread, text, attachments, .. }) = sent_then else { panic!("{sent_then:?}") };
+        let names: Vec<_> = attachments.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!((thread, text.as_str(), &names[..]), (ThreadId(7), "And then", &["shot.png"][..]));
+        assert!(!new.contains("And then") && !new.contains("shot.png"), "{new}");
     }
 
     #[test]

@@ -122,9 +122,7 @@ pub trait CompanionPane {
     fn draw(&mut self, app: &App, around: &PaneSurroundings, drawing: &PaneDrawFacts);
 
     /// Once it is no longer among the panes.
-    fn released(&mut self, _around: &PaneSurroundings) -> PaneOutcome {
-        PaneOutcome::Nothing
-    }
+    fn released(&mut self, _around: &PaneSurroundings) {}
 
     /// The link to the daemon of the page has dropped, which answers nothing it was asked.
     fn disconnected(&mut self, _app: &App, _around: &PaneSurroundings) {}
@@ -165,8 +163,6 @@ pub enum PaneOutcome {
         typed: String,
         running: Option<ItemId>,
     },
-    /// Kept as the side chat's draft, as its pane closes.
-    Draft(ThreadAt, String),
 }
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
@@ -382,26 +378,35 @@ impl Companions {
     }
 
     /// Once it is no longer among the panes.
-    pub fn release(&mut self, companion: Companion, around: &PaneSurroundings) -> PaneOutcome {
-        fn closed(mut pane: impl CompanionPane, around: &PaneSurroundings) -> PaneOutcome {
+    pub fn release(&mut self, companion: Companion, around: &PaneSurroundings) {
+        fn closed(mut pane: impl CompanionPane, around: &PaneSurroundings) {
             pane.view().detach();
-            pane.released(around)
+            pane.released(around);
         }
         match companion {
             Companion::Changes => self.changes.released(around),
             Companion::Launcher => self.launcher.released(around),
             Companion::Terminal(number) => {
-                self.terminals.remove(&number).map_or(PaneOutcome::Nothing, |page| closed(page, around))
+                if let Some(page) = self.terminals.remove(&number) {
+                    closed(page, around);
+                }
             }
-            Companion::Child(id) => self.children.remove(&id).map_or(PaneOutcome::Nothing, |pane| closed(pane, around)),
+            Companion::Child(id) => {
+                if let Some(pane) = self.children.remove(&id) {
+                    closed(pane, around);
+                }
+            }
             Companion::PullRequest(id) => {
                 if let Some(pane) = self.pull_requests.remove(&id) {
                     pane.view.detach();
                     self.pull_requests_closed.insert(id, pane);
                 }
-                PaneOutcome::Nothing
             }
-            Companion::File(id) => self.files.remove(&id).map_or(PaneOutcome::Nothing, |pane| closed(pane, around)),
+            Companion::File(id) => {
+                if let Some(pane) = self.files.remove(&id) {
+                    closed(pane, around);
+                }
+            }
         }
     }
 
