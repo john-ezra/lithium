@@ -116,6 +116,12 @@ enum Awaited {
     Start,
     /// Beside `parent`, with the message it is sent first, which goes back to the parent's box if it is not made.
     SideChat(ThreadId, Option<SubmittedMessage>),
+    /// As [`Awaited::Answer`], of the project being removed, with the name it showed by, which it is not listed under
+    /// by the time it is removed.
+    Removing {
+        project: ProjectId,
+        named: String,
+    },
 }
 
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
@@ -260,6 +266,8 @@ pub enum ReceiveOutcome {
     /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked. A thread the
     /// message opened is followed, with its copy held.
     Answered(Option<Ticket>),
+    /// As [`ReceiveOutcome::Answered`], and the project the app asked to remove, by the name it showed by, is removed.
+    Removed(String, Option<Ticket>),
     /// The daemon refused the rewind to this message, which is no longer awaited.
     NotRewound(ThreadAt, ItemId),
     /// The message answers, or tells how far along is, what the app sent under this ticket through
@@ -584,8 +592,12 @@ impl Daemons {
             }
             DaemonMessage::ProjectRemoved { project } => {
                 self.daemon(machine).projects.remove(project);
-                self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(Ticket::of))
+                match self.answered(machine, request) {
+                    Some(Awaited::Removing { project: asked, named }) if asked == *project => {
+                        ReceiveOutcome::Removed(named, request.map(Ticket::of))
+                    }
+                    _ => ReceiveOutcome::Answered(request.map(Ticket::of)),
+                }
             }
             DaemonMessage::Organized { .. } | DaemonMessage::Deleted { .. } | DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
@@ -672,7 +684,7 @@ impl Daemons {
         let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
         for (id, awaited) in asked {
             match awaited {
-                Awaited::Answer | Awaited::Opening(_) => unanswered.push(Ticket::of(id)),
+                Awaited::Answer | Awaited::Opening(_) | Awaited::Removing { .. } => unanswered.push(Ticket::of(id)),
                 Awaited::SideChat(parent, first) => {
                     unanswered.push(Ticket::of(id));
                     side_chats.push((parent, first));
@@ -1373,6 +1385,19 @@ impl Daemons {
             Awaited::Switch { folder: switching, shown } if switching == folder => Some(shown.clone()),
             _ => None,
         })
+    }
+
+    /// As [`Self::ask`], and the project shows as being removed until the daemon answers. `named` is the name it
+    /// shows by.
+    pub fn remove_project(&self, project: ProjectAt, named: String) -> Option<Ticket> {
+        let remove = ClientMessage::RemoveProject { project: project.id };
+        self.awaiting(project.machine, remove, Awaited::Removing { project: project.id, named }).map(Ticket::of)
+    }
+
+    pub fn removing(&self, project: ProjectAt) -> bool {
+        let asked = self.asked.borrow();
+        let awaited = asked.get(&project.machine).into_iter().flat_map(|asked| asked.values());
+        awaited.into_iter().any(|awaited| matches!(awaited, Awaited::Removing { project: id, .. } if *id == project.id))
     }
 
     /// `shown` is the name the branch shows by until the daemon answers.

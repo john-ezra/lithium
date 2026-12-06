@@ -13,8 +13,8 @@ use crate::composer::{self, Label};
 use crate::conversation::{self, Clipboard, Conversation, DelegatedRequest, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
-use crate::dialogs::{DialogKind, DialogOpen, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
-use crate::feature::{self, Ask, Context, Feature, Lent, Model, Owner};
+use crate::dialogs::{DialogKind, DialogOutcome, DialogRequest, DialogSurroundings, Dialogs};
+use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, Owner};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -29,7 +29,6 @@ use crate::links::{self, Target};
 use crate::list::{
     List, ListChoice, PageContext, SPIN_EVERY, ThreadStanding, branch_shown, running_badge, standing_word,
 };
-use crate::machines_page;
 use crate::menu;
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
@@ -39,7 +38,7 @@ use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
 use crate::pull_request::{self, PullRequestId};
 use crate::recall::Direction;
 use crate::search::{self, KeysOrigin, capitalized};
-use crate::settings::{self, Act, Section, SeparatePage};
+use crate::settings::{self, Act, SeparatePage};
 use crate::shown::{EndedStart, LeavePermit, Page, PageContents, Showing, UnstartedThread};
 use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched};
@@ -366,6 +365,7 @@ pub fn build(
             named: page_keys,
             asked: HashMap::new(),
             queued: Vec::new(),
+            removal_asked: false,
             turn: 0,
         })
     });
@@ -899,6 +899,8 @@ struct Screen {
     asked: HashMap<Ticket, PendingRequest>,
     /// What the dialog lent out asked of the screen, carried out once it is given back.
     queued: Vec<Ask>,
+    /// Whether the dialog lent out asked for a project's removal, which the projects list shows once it is given back.
+    removal_asked: bool,
     /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
@@ -1091,6 +1093,22 @@ impl Screen {
         true
     }
 
+    fn answered(&mut self, app: &App, machine: Machine, ticket: Option<Ticket>, message: &DaemonMessage) {
+        match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
+            Some((ticket, PendingRequest::Heard { by, .. })) => {
+                let told = tells_every_client(message);
+                if told {
+                    self.answer_to(app, machine, None, message);
+                }
+                let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
+                if reached == Reached::NotAFeature && !told {
+                    self.answer_to(app, machine, None, message);
+                }
+            }
+            asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
+        }
+    }
+
     fn apply_message(&mut self, app: &App, machine: Machine, message: &DaemonMessage, outcome: ReceiveOutcome) {
         match outcome {
             ReceiveOutcome::Nothing => self.pass_to_views(app, machine, message),
@@ -1103,20 +1121,10 @@ impl Screen {
                 self.pass_to_views(app, machine, message);
                 self.refresh(app);
             }
-            ReceiveOutcome::Answered(ticket) => {
-                match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
-                    Some((ticket, PendingRequest::Heard { by, .. })) => {
-                        let told = tells_every_client(message);
-                        if told {
-                            self.answer_to(app, machine, None, message);
-                        }
-                        let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
-                        if reached == Reached::NotAFeature && !told {
-                            self.answer_to(app, machine, None, message);
-                        }
-                    }
-                    asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
-                }
+            ReceiveOutcome::Answered(ticket) => self.answered(app, machine, ticket, message),
+            ReceiveOutcome::Removed(named, ticket) => {
+                self.list.removed(&named);
+                self.answered(app, machine, ticket, message);
             }
             // Heard once, unless the feature keeps hearing it; where it is not yet a feature, its answers go where they
             // went before.
@@ -1177,13 +1185,6 @@ impl Screen {
             DaemonMessage::ProjectRemoved { project } => {
                 self.project_gone(app, ProjectAt::new(machine, *project));
                 self.list.remove_project(ProjectAt::new(machine, *project));
-                match asked {
-                    Some(PendingRequest::RemoveProject(asked)) if asked == *project => {
-                        self.list.removed(ProjectAt::new(machine, asked));
-                    }
-                    Some(PendingRequest::RemoveProject(asked)) => self.list.not_removed(ProjectAt::new(machine, asked)),
-                    _ => {}
-                }
                 self.list_changed(app);
             }
             DaemonMessage::Organized { .. } => self.list_changed(app),
@@ -1230,10 +1231,6 @@ impl Screen {
             DaemonMessage::Files { entries, .. } => {
                 self.message_box.menu.found(ticket, entries.clone());
                 self.refresh(app);
-            }
-            DaemonMessage::ScheduleActed { refused, .. } => {
-                self.dialogs.borrow_mut().schedules.acted(ticket, refused.as_deref());
-                self.draw_if(app, DialogKind::Schedules);
             }
             _ => {}
         }
@@ -1525,9 +1522,8 @@ impl Screen {
             return true;
         }
         let conversation = conversation.clone();
-        let shown = self.shown_id();
-        let alone = self.alone();
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone);
+        let (shown, starting, listed, alone) = (self.shown_id(), self.starting(), self.listed(), self.alone());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone).standing(starting, listed);
         let took = conversation.borrow_mut().key(app, key, &mut cx);
         let asks = cx.done();
         let direction = match () {
@@ -1743,9 +1739,8 @@ impl Screen {
         }
         let PageContents::Thread(conversation) = &*self.shown else { return None };
         let conversation = conversation.clone();
-        let shown = self.shown_id();
-        let alone = self.alone();
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone);
+        let (shown, starting, listed, alone) = (self.shown_id(), self.starting(), self.listed(), self.alone());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, true, alone).standing(starting, listed);
         let took = conversation.borrow_mut().point(app, row, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::Conversation(Rc::downgrade(&conversation)), asks);
@@ -1868,7 +1863,8 @@ impl Screen {
             Owner::Shell => self.shell_works(app, command),
             _ if self.shows_list_first(command) => {
                 // As it will be once shown, with the keys and over the page.
-                let model = Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone());
+                let model = Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone())
+                    .standing(self.starting(), Some(Listed::Projects(self.list.chosen_project())));
                 !self.starting() && self.list.available(app, command, &model)
             }
             owner => {
@@ -1883,12 +1879,8 @@ impl Screen {
             let (folder, agent, project) = self.here();
             return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
         }
-        match command {
-            Command::Settings => !self.starting(),
-            Command::NewWithoutProject => self.starts_alone().is_some(),
-            // The list's own, which [`List::works`] answers for.
-            _ => false,
-        }
+        // Any other is the list's own, which [`List::works`] answers for.
+        command == Command::NewWithoutProject && self.starts_alone().is_some()
     }
 
     /// Whether the thread shown has views to show beside it, whatever has the keys.
@@ -1995,15 +1987,11 @@ impl Screen {
         if self.leaves_the_list(command) {
             self.reveal(app);
         }
-        match command {
-            Command::Settings => self.open_settings(app, None),
-            Command::NewWithoutProject => {
-                if let Some(machine) = self.starts_alone() {
-                    self.ask_daemon(machine, ClientMessage::NoProject, PendingRequest::NoProject);
-                }
-            }
-            // The list's own, which it runs while it shows.
-            _ => {}
+        // Any other is the list's own, which it runs while it shows.
+        if command == Command::NewWithoutProject
+            && let Some(machine) = self.starts_alone()
+        {
+            self.ask_daemon(machine, ClientMessage::NoProject, PendingRequest::NoProject);
         }
     }
 
@@ -2166,7 +2154,12 @@ impl Screen {
     }
 
     fn model(&self) -> Model<'_> {
-        Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone())
+        Model::new(&self.daemons, self.on, self.shown_id(), true, self.alone()).standing(self.starting(), self.listed())
+    }
+
+    fn listed(&self) -> Option<Listed> {
+        let shows = |archive| if archive { Listed::Archive } else { Listed::Projects(self.list.chosen_project()) };
+        (self.place() == CommandPlace::List).then(|| shows(self.list.shows_archive()))
     }
 
     fn page_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
@@ -2250,7 +2243,8 @@ impl Screen {
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
         let (on, _) = self.placing(&instance)?;
-        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance), self.alone());
+        let model = Model::new(&self.daemons, on, self.shown_id(), self.has_keys(&instance), self.alone())
+            .standing(self.starting(), self.listed());
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
             Instance::Pane(opened) => self.companions.there(*opened)?.feature().map(|feature| read(feature, &model)),
@@ -2268,9 +2262,9 @@ impl Screen {
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
     ) -> Reached {
         let Some((on, pane)) = self.placing(instance) else { return Reached::Gone };
-        let (shown, has_keys) = (self.shown_id(), self.has_keys(instance));
-        let alone = self.alone();
-        let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone);
+        let (shown, has_keys, starting, listed, alone) =
+            (self.shown_id(), self.has_keys(instance), self.starting(), self.listed(), self.alone());
+        let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone).standing(starting, listed);
         let acted = match instance {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx)).is_some()
@@ -2303,9 +2297,9 @@ impl Screen {
 
     /// Lends the message box a context as it takes what is typed in it or what it asked for, and draws it again.
     fn box_acts(&mut self, app: &App, act: impl FnOnce(&mut MessageBox, &mut dyn Context)) {
-        let (shown, has_keys) = (self.shown_id(), self.has_keys(&Instance::MessageBox));
-        let alone = self.alone();
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone);
+        let (shown, has_keys, starting, listed, alone) =
+            (self.shown_id(), self.has_keys(&Instance::MessageBox), self.starting(), self.listed(), self.alone());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone).standing(starting, listed);
         act(&mut self.message_box, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::MessageBox, asks);
@@ -2391,6 +2385,11 @@ impl Screen {
                 }
                 Ask::Forget(started_by) => self.forget(started_by),
                 Ask::Enter(project) => self.enter(app, project),
+                Ask::ChooseDefaults(project) => self.show_defaults(app, project),
+                Ask::ListSays(said) => {
+                    self.list.tell(said);
+                    self.list_changed(app);
+                }
                 Ask::Start { then_new } => self.start_new(app, then_new),
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.notes.clear(),
@@ -3531,7 +3530,8 @@ impl Screen {
         let here = self.list_here(&folder, agent.as_deref(), project);
         self.list.ready(app, &here);
         let named = if self.place() == CommandPlace::List { self.list_names(app, &here) } else { Vec::new() };
-        self.list.draw(app, &here, &named);
+        let model = Model::new(&self.daemons, self.on, self.shown_id(), self.has_keys(&Instance::List), self.alone());
+        self.list.draw(app, &here, &named, &model);
     }
 
     /// What the list's keys line names, as each command's owner names it while the list has the keys.
@@ -3635,6 +3635,9 @@ impl Screen {
         let made = lent(&mut dialogs.borrow_mut(), self);
         let asks = std::mem::take(&mut self.queued);
         self.carry_out(app, &Instance::Dialog(kind), asks);
+        if std::mem::take(&mut self.removal_asked) {
+            self.draw_threads(app);
+        }
         made
     }
 
@@ -3685,26 +3688,11 @@ impl Screen {
         }
     }
 
-    fn open_settings(&mut self, app: &App, at: Option<Section>) {
-        let from_list = self.over.column() == Some(Column::Threads);
-        self.dialogs.borrow_mut().settings.open(at.unwrap_or(Section::General), from_list);
-        self.cover(app, DialogKind::Settings);
-        if let Some(section) = at {
-            self.drive(app, DialogKind::Settings, |dialogs, _| dialogs.open(DialogOpen::Settings(section)));
-        }
-    }
-
     fn back_to_settings(&mut self, app: &App) {
         if self.over.column() == Some(Column::Threads) && !self.dialogs.borrow().settings.opened_from_list() {
             self.reveal(app);
         }
         self.cover(app, DialogKind::Settings);
-    }
-
-    fn project_settings(&mut self, app: &App, id: ProjectAt) {
-        self.open_settings(app, Some(Section::Projects));
-        self.dialogs.borrow_mut().settings.choose(Act::Project(id));
-        self.settings_act(app, Act::Project(id));
     }
 
     fn show_apart(&mut self, app: &App, apart: SeparatePage) {
@@ -3765,11 +3753,8 @@ impl Screen {
             Act::Writer => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
-            Act::Remove(project) => {
-                if !self.remove_project(app, project) {
-                    self.dialogs.borrow_mut().settings.tell("Not removed, as the daemon could not be reached.");
-                }
-            }
+            // Asked of the daemon by Settings itself.
+            Act::Remove(_) => {}
         }
         self.draw_over(app);
     }
@@ -3795,15 +3780,10 @@ impl Screen {
         for (id, conversation) in self.children_shown() {
             conversation.borrow_mut().set_children(app, self.children_on(id.machine));
         }
-        let listed = self.dialogs.borrow_mut().machines.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
-        if let Some(machines_page::MachinesPageChoice::Ask(asks)) = listed {
-            for asked in asks {
-                let ticket = self.daemons.ask_machines(asked.clone());
-                let by = Instance::Dialog(DialogKind::Machines);
-                self.asked.insert(ticket, PendingRequest::Heard { by, from: None });
-                self.dialogs.borrow_mut().machines.sent(asked, ticket);
-            }
-        }
+        let (members, dialed_at, codes) = (members.to_vec(), dialed_at.to_vec(), codes.to_vec());
+        self.lend(app, DialogKind::Machines, |dialogs, around| {
+            dialogs.machines.listed(members, dialed_at, codes, around);
+        });
         self.redraw(app);
     }
 
@@ -4924,29 +4904,22 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = self.list_here(&folder, agent.as_deref(), project);
-        let shell = |command| (keys::entry_of(command).owner == Owner::Shell).then(|| self.works(app, command));
-        let elsewhere = match self.pressed(key, shell) {
+        let theirs = |command| {
+            let owner = keys::entry_of(command).owner;
+            (!matches!(owner, Owner::List | Owner::Screen)).then(|| self.works(app, command))
+        };
+        let elsewhere = match self.pressed(key, theirs) {
             KeyResolution::Runs(command) => Some(command),
             KeyResolution::Idle | KeyResolution::Unbound => None,
         };
-        let (shown, has_keys) = (self.shown_id(), self.has_keys(&Instance::List));
-        let alone = self.alone();
-        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone);
+        let (shown, has_keys, starting, listed, alone) =
+            (self.shown_id(), self.has_keys(&Instance::List), self.starting(), self.listed(), self.alone());
+        let mut cx = Lent::new(&mut self.daemons, self.on, shown, has_keys, alone).standing(starting, listed);
         let chosen = self.list.key(app, key, &here, elsewhere, &mut cx);
         let asks = cx.done();
         self.carry_out(app, &Instance::List, asks);
         self.list_chose(app, chosen);
         true
-    }
-
-    /// Whether the daemon was asked.
-    fn remove_project(&mut self, app: &App, project: ProjectAt) -> bool {
-        let remove = ClientMessage::RemoveProject { project: project.id };
-        let asked = self.ask_daemon(project.machine, remove, PendingRequest::RemoveProject(project.id));
-        if asked {
-            self.list.removing(app, project);
-        }
-        asked
     }
 
     fn list_chose(&mut self, app: &App, chosen: Option<ListChoice>) {
@@ -4956,7 +4929,6 @@ impl Screen {
                 let new = self.new_from_here(machine, agent, folder);
                 _ = self.show_page(app, machine, Showing::New(Box::new(new)));
             }
-            Some(ListChoice::Defaults(project)) => return self.project_settings(app, project),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
             Some(ListChoice::Run(command)) => return self.run(app, command),
             None => {}
@@ -5232,28 +5204,12 @@ impl Screen {
                     _ => self.note(said),
                 }
             }
-            PendingRequest::SetDefaults => {
-                self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
-            }
             PendingRequest::SetActions => {
                 let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
                 self.dialogs.borrow_mut().settings.tell(&said);
                 self.draw_over(app);
             }
-            PendingRequest::RemoveProject(id) => {
-                self.list.not_removed(ProjectAt::new(machine, id));
-                let said = format!("Cannot remove it: {}", shown_reason(app, reason));
-                if self.over.dialog == Some(DialogKind::Settings) {
-                    self.dialogs.borrow_mut().settings.tell(&said);
-                    self.draw_over(app);
-                }
-                self.list.tell(said);
-            }
-            PendingRequest::ChangeAccount if machine == self.dialogs.borrow().accounts.on() => {
-                self.dialogs.borrow_mut().accounts.tell(app, reason);
-                self.draw_over(app);
-            }
-            PendingRequest::ChangeAccount | PendingRequest::Heard { .. } => {}
+            PendingRequest::Heard { .. } => {}
         }
         self.list_changed(app);
     }
@@ -5551,11 +5507,7 @@ impl Screen {
         let unanswered: Vec<PendingRequest> =
             unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
         for asked in unanswered {
-            if let PendingRequest::Thread(_)
-            | PendingRequest::NoProject
-            | PendingRequest::SetDefaults
-            | PendingRequest::SetActions = asked
-            {
+            if let PendingRequest::Thread(_) | PendingRequest::NoProject | PendingRequest::SetActions = asked {
                 self.refused(app, machine, asked, DROPPED);
             }
         }
@@ -5880,6 +5832,13 @@ impl Context for Screen {
     fn queue(&mut self, ask: Ask) {
         self.queued.push(ask);
     }
+
+    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
+        let ticket = self.daemons.remove_project(project, named)?;
+        self.queue(Ask::Hear(ticket, Some(project.machine)));
+        self.removal_asked = true;
+        Some(ticket)
+    }
 }
 
 impl DialogSurroundings for Screen {
@@ -5975,9 +5934,7 @@ impl DialogSurroundings for Screen {
 
     fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool {
         let asked = match awaited {
-            DialogRequest::SetDefaults => PendingRequest::SetDefaults,
             DialogRequest::SetActions => PendingRequest::SetActions,
-            DialogRequest::ChangeAccount => PendingRequest::ChangeAccount,
         };
         self.ask_daemon(machine, message, asked)
     }

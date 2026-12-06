@@ -158,9 +158,7 @@ pub trait DialogSurroundings: Context {
 /// What a dialog asked of the daemon that it answers once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogRequest {
-    SetDefaults,
     SetActions,
-    ChangeAccount,
 }
 
 /// What the screen does once a dialog has taken a key or an answer.

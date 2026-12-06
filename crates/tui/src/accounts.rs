@@ -2,17 +2,18 @@
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogRequest, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
-use lithium_client::daemons::Offers;
+use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
-use lithium_protocol::{Account, AccountChange, ClientMessage, SignIn};
+use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -113,6 +114,8 @@ pub struct Accounts {
     room: Room,
     /// Whose daemon's accounts show.
     on: Machine,
+    /// The tickets the changes asked are answered under.
+    changing: Vec<Ticket>,
 }
 
 impl Accounts {
@@ -150,6 +153,7 @@ impl Accounts {
             now,
             room: room.clone(),
             on: Machine::HERE,
+            changing: Vec::new(),
         }
     }
 
@@ -479,11 +483,12 @@ impl Dialog for Accounts {
         match Accounts::key(self, app, key, back) {
             Some(AccountsChoice::Change(change)) => {
                 let on = self.on;
-                if !(around.up(on)
-                    && around.ask_awaiting(on, ClientMessage::ChangeAccount { change }, DialogRequest::ChangeAccount))
-                {
-                    self.tell(app, DROPPED);
-                    Accounts::draw(self, app);
+                match around.up(on).then(|| around.ask(on, ClientMessage::ChangeAccount { change })).flatten() {
+                    Some(ticket) => self.changing.push(ticket),
+                    None => {
+                        self.tell(app, DROPPED);
+                        Accounts::draw(self, app);
+                    }
                 }
                 DialogOutcome::Took
             }
@@ -510,6 +515,28 @@ impl Dialog for Accounts {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Accounts::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+/// It owns no command yet, but hears whether the daemon took a change it asked, and says why not where it still shows
+/// that machine's accounts.
+impl Feature for Accounts {
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, _: &mut dyn Context) {
+        let Some(at) = self.changing.iter().position(|asked| *asked == ticket) else { return };
+        self.changing.remove(at);
+        if let Answer::Said(DaemonMessage::Refused { reason }) = answer
+            && machine == self.on
+        {
+            self.tell(app, reason);
+        }
     }
 }
 
