@@ -1949,10 +1949,6 @@ impl Screen {
             }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
             Command::SideChat => self.side_chats(),
-            Command::PreviousAgents => {
-                let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
-                self.columns.details > 0 && previous()
-            }
             Command::Model | Command::Effort | Command::Mode => {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && (thread.is_none() || takes)
@@ -1974,8 +1970,6 @@ impl Screen {
             Command::SendNow | Command::EditQueued => reachable && takes,
             Command::SendInBackground => reachable && choosing && self.message_box.typed_any(),
             Command::SendAndNew => reachable && takes && !editing && self.message_box.typed_any(),
-            Command::Back => !self.starting() && self.step_to(true).is_some(),
-            Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),
             // The list's own, which [`List::works`] answers for.
             _ => false,
@@ -2163,10 +2157,6 @@ impl Screen {
                 let text = self.message_box.text();
                 self.start_side_chat(app, &text);
             }
-            Command::PreviousAgents => {
-                self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
-                self.draw(app);
-            }
             Command::Model => self.show_models(app, false),
             Command::Effort => self.show_models(app, true),
             Command::Mode => self.show_modes(app),
@@ -2208,12 +2198,6 @@ impl Screen {
                 let text = self.message_box.text();
                 self.send_typed(app, &text, SendMode::ThenNew);
             }
-            Command::Back | Command::Forward => {
-                if let Some(to) = self.step_to(command == Command::Back) {
-                    self.stepping = Some(to);
-                    self.open(app, self.history[to]);
-                }
-            }
             Command::Jump(row) => {
                 if let Some(thread) = self.list.nth_thread(row, self.shown_id()) {
                     self.open(app, thread);
@@ -2230,6 +2214,12 @@ impl Screen {
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
+            Command::PreviousAgents => {
+                let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
+                self.columns.details > 0 && previous()
+            }
+            Command::Back => !self.starting() && self.step_to(true).is_some(),
+            Command::Forward => !self.starting() && self.step_to(false).is_some(),
             _ => false,
         }
     }
@@ -2245,7 +2235,24 @@ impl Screen {
                 self.panes.zoom();
                 self.reveal(app);
             }
+            Command::PreviousAgents => {
+                self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
+                self.draw(app);
+            }
+            Command::Back | Command::Forward => {
+                if let Some(to) = self.step_to(command == Command::Back) {
+                    self.stepping = Some(to);
+                    self.open(app, self.history[to]);
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn shell_title(&self, command: Command) -> &'static str {
+        match command {
+            Command::PreviousAgents if self.previous_open() => "Hide previous agents",
+            command => keys::entry_of(command).title,
         }
     }
 
@@ -6189,15 +6196,18 @@ impl Screen {
 
     fn command_title(&self, app: &App, command: Command) -> &'static str {
         let entry = keys::entry_of(command);
-        if !matches!(entry.owner, Owner::Screen | Owner::Shell) {
-            let title =
-                self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
-            return title.unwrap_or(entry.title);
+        match entry.owner {
+            Owner::Screen => {}
+            Owner::Shell => return self.shell_title(command),
+            owner => {
+                let title =
+                    self.reading(owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+                return title.unwrap_or(entry.title);
+            }
         }
         match command {
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
-            Command::PreviousAgents if self.previous_open() => "Hide previous agents",
             _ if self.lists(command) => self.list.title(app, command),
             Command::Worktree if self.choice.is_on() => "Start without a worktree",
             Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {
