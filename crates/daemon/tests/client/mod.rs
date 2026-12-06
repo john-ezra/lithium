@@ -2,8 +2,8 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Hello, Home, ItemId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId,
-    ThreadSummary, decode, encode,
+    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, Home, ItemId, RequestId, RuntimeMode, Selection,
+    SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -176,12 +176,13 @@ pub fn temp_folder() -> String {
 pub struct Client {
     lines: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
+    asked: u64,
 }
 
 impl Client {
     pub async fn connect(path: &Path) -> Self {
         let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
-        Self { lines: BufReader::new(reader).lines(), writer }
+        Self { lines: BufReader::new(reader).lines(), writer, asked: 0 }
     }
 
     pub async fn join(path: &Path) -> Self {
@@ -329,8 +330,18 @@ impl Client {
         }
     }
 
-    pub async fn send(&mut self, message: ClientMessage) {
-        self.write(&encode(&message)).await;
+    /// The id its answers carry.
+    pub async fn send(&mut self, message: ClientMessage) -> RequestId {
+        let (id, line) = self.asking(message);
+        self.write(&line).await;
+        id
+    }
+
+    /// The line that asks, for a test that writes several at once.
+    pub fn asking(&mut self, message: ClientMessage) -> (RequestId, Vec<u8>) {
+        self.asked += 1;
+        let id = RequestId(self.asked);
+        (id, encode(&ClientLine { id, message }))
     }
 
     pub async fn write(&mut self, line: &[u8]) {
@@ -345,6 +356,11 @@ impl Client {
     }
 
     pub async fn message(&mut self) -> Option<DaemonMessage> {
+        Some(self.said().await?.message)
+    }
+
+    /// With the request it answers, if any.
+    pub async fn said(&mut self) -> Option<DaemonLine> {
         Some(decode(&self.line().await?).expect("decode"))
     }
 

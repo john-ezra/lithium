@@ -57,7 +57,6 @@ use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
-use lithium_client::request::Request;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp, Whose};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::machines::{MachinesAnswer, Member, UnusedCode};
@@ -1063,7 +1062,7 @@ impl Screen {
         }
     }
 
-    /// Whether the daemon was asked, which then answers in turn.
+    /// Whether the daemon was asked, which then answers once.
     fn ask_daemon(&mut self, machine: Machine, message: ClientMessage, asked: PendingRequest) -> bool {
         let Some(ticket) = self.daemons.ask(machine, message) else { return false };
         self.asked.insert(ticket, asked);
@@ -1094,6 +1093,11 @@ impl Screen {
                 self.answer_to(app, machine, asked, message);
             }
             ReceiveOutcome::Requested(ticket) => self.requested(app, machine, ticket, message),
+            ReceiveOutcome::NotRewound(id, rewound_to) => {
+                if let DaemonMessage::NotRewound { reason, .. } = message {
+                    self.rewound(app, id, rewound_to, Some(reason));
+                }
+            }
             ReceiveOutcome::Replaced(id) => self.install(app, id),
             ReceiveOutcome::Reopened(id) => self.reopened(app, id),
             ReceiveOutcome::Another(id, thread) => self.another(app, id, *thread),
@@ -1122,7 +1126,7 @@ impl Screen {
         self.visit();
     }
 
-    /// Answers to what was asked, in the order asked.
+    /// Answers to what was asked, each under the ticket of what it answers.
     fn answer_to(&mut self, app: &App, machine: Machine, asked: Option<PendingRequest>, message: &DaemonMessage) {
         match message {
             DaemonMessage::Opened { thread } => self.opened(app, ThreadAt::new(machine, thread.id), asked),
@@ -1248,6 +1252,7 @@ impl Screen {
             | DaemonMessage::Organized { .. }
             | DaemonMessage::AccountChanged { .. }
             | DaemonMessage::Deleted { .. }
+            | DaemonMessage::NotRewound { .. }
             | DaemonMessage::File { .. }
             | DaemonMessage::NoFile { .. }
             | DaemonMessage::Diff { .. }
@@ -1359,9 +1364,6 @@ impl Screen {
                 self.list_changed(app);
             }
             DaemonMessage::Gone { thread } => self.gone(app, ThreadAt::new(machine, *thread)),
-            DaemonMessage::NotRewound { thread, message, reason } => {
-                self.rewound(app, ThreadAt::new(machine, *thread), *message, Some(reason));
-            }
             DaemonMessage::NotStopped { thread, task, reason } => {
                 self.not_stopped(app, ThreadAt::new(machine, *thread), *task, reason)
             }
@@ -6285,7 +6287,7 @@ impl Screen {
     }
 
     fn ask_repositories(&mut self, machine: Machine) {
-        let ticket = self.daemons.request(machine, Request::Repositories);
+        let ticket = self.daemons.request(machine, ClientMessage::Repositories);
         self.list.asking_repositories(machine, ticket);
     }
 
@@ -6453,7 +6455,7 @@ impl DialogSurroundings for Screen {
         self.ask_daemon(machine, message, asked)
     }
 
-    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket> {
+    fn request(&mut self, machine: Machine, request: ClientMessage) -> Option<Ticket> {
         self.daemons.request(machine, request)
     }
 
@@ -6485,9 +6487,9 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        AcceptedAnswers, Answer, FileEntry, ForkedFrom, Head, ItemId, ItemKind, Limit, LimitReading, Limits, Models,
-        NewWorktree, ProjectRepository, Question, RemoteChild, Reply, RuntimeMode, Setting, Settings, ThreadEvent,
-        ThreadPlace, ThreadState, ThreadSummary, UsedPercent, Window,
+        AcceptedAnswers, Answer, DaemonLine, FileEntry, ForkedFrom, Head, ItemId, ItemKind, Limit, LimitReading,
+        Limits, Models, NewWorktree, ProjectRepository, Question, RemoteChild, Reply, RequestId, RuntimeMode, Setting,
+        Settings, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, UsedPercent, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -6567,14 +6569,11 @@ mod tests {
     fn enter_in_an_open_menu_mentions_the_file_and_sends_nothing() {
         let (app, sent) = screen();
         app.type_text("Read @mai");
-        let request = sent.borrow().iter().rev().find_map(|sent| match sent {
-            ClientMessage::Files { request, folder, query } if folder == "/home/someone/project" && query == "mai" => {
-                Some(*request)
-            }
-            _ => None,
-        });
+        let request = request_of(
+            |sent| matches!(sent, ClientMessage::Files { folder, query } if folder == "/home/someone/project" && query == "mai"),
+        );
         let entries = vec![FileEntry { path: "src/main.rs".to_owned(), folder: false }];
-        app.proxy().send(DaemonMessage::Files { request: request.unwrap(), entries, truncated: false }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Files { entries, truncated: false })).unwrap();
         settled(&app);
 
         app.press("enter");
@@ -6693,25 +6692,22 @@ mod tests {
         assert!(!keys.contains("alt+c"), "the default key is still named:\n{keys}");
     }
 
-    fn palette_open(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, title: &str, thread: u64) {
+    fn palette_open(app: &TestApp, title: &str, thread: u64) {
         use lithium_protocol::FoundThread;
         app.press("alt+k");
         app.type_text(title);
         app.advance(search::PAUSE);
-        let request = searched(sent).pop().expect("nothing was searched for");
+        let request = searched().pop().expect("nothing was searched for");
         let threads = vec![FoundThread { thread: ThreadId(thread), hint: None }];
-        app.proxy().send(DaemonMessage::Found { request, threads, messages: Vec::new() }).unwrap();
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Found { threads, messages: Vec::new() })).unwrap();
         settled(app);
         app.press("enter");
     }
 
-    /// The number each search sent carries, in the order sent.
-    fn searched(sent: &RefCell<Vec<ClientMessage>>) -> Vec<u64> {
-        let numbered = |sent: &ClientMessage| match sent {
-            ClientMessage::Search { request, .. } => Some(*request),
-            _ => None,
-        };
-        sent.borrow().iter().filter_map(numbered).collect()
+    /// The id each search sent carries, in the order sent.
+    fn searched() -> Vec<RequestId> {
+        let searches = requests().into_iter().filter(|(_, sent)| matches!(sent, ClientMessage::Search { .. }));
+        searches.map(|(request, _)| request).collect()
     }
 
     fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
@@ -7848,7 +7844,7 @@ mod tests {
         app.paste(&pasted);
         app.type_text("Hello");
         app.press("enter");
-        palette_open(&app, &sent, "Earlier question", 1);
+        palette_open(&app, "Earlier question", 1);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(9), "test", PROJECT) }).unwrap();
         settled(&app);
 
@@ -7894,13 +7890,13 @@ mod tests {
         }
         settled(&app);
         let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
-            palette_open(app, &sent, "Fix the flaky test", 2);
+            palette_open(app, "Fix the flaky test", 2);
             app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(2), "test", PROJECT) }).unwrap();
             if let Some(meanwhile) = meanwhile {
                 app.proxy().send(event(meanwhile)).unwrap();
             }
             settled(app);
-            palette_open(app, &sent, "Earlier question", 1);
+            palette_open(app, "Earlier question", 1);
             settled(app)
         };
         app.type_text("draft");
@@ -8462,9 +8458,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let [first, last] = searched(&sent)[..] else { panic!("not searched twice: {asked:?}") };
-        app.proxy().send(DaemonMessage::Found { request: last, threads: found(4), messages: vec![message] }).unwrap();
-        app.proxy().send(DaemonMessage::Found { request: first, threads: found(2), messages: vec![stale] }).unwrap();
+        let [first, last] = searched()[..] else { panic!("not searched twice: {asked:?}") };
+        let said = DaemonMessage::Found { threads: found(4), messages: vec![message] };
+        app.proxy().send(DaemonLine::answer(last, said)).unwrap();
+        let said = DaemonMessage::Found { threads: found(2), messages: vec![stale] };
+        app.proxy().send(DaemonLine::answer(first, said)).unwrap();
         let shown = settled(&app);
         app.press("down");
         app.press("enter");
@@ -8816,7 +8814,8 @@ mod tests {
                 repository(&format!("{home}/lithium"), Some("github.com/someone/lithium")),
                 repository(&format!("{home}/notes"), None),
             ];
-            app.proxy().send(FromMachine { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
+            let said = DaemonLine::answer(request, DaemonMessage::Repositories { projects });
+            app.proxy().send(FromMachine { machine, said }).unwrap();
         }
         let grouped = settled(&app);
 
@@ -8867,9 +8866,8 @@ mod tests {
                 let project = project_of(&format!("{home}/lithium"));
                 let projects =
                     vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
-                app.proxy()
-                    .send(FromMachine { machine, said: DaemonMessage::Repositories { request, projects } })
-                    .unwrap();
+                let said = DaemonLine::answer(request, DaemonMessage::Repositories { projects });
+                app.proxy().send(FromMachine { machine, said }).unwrap();
             }
             app.press(opens);
             if opens == "alt+m" {
@@ -8991,8 +8989,9 @@ mod tests {
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
         app.proxy().send(FromMachine { machine: mini, said: list(projects_of(&far), far) }).unwrap();
         let answer = |answer| {
-            let Some((_, ClientMessage::Linear { request, .. })) = sent.borrow().last().cloned() else { panic!() };
-            app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
+            let Some((_, ClientMessage::Linear { .. })) = sent.borrow().last().cloned() else { panic!() };
+            let request = request_of(|asked| matches!(asked, ClientMessage::Linear { .. }));
+            app.proxy().send(DaemonLine::answer(request, DaemonMessage::Linear { answer })).unwrap();
             settled(&app)
         };
         app.press("alt+i");

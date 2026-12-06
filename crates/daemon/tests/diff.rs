@@ -2,10 +2,9 @@ mod client;
 mod repository;
 
 use client::{Client, Run, SocketPath, start_daemon};
-use lithium_protocol::encode;
 use lithium_protocol::{
-    Change, ClientMessage, Contents, Cut, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, SendId, Since, Thread,
-    ThreadId,
+    Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, RequestId,
+    SendId, Since, Thread, ThreadId,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use repository::{empty_repository, folder_beside, git, repository, text};
@@ -38,18 +37,20 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
 }
 
 async fn diff(client: &mut Client, thread: ThreadId) -> Result<Diff, String> {
-    client.send(ClientMessage::Diff { thread, request: 1, turn: None }).await;
-    let (of, request, said) = answer(client).await;
-    assert_eq!((of, request), (thread, 1), "the answer is not to the request");
+    let request = client.send(ClientMessage::Diff { thread, turn: None }).await;
+    let (of, answered, said) = answer(client).await;
+    assert_eq!((of, answered), (thread, request), "the answer is not to the request");
     said
 }
 
-async fn answer(client: &mut Client) -> (ThreadId, u64, Result<Diff, String>) {
+async fn answer(client: &mut Client) -> (ThreadId, RequestId, Result<Diff, String>) {
     loop {
-        match client.message().await.expect("the daemon answers") {
+        let DaemonLine { request, message } = client.said().await.expect("the daemon answers");
+        let answered = || request.expect("an answer carries its request");
+        match message {
             DaemonMessage::Event { .. } => {}
-            DaemonMessage::Diff { thread, request, diff } => return (thread, request, Ok(diff)),
-            DaemonMessage::NoDiff { thread, request, reason } => return (thread, request, Err(reason)),
+            DaemonMessage::Diff { thread, diff } => return (thread, answered(), Ok(diff)),
+            DaemonMessage::NoDiff { thread, reason } => return (thread, answered(), Err(reason)),
             other => panic!("the daemon answered otherwise: {other:?}"),
         }
     }
@@ -61,10 +62,10 @@ async fn a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept()
     start_daemon(&path, agents());
     let mut client = Client::join(&path.0).await;
 
-    client.send(ClientMessage::Diff { thread: ThreadId(4242), request: 7, turn: None }).await;
+    let asked = client.send(ClientMessage::Diff { thread: ThreadId(4242), turn: None }).await;
     let (thread, request, said) = answer(&mut client).await;
 
-    assert_eq!((thread, request, said), (ThreadId(4242), 7, Err("this daemon has no thread 4242".to_owned())));
+    assert_eq!((thread, request, said), (ThreadId(4242), asked, Err("this daemon has no thread 4242".to_owned())));
     assert!(client.list().await.is_empty(), "the connection did not go on");
 }
 
@@ -76,18 +77,16 @@ async fn a_request_ends_the_one_before_it_which_goes_unanswered() {
     let folder = repository(&path, "asked");
     let thread = start(&mut client, &folder, None).await.id;
 
-    let both = [
-        ClientMessage::Diff { thread, request: 1, turn: None },
-        ClientMessage::Diff { thread, request: 2, turn: None },
-    ];
-    client.write(&both.iter().flat_map(encode).collect::<Vec<u8>>()).await;
+    let (_, earlier) = client.asking(ClientMessage::Diff { thread, turn: None });
+    let (later, line) = client.asking(ClientMessage::Diff { thread, turn: None });
+    client.write(&[earlier, line].concat()).await;
     let first = answer(&mut client).await;
-    client.send(ClientMessage::Diff { thread, request: 3, turn: None }).await;
+    let last = client.send(ClientMessage::Diff { thread, turn: None }).await;
     let next = answer(&mut client).await;
 
-    assert_eq!((first.0, first.1), (thread, 2), "the first answer was not to the latest request");
+    assert_eq!((first.0, first.1), (thread, later), "the first answer was not to the latest request");
     assert!(first.2.is_ok(), "{:?}", first.2);
-    assert_eq!((next.0, next.1), (thread, 3), "an answer came to a request ended before it");
+    assert_eq!((next.0, next.1), (thread, last), "an answer came to a request ended before it");
 }
 
 fn short(folder: &Path, commit: &str) -> String {
