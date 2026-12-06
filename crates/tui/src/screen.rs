@@ -697,7 +697,7 @@ impl Screen {
                     self.ask_models();
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
-                Notice::Changed(change) => match change {},
+                Notice::Changed(_) => {}
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }

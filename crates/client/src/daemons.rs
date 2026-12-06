@@ -5,7 +5,7 @@
 //! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
 
 use crate::catch_up::same;
-use crate::change::Change;
+use crate::change::{Change, ThreadChange};
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
@@ -44,6 +44,8 @@ pub struct Daemons {
     asked: RefCell<HashMap<Machine, HashMap<RequestId, Awaited>>>,
     unsent: Unsent,
     grouping: Grouping,
+    /// What the last message heard changed of a thread followed, told at the next call to [`Daemons::next`].
+    changed: Option<Change>,
 }
 
 #[derive(Default)]
@@ -409,6 +411,7 @@ impl Daemons {
             machines,
             asked: RefCell::default(),
             unsent: Unsent::new(drafts),
+            changed: None,
         }
     }
 
@@ -427,6 +430,9 @@ impl Daemons {
     /// is all taken; anything heard after that first call wakes the app again. `shown` is the thread on screen, which a
     /// connection that came back is asked for first.
     pub fn next(&mut self, shown: Option<ThreadAt>) -> Option<Notice> {
+        if let Some(change) = self.changed.take() {
+            return Some(Notice::Changed(change));
+        }
         loop {
             let (machine, heard) = self.inbox.take()?;
             // Heard of a link that ended as its machine was forgotten.
@@ -636,6 +642,8 @@ impl Daemons {
                 }
                 if let Some(held) = daemon.followed.get(thread) {
                     held.change(|held| held.apply(event));
+                    let at = ThreadAt::new(machine, *thread);
+                    self.changed = Some(Change::Thread { at, change: ThreadChange::of(event) });
                 }
                 ReceiveOutcome::Nothing
             }

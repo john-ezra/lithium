@@ -1,17 +1,25 @@
 //! Answers to [`crate::commands::project`].
 
 use super::Response;
-use lithium_protocol::DaemonMessage;
+use lithium_protocol::{DaemonMessage, FolderListing};
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum ProjectResponse {}
+pub enum ProjectResponse {
+    /// The folders a path names, as [`crate::daemons::Daemons::browse_folders`] says.
+    Browsed(FolderListing),
+}
 
 pub(super) fn read(message: Box<DaemonMessage>) -> Result<Response, Box<DaemonMessage>> {
-    Err(message)
+    match *message {
+        DaemonMessage::Browsed { listed } => Ok(Response::Project(ProjectResponse::Browsed(listed))),
+        _ => Err(message),
+    }
 }
 
 impl ProjectResponse {
     pub(super) fn last(&self) -> bool {
-        match *self {}
+        match self {
+            Self::Browsed(_) => true,
+        }
     }
 }

@@ -33,7 +33,7 @@ impl Daemons {
     /// names in its parent that begin with its last part, ignoring case. Names beginning with a dot appear only where
     /// the path ends in `/` or its last part begins with a dot.
     pub fn browse_folders(&self, machine: Machine, path: String, from: Option<String>) -> Result<Ticket, NotSent> {
-        self.command(machine, ClientMessage::Browse { path, from })
+        self.command_read(machine, ClientMessage::Browse { path, from })
     }
 
     /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered once the project

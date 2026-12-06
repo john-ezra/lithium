@@ -23,7 +23,7 @@ impl Daemons {
     /// its way. Ends this client's earlier following of the same terminal.
     pub fn open_terminal(&self, at: TerminalAt, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
-        self.command(thread.machine, ClientMessage::OpenTerminal { thread: thread.id, number, size })
+        self.command_read(thread.machine, ClientMessage::OpenTerminal { thread: thread.id, number, size })
     }
 
     /// As [`Self::open_terminal`], but starts none: answered that the terminal ended if `terminal` no longer runs,
@@ -31,7 +31,7 @@ impl Daemons {
     pub fn follow_terminal(&self, at: TerminalAt, terminal: TerminalId, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
         let message = ClientMessage::FollowTerminal { thread: thread.id, number, terminal, size };
-        self.command(thread.machine, message)
+        self.command_read(thread.machine, message)
     }
 
     /// It goes on in the daemon, which sends this client nothing more of it.
