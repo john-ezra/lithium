@@ -41,7 +41,7 @@ use crate::pull_request::{self, PullRequestId};
 use crate::recall::Direction;
 use crate::search::{self, KeysOrigin};
 use crate::settings::{self, Act, Section, SeparatePage};
-use crate::shown::{EndedStart, LeavePermit, Page, PageContents, PageContentsMut, UnstartedThread};
+use crate::shown::{EndedStart, LeavePermit, Page, PageContents, PageContentsMut, Showing, UnstartedThread};
 use crate::terminal::{TerminalFocused, TerminalInput, TerminalPage};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched};
 use crate::viewer::{self, FileId};
@@ -56,15 +56,15 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport, UNREACHED, down_word};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::new_thread::NewThread;
 use lithium_client::request::Request;
-use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp, StartChoice, Whose};
+use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp, Whose};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::machines::{MachinesAnswer, Member, UnusedCode};
 use lithium_protocol::{
-    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
-    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, OrganizeAction, Project, PullRequestLink, RememberedChoice,
-    Reply, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Upload, Writer,
+    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, Defaults, GitStanding, Head, ItemId,
+    ItemKind, ModelList, OptionValue, OrganizeAction, Project, PullRequestLink, Reply, Selection, SendId, Task,
+    TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, WrapMode};
@@ -261,8 +261,14 @@ pub fn build(
                 visibility.chosen(),
             ))
         }
-        StartPage::New { agent, folder } => PageContents::New(UnstartedThread::named(agent, folder)),
-        StartPage::Home { agent } => PageContents::New(UnstartedThread::named(agent, String::new())),
+        StartPage::New { agent, folder } => {
+            daemons.unsent_mut().open_new(NewThread::named(agent, folder));
+            PageContents::New(UnstartedThread::default())
+        }
+        StartPage::Home { agent } => {
+            daemons.unsent_mut().open_new(NewThread::named(agent, String::new()));
+            PageContents::New(UnstartedThread::default())
+        }
     };
     match &shown {
         PageContents::Thread(conversation) => {
@@ -1492,7 +1498,7 @@ impl Screen {
         let conversation = match &*self.shown {
             PageContents::Thread(conversation) => conversation,
             PageContents::New(new) if new.starting() => return false,
-            PageContents::New(_) if self.choice.is_on() && key.matches("tab") => {
+            PageContents::New(_) if self.wants_worktree() && key.matches("tab") => {
                 self.choice.switch(&self.message_box.message);
                 self.refresh(app);
                 return true;
@@ -2094,7 +2100,7 @@ impl Screen {
                 let project = self.list.on(self.on).project(conversation.borrow().thread().project);
                 project.is_some_and(|project| project.folder == scratch)
             }
-            PageContents::New(new) => new.folder == scratch,
+            PageContents::New(_) => self.daemons.unsent().new_thread().folder == scratch,
         }
     }
 
@@ -2226,7 +2232,9 @@ impl Screen {
             }
             Command::Git => self.show_actions(app),
             Command::Worktree => {
-                self.choice.toggle(&self.message_box.message);
+                let wants = !self.wants_worktree();
+                self.daemons.unsent_mut().want_worktree(wants);
+                self.choice.show(wants, &self.message_box.message);
                 self.refresh(app);
             }
             Command::Project => self.show_project_picker(app),
@@ -2402,9 +2410,9 @@ impl Screen {
                 drop(conversation);
                 menu::MenuContext { agent, folder, chooses, compacts, side_chats: self.side_chats() }
             }
-            PageContents::New(new) => {
-                let agent = self.new_agent(self.on, new);
-                menu::MenuContext { agent, folder: new.folder.clone(), chooses, compacts: false, side_chats: false }
+            PageContents::New(_) => {
+                let (agent, folder) = (self.shown_agent(), self.daemons.unsent().new_thread().folder.clone());
+                menu::MenuContext { agent, folder, chooses, compacts: false, side_chats: false }
             }
         })
     }
@@ -2414,8 +2422,9 @@ impl Screen {
     fn follow_typed(&mut self, app: &App) {
         let typed = self.message_box.text();
         self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), &typed);
-        if let PageContents::Thread(conversation) = &*self.shown {
-            conversation.borrow_mut().set_typed(app, typed);
+        match &*self.shown {
+            PageContents::Thread(conversation) => conversation.borrow_mut().set_typed(app, typed),
+            PageContents::New(_) => self.daemons.unsent_mut().name_branch(&self.choice.branch()),
         }
         let panes = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
         let panes: Vec<_> =
@@ -2462,8 +2471,9 @@ impl Screen {
             }
             PageContents::New(new) => {
                 let state = if new.starting() { "starting" } else { "idle" }.to_owned();
-                let project = self.list.project_in(self.on, &new.folder).map(|project| project.title.clone());
-                let agent = self.new_agent(self.on, new).unwrap_or_default();
+                let folder = self.daemons.unsent().new_thread().folder.clone();
+                let project = self.list.project_in(self.on, &folder).map(|project| project.title.clone());
+                let agent = self.shown_agent().unwrap_or_default();
                 let nothing = (false, false);
                 (String::new(), project, String::new(), agent, state, nothing, nothing, Queue::default())
             }
@@ -2527,7 +2537,7 @@ impl Screen {
         let about = self.about_daemon(app);
         let reachable = self.reachable();
         let choosing = self.to_start();
-        let worktree = choosing && self.choice.is_on() && self.offers_workspace();
+        let worktree = choosing && self.wants_worktree() && self.offers_workspace();
         let naming = choosing && self.choice.has_keyboard();
         let views = reachable && self.shown_id().is_some();
         let git = views && !alone;
@@ -2840,10 +2850,7 @@ impl Screen {
             (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, key, gives_way })
         };
         let theme = app.theme();
-        let new = match &*self.shown {
-            PageContents::New(new) => Some(new),
-            PageContents::Thread(_) => None,
-        };
+        let new = self.new_shown();
         let mut left = Vec::new();
         if let Some(RunSettings { model, options, mode }) = &runs_on {
             left.extend(label(model, theme.foreground, "", key(Command::Model), 0));
@@ -2877,11 +2884,11 @@ impl Screen {
             left.extend(label(&self.machines.name(self.on), theme.muted, "", host, 0));
         }
         if self.offers_workspace() {
-            let worktree = self.choice.is_on();
+            let worktree = self.wants_worktree();
             let workspace = if worktree { chooser::NEW_WORKTREE } else { chooser::CURRENT_CHECKOUT };
             let chooses = host.or_else(|| key(Command::Worktree));
             left.extend(label(workspace, theme.muted, STRIP_LEAD, chooses, 2));
-            if let Some(branch) = self.strip_branch(app, new) {
+            if let Some(branch) = self.strip_branch(app, &new) {
                 right.extend(label(&branch, theme.muted, STRIP_LEAD, key(Command::Branch), 3));
             }
         }
@@ -2891,16 +2898,16 @@ impl Screen {
         self.strip.show(app, left, right, room);
     }
 
-    fn head_of(&self, new: &UnstartedThread) -> Option<GitStanding> {
+    fn head_of(&self, new: &NewThread) -> Option<GitStanding> {
         self.daemons.head(self.on, &new.folder)
     }
 
     fn shown_folder(&self) -> Option<String> {
-        let PageContents::New(new) = &*self.shown else { return None };
+        let new = self.new_shown()?;
         (!new.folder.is_empty()).then(|| new.folder.clone())
     }
 
-    fn branches_of(&self, new: &UnstartedThread) -> Option<BranchList> {
+    fn branches_of(&self, new: &NewThread) -> Option<BranchList> {
         self.daemons.branches(self.on, &new.folder)
     }
 
@@ -2909,25 +2916,14 @@ impl Screen {
         self.daemons.ask_branches(self.on, folder);
     }
 
-    /// None, until the daemon has listed the branches, stands for the commit the folder is at.
-    fn base_of(&self, new: &UnstartedThread) -> Option<String> {
-        if let Some(base) = &new.base {
-            return Some(base.clone());
-        }
-        let Some(BranchList::Listed { branches }) = self.branches_of(new) else { return None };
-        let found =
-            branches.iter().find(|branch| branch.default).or_else(|| branches.iter().find(|branch| branch.current));
-        found.map(|branch| branch.name.clone())
-    }
-
-    fn switching_of(&self, new: &UnstartedThread) -> Option<String> {
+    fn switching_of(&self, new: &NewThread) -> Option<String> {
         self.daemons.switching(self.on, &new.folder)
     }
 
-    fn strip_branch(&self, app: &App, new: &UnstartedThread) -> Option<String> {
+    fn strip_branch(&self, app: &App, new: &NewThread) -> Option<String> {
         let Some(GitStanding::At(head)) = self.head_of(new) else { return None };
-        if self.choice.is_on() {
-            let from = self.base_of(new).unwrap_or_else(|| branch_shown(app, Some(&head), false));
+        if self.wants_worktree() {
+            let from = self.daemons.new_base(self.on).unwrap_or_else(|| branch_shown(app, Some(&head), false));
             return Some(format!("From {from}"));
         }
         Some(self.switching_of(new).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
@@ -2937,15 +2933,15 @@ impl Screen {
     /// until its base branch is known, without which it would start from the folder's commit. A folder outside any
     /// repository is the daemon's to refuse.
     fn start_waits(&self, app: &App) -> Option<String> {
-        let PageContents::New(new) = &*self.shown else { return None };
-        if let Some(branch) = self.switching_of(new) {
+        let new = self.new_shown()?;
+        if let Some(branch) = self.switching_of(&new) {
             return Some(still_switching(&branch));
         }
-        let unknown = matches!(self.head_of(new), None | Some(GitStanding::At(_)));
-        if self.choice.wanted().is_none() || !unknown || self.base_of(new).is_some() {
+        let unknown = matches!(self.head_of(&new), None | Some(GitStanding::At(_)));
+        if !new.worktree || !unknown || self.daemons.new_base(self.on).is_some() {
             return None;
         }
-        Some(match self.branches_of(new) {
+        Some(match self.branches_of(&new) {
             None => BRANCHES_LOADING.to_owned(),
             Some(BranchList::Listed { .. }) => "Select a base branch before sending in New worktree mode.".to_owned(),
             Some(BranchList::Unsaid { reason }) => {
@@ -2960,16 +2956,16 @@ impl Screen {
     }
 
     fn picks_branch(&self) -> bool {
-        let PageContents::New(new) = &*self.shown else { return false };
-        let in_repository = matches!(self.head_of(new), Some(GitStanding::At(_)));
-        self.offers_workspace() && in_repository && self.switching_of(new).is_none()
+        let Some(new) = self.new_shown() else { return false };
+        let in_repository = matches!(self.head_of(&new), Some(GitStanding::At(_)));
+        self.offers_workspace() && in_repository && self.switching_of(&new).is_none()
     }
 
     fn show_branch_picker(&mut self, app: &App) {
-        let PageContents::New(new) = &*self.shown else { return };
-        let base = self.choice.is_on();
-        let chosen = match (base, self.head_of(new)) {
-            (true, _) => self.base_of(new),
+        let Some(new) = self.new_shown() else { return };
+        let base = self.wants_worktree();
+        let chosen = match (base, self.head_of(&new)) {
+            (true, _) => self.daemons.new_base(self.on),
             (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch),
             (false, _) => None,
         };
@@ -2990,13 +2986,13 @@ impl Screen {
     /// A new worktree already chosen stays offered where the daemon later says there is no repository, and goes with
     /// the first message for the daemon to refuse, rather than start the thread in the folder unasked.
     fn offers_workspace(&self) -> bool {
-        let PageContents::New(new) = &*self.shown else { return false };
-        let outside = self.head_of(new) == Some(GitStanding::Outside);
-        !new.folder.is_empty() && !self.alone() && (!outside || self.choice.is_on())
+        let Some(new) = self.new_shown() else { return false };
+        let outside = self.head_of(&new) == Some(GitStanding::Outside);
+        !new.folder.is_empty() && !self.alone() && (!outside || self.wants_worktree())
     }
 
     fn ask_head(&mut self) {
-        let PageContents::New(new) = &*self.shown else { return };
+        let Some(new) = self.new_shown() else { return };
         if new.folder.is_empty() || self.alone() {
             return;
         }
@@ -3010,7 +3006,7 @@ impl Screen {
     }
 
     fn run_on(&self) -> Vec<(Machine, String)> {
-        let PageContents::New(new) = &*self.shown else { return Vec::new() };
+        let Some(new) = self.new_shown() else { return Vec::new() };
         if new.folder.is_empty() {
             return Vec::new();
         }
@@ -3031,13 +3027,13 @@ impl Screen {
     fn show_run_context(&mut self, app: &App) {
         let machines = self.run_on().into_iter().map(|(machine, _)| (machine, self.machines.name(machine).to_owned()));
         let (machines, on) = (machines.collect(), self.on);
-        let worktree = self.offers_workspace().then(|| self.choice.is_on());
+        let worktree = self.offers_workspace().then(|| self.wants_worktree());
         self.cover_with_chooser(app, None, ChooserSubject::RunOn { machines, on, worktree });
     }
 
     /// The project the new thread shown is in, which is none while it has no folder.
     fn new_project(&self) -> Option<ProjectAt> {
-        let PageContents::New(new) = &*self.shown else { return None };
+        let new = self.new_shown()?;
         self.list.project_in(self.on, &new.folder).map(|project| ProjectAt::new(self.on, project.id))
     }
 
@@ -3053,18 +3049,11 @@ impl Screen {
 
     /// What was typed stays in the box, as T3 Code moves a draft.
     fn move_new(&mut self, app: &App, machine: Machine, folder: String) {
-        let PageContents::New(UnstartedThread { folder: from, .. }) = &*self.shown else { return };
-        if (machine, &folder) == (self.on, from) || self.starting() {
+        let Some(new) = self.new_shown() else { return };
+        if (machine, &folder) == (self.on, &new.folder) || self.starting() {
             return;
         }
-        let runs = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
-        let PageContents::New(new) = &*self.shown else { return };
-        let named = new.named.clone().filter(runs);
-        let choice = new.choice.clone().filter(|_| named.is_some());
-        let carried = new.carried.clone().filter(|carried| runs(&carried.0));
-        if let PageContentsMut::New(new) = self.shown.parts() {
-            (new.folder, new.named, new.choice, new.carried, new.base) = (folder, named, choice, carried, None);
-        }
+        self.daemons.move_new(machine, folder);
         // A place chosen by hand no longer follows the default one.
         self.homing = false;
         // The menu's commands are the old daemon's, offered in its folder.
@@ -3188,7 +3177,7 @@ impl Screen {
             notice,
             cue,
             choice: match conversation {
-                None => u16::from(self.choice.is_on() && self.offers_workspace()),
+                None => u16::from(self.wants_worktree() && self.offers_workspace()),
                 Some(_) if self.find.is_open() => find::ROWS,
                 Some(_) => 0,
             },
@@ -3284,16 +3273,30 @@ impl Screen {
     }
 
     fn to_start(&self) -> bool {
-        matches!(&*self.shown, PageContents::New(new) if !new.starting() && !new.folder.is_empty())
+        !self.starting() && self.new_shown().is_some_and(|new| !new.folder.is_empty())
     }
 
     fn unplaced(&self) -> bool {
-        matches!(&*self.shown, PageContents::New(new) if new.folder.is_empty())
+        self.new_shown().is_some_and(|new| new.folder.is_empty())
+    }
+
+    /// The library's choices for the new thread, where the page shows one.
+    fn new_shown(&self) -> Option<Arc<NewThread>> {
+        matches!(*self.shown, PageContents::New(_)).then(|| self.daemons.unsent().new_thread())
+    }
+
+    fn wants_worktree(&self) -> bool {
+        self.new_shown().is_some_and(|new| new.worktree)
+    }
+
+    /// The project's defaults of the new thread the page shows.
+    fn new_defaults(&self) -> Defaults {
+        self.new_shown().map(|new| self.project_defaults(self.on, &new.folder)).unwrap_or_default()
     }
 
     /// With the columns that choose another project, which are the project's name or the words asking for one.
     fn asks(&self, app: &App, room: usize) -> (Vec<Span<'static>>, Option<Range<usize>>) {
-        let PageContents::New(new) = &*self.shown else { return (Vec::new(), None) };
+        let Some(new) = self.new_shown() else { return (Vec::new(), None) };
         let project = self.list.project_in(self.on, &new.folder).map(|project| one_line(app, &project.title));
         let asks = match project {
             _ if self.alone() => "What should we work on?",
@@ -3337,45 +3340,44 @@ impl Screen {
             self.clipboard.clone(),
             self.visibility.chosen(),
         );
-        self.leave_for(app, leave, machine, PageContents::Thread(conversation));
+        self.leave_for(app, leave, machine, Showing::Thread(conversation));
     }
 
     /// Whether the page was left for `shown`, which it is not while a new thread on it is starting.
     #[must_use = "what follows showing a page must not run where the page was not left"]
-    fn show_page(&mut self, app: &App, machine: Machine, shown: PageContents) -> bool {
+    fn show_page(&mut self, app: &App, machine: Machine, shown: Showing) -> bool {
         let Some(leave) = self.shown.leave() else { return false };
         self.leave_for(app, leave, machine, shown);
         true
     }
 
-    fn leave_for(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: PageContents) {
+    fn leave_for(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         self.homing = false;
         let listed = self.over.column() == Some(Column::Threads);
         self.follow_typed(app);
         let left = self.shown_id();
         self.body.clear();
         let showing = match &shown {
-            PageContents::Thread(conversation) => {
+            Showing::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 Some(ThreadAt::new(machine, conversation.thread().id))
             }
-            PageContents::New(_) => {
+            Showing::New(_) => {
                 self.choice.reset();
                 self.body.add(&self.hero);
                 None
             }
         };
-        let left_on = self.on;
         let notes = std::mem::take(&mut self.notes);
         if let Some(left) = left {
             self.message_box.park_notes(left, notes);
         }
         // Nothing else keeps a new thread's page, so what was typed on it is kept.
-        if let PageContents::New(new) = self.replace_shown(app, leave, machine, shown) {
-            let (agent, on) = (self.new_agent(left_on, &new), self.machines.paired_name(left_on));
-            self.daemons.unsent_mut().leave_new(left_on, on, new.folder, agent);
+        if matches!(*self.shown, PageContents::New(_)) {
+            self.daemons.leave_new(self.on, &self.new_defaults());
         }
+        self.replace_shown(app, leave, machine, shown);
         let text = match showing {
             Some(id) => {
                 self.notes = self.message_box.take_notes(id);
@@ -3653,7 +3655,7 @@ impl Screen {
             DialogOutcome::New { machine, folder, text } => {
                 let (_, agent, _) = self.here();
                 let new = self.new_from_here(machine, agent, folder);
-                if self.show_page(app, machine, PageContents::New(new))
+                if self.show_page(app, machine, Showing::New(Box::new(new)))
                     && let Some(text) = text
                 {
                     self.message_box.message.set_text(&text);
@@ -3697,7 +3699,7 @@ impl Screen {
             }
             DialogOutcome::Worktree(worktree) => {
                 self.reveal(app);
-                if self.choice.is_on() != worktree && self.works(app, Command::Worktree) {
+                if self.wants_worktree() != worktree && self.works(app, Command::Worktree) {
                     self.run(app, Command::Worktree);
                 }
             }
@@ -3710,8 +3712,8 @@ impl Screen {
                 }
             }
             DialogOutcome::Base(branch) => {
-                if let PageContentsMut::New(new) = self.shown.parts() {
-                    new.base = Some(branch);
+                if matches!(*self.shown, PageContents::New(_)) {
+                    self.daemons.unsent_mut().choose_base(branch);
                 }
                 self.reveal(app);
             }
@@ -3881,9 +3883,9 @@ impl Screen {
         if self.on == machine {
             let (listing, machines) =
                 (self.over.column() == Some(Column::Threads), self.over.dialog == Some(DialogKind::Machines));
-            let (named, carried) = match &*self.shown {
-                PageContents::New(new) => (new.named.clone(), new.carried.clone()),
-                PageContents::Thread(_) => (None, None),
+            let (named, carried) = match self.new_shown() {
+                Some(new) => (new.named.clone(), new.carried.clone()),
+                None => (None, None),
             };
             if self.show_home(app, None, named, carried) {
                 self.find_home(app);
@@ -3986,7 +3988,7 @@ impl Screen {
     fn shown_agent(&self) -> Option<String> {
         match &*self.shown {
             PageContents::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
-            PageContents::New(new) => self.new_agent(self.on, new),
+            PageContents::New(_) => self.daemons.new_agent(self.on, &self.new_defaults()),
         }
     }
 
@@ -3996,11 +3998,9 @@ impl Screen {
                 let thread = conversation.borrow().thread().id;
                 self.daemons.choose(ThreadAt::new(self.on, thread), selection);
             }
-            (PageContentsMut::New(new), Part::Mode) => new.mode = Some(selection.mode),
-            (PageContentsMut::New(new), Part::Plan) => new.plan = Some(selection.plan),
-            (PageContentsMut::New(new), Part::Model) => {
-                (new.named, new.choice) = (Some(agent), Some(Box::new(selection)))
-            }
+            (PageContentsMut::New(_), Part::Mode) => self.daemons.unsent_mut().choose_mode(selection.mode),
+            (PageContentsMut::New(_), Part::Plan) => self.daemons.unsent_mut().choose_plan(selection.plan),
+            (PageContentsMut::New(_), Part::Model) => self.daemons.unsent_mut().choose_model(agent, selection),
         }
     }
 
@@ -4016,15 +4016,7 @@ impl Screen {
                 let chosen = self.daemons.chosen(ThreadAt::new(self.on, thread.id));
                 Some(chosen.unwrap_or_else(|| waiting.unwrap_or(held).clone()))
             }
-            PageContents::New(new) => {
-                let agent = self.new_agent(self.on, new)?;
-                let carried = new.carried.as_deref().filter(|(carried, _)| *carried == agent);
-                let carried = carried.and_then(|(_, selection)| selection.as_ref());
-                let starts = self.starts_on(self.on, &agent, &new.folder, carried)?;
-                let (mode, plan) = (new.mode.unwrap_or(starts.mode), new.plan.unwrap_or(starts.plan));
-                let chosen = new.choice.as_deref().cloned().unwrap_or(starts);
-                Some(Selection { mode, plan, ..chosen })
-            }
+            PageContents::New(_) => self.daemons.new_selection(self.on, &self.new_defaults()),
         }
     }
 
@@ -4072,38 +4064,6 @@ impl Screen {
             conversation.borrow_mut().set_children(app, self.children_on(id.machine));
         }
         self.draw_over(app);
-    }
-
-    fn new_agent(&self, machine: Machine, new: &UnstartedThread) -> Option<String> {
-        let offered = self.offered(machine);
-        let offered = offered.as_ref();
-        let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
-        let known = |agent: &String| names.contains(agent);
-        let default = self.project_defaults(machine, &new.folder).model.map(|model| model.agent);
-        new.named
-            .clone()
-            .or_else(|| default.filter(known))
-            .or_else(|| Some(new.carried.as_ref()?.0.clone()))
-            .or_else(|| offered?.last_agent.clone().filter(known))
-            .or_else(|| names.first().cloned())
-    }
-
-    fn starts_on(&self, machine: Machine, agent: &str, folder: &str, carried: Option<&Selection>) -> Option<Selection> {
-        let offered = self.offered(machine)?;
-        if !offered.choosing.iter().any(|choosing| choosing == agent) {
-            return None;
-        }
-        let Defaults { model, mode } = self.project_defaults(machine, folder);
-        let own = model.filter(|model| model.agent == agent);
-        let own = own.map(|DefaultModel { model, options, .. }| Selection {
-            model: Some(model),
-            options,
-            ..Selection::default()
-        });
-        let remembered = || offered.remembered.get(agent).map(RememberedChoice::selection);
-        let started = own.or_else(|| carried.cloned()).or_else(remembered).unwrap_or_default();
-        let plan = carried.is_some_and(|carried| carried.plan);
-        Some(Selection { mode: mode.unwrap_or(offered.default_mode), plan, ..started })
     }
 
     fn project_defaults(&self, machine: Machine, folder: &str) -> Defaults {
@@ -4267,11 +4227,11 @@ impl Screen {
         }
     }
 
-    fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> UnstartedThread {
+    fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> NewThread {
         let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
         let agent = agent.filter(|agent| machine == self.on || offered(agent));
         let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
-        UnstartedThread::carried(agent, carried, folder)
+        NewThread::carried(agent, carried, folder)
     }
 
     fn linear_said(&mut self, app: &App, ticket: Ticket, answer: &lithium_protocol::LinearAnswer) {
@@ -4979,7 +4939,7 @@ impl Screen {
         }
     }
 
-    fn replace_shown(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: PageContents) -> PageContents {
+    fn replace_shown(&mut self, app: &App, leave: LeavePermit, machine: Machine, shown: Showing) {
         // Hidden first, so that what it tells the daemon as it goes reaches the daemon of its own thread.
         let dialog = self.over.dialog;
         let about = match dialog {
@@ -4999,7 +4959,14 @@ impl Screen {
             self.over.beneath = None;
             self.hide_column(beneath);
         }
-        let was = self.shown.replace(leave, shown);
+        let shown = match shown {
+            Showing::Thread(conversation) => PageContents::Thread(conversation),
+            Showing::New(new) => {
+                self.daemons.unsent_mut().open_new(*new);
+                PageContents::New(UnstartedThread::default())
+            }
+        };
+        self.shown.replace(leave, shown);
         self.fit_lane();
         // The menu's commands are one daemon's, though another machine may have a folder of the same path.
         if machine != self.on {
@@ -5021,7 +4988,6 @@ impl Screen {
             }
             self.draw_threads(app);
         }
-        was
     }
 
     /// The palette and the keys view hide what they went over as they go.
@@ -5169,7 +5135,8 @@ impl Screen {
                 let thread = conversation.thread();
                 (thread.folder.clone(), Some(thread.agent.clone()), Some(ProjectAt::new(self.on, thread.project)))
             }
-            PageContents::New(new) => {
+            PageContents::New(_) => {
+                let new = self.daemons.unsent().new_thread();
                 (new.folder.clone(), new.named.clone().or_else(|| Some(new.carried.as_ref()?.0.clone())), None)
             }
         }
@@ -5208,7 +5175,7 @@ impl Screen {
             Some(ListChoice::Open(id)) => self.open(app, id),
             Some(ListChoice::New { machine, agent, folder }) => {
                 let new = self.new_from_here(machine, agent, folder);
-                _ = self.show_page(app, machine, PageContents::New(new));
+                _ = self.show_page(app, machine, Showing::New(Box::new(new)));
             }
             Some(ListChoice::Defaults(project)) => return self.project_settings(app, project),
             Some(ListChoice::Back) => self.reveal(app),
@@ -5363,10 +5330,8 @@ impl Screen {
         let machine = id.machine;
         let Some(thread) = self.daemons.copy(id) else { return };
         let agent = thread.read().agent.clone();
-        let Some(EndedStart { then_new, folder, leave }) = self.shown.end_start() else {
-            self.daemons.started(id, None);
-            return self.show_child(app, id);
-        };
+        let Some(EndedStart { then_new, leave }) = self.shown.end_start() else { return self.show_child(app, id) };
+        let folder = self.daemons.unsent().new_thread().folder.clone();
         self.choice.reset();
         let children = self.children_on(machine);
         let conversation = Conversation::new(
@@ -5381,13 +5346,11 @@ impl Screen {
             self.visibility.chosen(),
         );
         self.body.add(&conversation.borrow().view);
-        self.replace_shown(app, leave, machine, PageContents::Thread(conversation));
+        self.replace_shown(app, leave, machine, Showing::Thread(conversation));
         self.reveal(app);
-        let selection = self.starts_on(machine, &agent, &folder, None);
-        self.daemons.started(id, selection);
         if then_new {
             let new = self.new_from_here(machine, Some(agent), folder);
-            if self.show_page(app, machine, PageContents::New(new)) {
+            if self.show_page(app, machine, Showing::New(Box::new(new))) {
                 self.note("Started in background.".to_owned());
             }
             self.refresh(app);
@@ -5463,11 +5426,8 @@ impl Screen {
                 match self.list.newest_in(id) {
                     Some(thread) => self.open(app, thread),
                     None => {
-                        if self.show_page(
-                            app,
-                            machine,
-                            PageContents::New(UnstartedThread::carried(agent, None, folder)),
-                        ) {
+                        if self.show_page(app, machine, Showing::New(Box::new(NewThread::carried(agent, None, folder))))
+                        {
                             self.list.choose_project(id);
                         }
                     }
@@ -5475,7 +5435,7 @@ impl Screen {
             }
             Some(PendingRequest::NoProject) => {
                 let new = self.new_from_here(machine, agent, folder);
-                if self.show_page(app, machine, PageContents::New(new)) {
+                if self.show_page(app, machine, Showing::New(Box::new(new))) {
                     self.list.choose_project(id);
                 }
             }
@@ -5486,11 +5446,13 @@ impl Screen {
     }
 
     fn project_gone(&mut self, app: &App, id: ProjectAt) {
-        let PageContents::New(UnstartedThread { named, carried, folder, .. }) = &*self.shown else { return };
-        if id.machine != self.on || self.list.project_in(id.machine, folder).is_none_or(|project| project.id != id.id) {
+        let Some(new) = self.new_shown() else { return };
+        if id.machine != self.on
+            || self.list.project_in(id.machine, &new.folder).is_none_or(|project| project.id != id.id)
+        {
             return;
         }
-        let (named, carried) = (named.clone(), carried.clone());
+        let (named, carried) = (new.named.clone(), new.carried.clone());
         let listed = self.over.column() == Some(Column::Threads);
         if self.show_home(app, Some(id), named, carried) && listed {
             self.show_list(app);
@@ -5503,11 +5465,11 @@ impl Screen {
         app: &App,
         besides: Option<ProjectAt>,
         named: Option<String>,
-        carried: Option<Box<(String, Option<Selection>)>>,
+        carried: Option<(String, Option<Selection>)>,
     ) -> bool {
         let home = self.home(besides);
         let (machine, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
-        let left = self.show_page(app, machine, PageContents::New(UnstartedThread::with(named, carried, folder)));
+        let left = self.show_page(app, machine, Showing::New(Box::new(NewThread::with(named, carried, folder))));
         if left {
             self.homing = home.is_none();
         }
@@ -5515,7 +5477,8 @@ impl Screen {
     }
 
     fn find_home(&mut self, app: &App) {
-        let PageContents::New(UnstartedThread { named, carried, folder, .. }) = &*self.shown else { return };
+        let Some(new) = self.new_shown() else { return };
+        let NewThread { named, carried, folder, .. } = &*new;
         if !self.homing || !self.over.is_none() || !self.box_empty() {
             return;
         }
@@ -5532,8 +5495,8 @@ impl Screen {
             return;
         };
         let alone = self.offered(machine).is_some_and(|offered| offered.scratch.as_ref() == Some(&folder));
-        let new = UnstartedThread::with(named.clone(), carried.clone(), folder);
-        if self.show_page(app, machine, PageContents::New(new)) {
+        let new = NewThread::with(named.clone(), carried.clone(), folder);
+        if self.show_page(app, machine, Showing::New(Box::new(new))) {
             self.homing = alone;
         }
     }
@@ -5718,28 +5681,17 @@ impl Screen {
             self.note(why);
             return self.refresh(app);
         }
-        let worktree = match &*self.shown {
-            PageContents::New(new) => {
-                self.choice.wanted().map(|wanted| NewWorktree { base: self.base_of(new), ..wanted })
-            }
-            PageContents::Thread(_) => None,
-        };
         let alone = self.alone();
         // A thread without a project is in none to come back to.
         let used = (!alone)
             .then(|| LastProject { machine: self.machines.paired_name(self.on), folder: self.project_here().0 });
+        self.follow_typed(app);
         self.daemons.unsent_mut().type_in(page_of(self.on, &self.shown), text);
-        // What a new thread starts on is settled as its first message is sent, and holds however often it is sent
-        // again.
-        let (agent, selection) = match &*self.shown {
-            PageContents::New(new) => (self.new_agent(self.on, new), self.selection()),
-            PageContents::Thread(_) => (None, None),
-        };
+        let defaults = self.new_defaults();
         // The library sends what is not taken, the connection having ended, again on the next.
         let sent = match self.shown.parts() {
             PageContentsMut::New(new) => {
-                let choice = StartChoice { folder: new.folder.clone(), agent, selection, worktree, alone };
-                self.daemons.start(self.on, choice).map(|()| new.start(how == SendMode::ThenNew))
+                self.daemons.start(self.on, defaults, alone).map(|()| new.start(how == SendMode::ThenNew))
             }
             PageContentsMut::Thread(conversation) => {
                 let (thread, running) = {
@@ -5801,7 +5753,7 @@ impl Screen {
     fn new_in_project(&mut self, app: &App) {
         let (folder, agent) = self.project_here();
         let new = self.new_from_here(self.on, agent, folder);
-        _ = self.show_page(app, self.on, PageContents::New(new));
+        _ = self.show_page(app, self.on, Showing::New(Box::new(new)));
     }
 
     fn resume(&mut self, app: &App, id: ThreadAt) {
@@ -6021,7 +5973,7 @@ impl Screen {
                 // it had no project.
                 let project = self.list.on(id.machine).project(thread.project);
                 let folder = project.map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
-                let new = PageContents::New(UnstartedThread::named(Some(thread.agent.clone()), folder));
+                let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box();
                 self.notes =
@@ -6192,7 +6144,7 @@ impl Screen {
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             Command::PreviousAgents if self.previous_open() => "Hide previous agents",
             _ if self.lists(command) => self.list.title(app, command),
-            Command::Worktree if self.choice.is_on() => "Start without a worktree",
+            Command::Worktree if self.wants_worktree() => "Start without a worktree",
             Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {
                 "Un-settle thread"
             }

@@ -1,12 +1,15 @@
 //! What the user typed that no daemon has taken: the draft of every box, on screen or not, the messages kept from
-//! threads no page can come back to, and the start of a new thread, which holds its first message until the thread is
-//! made. An app's box tells [`Unsent::type_in`] of each change and reads a draft as its box comes on screen; whatever
-//! else changes a draft is done here, and the app puts the draft back in its box.
+//! threads no page can come back to, the new thread's choices, and its start, which holds its first message until the
+//! thread is made. An app's box tells [`Unsent::type_in`] of each change and reads a draft as its box comes on screen;
+//! whatever else changes a draft is done here, and the app puts the draft back in its box.
 
 use crate::comments::{self, Comment, MessageContext, ThreadReference};
 use crate::drafts::{Drafts, SavedDraft};
 use crate::machine::{Machine, ThreadAt};
-use lithium_protocol::{ClientMessage, ItemId, NewWorktree, Selection, SendId, ThreadId, Upload};
+use crate::new_thread::NewThread;
+use lithium_protocol::{
+    ClientMessage, Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -111,15 +114,15 @@ pub enum Whose {
 
 /// What a new thread starts with, as the user sent its first message.
 #[derive(Clone, Debug, PartialEq)]
-pub struct StartChoice {
-    pub folder: String,
+pub(crate) struct StartChoice {
+    pub(crate) folder: String,
     /// `None` where the daemon has yet to list its agents, which then starts it on its first.
-    pub agent: Option<String>,
+    pub(crate) agent: Option<String>,
     /// `None` where its agent does not take the user's choice, or was not yet known.
-    pub selection: Option<Selection>,
-    pub worktree: Option<NewWorktree>,
+    pub(crate) selection: Option<Selection>,
+    pub(crate) worktree: Option<NewWorktree>,
     /// In no project, so that its first message goes with the start.
-    pub alone: bool,
+    pub(crate) alone: bool,
 }
 
 /// Held from the user sending a new thread's first message until the thread is made, asked again of each new
@@ -129,6 +132,8 @@ pub(crate) struct Start {
     pub(crate) machine: Machine,
     pub(crate) send_id: SendId,
     pub(crate) choice: StartChoice,
+    /// Its project's, as it was sent, for what it runs on where its agent's choices were not yet known.
+    pub(crate) defaults: Defaults,
     pub(crate) first_id: SendId,
     /// As typed, without its contexts.
     pub(crate) first: String,
@@ -154,6 +159,7 @@ struct Held {
 pub struct Unsent {
     drafts: HashMap<ThreadAt, Held>,
     new: Arc<Draft>,
+    new_thread: Arc<NewThread>,
     kept: Vec<KeptMessage>,
     pub(crate) starting: Option<Start>,
     saved: Drafts,
@@ -161,7 +167,8 @@ pub struct Unsent {
 
 impl Unsent {
     pub(crate) fn new(saved: Drafts) -> Self {
-        Self { drafts: HashMap::new(), new: Arc::default(), kept: Vec::new(), starting: None, saved }
+        let (new, new_thread) = (Arc::default(), Arc::default());
+        Self { drafts: HashMap::new(), new, new_thread, kept: Vec::new(), starting: None, saved }
     }
 
     /// The draft as it stands, which no later change alters; empty for a thread no copy is held of. A change made
@@ -294,11 +301,52 @@ impl Unsent {
         self.drafts.remove(&id).map(|held| Arc::unwrap_or_clone(held.draft)).unwrap_or_default()
     }
 
+    /// The choices as they stand, which no later change alters.
+    pub fn new_thread(&self) -> Arc<NewThread> {
+        self.new_thread.clone()
+    }
+
+    /// The page shows a new thread starting with `new`, whose box holds what it held.
+    pub fn open_new(&mut self, new: NewThread) {
+        self.new_thread = Arc::new(new);
+    }
+
+    pub(crate) fn change_new(&mut self, change: impl FnOnce(&mut NewThread)) {
+        change(Arc::make_mut(&mut self.new_thread));
+    }
+
+    pub fn choose_model(&mut self, agent: String, selection: Selection) {
+        self.change_new(|new| (new.named, new.choice) = (Some(agent), Some(selection)));
+    }
+
+    pub fn choose_mode(&mut self, mode: RuntimeMode) {
+        self.change_new(|new| new.mode = Some(mode));
+    }
+
+    pub fn choose_plan(&mut self, plan: bool) {
+        self.change_new(|new| new.plan = Some(plan));
+    }
+
+    pub fn choose_base(&mut self, branch: String) {
+        self.change_new(|new| new.base = Some(branch));
+    }
+
+    pub fn want_worktree(&mut self, worktree: bool) {
+        self.change_new(|new| new.worktree = worktree);
+    }
+
+    /// Of each change to the new worktree's branch as typed.
+    pub fn name_branch(&mut self, branch: &str) {
+        if self.new_thread.branch != branch {
+            self.change_new(|new| branch.clone_into(&mut new.branch));
+        }
+    }
+
     /// A new thread's page is left before the thread started, and what was typed on it is kept.
-    pub fn leave_new(&mut self, machine: Machine, on: Option<String>, folder: String, agent: Option<String>) {
+    pub(crate) fn leave_new(&mut self, machine: Machine, on: Option<String>, agent: Option<String>) {
         let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
         if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
-            let whose = Whose::Unstarted { machine, on, folder, agent };
+            let whose = Whose::Unstarted { machine, on, folder: self.new_thread.folder.clone(), agent };
             self.keep(KeptMessage { text, files, contexts, whose });
         }
     }

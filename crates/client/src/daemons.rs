@@ -11,14 +11,15 @@ use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport};
 use crate::machine::{self, Machine, Machines, MachinesChange, ThreadAt};
 use crate::models::Catalog;
+use crate::new_thread;
 use crate::request::Request;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    Account, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, RememberedChoice, RuntimeMode, Selection,
-    SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
+    Account, BranchList, ClientMessage, DaemonMessage, Defaults, GitStanding, ItemId, RememberedChoice, RuntimeMode,
+    Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -272,8 +273,7 @@ pub enum ReceiveOutcome {
     Another(ThreadAt, Box<Thread>),
     /// A thread followed when the link dropped that the daemon would not open again, for this reason.
     NotReopened(ThreadAt, String),
-    /// The new thread held in [`Unsent`] was made, and is followed; its first message waits for
-    /// [`Daemons::started`].
+    /// The new thread held in [`Unsent`] was made, and is followed, and its first message is handed to it.
     Started(ThreadAt),
     /// The daemon would not make the new thread, for this reason, and its first message is back in the new thread's
     /// box.
@@ -506,7 +506,10 @@ impl Daemons {
                     }
                 }
                 match asked {
-                    Some(Asked { awaited: Awaited::Start, .. }) => ReceiveOutcome::Started(id),
+                    Some(Asked { awaited: Awaited::Start, .. }) => {
+                        self.started(id);
+                        ReceiveOutcome::Started(id)
+                    }
                     Some(Asked { ticket, awaited: Awaited::SideChat(_, first) }) => {
                         if let Some(first) = first {
                             self.hand(id, first);
@@ -847,21 +850,66 @@ impl Daemons {
         }
     }
 
-    /// A new thread on `machine`, with what the new thread's box holds as its first message, held until the daemon
-    /// makes it and asked again of each new connection until then.
-    pub fn start(&mut self, machine: Machine, choice: StartChoice) -> io::Result<()> {
+    /// The agent the new thread would start on, on `machine`, with `defaults` its project's.
+    pub fn new_agent(&self, machine: Machine, defaults: &Defaults) -> Option<String> {
+        self.unsent.new_thread().agent(self.offered(machine).as_ref(), defaults)
+    }
+
+    /// What the new thread would run on, on `machine`, with `defaults` its project's.
+    pub fn new_selection(&self, machine: Machine, defaults: &Defaults) -> Option<Selection> {
+        self.unsent.new_thread().selection(self.offered(machine).as_ref(), defaults)
+    }
+
+    /// The branch the new thread's worktree would start from, on `machine`.
+    pub fn new_base(&self, machine: Machine) -> Option<String> {
+        let new = self.unsent.new_thread();
+        new.base(self.branches(machine, &new.folder).as_ref())
+    }
+
+    /// The new thread moves to `folder` on `machine`, keeping what was chosen of the agents its daemon runs.
+    pub fn move_new(&mut self, machine: Machine, folder: String) {
+        let offered = self.offered(machine);
+        let runs = |agent: &String| offered.as_ref().is_some_and(|offered| offered.agent_names.contains(agent));
+        self.unsent.change_new(|new| new.moved(folder, runs));
+    }
+
+    /// The new thread's page on `machine` is left before the thread started, and what was typed on it is kept, with
+    /// `defaults` its project's.
+    pub fn leave_new(&mut self, machine: Machine, defaults: &Defaults) {
+        let (agent, on) = (self.new_agent(machine, defaults), self.machines.paired_name(machine));
+        self.unsent.leave_new(machine, on, agent);
+    }
+
+    /// A new thread on `machine` as the user chose it, with what its box holds as its first message, held until the
+    /// daemon makes it and asked again of each new connection until then. `defaults` are its project's, and `alone`
+    /// says it is in none.
+    pub fn start(&mut self, machine: Machine, defaults: Defaults, alone: bool) -> io::Result<()> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
-        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
-        self.unsent.starting = Some(Start { machine, send_id, choice, first_id, first: text, files, contexts });
+        let new = self.unsent.new_thread();
+        // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
+        let choice = StartChoice {
+            folder: new.folder.clone(),
+            agent: self.new_agent(machine, &defaults),
+            selection: self.new_selection(machine, &defaults),
+            worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
+            alone,
+        };
+        let Draft { text: first, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        self.unsent.starting = Some(Start { machine, send_id, choice, defaults, first_id, first, files, contexts });
         self.ask_start(machine);
         Ok(())
     }
 
-    /// Of the thread [`ReceiveOutcome::Started`] made: it runs on the choice it was started with, or else on
-    /// `selection`, and its first message is handed to the daemon.
-    pub fn started(&mut self, id: ThreadAt, selection: Option<Selection>) {
-        let Some(Start { choice, first_id, first, files, contexts, .. }) = self.unsent.starting.take() else { return };
-        if let Some(selection) = choice.selection.or(selection) {
+    /// The thread made by the start held: it runs on the choice it was started with, or else on what its agent starts
+    /// on, and its first message is handed to the daemon.
+    fn started(&mut self, id: ThreadAt) {
+        let Some(Start { choice, defaults, first_id, first, files, contexts, .. }) = self.unsent.starting.take() else {
+            return;
+        };
+        let offered = self.offered(id.machine);
+        let agent = self.thread(id).map(|thread| thread.agent.clone());
+        let starts = || new_thread::starts_on(offered.as_ref()?, &agent?, &defaults, None);
+        if let Some(selection) = choice.selection.or_else(starts) {
             self.choose(id, selection);
         }
         let selection = self.chosen(id);

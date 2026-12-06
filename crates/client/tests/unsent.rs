@@ -2,14 +2,15 @@
 //! is sent, and what the daemon says is heard as the links would hear it.
 
 use lithium_client::comments::{Comment, MessageContext, QuotedLine};
-use lithium_client::daemons::{Daemons, ReceiveOutcome};
+use lithium_client::daemons::Daemons;
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Disconnected, Heard, Listener, Transport};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
-use lithium_client::unsent::{DraftOf, StartChoice};
+use lithium_client::new_thread::NewThread;
+use lithium_client::unsent::DraftOf;
 use lithium_protocol::machines::MachinesRequest;
-use lithium_protocol::{ClientMessage, DaemonMessage, SendId, Thread, ThreadId};
+use lithium_protocol::{ClientMessage, DaemonMessage, Defaults, SendId, Thread, ThreadId};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -56,14 +57,9 @@ impl Client {
         Self { daemons, inbox, sent }
     }
 
-    /// Heard, and taken as an app takes it, each thread the library says it started given its first message.
     fn hear(&mut self, heard: Heard) {
         _ = self.inbox.hear(Machine::HERE, heard);
-        while let Some(notice) = self.daemons.next(None) {
-            if let lithium_client::daemons::Notice::Said { outcome: ReceiveOutcome::Started(id), .. } = notice {
-                self.daemons.started(id, None);
-            }
-        }
+        while self.daemons.next(None).is_some() {}
     }
 }
 
@@ -78,15 +74,9 @@ impl Drop for Folder {
 #[test]
 fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_once_the_link_is_back() {
     let mut client = Client::new(Drafts::none());
+    client.daemons.unsent_mut().open_new(NewThread::named(Some("test".to_owned()), PROJECT.to_owned()));
     client.daemons.unsent_mut().type_in(DraftOf::New, "Hello");
-    let choice = StartChoice {
-        folder: PROJECT.to_owned(),
-        agent: Some("test".to_owned()),
-        selection: None,
-        worktree: None,
-        alone: false,
-    };
-    client.daemons.start(Machine::HERE, choice).unwrap();
+    client.daemons.start(Machine::HERE, Defaults::default(), false).unwrap();
     client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
     client.hear(Heard::Reconnected);
     client.hear(Heard::Said(Box::new(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) })));

@@ -1,7 +1,6 @@
 use crate::fit::columns;
 use crate::frame::Room;
 use crate::theme::{LEFT, RIGHT, Themed};
-use lithium_protocol::NewWorktree;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
@@ -13,7 +12,6 @@ pub struct WorktreeChoice {
     pub view: View,
     says: Text,
     branch: Input,
-    on: bool,
     room: Room,
 }
 
@@ -33,35 +31,30 @@ impl WorktreeChoice {
             .child(&says)
             .child(&branch);
         view.visible(false);
-        Self { view, says, branch, on: false, room: room.clone() }
-    }
-
-    pub fn is_on(&self) -> bool {
-        self.on
+        Self { view, says, branch, room: room.clone() }
     }
 
     pub fn has_keyboard(&self) -> bool {
         self.branch.is_focused()
     }
 
-    /// The row shows or goes before the focus moves, so that the branch can take the keyboard.
-    pub fn toggle(&mut self, message: &Textarea) {
-        self.on = !self.on;
-        self.view.visible(self.on);
-        if self.on { self.branch.focus() } else { message.focus() }
+    /// The row shows or goes, as the new thread wants a worktree or not, before the focus moves, so that the branch can
+    /// take the keyboard.
+    pub fn show(&self, on: bool, message: &Textarea) {
+        self.view.visible(on);
+        if on { self.branch.focus() } else { message.focus() }
     }
 
     pub fn switch(&self, message: &Textarea) {
         if self.has_keyboard() { message.focus() } else { self.branch.focus() }
     }
 
-    pub fn wanted(&self) -> Option<NewWorktree> {
-        let branch = self.branch.value().trim().to_owned();
-        self.on.then(|| NewWorktree { branch: Some(branch).filter(|branch| !branch.is_empty()), base: None })
+    /// As typed.
+    pub fn branch(&self) -> String {
+        self.branch.value()
     }
 
-    pub fn reset(&mut self) {
-        self.on = false;
+    pub fn reset(&self) {
         self.branch.set_value("");
         self.view.visible(false);
     }
