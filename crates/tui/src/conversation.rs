@@ -1936,8 +1936,7 @@ impl Conversation {
         self.links.is_some()
     }
 
-    /// While choosing among the steps or the links, the command whose key ends it, which alone reaches the
-    /// conversation then.
+    /// While choosing among the steps or the links, the command whose key ends it.
     pub fn ending(&self) -> Option<Command> {
         match () {
             () if self.chooses_steps() => Some(Command::Steps),

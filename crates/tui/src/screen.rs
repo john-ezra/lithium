@@ -22,7 +22,7 @@ use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
 use crate::issues::{self, Issues};
-use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
+use crate::keys::{self, Command, CommandEntry, CommandPlace, Hint, KeyResolution, Keys, PageOrder, Placed, Reach};
 use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, LauncherChoice, Offer};
 use crate::limits::{self, Form, LimitsText};
@@ -698,13 +698,13 @@ enum Seat {
 }
 
 /// Whether a command of the page runs from the list without the page taking the keys back first.
-fn keeps_the_list(command: Command) -> bool {
-    let column = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
-    column || keys::entry_of(command).reach.holds(Reach::LIST)
+fn keeps_the_list(entry: &CommandEntry) -> bool {
+    let column = matches!(entry.command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+    column || entry.reach.holds(Reach::LIST)
 }
 
-/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, or, while it is
-/// choosing, only the one that ends the choosing.
+/// The commands whose keys reach a pane while it has the keys: those the table says reach its kind, but, while it is
+/// choosing, as on the page, only the one that ends the choosing and those the page runs before it.
 struct Reaches {
     kind: Reach,
     ending: Option<Command>,
@@ -716,10 +716,9 @@ impl Reaches {
     }
 
     fn pane(&self, command: Command) -> bool {
-        match self.ending {
-            Some(ending) => command == ending,
-            None => keys::entry_of(command).reach.holds(self.kind),
-        }
+        let entry = keys::entry_of(command);
+        let held = self.ending.is_some_and(|ending| command != ending && entry.page_order != Some(PageOrder::First));
+        !held && entry.reach.holds(self.kind)
     }
 }
 
@@ -1747,20 +1746,18 @@ impl Screen {
         let listing = self.over.column() == Some(Column::Threads);
         let shown_by = dialog.and_then(|kind| self.dialogs.borrow().get(kind).opened_by());
         // The list's own key that gives the page back is among its commands.
-        let others =
-            keys::COMMANDS.iter().map(|entry| entry.command).filter(|command| listing && keeps_the_list(*command));
-        let commands: Vec<Command> = shown_by.into_iter().chain(others).collect();
+        let ours = |command| Some(command) == shown_by || (listing && keeps_the_list(keys::entry_of(command)));
         // A question the list asks takes every key itself.
         let asks = self.list.asks_the_user();
         let pressed = self.pressed(key, |command| match listing {
             // A key bound to one of the list's own commands after these is the list's.
             true => Some(self.works(app, command) && !(asks && self.leaves_the_list(command))),
-            false => commands.contains(&command).then_some(true),
+            false => ours(command).then_some(true),
         });
         let back = matches!(pressed, KeyResolution::Runs(command) if Some(command) == shown_by);
         if let KeyResolution::Runs(command) = pressed
             && !back
-            && (commands.contains(&command) || self.leaves_the_list(command))
+            && (ours(command) || self.leaves_the_list(command))
         {
             self.run(app, command);
             return true;
@@ -2001,7 +1998,10 @@ impl Screen {
     /// Whether a command of the page gives the page the keys back before it runs from the list.
     fn leaves_the_list(&self, command: Command) -> bool {
         let either = keys::entry_of(command).place == CommandPlace::PageOrList;
-        self.over.column() == Some(Column::Threads) && either && !self.lists(command) && !keeps_the_list(command)
+        self.over.column() == Some(Column::Threads)
+            && either
+            && !self.lists(command)
+            && !keeps_the_list(keys::entry_of(command))
     }
 
     fn in_terminal(&self) -> bool {

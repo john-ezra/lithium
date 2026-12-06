@@ -43,8 +43,7 @@ pub trait CompanionPane {
     /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
     fn kind(&self) -> Reach;
 
-    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing, which alone
-    /// reaches it then.
+    /// While it is choosing, as among a conversation's steps, the command whose key ends the choosing.
     fn ending(&self) -> Option<Command> {
         None
     }
