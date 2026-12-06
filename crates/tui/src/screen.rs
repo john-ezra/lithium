@@ -60,9 +60,9 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
-    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, Head, ItemId, ItemKind,
-    ModelList, OptionValue, OrganizeAction, Project, PullRequestLink, Reply, Selection, SendId, Task, TaskStatus,
-    TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
+    Action, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, ItemKind, ModelList,
+    OptionValue, OrganizeAction, Project, PullRequestLink, Reply, Selection, SendId, Task, TaskStatus, TerminalNumber,
+    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload, Writer,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -1927,7 +1927,6 @@ impl Screen {
             PageContents::New(_) => None,
         };
         let views = self.has_views();
-        let choosing = self.to_start();
         if self.lists(command) {
             let (folder, agent, project) = self.here();
             return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
@@ -1968,7 +1967,6 @@ impl Screen {
                 !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
             }
             Command::Git => thread.is_some() && !self.alone(),
-            Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
@@ -2164,7 +2162,6 @@ impl Screen {
                 self.list_chose(app, chosen);
             }
             Command::Git => self.show_actions(app),
-            Command::Branch => self.show_branch_picker(app),
             Command::Issues => self.show_issues(app, Issues::show),
             Command::Back | Command::Forward => {
                 if let Some(to) = self.step_to(command == Command::Back) {
@@ -3028,34 +3025,6 @@ impl Screen {
         })
     }
 
-    fn picks_branch(&self) -> bool {
-        let Some(new) = self.new_shown() else { return false };
-        let in_repository = matches!(self.head_of(&new), Some(GitStanding::At(_)));
-        self.offers_workspace() && in_repository && self.switching_of(&new).is_none()
-    }
-
-    fn show_branch_picker(&mut self, app: &App) {
-        let Some(new) = self.new_shown() else { return };
-        let base = self.wants_worktree();
-        let chosen = match (base, self.head_of(&new)) {
-            (true, _) => self.daemons.new_base(self.on),
-            (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch),
-            (false, _) => None,
-        };
-        self.cover(app, DialogKind::Branches);
-        self.dialogs.borrow_mut().branches.show(base, chosen);
-        self.ask_branches();
-        self.draw_over(app);
-    }
-
-    /// The strip names the branch as `shown` until the daemon has answered.
-    fn switch_folder(&mut self, app: &App, branch: String, shown: String, create: bool) {
-        self.reveal(app);
-        let Some(folder) = self.shown_folder() else { return };
-        self.daemons.switch(self.on, folder, branch, shown, create);
-        self.refresh(app);
-    }
-
     fn offers_workspace(&self) -> bool {
         self.model().offers_worktree()
     }
@@ -3707,13 +3676,6 @@ impl Screen {
                     self.open_settings(app, Some(section));
                 }
             }
-            DialogOutcome::Base(branch) => {
-                if matches!(*self.shown, PageContents::New(_)) {
-                    self.daemons.unsent_mut().choose_base(branch);
-                }
-                self.reveal(app);
-            }
-            DialogOutcome::Switch { branch, shown, create } => self.switch_folder(app, branch, shown, create),
             DialogOutcome::Act(act) => self.settings_act(app, act),
             DialogOutcome::Apart(apart) => self.show_apart(app, apart),
         }
@@ -6118,10 +6080,6 @@ impl DialogSurroundings for Screen {
 
     fn home(&self) -> Option<&str> {
         self.home.as_deref()
-    }
-
-    fn branches(&self) -> Option<BranchList> {
-        self.shown_folder().and_then(|folder| self.daemons.branches(self.on, &folder))
     }
 
     fn agents(&self) -> Option<(String, Lineage)> {

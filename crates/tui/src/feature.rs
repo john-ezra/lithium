@@ -17,7 +17,7 @@ use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{Action, ClientMessage, DaemonMessage, Project, Selection, Thread};
+use lithium_protocol::{Action, BranchList, ClientMessage, DaemonMessage, GitStanding, Project, Selection, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -185,6 +185,26 @@ impl<'a> Model<'a> {
     /// Whether the page shows a new thread that can start in a new worktree.
     pub fn offers_worktree(&self) -> bool {
         self.shown.is_none() && self.daemons.offers_worktree(self.on)
+    }
+
+    /// Where the folder on the page's machine stands in Git, as its daemon last said.
+    pub fn head(&self, folder: &str) -> Option<GitStanding> {
+        self.daemons.head(self.on, folder)
+    }
+
+    /// The branches of the folder on the page's machine.
+    pub fn branches(&self, folder: &str) -> Option<BranchList> {
+        self.daemons.branches(self.on, folder)
+    }
+
+    /// The branch the folder on the page's machine is moving to, by the name it shows by until the daemon answers.
+    pub fn switching(&self, folder: &str) -> Option<String> {
+        self.daemons.switching(self.on, folder)
+    }
+
+    /// The branch the new thread's worktree would start from.
+    pub fn new_base(&self) -> Option<String> {
+        self.daemons.new_base(self.on)
     }
 
     /// What the next message of the thread shown would run on, or what the new thread would.
