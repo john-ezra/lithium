@@ -679,6 +679,19 @@ impl Overlay {
     }
 }
 
+/// Whether the answer is one the daemon also tells every other client, unasked, so that what it tells is taken as told
+/// before the feature that asked hears it.
+fn tells_every_client(message: &DaemonMessage) -> bool {
+    matches!(
+        message,
+        DaemonMessage::Project { .. }
+            | DaemonMessage::ProjectRemoved { .. }
+            | DaemonMessage::Organized { .. }
+            | DaemonMessage::Deleted { .. }
+            | DaemonMessage::AccountChanged { .. }
+    )
+}
+
 /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
 #[derive(PartialEq, Eq)]
 struct Onward(Option<ThreadAt>);
@@ -1041,6 +1054,9 @@ impl Screen {
             ReceiveOutcome::Answered(ticket) => {
                 match ticket.and_then(|ticket| Some((ticket, self.asked.remove(&ticket)?))) {
                     Some((ticket, PendingRequest::Heard { by, .. })) => {
+                        if tells_every_client(message) {
+                            self.answer_to(app, machine, None, message);
+                        }
                         self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
                     }
                     asked => self.answer_to(app, machine, asked.map(|(_, asked)| asked), message),
@@ -1940,9 +1956,6 @@ impl Screen {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && (thread.is_none() || takes)
             }
-            Command::ThreadActionsCurrent => {
-                !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
-            }
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
             Command::Project => matches!(&*self.shown, PageContents::New(new) if new.starting().is_none()),
@@ -2074,15 +2087,6 @@ impl Screen {
                 self.show_list(app);
                 self.run(app, command);
             }
-            Command::ThreadActionsCurrent => {
-                if let Some(thread) = self.shown_id() {
-                    self.show_list(app);
-                    if self.list.mark(thread) {
-                        self.run(app, Command::ThreadActions);
-                        self.acting = self.list.asks_the_user();
-                    }
-                }
-            }
             Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone() {
@@ -2206,6 +2210,7 @@ impl Screen {
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
+            Command::ThreadActionsCurrent => self.shown_id().is_some_and(|thread| self.list.has_row(thread)),
             _ => false,
         }
     }
@@ -2220,6 +2225,15 @@ impl Screen {
             Command::ZoomPane => {
                 self.panes.zoom();
                 self.reveal(app);
+            }
+            Command::ThreadActionsCurrent => {
+                if let Some(thread) = self.shown_id() {
+                    self.show_list(app);
+                    if self.list.mark(thread) {
+                        self.run(app, Command::ThreadActions);
+                        self.acting = self.list.asks_the_user();
+                    }
+                }
             }
             _ => {}
         }
@@ -2398,6 +2412,7 @@ impl Screen {
                 }
                 Ask::Leave { thread, to } => self.go_on(app, thread, to),
                 Ask::Tell(thread, said) => self.tell(thread, &said),
+                Ask::Forget(started_by) => self.forget(started_by),
             }
         }
     }
@@ -5184,34 +5199,7 @@ impl Screen {
                     self.list.tell("Not added, as the daemon could not be reached.".to_owned());
                 }
             }
-            Some(ListChoice::Remove(project)) => {
-                if !self.remove_project(app, project) {
-                    self.list.tell("Not removed, as the daemon could not be reached.".to_owned());
-                }
-            }
-            Some(ListChoice::TurnIntoProject(thread, title)) => {
-                let asked = ClientMessage::ProjectFromThread { thread: thread.id };
-                if !self.ask_daemon(thread.machine, asked, PendingRequest::ProjectFromThread(title)) {
-                    self.list.tell("Not turned into a project, as the daemon could not be reached.".to_owned());
-                }
-            }
             Some(ListChoice::Run(command)) => return self.run(app, command),
-            Some(ListChoice::Ask(id)) => {
-                if !self.daemons.send(id.machine, ClientMessage::Worktree { thread: id.id }) {
-                    self.list.unasked();
-                }
-            }
-            Some(ListChoice::Delete { thread: id, remove_worktree }) => {
-                if self.ask_daemon(
-                    id.machine,
-                    ClientMessage::Delete { thread: id.id, remove_worktree },
-                    PendingRequest::Delete(id.id),
-                ) {
-                    self.list.deleting(id, remove_worktree);
-                } else {
-                    self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
-                }
-            }
             None => {}
         }
         self.list_changed(app);
@@ -5408,7 +5396,6 @@ impl Screen {
                     self.list.choose_project(id);
                 }
             }
-            Some(PendingRequest::ProjectFromThread(title)) => self.list.turned(app, &title),
             _ => {}
         }
         self.list_changed(app);
@@ -5527,9 +5514,6 @@ impl Screen {
                     (_, Some(DialogKind::Search)) => self.dialogs.borrow_mut().search.tell(said),
                     _ => self.note(said),
                 }
-            }
-            PendingRequest::ProjectFromThread(_) => {
-                self.list.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));
             }
             PendingRequest::SetDefaults => {
                 self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
@@ -5965,7 +5949,6 @@ impl Screen {
             | PendingRequest::SideChat(_)
             | PendingRequest::AddProject(_)
             | PendingRequest::NoProject
-            | PendingRequest::ProjectFromThread(_)
             | PendingRequest::SetDefaults
             | PendingRequest::SetActions = asked
             {

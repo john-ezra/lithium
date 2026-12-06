@@ -26,7 +26,6 @@ pub enum PendingRequest {
     SetDefaults,
     SetActions,
     RemoveProject(ProjectId),
-    ProjectFromThread(String),
     ChangeAccount,
 }
 

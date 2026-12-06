@@ -16,7 +16,7 @@ use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
-use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
+use lithium_protocol::{ClientMessage, DaemonMessage, SendId, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -172,6 +172,8 @@ pub enum Ask {
     },
     /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
     Tell(ThreadAt, String),
+    /// What is kept for a thread deleted, named by the message that started it, goes: its draft and its panes.
+    Forget(SendId),
 }
 
 /// Lent to a feature for one call.

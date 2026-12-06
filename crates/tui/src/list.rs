@@ -45,21 +45,14 @@ pub enum ListChoice {
         folder: String,
     },
     Back,
-    Ask(ThreadAt),
-    Delete {
-        thread: ThreadAt,
-        remove_worktree: bool,
-    },
     Add {
         machine: Machine,
         folder: String,
     },
-    Remove(ProjectAt),
     Defaults(ProjectAt),
     LeftArchive,
     /// The command is the list's, and runs as every feature's does, through the shell.
     Run(Command),
-    TurnIntoProject(ThreadAt, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +81,10 @@ enum Awaiting {
         leaving: Option<Vec<ThreadAt>>,
     },
     RenameProject,
+    Delete(ThreadAt),
+    RemoveProject(ProjectAt),
+    /// With the thread's title, which the project takes.
+    TurnIntoProject(String),
 }
 
 /// What can be done to the thread under the mark, which goes when the mark leaves it.
@@ -1123,7 +1120,7 @@ impl List {
         }
     }
 
-    pub fn deleting(&mut self, thread: ThreadAt, remove_worktree: bool) {
+    fn deleting(&mut self, thread: ThreadAt, remove_worktree: bool) {
         let summary = self.threads.get(&thread);
         let title = summary.map(|thread| thread.title.clone()).unwrap_or_default();
         let started_by = summary.and_then(|thread| thread.started_by);
@@ -1143,7 +1140,7 @@ impl List {
         started_by
     }
 
-    pub fn unasked(&mut self) {
+    fn unasked(&mut self) {
         self.confirming = None;
         self.tell("Not deleted, as the daemon could not be reached.".to_owned());
     }
@@ -1270,7 +1267,7 @@ impl List {
         project.and_then(|project| self.key_of(project)) == Some(GroupKey::NoProject)
     }
 
-    pub fn turned(&mut self, app: &App, title: &str) {
+    fn turned(&mut self, app: &App, title: &str) {
         self.say(format!("Project created: {}", one_line(app, title)));
     }
 
@@ -1372,7 +1369,8 @@ impl List {
 
     pub fn key(&mut self, app: &App, key: &KeyEvent, here: &PageContext, cx: &mut dyn Context) -> Option<ListChoice> {
         if self.confirming.is_some() {
-            return self.confirm(key);
+            self.confirm(app, key, cx);
+            return None;
         }
         if let Some(asking) = self.asking.take() {
             return self.answered(app, key, asking, here, cx);
@@ -1484,13 +1482,6 @@ impl List {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
             Command::Defaults => shown && project,
-            Command::TurnIntoProject => {
-                let moves =
-                    |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
-                shown && self.chosen_thread(app).is_some_and(moves)
-            }
-            Command::Delete => thread.is_some() || (shown && project),
-            Command::ThreadActions => thread.is_some(),
             Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
             command if entry_of(command).owner == Owner::List => self.offers(app, command),
             _ => false,
@@ -1512,6 +1503,13 @@ impl List {
             Command::ArchiveSettled => shown && !self.on_shelf().is_empty(),
             Command::Unread => shown && allows(Action::MarkUnread),
             Command::Unarchive => self.archive && allows(Action::Unarchive),
+            Command::TurnIntoProject => {
+                let moves =
+                    |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
+                shown && self.chosen_thread(app).is_some_and(moves)
+            }
+            Command::Delete => thread.is_some() || (shown && project),
+            Command::ThreadActions => thread.is_some(),
             _ => false,
         }
     }
@@ -1562,30 +1560,17 @@ impl List {
             (Command::Defaults, Some(Spot::Project(key))) => {
                 Some(ListChoice::Defaults(self.acts_on(key, here.machine)?.0))
             }
-            (Command::TurnIntoProject, Some(Spot::Thread(id))) => {
-                Some(ListChoice::TurnIntoProject(id, self.threads.get(&id)?.title.clone()))
-            }
-            (Command::ThreadActions, Some(Spot::Thread(thread))) => {
-                let on = *self.actions(app, here).first()?;
-                self.asking = Some(ListPrompt::Actions(ThreadActionsMenu { thread, on }));
-                None
-            }
-            (Command::Delete, Some(Spot::Thread(id))) => self.ask_delete(app, Target::Thread(id)),
-            (Command::Delete, Some(Spot::Project(key))) => {
-                let (id, _) = self.acts_on(key, here.machine)?;
-                self.ask_delete(app, Target::Project(id))
-            }
             _ => None,
         }
     }
 
-    fn actions(&self, app: &App, here: &PageContext) -> Vec<Command> {
-        ACTIONS.iter().copied().filter(|command| self.works(app, *command, here)).collect()
+    fn actions(&self, app: &App) -> Vec<Command> {
+        ACTIONS.iter().copied().filter(|command| self.offers(app, *command)).collect()
     }
 
     /// The command chosen runs as its key would, the menu gone.
     fn act(&mut self, app: &App, key: &KeyEvent, actions: ThreadActionsMenu, here: &PageContext) -> Option<ListChoice> {
-        let offered = self.actions(app, here);
+        let offered = self.actions(app);
         let bindings = self.bindings.clone();
         let entry = |command| offered.contains(&command).then_some(true);
         if let KeyResolution::Runs(command) = bindings.borrow().pressed(key, CommandPlace::List, entry, |_| false) {
@@ -1603,9 +1588,10 @@ impl List {
         None
     }
 
-    fn ask_delete(&mut self, app: &App, target: Target) -> Option<ListChoice> {
+    fn ask_delete(&mut self, app: &App, target: Target, cx: &mut dyn Context) {
         let offer = match target {
-            Target::Thread(id) if self.threads.get(&id)?.worktree => Offer::Asking,
+            Target::Thread(id) if self.threads.get(&id).is_some_and(|thread| thread.worktree) => Offer::Asking,
+            Target::Thread(id) if !self.threads.contains_key(&id) => return,
             _ => Offer::Nothing,
         };
         let confirmation = Confirmation { target, offer, showing: None };
@@ -1620,13 +1606,16 @@ impl List {
             self.tell(too_small(&confirmation));
         } else {
             let asks = match (target, &confirmation.offer) {
-                (Target::Thread(id), Offer::Asking) => Some(ListChoice::Ask(id)),
+                (Target::Thread(id), Offer::Asking) => Some(id),
                 _ => None,
             };
             self.confirming = Some(confirmation);
-            return asks;
+            if let Some(id) = asks
+                && !cx.send(id.machine, ClientMessage::Worktree { thread: id.id })
+            {
+                self.unasked();
+            }
         }
-        None
     }
 
     /// With none up, this one alone, so that what is typed is refused as unsent.
@@ -1797,28 +1786,27 @@ impl List {
 
     /// Ctrl+Y and Ctrl+W are never text. Either pressed before the confirmation is armed keeps the thread, so a key
     /// held down from then finds nothing to confirm.
-    fn confirm(&mut self, key: &KeyEvent) -> Option<ListChoice> {
+    fn confirm(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) {
         if key.kind == KeyEventKind::Repeat {
-            return None;
+            return;
         }
-        let confirmation = self.confirming.take()?;
+        let Some(confirmation) = self.confirming.take() else { return };
         let armed = confirmation.showing.as_ref().is_some_and(|showing| showing.armed.get());
         let (named, remove_worktree) = match confirmation.offer {
             _ if key.matches("ctrl+y") => ("ctrl+y", false),
             Offer::Worktree(_) if key.matches("ctrl+w") => ("ctrl+w", true),
-            _ => return None,
+            _ => return,
         };
         if armed {
-            return Some(match confirmation.target {
-                Target::Thread(thread) => ListChoice::Delete { thread, remove_worktree },
-                Target::Project(project) => ListChoice::Remove(project),
-            });
+            return match confirmation.target {
+                Target::Thread(thread) => self.ask_deletion(thread, remove_worktree, cx),
+                Target::Project(project) => self.ask_removal(app, project, cx),
+            };
         }
         let acts = if confirmation.is_removal() { "removes" } else { "deletes" };
         let early =
             format!("Kept: {named} {acts} only once the question has shown for half a second, and names itself then.");
         self.said = Some(StatusLine { text: early, refusing: false });
-        None
     }
 
     fn arm(&self, app: &App, showing: &Showing, named: &'static [Hint]) {
@@ -2205,7 +2193,7 @@ impl List {
         let bindings = self.bindings.borrow();
         let works = |command: Command| self.works(app, command, here);
         let entries: Vec<(Command, &'static str, String)> = self
-            .actions(app, here)
+            .actions(app)
             .into_iter()
             .map(|command| (command, self.title(app, command), bindings.key_of(command, works).unwrap_or_default()))
             .collect();
@@ -2683,7 +2671,7 @@ impl List {
         }
     }
 
-    fn act_on(&mut self, id: ThreadAt, command: Command, cx: &mut dyn Context) {
+    fn act_on(&mut self, app: &App, id: ThreadAt, command: Command, cx: &mut dyn Context) {
         let Some(thread) = self.threads.get(&id) else { return };
         let change = match command {
             Command::Pin if thread.place.pinned.is_some() => OrganizeAction::Unpin,
@@ -2695,6 +2683,21 @@ impl List {
                 let title = thread.title.clone();
                 return self.ask(ListPrompt::Name(Target::Thread(id)), &title);
             }
+            Command::TurnIntoProject => {
+                let title = thread.title.clone();
+                match cx.ask(id.machine, ClientMessage::ProjectFromThread { thread: id.id }) {
+                    Some(ticket) => _ = self.awaiting.insert(ticket, Awaiting::TurnIntoProject(title)),
+                    None => self.tell("Not turned into a project, as the daemon could not be reached.".to_owned()),
+                }
+                return;
+            }
+            Command::ThreadActions => {
+                if let Some(on) = self.actions(app).first().copied() {
+                    self.asking = Some(ListPrompt::Actions(ThreadActionsMenu { thread: id, on }));
+                }
+                return;
+            }
+            Command::Delete => return self.ask_delete(app, Target::Thread(id), cx),
             Command::Retitle => {
                 return self.send(id, ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated", cx);
             }
@@ -2709,6 +2712,26 @@ impl List {
     fn send(&mut self, id: ThreadAt, message: ClientMessage, unsent: &str, cx: &mut dyn Context) {
         if !cx.send(id.machine, message) {
             self.tell(format!("{unsent}, as the daemon could not be reached."));
+        }
+    }
+
+    fn ask_deletion(&mut self, thread: ThreadAt, remove_worktree: bool, cx: &mut dyn Context) {
+        match cx.ask(thread.machine, ClientMessage::Delete { thread: thread.id, remove_worktree }) {
+            Some(ticket) => {
+                self.awaiting.insert(ticket, Awaiting::Delete(thread));
+                self.deleting(thread, remove_worktree);
+            }
+            None => self.tell("Not deleted, as the daemon could not be reached.".to_owned()),
+        }
+    }
+
+    fn ask_removal(&mut self, app: &App, project: ProjectAt, cx: &mut dyn Context) {
+        match cx.ask(project.machine, ClientMessage::RemoveProject { project: project.id }) {
+            Some(ticket) => {
+                self.awaiting.insert(ticket, Awaiting::RemoveProject(project));
+                self.removing(app, project);
+            }
+            None => self.tell("Not removed, as the daemon could not be reached.".to_owned()),
         }
     }
 
@@ -2757,12 +2780,16 @@ impl Feature for List {
                 let title = project.title.clone();
                 self.ask(ListPrompt::Name(Target::Project(id)), &title);
             }
-            (command, Some(Spot::Thread(id))) => self.act_on(id, command, cx),
+            (Command::Delete, Some(Spot::Project(key))) => {
+                let Some((id, _)) = self.acts_on(key, cx.model().on()) else { return };
+                self.ask_delete(app, Target::Project(id), cx);
+            }
+            (command, Some(Spot::Thread(id))) => self.act_on(app, id, command, cx),
             _ => {}
         }
     }
 
-    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(awaited) = self.awaiting.remove(&ticket) else { return };
         match (awaited, answer) {
             (Awaiting::Organize { thread, change, leaving }, Answer::Said(DaemonMessage::Organized { thread: id }))
@@ -2786,14 +2813,42 @@ impl Feature for List {
                     self.shelved();
                 }
             }
-            (Awaiting::RenameProject, Answer::Said(DaemonMessage::Project { project })) => {
-                self.update_project(machine, project.clone());
-            }
             (Awaiting::RenameProject, Answer::Said(DaemonMessage::Refused { reason })) => {
                 self.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
             }
             (Awaiting::RenameProject, Answer::Dropped) => {
                 self.tell(format!("Cannot rename it: {}", shown_reason(app, DROPPED)));
+            }
+            (Awaiting::Delete(thread), Answer::Said(DaemonMessage::Deleted { thread: id, not_removed }))
+                if *id == thread.id =>
+            {
+                if let Some(started_by) = self.deleted(app, thread, not_removed.as_deref()) {
+                    cx.queue(Ask::Forget(started_by));
+                }
+            }
+            (Awaiting::Delete(thread), Answer::Said(DaemonMessage::Deleted { .. })) => self.not_deleted(thread),
+            (Awaiting::Delete(thread), Answer::Said(DaemonMessage::Refused { reason })) => {
+                self.not_deleted(thread);
+                self.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
+            }
+            (Awaiting::RemoveProject(id), Answer::Said(DaemonMessage::ProjectRemoved { project }))
+                if *project == id.id =>
+            {
+                self.removed(id);
+            }
+            (Awaiting::RemoveProject(id), Answer::Said(DaemonMessage::ProjectRemoved { .. })) => {
+                self.not_removed(id);
+            }
+            (Awaiting::RemoveProject(id), Answer::Said(DaemonMessage::Refused { reason })) => {
+                self.not_removed(id);
+                self.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
+            }
+            (Awaiting::TurnIntoProject(title), Answer::Said(DaemonMessage::Project { .. })) => self.turned(app, &title),
+            (Awaiting::TurnIntoProject(_), Answer::Said(DaemonMessage::Refused { reason })) => {
+                self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));
+            }
+            (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
+                self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
             }
             _ => {}
         }
