@@ -1,16 +1,18 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogRequest, DialogSurroundings};
-use crate::feature::{self, Ask, Context, Feature};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{self, Answer, Ask, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
+use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_protocol::{
-    Action, ClientMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
+    Action, ClientMessage, DaemonMessage, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options,
     RememberedChoice, RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
@@ -175,6 +177,8 @@ pub struct Chooser {
     room: Room,
     /// The project whose defaults show.
     defaults: Option<ProjectAt>,
+    /// The tickets that a project's defaults set come back under.
+    setting: Vec<Ticket>,
     /// The command that asked for the chooser, which lists what it chooses once it covers the page.
     opening: Option<Command>,
 }
@@ -209,6 +213,7 @@ impl Chooser {
             window,
             room: room.clone(),
             defaults: None,
+            setting: Vec::new(),
             opening: None,
         }
     }
@@ -629,7 +634,7 @@ impl Dialog for Chooser {
             Some(ChooserChoice::Defaults(defaults)) => {
                 let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
                 let set = ClientMessage::SetProjectDefaults { project: project.id, defaults };
-                around.ask_awaiting(project.machine, set, DialogRequest::SetDefaults);
+                self.setting.extend(around.ask(project.machine, set));
                 DialogOutcome::Took
             }
             None => DialogOutcome::Took,
@@ -695,6 +700,17 @@ impl Feature for Chooser {
             }
             _ => {}
         }
+    }
+
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(at) = self.setting.iter().position(|asked| *asked == ticket) else { return };
+        self.setting.remove(at);
+        let reason = match answer {
+            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
+            Answer::Dropped => DROPPED,
+            _ => return,
+        };
+        cx.queue(Ask::ListSays(format!("Cannot set its defaults: {}", shown_reason(app, reason))));
     }
 }
 

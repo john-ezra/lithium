@@ -75,12 +75,28 @@ pub struct Model<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
+    starting: bool,
+    listed: Option<Listed>,
+}
+
+/// What the projects list shows, where it has the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed {
+    /// The projects and their threads, with the project whose row is chosen, if a project's is.
+    Projects(Option<ProjectAt>),
+    Archive,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
     pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys }
+        Self { daemons, on, shown, has_keys, starting: false, listed: None }
+    }
+
+    /// As the screen stands besides the thread shown: whether the page's new thread is starting, and what the list
+    /// shows where it has the keys.
+    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
+        Self { starting, listed, ..self }
     }
 
     /// As asked of a feature acting on a thread on another machine than the page's.
@@ -100,6 +116,20 @@ impl<'a> Model<'a> {
     /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
         self.has_keys
+    }
+
+    /// Whether the page's new thread is starting, holding its first message.
+    pub fn starting(&self) -> bool {
+        self.starting
+    }
+
+    pub fn listed(&self) -> Option<Listed> {
+        self.listed
+    }
+
+    /// Whether this client asked to remove the project, and the daemon has yet to answer.
+    pub fn removing(&self, project: ProjectAt) -> bool {
+        self.daemons.removing(project)
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -261,6 +291,10 @@ pub enum Ask {
     /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
     /// there, and else the page shows the project's newest thread, or a new thread in it.
     Enter(ProjectAt),
+    /// The chooser shows over what shows, choosing the project's defaults for its new threads.
+    ChooseDefaults(ProjectAt),
+    /// The projects list says this, as it does what it was told of its own.
+    ListSays(String),
     /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
     /// thread's page follows once it has.
     Start {
@@ -339,6 +373,14 @@ pub trait Context {
         self.queue(Ask::Hear(ticket, Some(machine)));
     }
 
+    /// As [`Context::ask`], and the project shows as being removed, wherever it is read, until the daemon answers.
+    /// `named` is the name it shows by, which the removal is said under.
+    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
+        let ticket = self.model().daemons.remove_project(project, named)?;
+        self.queue(Ask::Hear(ticket, Some(project.machine)));
+        Some(ticket)
+    }
+
     /// Asks this machine's daemon about the group, on a connection of its own.
     fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
         let ticket = self.model().daemons.ask_machines(asked);
@@ -373,13 +415,20 @@ pub struct Lent<'a> {
     on: Machine,
     shown: Option<ThreadAt>,
     has_keys: bool,
+    starting: bool,
+    listed: Option<Listed>,
     asks: Vec<Ask>,
 }
 
 impl<'a> Lent<'a> {
     /// As [`Model::new`].
     pub fn new(daemons: &'a mut Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys, asks: Vec::new() }
+        Self { daemons, on, shown, has_keys, starting: false, listed: None, asks: Vec::new() }
+    }
+
+    /// As [`Model::standing`].
+    pub fn standing(self, starting: bool, listed: Option<Listed>) -> Self {
+        Self { starting, listed, ..self }
     }
 
     pub fn done(self) -> Vec<Ask> {
@@ -389,7 +438,7 @@ impl<'a> Lent<'a> {
 
 impl Context for Lent<'_> {
     fn model(&self) -> Model<'_> {
-        Model::new(self.daemons, self.on, self.shown, self.has_keys)
+        Model::new(self.daemons, self.on, self.shown, self.has_keys).standing(self.starting, self.listed)
     }
 
     fn daemons(&mut self) -> &mut Daemons {

@@ -1,6 +1,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -12,9 +13,11 @@ use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use lithium_client::daemons::Ticket;
+use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_protocol::{
-    ClientMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
+    ClientMessage, DaemonMessage, NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId,
+    ScheduledTask,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -278,12 +281,12 @@ impl Schedules {
         }
     }
 
-    pub fn acted(&mut self, ticket: Ticket, refused: Option<&str>) {
-        let what = self.asked.remove(&ticket);
+    fn acted(&mut self, ticket: Ticket, refused: Option<&str>) {
+        let Some(what) = self.asked.remove(&ticket) else { return };
         let adding = self.adding.as_ref().and_then(|form| form.sent) == Some(ticket);
         match refused {
             Some(reason) => {
-                self.said = Some(format!("{}: {reason}", what.unwrap_or("Not done")));
+                self.said = Some(format!("{what}: {reason}"));
                 if let Some(form) = self.adding.as_mut().filter(|_| adding) {
                     form.sent = None;
                 }
@@ -853,6 +856,26 @@ impl Dialog for Schedules {
         let machine = around.machine_named(app, self.on);
         let now = around.now().saturating_mul(1_000);
         Schedules::draw(self, app, &projects, machine.as_deref(), now, around.down());
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+/// It owns no command yet, but hears what came of each act it asked, a link dropped first among them.
+impl Feature for Schedules {
+    fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
+        let refused = match answer {
+            Answer::Said(DaemonMessage::ScheduleActed { refused }) => refused.as_deref(),
+            Answer::Dropped => Some(DROPPED),
+            _ => return,
+        };
+        self.acted(ticket, refused);
     }
 }
 

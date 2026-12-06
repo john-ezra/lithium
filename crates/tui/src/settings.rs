@@ -2,19 +2,21 @@ use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::fit::{cut_end, one_line};
+use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
+use crate::feature::{Answer, Ask, Context, Feature, Listed, Model};
+use crate::fit::{cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::list::{List, REMOVE_KEYS};
+use crate::list::{List, REMOVE_DROPPED, REMOVE_KEYS};
 use crate::notify;
 use crate::theme;
 use crate::visibility::Visibility;
 use crate::window::Window;
+use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::models::Catalog;
-use lithium_protocol::{Account, DefaultModel, Defaults, Project, RuntimeMode, Writer};
+use lithium_protocol::{Account, DaemonMessage, DefaultModel, Defaults, Project, RuntimeMode, Writer};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -225,6 +227,8 @@ pub struct Settings {
     room: Room,
     /// Whether the projects list had the keys as Settings opened, which it gives them back to.
     from_list: bool,
+    /// The tickets the removals asked are answered under.
+    removals: Vec<Ticket>,
 }
 
 impl Settings {
@@ -252,6 +256,7 @@ impl Settings {
             window,
             room: room.clone(),
             from_list: false,
+            removals: Vec::new(),
         }
     }
 
@@ -558,9 +563,15 @@ impl Dialog for Settings {
         self.view.visible(false);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let chosen = Settings::key(self, app, key, back);
-        self.chose(chosen)
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        match Settings::key(self, app, key, back) {
+            Some(SettingsChoice::Act(Act::Remove(project))) => {
+                let named = around.list().named(app, project);
+                self.remove(project, named, around);
+                DialogOutcome::Draw
+            }
+            chosen => self.chose(chosen),
+        }
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
@@ -571,6 +582,73 @@ impl Dialog for Settings {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         Settings::draw(self, app, &around.held(app), around.list());
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Settings {
+    fn remove(&mut self, project: ProjectAt, named: String, cx: &mut dyn Context) {
+        match cx.remove_project(project, named) {
+            Some(ticket) => self.removals.push(ticket),
+            None => self.tell("Not removed, as the daemon could not be reached."),
+        }
+    }
+}
+
+/// Settings opens over the page, and over the projects list where that has the keys, which it gives back on closing.
+impl Feature for Settings {
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        match command {
+            Command::Defaults => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
+            _ => !model.starting(),
+        }
+    }
+
+    /// The archive's keys name only what acts on what it shows.
+    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
+        let named = model.listed() != Some(Listed::Archive) && self.available(app, command, model);
+        named.then(|| crate::keys::entry_of(command).hint)
+    }
+
+    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+        let listed = cx.model().listed();
+        match (command, listed) {
+            (Command::Defaults, Some(Listed::Projects(Some(project)))) => {
+                self.open(Section::Projects, true);
+                self.enter(Section::Projects);
+                self.choose(Act::Project(project));
+                cx.cover(DialogKind::Settings);
+                cx.queue(Ask::ChooseDefaults(project));
+            }
+            (Command::Settings, _) => {
+                self.open(Section::General, listed.is_some());
+                cx.cover(DialogKind::Settings);
+            }
+            _ => {}
+        }
+    }
+
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(at) = self.removals.iter().position(|asked| *asked == ticket) else { return };
+        self.removals.remove(at);
+        let reason = match answer {
+            Answer::Said(DaemonMessage::Refused { reason }) => reason,
+            Answer::Dropped => return cx.queue(Ask::ListSays(REMOVE_DROPPED.to_owned())),
+            // Removed, the shell has taken it as told and said so.
+            _ => return,
+        };
+        let said = format!("Cannot remove it: {}", shown_reason(app, reason));
+        if cx.model().has_keys() {
+            self.tell(&said);
+        }
+        cx.queue(Ask::ListSays(said));
     }
 }
 
