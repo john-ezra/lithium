@@ -6,10 +6,12 @@
 //! the feature has returned, since the feature is held while it runs.
 //!
 //! A command runs in the feature where the keys are, but an answer goes back to the feature that asked, wherever the
-//! keys have gone since: the shell files each asking under the feature it lent the context to.
+//! keys have gone since: the shell files each asking under the feature it lent the context to. Dialogs and panes act
+//! through a context too, as they take keys and clicks.
 
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
+use crate::links::Target;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
@@ -23,7 +25,7 @@ pub enum Owner {
     Screen,
     /// The layout of the page and its panes, which is the shell's own.
     Shell,
-    /// The conversation the keys are in: a side chat's whose pane has them, and else the page's.
+    /// The pane with the keys, where it lists the command, and else the page's conversation.
     Conversation,
     /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
@@ -70,13 +72,27 @@ pub struct Model<'a> {
     daemons: &'a Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
-    has_keys: bool,
+    keys: Keyed,
+}
+
+/// Where the keys are, as told to the feature asked.
+#[derive(Clone, Copy, Default)]
+pub struct Keyed {
+    /// The feature asked has them, and nothing covers it.
+    pub here: bool,
+    /// A pane beside the page has them, or has them again once the projects list goes; none does under a dialog.
+    pub pane: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
-        Self { daemons, on, shown, has_keys }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, keys: Keyed) -> Self {
+        Self { daemons, on, shown, keys }
+    }
+
+    /// As asked of a feature acting on a thread on another machine than the page's.
+    pub fn at(self, on: Machine) -> Self {
+        Self { on, ..self }
     }
 
     pub fn on(&self) -> Machine {
@@ -88,10 +104,13 @@ impl<'a> Model<'a> {
         self.shown
     }
 
-    /// Whether the feature asked has the keys, beneath the list or a dialog where one shows, as it has them again once
-    /// that goes.
+    /// Whether the feature asked has the keys, with nothing covering it.
     pub fn has_keys(&self) -> bool {
-        self.has_keys
+        self.keys.here
+    }
+
+    pub fn pane_has_keys(&self) -> bool {
+        self.keys.pane
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -111,6 +130,11 @@ impl<'a> Model<'a> {
         self.daemons.thread(id)
     }
 
+    /// Whether the thread is being rewound, asked from here.
+    pub fn rewinding(&self, id: ThreadAt) -> bool {
+        self.daemons.rewinding(id)
+    }
+
     /// Whether something sent to the thread has yet to show the daemon took it.
     pub fn unsettled(&self, id: ThreadAt) -> bool {
         self.daemons.unsettled(id)
@@ -123,8 +147,24 @@ pub enum Ask {
     /// closes.
     Close,
     Cover(DialogKind),
+    /// The page shows the thread, opening it.
+    Open(ThreadAt),
+    /// The thread shows in a pane beside the page.
+    OpenBeside(ThreadAt),
     /// The page shows the thread, which the daemons hold a copy of.
     Show(ThreadAt),
+    /// A link chosen: shown beside the thread, or with `elsewhere` in the user's editor or browser.
+    Follow {
+        target: Target,
+        elsewhere: bool,
+    },
+    /// Find opens under the page's conversation.
+    Find,
+    /// The thread goes on the page's message box as a reference to read, and the page takes the keys.
+    Refer {
+        thread: ThreadAt,
+        title: String,
+    },
     /// Said on the page, under its bar.
     Note(String),
     /// What the page's message box holds changed, as though typed.
@@ -185,6 +225,10 @@ pub trait Context {
         self.queue(Ask::Cover(dialog));
     }
 
+    fn open(&mut self, thread: ThreadAt) {
+        self.queue(Ask::Open(thread));
+    }
+
     fn show(&mut self, thread: ThreadAt) {
         self.queue(Ask::Show(thread));
     }
@@ -217,5 +261,27 @@ impl Context for Lent<'_> {
 
     fn queue(&mut self, ask: Ask) {
         self.asks.push(ask);
+    }
+}
+
+/// The context around, as it is for a thread on another machine than the page's.
+pub struct At<'c> {
+    around: &'c mut dyn Context,
+    on: Machine,
+}
+
+impl<'c> At<'c> {
+    pub fn new(around: &'c mut dyn Context, on: Machine) -> Self {
+        Self { around, on }
+    }
+}
+
+impl Context for At<'_> {
+    fn model(&self) -> Model<'_> {
+        self.around.model().at(self.on)
+    }
+
+    fn queue(&mut self, ask: Ask) {
+        self.around.queue(ask);
     }
 }

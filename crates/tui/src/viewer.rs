@@ -6,6 +6,7 @@
 
 use crate::click::Clicks;
 use crate::companions::{self, CompanionPane, PaneDrawFacts, PaneOutcome, PaneSurroundings};
+use crate::feature::{Context, Feature, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
@@ -697,6 +698,19 @@ fn digits(count: usize) -> usize {
     count.max(1).to_string().len()
 }
 
+/// Its find is its own, as the page's is the page's.
+impl Feature for FilePane {
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        command == Command::Find && model.shown().is_some()
+    }
+
+    fn run(&mut self, app: &App, command: Command, _: &mut dyn Context) {
+        if command == Command::Find {
+            self.find(app);
+        }
+    }
+}
+
 impl CompanionPane for FilePane {
     fn view(&self) -> &View {
         &self.view
@@ -764,6 +778,14 @@ impl CompanionPane for FilePane {
         let title = path.strip_prefix(&folder).unwrap_or(&path).to_owned();
         let edits = around.on == Machine::HERE;
         FilePane::draw(self, app, &title, around.down(around.on), lit, edits, others);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
     }
 
     fn disconnected(&mut self, app: &App, _around: &mut PaneSurroundings) {

@@ -26,7 +26,7 @@ use crate::writer::WriterPage;
 use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
+use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
@@ -135,6 +135,9 @@ pub trait DialogSurroundings: Context {
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
     /// Sends what the daemon answers once, and waits for that answer once sent.
     fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
+    /// Rewinds the thread to before the message, giving up on hearing it was after a while; the message's words go back
+    /// in the box once it has.
+    fn rewind(&mut self, app: &App, thread: ThreadAt, message: ItemId, files: bool, prompt: String);
 }
 
 /// What a dialog asked of the daemon that it answers once.
@@ -158,8 +161,6 @@ pub enum DialogOutcome {
     Settings(Option<&'static str>),
     /// Back to the projects list, which opened Settings.
     List,
-    Open(ThreadAt),
-    OpenBeside(ThreadAt),
     /// A thread the palette found, where what matched is then found.
     Found {
         thread: ThreadAt,
@@ -198,13 +199,6 @@ pub enum DialogOutcome {
         branch: String,
         shown: String,
         create: bool,
-    },
-    /// The thread shown goes back to before the message.
-    Rewind {
-        thread: ThreadId,
-        message: ItemId,
-        files: bool,
-        prompt: String,
     },
     Act(Act),
     Apart(SeparatePage),
