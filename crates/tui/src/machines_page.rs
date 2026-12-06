@@ -35,7 +35,7 @@ use std::ops::Range;
 #[derive(Debug, PartialEq, Eq)]
 pub enum MachinesPageChoice {
     Back,
-    /// Each awaited as [`MachinesPage::sent`] is told its ticket.
+    /// Sent by the page through its context, each answer awaited under the ticket it is sent with.
     Ask(Vec<MachinesRequest>),
 }
 
