@@ -22,6 +22,7 @@ mod family;
 mod feature;
 mod find;
 mod fit;
+mod focus;
 mod fork;
 mod frame;
 mod group;
