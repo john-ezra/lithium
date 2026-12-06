@@ -15,6 +15,7 @@ use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectA
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
 use crate::response::Response;
+use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
@@ -25,7 +26,7 @@ use lithium_protocol::{
     Writer,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::rc::Rc;
@@ -44,8 +45,9 @@ pub struct Daemons {
     asked: RefCell<HashMap<Machine, HashMap<RequestId, Awaited>>>,
     unsent: Unsent,
     grouping: Grouping,
-    /// What the last message heard changed of a thread followed, told at the next call to [`Daemons::next`].
-    changed: Option<Change>,
+    list: ListCopy,
+    /// What changed of the copy as the messages taken were folded in, told before anything more is taken.
+    changed: VecDeque<Change>,
 }
 
 #[derive(Default)]
@@ -65,8 +67,6 @@ struct Daemon {
     chosen: HashMap<ThreadId, Selection>,
     /// The prompt of the message each was rewound to before, which goes back to the box once the thread is rewound.
     rewinding: HashMap<(ThreadId, ItemId), String>,
-    /// As the daemon last listed them.
-    projects: HashMap<ProjectId, Project>,
 }
 
 impl Daemon {
@@ -411,7 +411,8 @@ impl Daemons {
             machines,
             asked: RefCell::default(),
             unsent: Unsent::new(drafts),
-            changed: None,
+            list: ListCopy::default(),
+            changed: VecDeque::new(),
         }
     }
 
@@ -430,10 +431,10 @@ impl Daemons {
     /// is all taken; anything heard after that first call wakes the app again. `shown` is the thread on screen, which a
     /// connection that came back is asked for first.
     pub fn next(&mut self, shown: Option<ThreadAt>) -> Option<Notice> {
-        if let Some(change) = self.changed.take() {
-            return Some(Notice::Changed(change));
-        }
         loop {
+            if let Some(change) = self.changed.pop_front() {
+                return Some(Notice::Changed(change));
+            }
             let (machine, heard) = self.inbox.take()?;
             // Heard of a link that ended as its machine was forgotten.
             if !self.machines.has(machine) {
@@ -564,8 +565,10 @@ impl Daemons {
 
     fn receive(&mut self, machine: Machine, request: Option<RequestId>, message: &DaemonMessage) -> ReceiveOutcome {
         match message {
-            DaemonMessage::List { agents, choosing, accounts, remembered, projects, .. } => {
-                self.daemon(machine).projects = projects.iter().map(|project| (project.id, project.clone())).collect();
+            DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads } => {
+                self.daemon(machine);
+                self.list.change(|list| list.replace(machine, projects, threads));
+                self.changed.push_back(Change::List(machine));
                 self.offers.change(machine, |offered| {
                     offered.agent_names.clone_from(agents);
                     offered.choosing.clone_from(choosing);
@@ -643,7 +646,7 @@ impl Daemons {
                 if let Some(held) = daemon.followed.get(thread) {
                     held.change(|held| held.apply(event));
                     let at = ThreadAt::new(machine, *thread);
-                    self.changed = Some(Change::Thread { at, change: ThreadChange::of(event) });
+                    self.changed.push_back(Change::Thread { at, change: ThreadChange::of(event) });
                 }
                 ReceiveOutcome::Nothing
             }
@@ -706,22 +709,36 @@ impl Daemons {
                 }
                 _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
             },
+            DaemonMessage::Listed { thread } => {
+                self.list.change(|list| list.list(machine, thread));
+                self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread.id)));
+                ReceiveOutcome::Nothing
+            }
+            DaemonMessage::Unlisted { thread } => {
+                self.unlist(machine, *thread);
+                ReceiveOutcome::Nothing
+            }
+            DaemonMessage::NotLoaded { threads } => {
+                self.list.change(|list| list.not_loaded(machine, threads));
+                self.changed.push_back(Change::NotLoaded(machine));
+                ReceiveOutcome::Nothing
+            }
             DaemonMessage::ProjectListed { project } => {
-                self.daemon(machine).projects.insert(project.id, project.clone());
+                self.list_project(machine, project);
                 ReceiveOutcome::Nothing
             }
             DaemonMessage::ProjectUnlisted { project } => {
-                self.daemon(machine).projects.remove(project);
+                self.unlist_project(machine, *project);
                 ReceiveOutcome::Nothing
             }
             // Also told, under no request, of what another client asked.
             DaemonMessage::Project { project } => {
-                self.daemon(machine).projects.insert(project.id, project.clone());
+                self.list_project(machine, project);
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
             DaemonMessage::ProjectRemoved { project } => {
-                self.daemon(machine).projects.remove(project);
+                self.unlist_project(machine, *project);
                 match self.answered(machine, request) {
                     Some(Awaited::Removing { project: asked, named }) if asked == *project => {
                         ReceiveOutcome::Removed(named, request.map(|request| Ticket::of(machine, request)))
@@ -729,7 +746,13 @@ impl Daemons {
                     _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
                 }
             }
-            DaemonMessage::Organized { .. } | DaemonMessage::Deleted { .. } | DaemonMessage::AccountChanged { .. } => {
+            // Gone on the answer, as an app shows it gone, not only when the `Unlisted` that follows comes.
+            DaemonMessage::Deleted { thread, .. } => {
+                self.unlist(machine, *thread);
+                self.answered(machine, request);
+                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+            }
+            DaemonMessage::Organized { .. } | DaemonMessage::AccountChanged { .. } => {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
@@ -789,6 +812,22 @@ impl Daemons {
         }
     }
 
+    fn list_project(&mut self, machine: Machine, project: &Project) {
+        self.list.change(|list| list.list_project(machine, project));
+        self.changed.push_back(Change::Project(ProjectAt::new(machine, project.id)));
+    }
+
+    /// Told as a change whether or not it was listed, as every message the list is told is.
+    fn unlist(&mut self, machine: Machine, thread: ThreadId) {
+        self.list.change(|list| list.unlist(machine, thread));
+        self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread)));
+    }
+
+    fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
+        self.list.change(|list| list.unlist_project(machine, project));
+        self.changed.push_back(Change::Project(ProjectAt::new(machine, project)));
+    }
+
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
         let disconnected = Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false };
@@ -801,6 +840,7 @@ impl Daemons {
     fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> DroppedConnection {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
+        self.list.change(|list| list.dropped(machine));
         let daemon = self.daemon(machine);
         let retrying = disconnected.retrying;
         daemon.down = Some(disconnected);
@@ -1056,25 +1096,24 @@ impl Daemons {
     /// Of the project the new thread on `machine` is in, if any.
     fn new_defaults(&self, machine: Machine) -> Defaults {
         let folder = &self.unsent.new_thread().folder;
-        let project = self.projects().find(|(at, project)| at.machine == machine && project.folder == *folder);
+        let list = self.list.read();
+        let project = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == *folder);
         project.map(|(_, project)| project.defaults.clone()).unwrap_or_default()
     }
 
-    /// Every machine's, as its daemon last listed them.
-    fn projects(&self) -> impl Iterator<Item = (ProjectAt, &Project)> {
-        let each = self.each.iter();
-        each.flat_map(|(machine, daemon)| {
-            daemon.projects.values().map(|project| (ProjectAt::new(*machine, project.id), project))
-        })
+    /// Every machine's threads and projects as its daemon last listed them, shared with whoever reads them.
+    pub fn thread_list(&self) -> ListCopy {
+        self.list.clone()
     }
 
     pub fn project(&self, at: ProjectAt) -> Option<Project> {
-        self.each.get(&at.machine)?.projects.get(&at.id).cloned()
+        self.list.read().projects.get(&at).cloned()
     }
 
     /// Whether any machine has a project besides the one it keeps threads without a project in.
     pub fn any_project(&self) -> bool {
-        self.projects().any(|(at, project)| self.grouping.key_of(at, &project.folder) != GroupKey::NoProject)
+        let list = self.list.read();
+        list.projects.iter().any(|(at, project)| self.grouping.key_of(*at, &project.folder) != GroupKey::NoProject)
     }
 
     /// Where the new thread on `machine` could run instead: each machine with a project of the same repository, or,
@@ -1102,11 +1141,14 @@ impl Daemons {
     /// The folder of each machine's project in the group of the one in `folder` on `machine`, the first of each by
     /// where it is.
     fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
-        let found = self.projects().find(|(at, project)| at.machine == machine && project.folder == folder);
-        let Some((at, _)) = found else { return Vec::new() };
+        let list = self.list.read();
+        let found = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
+        let Some((&at, _)) = found else { return Vec::new() };
         let key = self.grouping.key_of(at, folder);
-        let mut members: Vec<(ProjectAt, &Project)> =
-            self.projects().filter(|(at, project)| self.grouping.key_of(*at, &project.folder) == key).collect();
+        let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
+            .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
+            .map(|(at, project)| (*at, project))
+            .collect();
         members.sort_unstable_by_key(|(at, _)| *at);
         let mut folders: Vec<FolderAt> = Vec::new();
         for (at, project) in members {
@@ -1482,6 +1524,7 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
+        self.list.change(|list| list.forget(machine));
         self.grouping.forget(machine);
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
