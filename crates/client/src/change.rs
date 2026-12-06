@@ -17,6 +17,8 @@ pub enum Change {
     Project(ProjectAt),
     /// What the machine's daemon has on disk and does not list.
     NotLoaded(Machine),
+    /// Which of the machine's projects are of one repository, as its daemon said.
+    Grouping(Machine),
 }
 
 /// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as

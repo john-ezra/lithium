@@ -656,6 +656,7 @@ impl List {
             Change::List(_) => self.listed_anew(shown),
             Change::Summary(id) => self.summary_changed(id),
             Change::Project(id) => self.project_changed(id),
+            Change::Grouping(_) => self.regrouped(),
             Change::NotLoaded(_) | Change::Thread { .. } => return,
         }
         self.see();
@@ -1176,7 +1177,7 @@ impl List {
     }
 
     /// The grouping changed, so a project chosen alone may have joined its repository's group.
-    pub fn regrouped(&mut self) {
+    fn regrouped(&mut self) {
         if let Some(Spot::Project(GroupKey::Own(chosen))) = self.cursor {
             self.cursor = self.key_of(chosen).map(Spot::Project);
         }

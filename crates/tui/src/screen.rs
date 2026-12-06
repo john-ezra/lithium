@@ -911,7 +911,8 @@ impl Screen {
             | DaemonMessage::Found { .. }
             | DaemonMessage::ScheduleActed { .. } => {}
             // The library folds them into its copy and tells what changed.
-            DaemonMessage::NotLoaded { .. }
+            DaemonMessage::Repositories { .. }
+            | DaemonMessage::NotLoaded { .. }
             | DaemonMessage::Listed { .. }
             | DaemonMessage::Unlisted { .. }
             | DaemonMessage::ProjectUnlisted { .. } => {}
@@ -953,10 +954,6 @@ impl Screen {
                 }
                 self.accounts_listed(app, machine);
                 self.ask_repositories(machine);
-            }
-            DaemonMessage::Repositories { .. } => {
-                self.list.regrouped();
-                self.list_changed(app);
             }
             DaemonMessage::Scratch { .. } => {
                 self.list_changed(app);
@@ -4101,7 +4098,7 @@ impl Screen {
         }
         self.list.changed(change, self.shown_id());
         match change {
-            Change::List(_) | Change::Summary(_) | Change::Project(_) => self.list_changed(app),
+            Change::List(_) | Change::Summary(_) | Change::Project(_) | Change::Grouping(_) => self.list_changed(app),
             Change::NotLoaded(_) | Change::Thread { .. } => self.marks.page(app),
         }
         self.new_in = self.new_project();

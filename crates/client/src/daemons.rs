@@ -782,10 +782,12 @@ impl Daemons {
                 Some(request) => ReceiveOutcome::Requested(Ticket::of(machine, request)),
                 None => ReceiveOutcome::Nothing,
             },
+            // Told as a change whether or not it was taken, as every one the list is told is.
             DaemonMessage::Repositories { projects } => {
                 if let Some(request) = request {
                     self.grouping.answered(machine, Ticket::of(machine, request), projects);
                 }
+                self.changed.push_back(Change::Grouping(machine));
                 ReceiveOutcome::Nothing
             }
             // Of another machine's daemon's pairings, which this one has no say in.
