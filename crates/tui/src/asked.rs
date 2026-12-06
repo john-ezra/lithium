@@ -17,8 +17,6 @@ pub enum PendingRequest {
         by: Instance,
         from: Option<Machine>,
     },
-    /// Beside that thread.
-    SideChat(ThreadId),
     Delete(ThreadId),
     NoProject,
     SetDefaults,

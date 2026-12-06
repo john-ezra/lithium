@@ -11,20 +11,21 @@ use crate::family::Family;
 use crate::feature::{Answer, Ask, Context, Feature, Model, Owner};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::group::{self, Group, GroupKey, Grouping};
+use crate::group::{self, Group};
 use crate::keys::{Command, CommandPlace, Hint, KeyResolution, Keys, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_client::daemons::Ticket;
+use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    Action, ClientMessage, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, ProjectRepository,
-    PullRequestBadge, PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId,
-    ThreadNotLoaded, ThreadState, ThreadSummary, UncommittedCounts,
+    Action, ClientMessage, DaemonMessage, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge,
+    PullRequestStanding, RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadNotLoaded, ThreadState,
+    ThreadSummary, UncommittedCounts,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -519,7 +520,7 @@ impl List {
         app: &App,
         room: &Room,
         home: Option<String>,
-        machines: Machines,
+        daemons: &Daemons,
         bindings: Rc<RefCell<Keys>>,
         clicks: &Clicks,
         now: impl Fn() -> u64 + 'static,
@@ -587,7 +588,7 @@ impl List {
             keys_margin,
             projects: HashMap::new(),
             threads: HashMap::new(),
-            grouping: Grouping::default(),
+            grouping: daemons.grouping(),
             every_project: false,
             listed: HashSet::new(),
             cursor: None,
@@ -601,7 +602,7 @@ impl List {
             window,
             asked,
             home,
-            machines,
+            machines: daemons.machines(),
             down: HashMap::new(),
             not_loaded: HashMap::new(),
             named,
@@ -681,7 +682,6 @@ impl List {
         self.threads.retain(|at, _| at.machine != machine);
         self.deleting.retain(|at, _| at.machine != machine);
         self.removing.retain(|at, _| at.machine != machine);
-        self.grouping.forget(machine);
         self.listed.remove(&machine);
         self.down.remove(&machine);
         self.not_loaded.remove(&machine);
@@ -853,24 +853,12 @@ impl List {
         projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
     }
 
-    pub fn group_folders(&self, machine: Machine, folder: &str) -> Vec<(Machine, String)> {
-        let at = self.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
-        let Some(group) = at.and_then(|(at, _)| self.group(self.key_of(*at)?)) else { return Vec::new() };
-        let mut folders: Vec<(Machine, String)> = Vec::new();
-        for (at, project) in group.members() {
-            if folders.iter().all(|(listed, _)| *listed != at.machine) {
-                folders.push((at.machine, project.folder.clone()));
-            }
-        }
-        folders
-    }
-
     pub fn choose_project(&mut self, id: ProjectAt) {
         self.cursor = self.key_of(id).map(Spot::Project);
     }
 
     fn key_of(&self, id: ProjectAt) -> Option<GroupKey> {
-        self.projects.get(&id).map(|project| self.grouping.key_of(id, project))
+        self.projects.get(&id).map(|project| self.grouping.key_of(id, &project.folder))
     }
 
     fn group(&self, key: GroupKey) -> Option<Group<'_>> {
@@ -1180,23 +1168,9 @@ impl List {
         };
     }
 
-    pub fn scratch(&mut self, machine: Machine, folder: Option<String>) {
-        self.grouping.scratch(machine, folder);
-    }
-
-    /// `None` where the daemon could not be asked.
-    pub fn asking_repositories(&mut self, machine: Machine, ticket: Option<Ticket>) {
-        self.grouping.asking(machine, ticket);
-    }
-
-    pub fn repositories(&mut self, machine: Machine, ticket: Ticket, projects: Vec<ProjectRepository>) {
-        let chosen = match self.cursor {
-            Some(Spot::Project(key)) => self.group(key).map(|group| group.members()[0].0),
-            _ => None,
-        };
-        if self.grouping.answered(machine, ticket, projects)
-            && let Some(chosen) = chosen
-        {
+    /// The grouping changed, so a project chosen alone may have joined its repository's group.
+    pub fn regrouped(&mut self) {
+        if let Some(Spot::Project(GroupKey::Own(chosen))) = self.cursor {
             self.cursor = self.key_of(chosen).map(Spot::Project);
         }
     }

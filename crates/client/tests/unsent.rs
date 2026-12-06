@@ -10,7 +10,7 @@ use lithium_client::machine::{Machine, Machines, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::machines::MachinesRequest;
-use lithium_protocol::{ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, SendId, Thread, ThreadId};
+use lithium_protocol::{ClientLine, ClientMessage, DaemonLine, DaemonMessage, SendId, Thread, ThreadId};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -76,7 +76,7 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     let mut client = Client::new(Drafts::none());
     client.daemons.unsent_mut().open_new(NewThread::named(Some("test".to_owned()), PROJECT.to_owned()));
     client.daemons.unsent_mut().type_in(DraftOf::New, "Hello");
-    client.daemons.start(Machine::HERE, Defaults::default(), false).unwrap();
+    client.daemons.start(Machine::HERE, false).unwrap();
     client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
     client.hear(Heard::Reconnected);
     let asked = client.sent.borrow().last().map(|line| line.id).unwrap();
