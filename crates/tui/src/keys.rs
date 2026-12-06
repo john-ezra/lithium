@@ -154,6 +154,11 @@ impl Reach {
     }
 
     /// Whether the key reaches what has the keys, which is `there`.
+    /// Whether it reaches any of the places `there` names.
+    pub fn meets(self, there: Self) -> bool {
+        self.0 & there.0 != 0
+    }
+
     pub fn holds(self, there: Self) -> bool {
         there != Self::NOWHERE && self.0 & there.0 == there.0
     }

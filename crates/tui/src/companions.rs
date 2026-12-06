@@ -220,6 +220,7 @@ impl PaneSurroundings<'_> {
 /// names, and what a new pane could show.
 pub struct PaneDrawFacts {
     pub keys: Rc<RefCell<Keys>>,
+    /// Of the commands whose keys reach a pane.
     pub works: HashSet<Command>,
     pub offers: Vec<Offer>,
     /// How many terminals' panes are open.

@@ -5100,7 +5100,9 @@ impl Screen {
 
     /// Which commands work, for the keys the panes' bars name, and what the launcher offers where it shows.
     fn drawing(&self, app: &App) -> PaneDrawFacts {
-        let works = keys::COMMANDS.iter().map(|entry| entry.command).filter(|command| self.works(app, *command));
+        // A pane names only keys that reach it, and only a command whose key reaches it can take one of those there.
+        let reach = keys::COMMANDS.iter().filter(|entry| entry.reach.meets(Reach::PANES));
+        let works = reach.map(|entry| entry.command).filter(|command| self.works(app, *command));
         PaneDrawFacts {
             keys: self.keys.clone(),
             works: works.collect(),
