@@ -6,7 +6,6 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
-use lithium_client::unsent::DraftOf;
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
@@ -143,8 +142,7 @@ impl Client {
 
     /// Sent as the user sends it: typed into the thread's box, then sent from there.
     fn send(&mut self, id: ThreadAt, text: &str) {
-        self.daemons.unsent_mut().type_in(DraftOf::Thread(id), text);
-        self.daemons.send_draft(id, None).unwrap();
+        self.daemons.send_typed(id, text.to_owned(), None).unwrap();
     }
 
     /// Started, with one exchange done.

@@ -216,7 +216,7 @@ impl Unsent {
     }
 
     /// Of each change to the text of a box on screen.
-    pub fn type_in(&mut self, of: DraftOf, text: &str) {
+    pub(crate) fn type_in(&mut self, of: DraftOf, text: &str) {
         let same = self.drafts_shown(of).is_some_and(|shown| shown == text);
         if same {
             return;
@@ -234,12 +234,12 @@ impl Unsent {
         }
     }
 
-    pub fn attach(&mut self, of: DraftOf, files: Vec<Upload>) {
+    pub(crate) fn attach(&mut self, of: DraftOf, files: Vec<Upload>) {
         self.change(of, |draft| draft.files.extend(files));
     }
 
     /// The last chip shown goes, and the contexts show after the files.
-    pub fn unattach(&mut self, of: DraftOf) {
+    pub(crate) fn unattach(&mut self, of: DraftOf) {
         self.change(of, |draft| {
             if draft.contexts.pop().is_none() {
                 draft.files.pop();
@@ -247,11 +247,11 @@ impl Unsent {
         });
     }
 
-    pub fn comment(&mut self, of: DraftOf, comment: Comment) {
+    pub(crate) fn comment(&mut self, of: DraftOf, comment: Comment) {
         self.change(of, |draft| draft.contexts.push(MessageContext::Comment(comment)));
     }
 
-    pub fn uncomment(&mut self, of: DraftOf, comment: &Comment) {
+    pub(crate) fn uncomment(&mut self, of: DraftOf, comment: &Comment) {
         self.change(of, |draft| {
             let same =
                 |pending: &MessageContext| matches!(pending, MessageContext::Comment(pending) if pending == comment);
@@ -261,7 +261,7 @@ impl Unsent {
         });
     }
 
-    pub fn add_thread(&mut self, of: DraftOf, thread: ThreadId, title: String) {
+    pub(crate) fn add_thread(&mut self, of: DraftOf, thread: ThreadId, title: String) {
         self.change(of, |draft| {
             let added = |context: &MessageContext| matches!(context, MessageContext::Thread(reference) if reference.thread == thread);
             if !draft.contexts.iter().any(added) {
@@ -271,12 +271,12 @@ impl Unsent {
     }
 
     /// What was in the box stays, after what is put in.
-    pub fn put(&mut self, of: DraftOf, texts: Vec<String>, files: Vec<Upload>, contexts: Vec<MessageContext>) {
+    pub(crate) fn put(&mut self, of: DraftOf, texts: Vec<String>, files: Vec<Upload>, contexts: Vec<MessageContext>) {
         self.change(of, |draft| draft.put(texts, files, contexts));
     }
 
     /// Empties the box of its words, files, and contexts; an edit under way stays.
-    pub fn clear(&mut self, of: DraftOf) {
+    pub(crate) fn clear(&mut self, of: DraftOf) {
         self.take(of);
     }
 
@@ -314,7 +314,7 @@ impl Unsent {
     }
 
     /// The page shows a new thread starting with `new`, whose box holds what it held.
-    pub fn open_new(&mut self, new: NewThread) {
+    pub(crate) fn open_new(&mut self, new: NewThread) {
         self.new_thread = Arc::new(new);
     }
 
@@ -322,28 +322,28 @@ impl Unsent {
         change(Arc::make_mut(&mut self.new_thread));
     }
 
-    pub fn choose_model(&mut self, agent: String, selection: Selection) {
+    pub(crate) fn choose_model(&mut self, agent: String, selection: Selection) {
         self.change_new(|new| (new.named, new.choice) = (Some(agent), Some(selection)));
     }
 
-    pub fn choose_mode(&mut self, mode: RuntimeMode) {
+    pub(crate) fn choose_mode(&mut self, mode: RuntimeMode) {
         self.change_new(|new| new.mode = Some(mode));
     }
 
-    pub fn choose_plan(&mut self, plan: bool) {
+    pub(crate) fn choose_plan(&mut self, plan: bool) {
         self.change_new(|new| new.plan = Some(plan));
     }
 
-    pub fn choose_base(&mut self, branch: String) {
+    pub(crate) fn choose_base(&mut self, branch: String) {
         self.change_new(|new| new.base = Some(branch));
     }
 
-    pub fn want_worktree(&mut self, worktree: bool) {
+    pub(crate) fn want_worktree(&mut self, worktree: bool) {
         self.change_new(|new| new.worktree = worktree);
     }
 
     /// Of each change to the new worktree's branch as typed.
-    pub fn name_branch(&mut self, branch: &str) {
+    pub(crate) fn name_branch(&mut self, branch: &str) {
         if self.new_thread.branch != branch {
             self.change_new(|new| branch.clone_into(&mut new.branch));
         }
@@ -381,7 +381,7 @@ impl Unsent {
     }
 
     /// The oldest kept goes into the box, saying whose it was.
-    pub fn take_kept(&mut self, into: DraftOf) -> Option<Whose> {
+    pub(crate) fn take_kept(&mut self, into: DraftOf) -> Option<Whose> {
         if self.kept.is_empty() {
             return None;
         }
@@ -391,7 +391,7 @@ impl Unsent {
     }
 
     /// Of a thread deleted.
-    pub fn forget(&mut self, saved_as: SendId) {
+    pub(crate) fn forget(&mut self, saved_as: SendId) {
         self.saved.forget(saved_as);
     }
 
@@ -400,7 +400,7 @@ impl Unsent {
         self.saved.flush();
     }
 
-    pub fn forget_machine(&mut self, machine: Machine) {
+    pub(crate) fn forget_machine(&mut self, machine: Machine) {
         self.drafts.retain(|id, _| id.machine != machine);
     }
 }
