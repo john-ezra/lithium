@@ -572,7 +572,7 @@ impl Dialog for Chooser {
             Some(ChooserChoice::Defaults(defaults)) => {
                 let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
                 let set = ClientMessage::SetProjectDefaults { project: project.id, defaults };
-                around.ask(project.machine, set, DialogRequest::SetDefaults);
+                around.ask_awaiting(project.machine, set, DialogRequest::SetDefaults);
                 DialogOutcome::Took
             }
             None => DialogOutcome::Took,

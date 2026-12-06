@@ -31,6 +31,9 @@ pub struct Daemons {
     models: Catalog,
     machines: Machines,
     next_ticket: Cell<u64>,
+    /// What each daemon was asked, which it answers in the order asked. Borrowed only while asking, so that a view
+    /// reading the session can ask through it.
+    asked: RefCell<HashMap<Machine, VecDeque<Asked>>>,
     /// Until answered. The page asks again only once its last asking is answered.
     head_asked: Option<(Machine, String)>,
     /// The folder moving to another branch, with the name the branch shows by until the daemon answers.
@@ -50,8 +53,6 @@ struct Daemon {
     /// Those the current connection follows. Nothing about a thread is sent until its connection follows it, as a
     /// daemon that came back on other state may have another conversation under the same number.
     following: HashSet<ThreadId>,
-    /// A daemon answers these in the order asked.
-    asked: VecDeque<Asked>,
     /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
     submitted: HashMap<ThreadId, Vec<SubmittedMessage>>,
     /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
@@ -79,7 +80,8 @@ impl Daemon {
 }
 
 /// Names one asking of a daemon, so that whoever asked can tell its answer from every other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Ordered as asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(u64);
 
 /// Asked of a daemon that answers in the order asked. `ticket` is `None` for what is asked here and not by the app.
@@ -312,6 +314,7 @@ impl Daemons {
             models: Catalog::default(),
             machines,
             next_ticket: Cell::new(0),
+            asked: RefCell::default(),
             head_asked: None,
             switching: None,
         }
@@ -354,9 +357,9 @@ impl Daemons {
     }
 
     /// Asks this machine's daemon about the group, on a connection of its own.
-    pub fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
+    pub fn ask_machines(&self, asked: MachinesRequest) -> Ticket {
         let ticket = self.ticket();
-        self.transport.get_mut().ask_machines(ticket.0, asked);
+        self.transport.borrow_mut().ask_machines(ticket.0, asked);
         ticket
     }
 
@@ -464,9 +467,9 @@ impl Daemons {
             }
             DaemonMessage::Opened { thread } => {
                 let id = ThreadAt::new(machine, thread.id);
+                let asked = self.asked_of(machine).pop_front();
                 let daemon = self.daemon(machine);
                 daemon.following.insert(thread.id);
-                let asked = daemon.asked.pop_front();
                 if let Some(Asked { awaited: Awaited::Again(_), .. }) = asked
                     && let Some(held) = daemon.followed.get(&thread.id)
                 {
@@ -557,7 +560,8 @@ impl Daemons {
     }
 
     fn asked_of(&mut self, machine: Machine) -> &mut VecDeque<Asked> {
-        &mut self.daemon(machine).asked
+        self.offers.change(machine, |_| ());
+        self.asked.get_mut().entry(machine).or_default()
     }
 
     /// The connection that ended follows nothing and answers nothing it was asked. What the daemon had yet to show it
@@ -573,7 +577,8 @@ impl Daemons {
             false => daemon.submitted.drain().collect(),
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
-        let unanswered = std::mem::take(&mut daemon.asked).into_iter().filter_map(|asked| asked.ticket).collect();
+        let asked = std::mem::take(self.asked_of(machine));
+        let unanswered = asked.into_iter().filter_map(|asked| asked.ticket).collect();
         DroppedConnection { unanswered, unsent }
     }
 
@@ -597,22 +602,23 @@ impl Daemons {
 
     /// Of a request the daemon answers in turn, the ticket its answer comes back under, once handed to the link.
     /// Panics on a message the daemon does not answer in turn, which no answer would ever settle.
-    pub fn ask(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
+    pub fn ask(&self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
         let awaited = Awaited::of(&message).expect("only what the daemon answers in turn is asked");
         if !self.send(machine, message) {
             return None;
         }
         let ticket = self.ticket();
-        self.asked_of(machine).push_back(Asked { ticket: Some(ticket), awaited });
+        self.offers.change(machine, |_| ());
+        self.asked.borrow_mut().entry(machine).or_default().push_back(Asked { ticket: Some(ticket), awaited });
         Some(ticket)
     }
 
     /// The ticket of the thread's opening, asked now or before. `None` where it could not be asked.
     pub fn open(&mut self, id: ThreadAt) -> Option<Ticket> {
         let opening = |asked: &&Asked| matches!(asked.awaited, Awaited::Opening(thread) if thread == id.id);
-        let asked = self.each.get(&id.machine).and_then(|daemon| daemon.asked.iter().find(opening));
-        if let Some(asked) = asked {
-            return asked.ticket;
+        let asked = self.asked.get_mut().get(&id.machine).and_then(|asked| asked.iter().find(opening)?.ticket);
+        if asked.is_some() {
+            return asked;
         }
         if !self.up(id.machine) {
             return None;

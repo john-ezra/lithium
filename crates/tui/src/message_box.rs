@@ -5,7 +5,7 @@
 use crate::attach::{self, PasteOutcome};
 use crate::click::Clicks;
 use crate::conversation::{ActiveEdit, Conversation};
-use crate::feature::{Context, Feature, Model};
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::fit::cut_end;
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
@@ -578,13 +578,13 @@ impl Feature for MessageBox {
     }
 
     /// The oldest kept goes in the box, and leaves the kept.
-    fn run(&mut self, _: &App, command: Command, cx: &mut Context) {
+    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         if command != Command::Kept || self.kept.is_empty() {
             return;
         }
         let KeptMessage { text, files, contexts, whose } = self.kept.remove(0);
         if self.put(DraftLocation::Page, vec![text], files, contexts, None) {
-            cx.typed();
+            cx.queue(Ask::Typed);
         }
         cx.note(format!("In the box: what you had typed for {whose}."));
     }

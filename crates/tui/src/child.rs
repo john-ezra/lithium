@@ -230,19 +230,24 @@ impl CompanionPane for ChildPane {
         }
     }
 
-    fn answer(&mut self, _app: &App, key: &KeyEvent, _around: &PaneSurroundings) -> Option<PaneOutcome> {
+    fn answer(&mut self, _app: &App, key: &KeyEvent, _around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         let deletes = ChildPane::answer(self, key)?;
         Some(if deletes { PaneOutcome::DeleteSideChat(self.id) } else { PaneOutcome::Draw })
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, _around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, _around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         match self.side_chat {
             true => self.side_chat_key(app, key),
             false => self.child_key(app, key),
         }
     }
 
-    fn point(&mut self, app: &App, row: RowClick, _around: &PaneSurroundings) -> (Option<PointerAction>, PaneOutcome) {
+    fn point(
+        &mut self,
+        app: &App,
+        row: RowClick,
+        _around: &mut PaneSurroundings,
+    ) -> (Option<PointerAction>, PaneOutcome) {
         let Some(conversation) = self.conversation().cloned() else { return (None, PaneOutcome::Nothing) };
         let Some(did) = conversation.borrow_mut().point(app, row) else { return (None, PaneOutcome::Nothing) };
         (Some(PointerAction::Marked), PaneOutcome::Act(self.id.machine, did))
@@ -278,11 +283,11 @@ impl Feature for ChildPane {
 
     /// As T3 Code's side chat pane asks before it deletes one. One never used has nothing to lose, and closing its pane
     /// deletes it.
-    fn run(&mut self, app: &App, command: Command, cx: &mut Context) {
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         if command != Command::DeleteSideChat {
             return;
         }
-        match self.unused(cx.model()) {
+        match self.unused(&cx.model()) {
             true => cx.close(),
             false => self.ask_to_delete(app),
         }
@@ -358,7 +363,7 @@ impl ChildPane {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
                 let side_chat = self.side_chat;
-                let model = Model::new(around.daemons, self.id.machine, around.shown_id());
+                let model = Model::new(around.daemons, self.id.machine, around.shown_id(), true);
                 let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)

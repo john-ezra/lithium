@@ -719,7 +719,7 @@ impl CompanionPane for FilePane {
         self.read(app, around);
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome) {
+    fn key(&mut self, app: &App, key: &KeyEvent, _back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome) {
         let done = match FilePane::key(self, app, key) {
             Some(ViewerRequest::Close) => return (true, PaneOutcome::Close),
             Some(ViewerRequest::Read) => {
@@ -777,7 +777,7 @@ impl FilePane {
         let Some(thread) = around.shown_id() else { return };
         let up = around.up(thread.machine);
         let asked = Request::File { thread: thread.id, path: self.id.path() };
-        let ticket = up.then(|| around.request(thread.machine, asked)).flatten();
+        let ticket = up.then(|| around.daemons.request(thread.machine, asked)).flatten();
         self.ask(ticket);
         if ticket.is_none() {
             self.not_read(app, if up { DROPPED } else { UNREACHED });

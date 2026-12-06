@@ -2673,12 +2673,17 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     rows
 }
 
+/// Its commands act on the row chosen, so only while it has the keys.
 impl Feature for List {
-    fn available(&self, app: &App, command: Command, _: &Model) -> bool {
-        self.offers(app, command)
+    fn available(&self, app: &App, command: Command, model: &Model) -> bool {
+        model.has_keys() && self.offers(app, command)
     }
 
-    fn run(&mut self, app: &App, command: Command, cx: &mut Context) {
+    fn title(&self, app: &App, command: Command, _: &Model) -> &'static str {
+        List::title(self, app, command)
+    }
+
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         let Some((id, _)) = self.chosen_thread(app).filter(|_| self.offers(app, command)) else { return };
         let (message, unsent) = match command {
             Command::Retitle => (ClientMessage::RegenerateTitle { thread: id.id }, "Not regenerated"),

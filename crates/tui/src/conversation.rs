@@ -2302,9 +2302,9 @@ impl Feature for Conversation {
         }
     }
 
-    fn run(&mut self, _: &App, command: Command, cx: &mut Context) {
+    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         if command == Command::Stop
-            && let Some(stopping) = self.stopping(cx.model())
+            && let Some(stopping) = self.stopping(&cx.model())
         {
             cx.send(cx.model().on(), stopping);
         }

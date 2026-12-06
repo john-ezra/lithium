@@ -1,14 +1,19 @@
 //! Each command belongs to one feature, which its row in [`crate::keys::COMMANDS`] names. The feature says whether the
-//! command can run, the word its key is named by, and what running it does, and it hears the answers to what it asked
-//! of a daemon. It acts through a [`Context`] lent to it for one call: [`Model`] is what faces the daemons, and names
-//! nothing of the terminal, so that it can become the client library's own surface; what the feature wants of the
-//! shell around it is queued as an [`Ask`], which the shell carries out once the feature has returned, since the
-//! feature is held while it runs.
+//! command can run, the word its key is named by and its title, and what running it does, and it hears the answers to
+//! what it asked of a daemon. It acts through a [`Context`] lent to it for one call: [`Model`], and the context's
+//! sending and asking, face the daemons and name nothing of the terminal, so that they can become the client library's
+//! own surface; what the feature wants of the shell around it is queued as an [`Ask`], which the shell carries out once
+//! the feature has returned, since the feature is held while it runs.
+//!
+//! A command runs in the feature where the keys are, but an answer goes back to the feature that asked, wherever the
+//! keys have gone since: the shell files each asking under the feature it lent the context to.
 
 use crate::dialogs::DialogKind;
 use crate::keys::{Command, entry_of};
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::request::Request;
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{ClientMessage, DaemonMessage, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
@@ -21,7 +26,7 @@ pub enum Owner {
     Shell,
     /// The conversation the keys are in: a side chat's whose pane has them, and else the page's.
     Conversation,
-    /// Only while the list has the keys.
+    /// Asked wherever its commands are offered, and told by [`Model::has_keys`] whether it has the keys.
     List,
     MessageBox,
     Dialog(DialogKind),
@@ -40,29 +45,38 @@ pub trait Feature {
         self.available(app, command, model).then(|| entry_of(command).hint)
     }
 
-    fn run(&mut self, _app: &App, _command: Command, _cx: &mut Context) {}
+    /// What the palette calls the command.
+    fn title(&self, _app: &App, command: Command, _model: &Model) -> &'static str {
+        entry_of(command).title
+    }
 
-    /// The answer to what the feature asked under `ticket`, of the daemon on `machine`.
-    fn heard(&mut self, _app: &App, _ticket: Ticket, _machine: Machine, _answer: Answer, _cx: &mut Context) {}
+    fn run(&mut self, _app: &App, _command: Command, _cx: &mut dyn Context) {}
+
+    /// An answer to what the feature asked under `ticket`, of the daemon on `machine`.
+    fn heard(&mut self, _app: &App, _ticket: Ticket, _machine: Machine, _answer: Answer, _cx: &mut dyn Context) {}
 }
 
 pub enum Answer<'a> {
     Said(&'a DaemonMessage),
-    /// The link dropped before the daemon answered.
+    /// Of the group, to [`Context::ask_machines`].
+    Machines(&'a Result<MachinesAnswer, String>),
+    /// The link dropped before the daemon answered, or, of a request, before it answered again.
     Dropped,
 }
 
 /// What is known from the daemons, as the page stands.
+#[derive(Clone, Copy)]
 pub struct Model<'a> {
     daemons: &'a Daemons,
     on: Machine,
     shown: Option<ThreadAt>,
+    has_keys: bool,
 }
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
-    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>) -> Self {
-        Self { daemons, on, shown }
+    pub fn new(daemons: &'a Daemons, on: Machine, shown: Option<ThreadAt>, has_keys: bool) -> Self {
+        Self { daemons, on, shown, has_keys }
     }
 
     pub fn on(&self) -> Machine {
@@ -72,6 +86,11 @@ impl<'a> Model<'a> {
     /// The thread the page shows, if it shows one.
     pub fn shown(&self) -> Option<ThreadAt> {
         self.shown
+    }
+
+    /// Whether the feature asked has the keys.
+    pub fn has_keys(&self) -> bool {
+        self.has_keys
     }
 
     /// Whether the daemon of the page can be told of the thread shown.
@@ -97,60 +116,96 @@ impl<'a> Model<'a> {
     }
 }
 
-/// Lent to a feature for one call.
-pub struct Context<'a> {
-    model: Model<'a>,
-    asks: Vec<Ask>,
-}
-
 /// What a feature wants of the shell, carried out in the order asked once the feature has returned.
 pub enum Ask {
-    /// The feature acting goes from the screen: a dialog is put away, a pane closes.
+    /// The feature asking goes from the screen: its dialog is put away, where it is the one showing, or its pane
+    /// closes.
     Close,
-    Open(DialogKind),
+    Cover(DialogKind),
     /// The page shows the thread, which the daemons hold a copy of.
     Show(ThreadAt),
     /// Said on the page, under its bar.
     Note(String),
     /// What the page's message box holds changed, as though typed.
     Typed,
+    /// What comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with none,
+    /// from the group.
+    Hear(Ticket, Option<Machine>),
 }
 
-impl<'a> Context<'a> {
+/// Lent to a feature for one call.
+pub trait Context {
+    fn model(&self) -> Model<'_>;
+
+    fn queue(&mut self, ask: Ask);
+
+    /// Whether the message was handed to the link.
+    fn send(&self, machine: Machine, message: ClientMessage) -> bool {
+        self.model().daemons.send(machine, message)
+    }
+
+    /// Of a message the daemon answers in turn, the ticket its answer comes back to [`Feature::heard`] under, once
+    /// handed to the link.
+    fn ask(&mut self, machine: Machine, message: ClientMessage) -> Option<Ticket> {
+        let ticket = self.model().daemons.ask(machine, message)?;
+        self.queue(Ask::Hear(ticket, Some(machine)));
+        Some(ticket)
+    }
+
+    /// The ticket every answer to the request comes back to [`Feature::heard`] under, once handed to the link, until
+    /// the link drops.
+    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket> {
+        let ticket = self.model().daemons.request(machine, request)?;
+        self.queue(Ask::Hear(ticket, Some(machine)));
+        Some(ticket)
+    }
+
+    /// Asks this machine's daemon about the group, on a connection of its own.
+    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket {
+        let ticket = self.model().daemons.ask_machines(asked);
+        self.queue(Ask::Hear(ticket, None));
+        ticket
+    }
+
+    fn close(&mut self) {
+        self.queue(Ask::Close);
+    }
+
+    fn cover(&mut self, dialog: DialogKind) {
+        self.queue(Ask::Cover(dialog));
+    }
+
+    fn show(&mut self, thread: ThreadAt) {
+        self.queue(Ask::Show(thread));
+    }
+
+    fn note(&mut self, note: String) {
+        self.queue(Ask::Note(note));
+    }
+}
+
+/// A context of its own, for a feature lent out of the screen while the screen holds it.
+pub struct Lent<'a> {
+    model: Model<'a>,
+    asks: Vec<Ask>,
+}
+
+impl<'a> Lent<'a> {
     pub fn new(model: Model<'a>) -> Self {
         Self { model, asks: Vec::new() }
     }
 
-    pub fn model(&self) -> &Model<'a> {
-        &self.model
-    }
-
-    /// Whether the message was handed to the link.
-    pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {
-        self.model.daemons.send(machine, message)
-    }
-
-    pub fn close(&mut self) {
-        self.asks.push(Ask::Close);
-    }
-
-    pub fn open(&mut self, dialog: DialogKind) {
-        self.asks.push(Ask::Open(dialog));
-    }
-
-    pub fn show(&mut self, thread: ThreadAt) {
-        self.asks.push(Ask::Show(thread));
-    }
-
-    pub fn note(&mut self, note: String) {
-        self.asks.push(Ask::Note(note));
-    }
-
-    pub fn typed(&mut self) {
-        self.asks.push(Ask::Typed);
-    }
-
     pub fn done(self) -> Vec<Ask> {
         self.asks
+    }
+}
+
+impl Context for Lent<'_> {
+    fn model(&self) -> Model<'_> {
+        self.model
+    }
+
+    fn queue(&mut self, ask: Ask) {
+        self.asks.push(ask);
     }
 }

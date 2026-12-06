@@ -480,7 +480,7 @@ impl Dialog for Accounts {
             Some(AccountsChoice::Change(change)) => {
                 let on = self.on;
                 if !(around.up(on)
-                    && around.ask(on, ClientMessage::ChangeAccount { change }, DialogRequest::ChangeAccount))
+                    && around.ask_awaiting(on, ClientMessage::ChangeAccount { change }, DialogRequest::ChangeAccount))
                 {
                     self.tell(app, DROPPED);
                     Accounts::draw(self, app);

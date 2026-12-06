@@ -8,7 +8,7 @@ use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::{Conversation, ConversationKeyOutcome};
-use crate::feature::Feature;
+use crate::feature::{Ask, Context, Feature, Model};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys};
 use crate::keys_line::KeysLine;
@@ -23,8 +23,7 @@ use lithium_client::comments::{Comment, MessageContext};
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::link::{DROPPED, down_word};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::request::Request;
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
+use lithium_protocol::{DaemonMessage, ItemId, TerminalNumber, Thread, ThreadEvent};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::{Ref, RefCell};
@@ -80,18 +79,18 @@ pub trait CompanionPane {
     fn focus(&self, _app: &App) {}
 
     /// A question the pane asks takes its keys before any command does.
-    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &PaneSurroundings) -> Option<PaneOutcome> {
+    fn answer(&mut self, _app: &App, _key: &KeyEvent, _around: &mut PaneSurroundings) -> Option<PaneOutcome> {
         None
     }
 
     /// Whether the pane took the key, and what then. `back` is the key of [`CompanionPane::opened_by`].
-    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &PaneSurroundings) -> (bool, PaneOutcome);
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut PaneSurroundings) -> (bool, PaneOutcome);
 
     fn point(
         &mut self,
         _app: &App,
         _row: RowClick,
-        _around: &PaneSurroundings,
+        _around: &mut PaneSurroundings,
     ) -> (Option<PointerAction>, PaneOutcome) {
         (None, PaneOutcome::Nothing)
     }
@@ -180,7 +179,8 @@ pub enum PaneOutcome {
 }
 
 /// What a pane reaches of the screen around it: the thread shown, the daemons, and the list. Made of the screen's parts
-/// other than the panes, so that a pane can be lent it while the panes are held.
+/// other than the panes, so that a pane can be lent it while the panes are held. It is the context a pane acts through
+/// as it takes a key or a click, whose asks the screen carries out once the pane is back.
 pub struct PaneSurroundings<'a> {
     /// The machine of the page shown.
     pub on: Machine,
@@ -194,6 +194,17 @@ pub struct PaneSurroundings<'a> {
     pub home: Option<&'a str>,
     /// Those on the thread's next message.
     pub contexts: &'a [MessageContext],
+    pub asks: Vec<Ask>,
+}
+
+impl Context for PaneSurroundings<'_> {
+    fn model(&self) -> Model<'_> {
+        Model::new(self.daemons, self.on, self.shown_id(), true)
+    }
+
+    fn queue(&mut self, ask: Ask) {
+        self.asks.push(ask);
+    }
 }
 
 impl PaneSurroundings<'_> {
@@ -225,15 +236,6 @@ impl PaneSurroundings<'_> {
     /// What a pane says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
         self.daemons.down(machine).as_ref().map(down_word)
-    }
-
-    pub fn send(&self, machine: Machine, message: ClientMessage) -> bool {
-        self.daemons.send(machine, message)
-    }
-
-    /// The ticket its answers come back under, once sent.
-    pub fn request(&self, machine: Machine, request: Request) -> Option<Ticket> {
-        self.daemons.request(machine, request)
     }
 
     /// Seconds since the Unix epoch.

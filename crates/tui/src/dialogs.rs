@@ -9,7 +9,7 @@ use crate::branches::BranchPicker;
 use crate::chooser::{Chooser, Part};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
-use crate::feature::{Feature, Owner};
+use crate::feature::{Context, Feature};
 use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
@@ -23,11 +23,9 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
-use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::daemons::Daemons;
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_client::request::Request;
-use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{BranchList, ClientMessage, ItemId, Selection, Thread, ThreadId, Writer};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
@@ -102,9 +100,9 @@ pub trait Dialog {
     }
 }
 
-/// What a dialog reaches of the screen around it. Nothing here may reach the dialogs, since the one asking is lent out
-/// of them while it asks.
-pub trait DialogSurroundings {
+/// What a dialog reaches of the screen around it, and the context it acts through. Nothing here may reach the dialogs,
+/// since the one asking is lent out of them while it asks: what it asks of the screen is carried out once it is back.
+pub trait DialogSurroundings: Context {
     /// The machine of the page shown.
     fn on(&self) -> Machine;
     /// Whether the daemon of the page can be told of the thread shown.
@@ -135,15 +133,8 @@ pub trait DialogSurroundings {
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
-    fn send(&mut self, machine: Machine, message: ClientMessage) -> bool;
     /// Sends what the daemon answers in turn, and waits for that answer once sent.
-    fn ask(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
-    /// As [`DialogSurroundings::ask`], with the answer going to the feature `by`, under the ticket given.
-    fn ask_for(&mut self, machine: Machine, message: ClientMessage, by: Owner) -> Option<Ticket>;
-    /// The ticket its answers come back under, once sent.
-    fn request(&mut self, machine: Machine, request: Request) -> Option<Ticket>;
-    /// Asks this machine's daemon about the group, on a connection of its own.
-    fn ask_machines(&mut self, asked: MachinesRequest) -> Ticket;
+    fn ask_awaiting(&mut self, machine: Machine, message: ClientMessage, awaited: DialogRequest) -> bool;
 }
 
 /// What the daemon answers in turn to what a dialog asked of it.
