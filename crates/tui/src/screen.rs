@@ -8725,4 +8725,32 @@ mod tests {
         assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
         assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
     }
+
+    /// The sidebar names its keys as it takes the keyboard, so a row right-clicked low in it is scrolled clear of them
+    /// before its menu opens, and nothing moves as the menu closes.
+    #[test]
+    fn a_row_right_clicked_low_in_the_sidebar_stays_put_as_its_menu_closes() {
+        let threads =
+            (1..=60).map(|id| summary(id, PROJECT, &format!("Thread {id} about the work"), ThreadState::Idle));
+        let (app, _) = listing(200, 50, threads.collect());
+        let row_of = |frame: &str, title: &str| {
+            frame.lines().position(|line| line.chars().take(36).collect::<String>().contains(title))
+        };
+        let title = settled(&app)
+            .lines()
+            .nth(46)
+            .map(|line| line.chars().take(36).collect::<String>().trim().to_owned())
+            .unwrap();
+        assert!(title.starts_with("Thread"), "{title}");
+
+        app.mouse(MouseEventKind::Down(MouseButton::Right), 10, 46);
+        app.mouse(MouseEventKind::Up(MouseButton::Right), 10, 46);
+        let open = settled(&app);
+        app.press("esc");
+        let closed = settled(&app);
+
+        assert!(open.contains("Delete thread"), "{open}");
+        assert!(!closed.contains("Delete thread"), "{closed}");
+        assert_eq!(row_of(&open, &title), row_of(&closed, &title), "{open}\n{closed}");
+    }
 }

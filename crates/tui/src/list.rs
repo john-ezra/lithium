@@ -129,6 +129,8 @@ pub struct List {
     keys_margin: View,
     pub named: KeysLine,
     foot_rows: usize,
+    /// Whether `named` and `foot_rows` were last worked out with the keyboard, as they stay while the list asks.
+    named_with_keys: bool,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     grouping: Grouping,
@@ -597,6 +599,7 @@ impl List {
             not_loaded: HashMap::new(),
             named,
             foot_rows: 1,
+            named_with_keys: false,
             bindings,
             turn: 0,
             spinning: Vec::new(),
@@ -2307,19 +2310,20 @@ impl List {
         }
     }
 
-    /// While the list asks, its rows of keys stay, empty, so nothing under the dialog moves.
+    /// While the list asks, its rows of keys stay as they were named with the keyboard, empty, so nothing under the dialog
+    /// moves.
     fn draw_foot(&mut self, app: &App, named: &[(Command, &'static str)], model: &Model) -> usize {
         let theme = app.theme();
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
         let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
         let asks = self.keyboard && self.asks_the_user();
-        let named = match asks {
+        let named = match asks && self.named_with_keys {
             true => Vec::new(),
             false => {
                 let keys = if self.keyboard { self.keys_now(app, named, model) } else { Vec::new() };
                 let named = self.named.row(app, keys, usize::from(self.room.width().saturating_sub(self.margin() - 1)));
-                self.foot_rows = self.named.rows();
+                (self.foot_rows, self.named_with_keys) = (self.named.rows(), self.keyboard);
                 named
             }
         };
