@@ -14,8 +14,8 @@ use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
-use lithium_client::link::down_word;
-use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::link::Disconnected;
+use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
@@ -24,6 +24,11 @@ use lithium_protocol::{
 };
 use opentui::prelude::App;
 use std::sync::Arc;
+
+/// What a view of what the daemon has says of it while the link is down.
+pub fn down_word(disconnected: &Disconnected) -> &'static str {
+    if disconnected.retrying { "reconnecting" } else { "disconnected" }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -235,7 +240,7 @@ impl<'a> Model<'a> {
     }
 
     /// Where the new thread the page shows could run, with its folder on each machine; nothing for a thread.
-    pub fn run_on(&self) -> Vec<(Machine, String)> {
+    pub fn run_on(&self) -> Vec<FolderAt> {
         if self.shown.is_some() {
             return Vec::new();
         }

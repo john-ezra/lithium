@@ -23,10 +23,10 @@ use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
 use crate::writer::WriterPage;
-use lithium_client::daemons::Daemons;
+use lithium_client::daemons::{Daemons, WriterOffer};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_protocol::{ItemId, Thread, Writer};
+use lithium_protocol::{ItemId, Thread};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::Ref;
@@ -143,7 +143,7 @@ pub trait DialogSurroundings: Context {
     /// The title of the thread shown, and the agents related to it.
     fn agents(&self) -> Option<(String, Lineage)>;
     /// The writer the daemon uses, and those it offers.
-    fn writer(&self, machine: Machine) -> Option<(Writer, Vec<String>)>;
+    fn writer(&self, machine: Machine) -> Option<WriterOffer>;
     fn held(&self, app: &App) -> SettingsValues;
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.

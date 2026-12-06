@@ -34,7 +34,8 @@ pub fn entries(thread: &Thread) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let typed = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
     for item in typed.filter(|item| Some(item.id) != task && !thread.is_wake(item.id)) {
-        let prompt = lithium_client::comments::typed(&item.text).trim();
+        let typed = lithium_client::comments::typed(&item.text);
+        let prompt = typed.trim();
         if prompt.is_empty() {
             continue;
         }

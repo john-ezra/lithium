@@ -25,7 +25,7 @@ pub enum MessageContext {
 
 /// The comments among them, which alone a draft keeps.
 pub fn of(contexts: &[MessageContext]) -> Vec<Comment> {
-    contexts.iter().filter_map(MessageContext::comment).cloned().collect()
+    contexts.iter().filter_map(MessageContext::comment).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,9 +35,9 @@ pub struct ThreadReference {
 }
 
 impl MessageContext {
-    pub fn comment(&self) -> Option<&Comment> {
+    pub fn comment(&self) -> Option<Comment> {
         match self {
-            MessageContext::Comment(comment) => Some(comment),
+            MessageContext::Comment(comment) => Some(comment.clone()),
             MessageContext::Thread(_) => None,
         }
     }
@@ -99,9 +99,28 @@ pub struct Point {
     pub number: u64,
 }
 
+/// What a change did to a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sign {
+    Added,
+    Removed,
+    Unchanged,
+}
+
+impl Sign {
+    /// As a diff marks the line.
+    fn mark(self) -> char {
+        match self {
+            Sign::Added => '+',
+            Sign::Removed => '-',
+            Sign::Unchanged => ' ',
+        }
+    }
+}
+
 /// A line of a file's change, as a comment quotes it.
 pub struct QuotedLine {
-    pub sign: char,
+    pub sign: Sign,
     pub old: Option<u64>,
     pub new: Option<u64>,
     pub text: String,
@@ -110,10 +129,31 @@ pub struct QuotedLine {
 impl QuotedLine {
     pub fn point(&self) -> Option<Point> {
         match (self.sign, self.old, self.new) {
-            ('-', Some(number), _) | (_, Some(number), None) => Some(Point { side: Side::Old, number }),
+            (Sign::Removed, Some(number), _) | (_, Some(number), None) => Some(Point { side: Side::Old, number }),
             (_, _, Some(number)) => Some(Point { side: Side::New, number }),
             _ => None,
         }
+    }
+}
+
+/// The places of a comment's first and last line among the file's changed and unchanged lines, counted from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// As a pair, the form the drafts kept on disk hold it in.
+#[serde(from = "(u64, u64)", into = "(u64, u64)")]
+pub struct Rows {
+    pub first: u64,
+    pub last: u64,
+}
+
+impl From<(u64, u64)> for Rows {
+    fn from((first, last): (u64, u64)) -> Self {
+        Self { first, last }
+    }
+}
+
+impl From<Rows> for (u64, u64) {
+    fn from(rows: Rows) -> Self {
+        (rows.first, rows.last)
     }
 }
 
@@ -125,8 +165,7 @@ pub struct Comment {
     /// Where the comment sits among the file's lines, found again by number as the change is read again.
     pub first: Point,
     pub last: Point,
-    /// The places of its first and last line among the file's changed and unchanged lines, counted from 0.
-    pub rows: (usize, usize),
+    pub rows: Rows,
     /// As `+12 to +15`: a sign where every line is added, or every line removed.
     pub range: String,
     pub text: String,
@@ -136,14 +175,14 @@ pub struct Comment {
 
 impl Comment {
     /// `None` where no line is quoted. `rows` are the places of the first and last of `lines`.
-    pub fn new(path: &str, section: &str, rows: (usize, usize), lines: &[QuotedLine], text: &str) -> Option<Self> {
+    pub fn new(path: &str, section: &str, rows: Rows, lines: &[QuotedLine], text: &str) -> Option<Self> {
         let (first, last) = (lines.first()?.point()?, lines.last()?.point()?);
         let side = |number: fn(&QuotedLine) -> Option<u64>| {
             let numbered: Vec<u64> = lines.iter().filter_map(number).collect();
             (numbered.first().copied().unwrap_or(0), numbered.len())
         };
         let ((old, olds), (new, news)) = (side(|line| line.old), side(|line| line.new));
-        let quoted = lines.iter().map(|line| format!("{}{}", line.sign, line.text));
+        let quoted = lines.iter().map(|line| format!("{}{}", line.sign.mark(), line.text));
         let diff = std::iter::once(format!("@@ -{old},{olds} +{new},{news} @@")).chain(quoted).collect::<Vec<_>>();
         Some(Self {
             path: path.to_owned(),
@@ -171,7 +210,7 @@ impl Comment {
     fn payload(&self) -> String {
         let mut lines = vec![
             format!("file: {}", self.path),
-            format!("range: {} ({}-{})", self.range, self.rows.0, self.rows.1),
+            format!("range: {} ({}-{})", self.range, self.rows.first, self.rows.last),
             format!("section: {}", self.section),
         ];
         if !self.text.trim().is_empty() {
@@ -194,7 +233,8 @@ fn range(lines: &[QuotedLine]) -> String {
         return if lines.len() == 1 { "line".to_owned() } else { format!("{} lines", lines.len()) };
     }
     let sign = lines[0].sign;
-    let mark = if sign != ' ' && lines.iter().all(|line| line.sign == sign) { sign.to_string() } else { String::new() };
+    let same = sign != Sign::Unchanged && lines.iter().all(|line| line.sign == sign);
+    let mark = if same { sign.mark().to_string() } else { String::new() };
     if first == last { format!("{mark}{first}") } else { format!("{mark}{first} to {mark}{last}") }
 }
 
@@ -247,7 +287,7 @@ fn escaped(text: &str) -> String {
 
 /// The message's text as the agent receives it: what was typed, a marker for each context, and the envelope. Comments
 /// are numbered among themselves.
-pub fn sent(typed: &str, contexts: &[MessageContext]) -> String {
+pub(crate) fn sent(typed: &str, contexts: &[MessageContext]) -> String {
     if contexts.is_empty() {
         return typed.to_owned();
     }
@@ -256,7 +296,7 @@ pub fn sent(typed: &str, contexts: &[MessageContext]) -> String {
         .iter()
         .map(|context| {
             let marker = context.marker(comments);
-            comments += usize::from(context.comment().is_some());
+            comments += usize::from(matches!(context, MessageContext::Comment(_)));
             (context, marker)
         })
         .collect();
@@ -282,13 +322,13 @@ fn envelope(text: &str) -> Option<usize> {
 }
 
 /// What shows of a message: all but its comments' envelope.
-pub fn shown(text: &str) -> &str {
-    envelope(text).map_or(text, |at| &text[..at])
+pub fn shown(text: &str) -> String {
+    envelope(text).map_or(text, |at| &text[..at]).to_owned()
 }
 
 /// A message's text split into what was typed and what its contexts add to it, their markers and envelope, so that a
 /// message given back to edit is what was typed, as T3 Code gives one back without its contexts.
-pub fn split(text: &str) -> (&str, &str) {
+pub(crate) fn split(text: &str) -> (&str, &str) {
     let Some(at) = envelope(text) else { return (text, "") };
     let mut typed = &text[..at];
     // A marker's label holds no `;` or `]`, so the last opening and `; ref=` before a marker's end are its own.
@@ -307,6 +347,6 @@ pub fn split(text: &str) -> (&str, &str) {
 }
 
 /// What was typed of a message, which is what a message given back to edit puts in the box.
-pub fn typed(text: &str) -> &str {
-    split(text).0
+pub fn typed(text: &str) -> String {
+    split(text).0.to_owned()
 }

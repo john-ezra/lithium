@@ -12,7 +12,7 @@ pub struct NewThread {
     /// Outranks every default.
     pub named: Option<String>,
     /// The agent and choice of the page left for this one, which rank below the project's own default.
-    pub carried: Option<(String, Option<Selection>)>,
+    pub carried: Option<Carried>,
     pub choice: Option<Selection>,
     /// `None` until the user chooses: the mode of its machine's new threads.
     pub mode: Option<RuntimeMode>,
@@ -24,8 +24,15 @@ pub struct NewThread {
     pub branch: String,
 }
 
+/// The agent of the page left for a new thread, and what that page ran on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub agent: String,
+    pub selection: Option<Selection>,
+}
+
 impl NewThread {
-    pub fn with(named: Option<String>, carried: Option<(String, Option<Selection>)>, folder: String) -> Self {
+    pub fn with(named: Option<String>, carried: Option<Carried>, folder: String) -> Self {
         Self { folder, named, carried, ..Self::default() }
     }
 
@@ -34,7 +41,7 @@ impl NewThread {
     }
 
     pub fn carried(agent: Option<String>, selection: Option<Selection>, folder: String) -> Self {
-        Self::with(None, agent.map(|agent| (agent, selection)), folder)
+        Self::with(None, agent.map(|agent| Carried { agent, selection }), folder)
     }
 
     /// The agent it would start on, with `offered` its machine's offer and `defaults` its project's.
@@ -45,7 +52,7 @@ impl NewThread {
         self.named
             .clone()
             .or_else(|| default.filter(known))
-            .or_else(|| Some(self.carried.as_ref()?.0.clone()))
+            .or_else(|| Some(self.carried.as_ref()?.agent.clone()))
             .or_else(|| offered?.last_agent.clone().filter(known))
             .or_else(|| names.first().cloned())
     }
@@ -53,8 +60,8 @@ impl NewThread {
     /// What it would run on; `None` where its agent does not take the user's choice.
     pub fn selection(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<Selection> {
         let agent = self.agent(offered, defaults)?;
-        let carried = self.carried.as_ref().filter(|(carried, _)| *carried == agent);
-        let carried = carried.and_then(|(_, selection)| selection.as_ref());
+        let carried = self.carried.as_ref().filter(|carried| carried.agent == agent);
+        let carried = carried.and_then(|carried| carried.selection.as_ref());
         let starts = starts_on(offered?, &agent, defaults, carried)?;
         let (mode, plan) = (self.mode.unwrap_or(starts.mode), self.plan.unwrap_or(starts.plan));
         let chosen = self.choice.clone().unwrap_or(starts);
@@ -83,7 +90,7 @@ impl NewThread {
     pub(crate) fn moved(&mut self, folder: String, runs: impl Fn(&String) -> bool) {
         self.named = self.named.take().filter(&runs);
         self.choice = self.choice.take().filter(|_| self.named.is_some());
-        self.carried = self.carried.take().filter(|(agent, _)| runs(agent));
+        self.carried = self.carried.take().filter(|carried| runs(&carried.agent));
         (self.folder, self.base) = (folder, None);
     }
 }

@@ -84,7 +84,7 @@ impl Rewind {
 
     pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
         let rewound_to = thread.rewind_points();
-        rewound_to.map(|item| (item.id, lithium_client::comments::typed(&item.text).to_owned())).collect()
+        rewound_to.map(|item| (item.id, lithium_client::comments::typed(&item.text))).collect()
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {

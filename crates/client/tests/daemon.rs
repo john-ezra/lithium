@@ -6,6 +6,7 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
+use lithium_client::unsent::DraftOf;
 use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadId};
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
@@ -140,6 +141,12 @@ impl Client {
         self.daemons.ask(Machine::HERE, start)
     }
 
+    /// Sent as the user sends it: typed into the thread's box, then sent from there.
+    fn send(&mut self, id: ThreadAt, text: &str) {
+        self.daemons.unsent_mut().type_in(DraftOf::Thread(id), text);
+        self.daemons.send_draft(id, None).unwrap();
+    }
+
     /// Started, with one exchange done.
     fn begun(&mut self, places: &Places) -> ThreadAt {
         self.start(places, "alpha").unwrap();
@@ -147,7 +154,7 @@ impl Client {
             DaemonMessage::Opened { thread } => Some(ThreadAt::new(Machine::HERE, thread.id)),
             _ => None,
         });
-        self.daemons.submit(id, "first", Vec::new(), Vec::new(), None).unwrap();
+        self.send(id, "first");
         self.replied(id, 2);
         id
     }
@@ -202,7 +209,7 @@ fn a_thread_followed_through_a_turn_holds_what_the_daemon_holds() {
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
     let id = client.begun(&places);
-    client.daemons.submit(id, "second", Vec::new(), Vec::new(), None).unwrap();
+    client.send(id, "second");
     client.replied(id, 4);
 
     assert_eq!(*client.daemons.thread(id).unwrap(), client.daemons_copy(id));
@@ -218,7 +225,7 @@ fn a_followed_thread_and_a_message_sent_while_the_daemon_is_down_carry_over_to_t
 
     daemon.stop();
     client.wait_down();
-    client.daemons.submit(id, "second", Vec::new(), Vec::new(), None).unwrap();
+    client.send(id, "second");
     let daemon = Daemon::start(&places);
     client.replied(id, 4);
 
