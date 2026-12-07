@@ -5,6 +5,7 @@ pub mod agent;
 pub mod files;
 pub mod git;
 pub mod linear;
+pub mod machines;
 pub mod project;
 pub mod pull_request;
 pub mod schedule;
@@ -23,6 +24,7 @@ pub enum Response {
     Files(files::FilesResponse),
     Git(git::GitResponse),
     Linear(linear::LinearResponse),
+    Machines(machines::MachinesResponse),
     Project(project::ProjectResponse),
     PullRequest(pull_request::PullRequestResponse),
     Schedule(schedule::ScheduleResponse),
@@ -57,6 +59,7 @@ impl Response {
             Self::Files(files) => files.last(),
             Self::Git(git) => git.last(),
             Self::Linear(linear) => linear.last(),
+            Self::Machines(machines) => machines.last(),
             Self::Project(project) => project.last(),
             Self::PullRequest(pull_request) => pull_request.last(),
             Self::Schedule(schedule) => schedule.last(),

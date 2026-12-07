@@ -458,7 +458,7 @@ impl Feature for MessageBox {
                 return;
             }
             Answer::Response(Response::Refused(reason)) => reason,
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) => return,
             Answer::Dropped => DROPPED.to_owned(),
         };
         cx.note(format!("Cannot start a side chat: {}", shown_reason(app, &refused)));

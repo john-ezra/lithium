@@ -28,6 +28,8 @@ pub enum Change {
     NotReopened(ThreadAt),
     /// The daemon did not stop the thread's task, for [`Daemons::not_stopped`].
     NotStopped { at: ThreadAt, task: u32 },
+    /// The machine's scheduled tasks or its time zone, as its daemon last told them.
+    Schedules(Machine),
 }
 
 /// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as

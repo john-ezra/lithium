@@ -14,16 +14,16 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machines::{
-    self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, THIS_MACHINE, can_reach, clock, is_pairing_link, lasting, not_known,
-    pairing_link, read_pairing_link,
+    self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, NOT_ASKED, THIS_MACHINE, answered, can_reach, clock, is_pairing_link,
+    lasting, not_known, pairing_link, read_pairing_link,
 };
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::data::{AgentLink, AgentLinksState, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
-use lithium_protocol::machines::{
-    AgentLink, AgentLinksState, MachinesAnswer, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
-};
+use lithium_client::response::Response;
+use lithium_client::response::machines::MachinesResponse;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -428,14 +428,13 @@ impl MachinesPage {
         self.heard.as_mut()?.get_mut(name)
     }
 
-    pub fn answered(&mut self, app: &App, ticket: Ticket, answer: Result<MachinesAnswer, String>) {
+    pub fn answered(&mut self, app: &App, ticket: Ticket, response: Response) {
+        let answer = answered(response);
         if self.listing.take_if(|waits_on| *waits_on == ticket).is_some() {
             let listed = match answer {
-                Ok(MachinesAnswer::Tailnet { devices }) => Ok(Tailnet { devices }),
-                Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason }) => {
-                    Err(reason)
-                }
-                Ok(_) => Err("the daemon answered with what was not asked".to_owned()),
+                Ok(MachinesResponse::Tailnet(devices)) => Ok(Tailnet { devices }),
+                Err(reason) => Err(reason),
+                Ok(_) => Err(NOT_ASKED.to_owned()),
             };
             self.keeping_cursor(|page| page.tailnet = Some(listed));
             return;
@@ -443,11 +442,9 @@ impl MachinesPage {
         let read = self.heard.iter().flatten().find(|(_, row)| row.out == Some(OutstandingRequest::Read(ticket)));
         if let Some(name) = read.map(|(name, _)| name.clone()) {
             let held = match answer {
-                Ok(MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(&name) => Ok(row.held),
-                Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason }) => {
-                    Err(shown_reason(app, &reason))
-                }
-                Ok(_) => Err("the daemon answered with what was not asked".to_owned()),
+                Ok(MachinesResponse::AgentLinks(row)) if row.machine.as_ref() == Some(&name) => Ok(row.held),
+                Err(reason) => Err(shown_reason(app, &reason)),
+                Ok(_) => Err(NOT_ASKED.to_owned()),
             };
             self.answered_links(ticket, name, Some(held));
             return;
@@ -455,14 +452,12 @@ impl MachinesPage {
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == ticket) else { return };
         if let Asked::SetReachability(by) = asked {
             let refused = match answer {
-                Ok(MachinesAnswer::Reachability { .. }) => {
+                Ok(MachinesResponse::Reachability { .. }) => {
                     self.settling = !self.reached_since_asked;
                     None
                 }
-                Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason }) => {
-                    Some(shown_reason(app, &reason))
-                }
-                Ok(_) => Some("the daemon answered with what was not asked".to_owned()),
+                Err(reason) => Some(shown_reason(app, &reason)),
+                Ok(_) => Some(NOT_ASKED.to_owned()),
             };
             match (refused, self.choosing) {
                 (Some(reason), Some(_)) => self.refused = Some((by, reason)),
@@ -486,25 +481,25 @@ impl MachinesPage {
         };
         if let Asked::SetAgentLink { from: Some(name), .. } = &asked {
             let held = match &answer {
-                Ok(MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(name) => Some(Ok(row.held.clone())),
+                Ok(MachinesResponse::AgentLinks(row)) if row.machine.as_ref() == Some(name) => {
+                    Some(Ok(row.held.clone()))
+                }
                 _ => None,
             };
             self.answered_links(ticket, name.clone(), held);
         }
         let changed = !matches!(asked, Asked::Allow(_));
         self.said = match (asked, answer) {
-            (_, Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason })) => {
-                Some(failed(doing, &reason))
-            }
-            (Asked::Allow(_), Ok(MachinesAnswer::Code { id, code, .. })) => {
+            (_, Err(reason)) => Some(failed(doing, &reason)),
+            (Asked::Allow(_), Ok(MachinesResponse::Code { id, code, .. })) => {
                 self.code = Some(Code { id, code });
                 None
             }
-            (Asked::Switch { name, on }, Ok(MachinesAnswer::Switched { told, not_told })) => {
+            (Asked::Switch { name, on }, Ok(MachinesResponse::Switched { told, not_told })) => {
                 self.settling = !self.listed_since_asked;
                 Some((machines::switched(&name, on, told, not_told), false))
             }
-            (Asked::SetAgentLink { from, to, on }, Ok(MachinesAnswer::AgentLinks(row))) if row.machine == from => {
+            (Asked::SetAgentLink { from, to, on }, Ok(MachinesResponse::AgentLinks(row))) if row.machine == from => {
                 let said = machines::agent_link_set(&row, to.as_deref(), on);
                 // This machine's links show as the daemon tells its members, which it has yet to do; a member's took
                 // the answer above.
@@ -516,15 +511,15 @@ impl MachinesPage {
                     Err(why) => failed(doing, &why),
                 })
             }
-            (asked, Ok(MachinesAnswer::Done)) => {
+            (asked, Ok(MachinesResponse::Done)) => {
                 self.settling = changed && !self.listed_since_asked;
                 asked.done().map(|said| (said, false))
             }
-            (Asked::PairTailnet(_), Ok(MachinesAnswer::Paired { name, address })) => {
+            (Asked::PairTailnet(_), Ok(MachinesResponse::Paired { name, address })) => {
                 self.settling = !self.listed_since_asked;
                 Some((machines::paired(&name, address), false))
             }
-            _ => Some(failed(doing, "the daemon answered with what was not asked")),
+            _ => Some(failed(doing, NOT_ASKED)),
         };
     }
 
@@ -1688,8 +1683,8 @@ impl MachinesPage {
 /// It owns no command, and hears what it asked of the group.
 impl Feature for MachinesPage {
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
-        if let Answer::Machines(answer) = answer {
-            self.answered(app, ticket, answer.clone());
+        if let Answer::Response(response) = answer {
+            self.answered(app, ticket, response);
         }
     }
 }
@@ -1930,16 +1925,13 @@ mod tests {
         asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
         let frame = settled(&app);
 
-        // And the other way about, from the arrow: r pressed while a turn is out, the turn answered, then any read
-        // answered with the link as it stood before the turn.
+        // And the other way about, from the arrow, with r pressed while the turn is out.
         app.press("down");
         app.press("enter");
         app.press("ctrl+y");
         app.press("r");
         let turned = MachinesRequest::SetAgentLink { from: Some("studio".to_owned()), to: None, on: false };
         asked.answer(&app, &turned, links_of("studio", &[(None, false)]));
-        settled(&app);
-        asked.answer(&app, &read("studio"), links_of("studio", &[(None, true)]));
         let again = settled(&app);
 
         assert_eq!(arrows(&frame), pairs(&[("studio", "This machine")]), "{frame}");

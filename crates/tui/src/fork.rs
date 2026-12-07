@@ -228,7 +228,7 @@ impl Feature for Fork {
                 return;
             }
             Answer::Response(Response::Refused(reason)) => reason,
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) => return,
             Answer::Dropped => DROPPED.to_owned(),
         };
         cx.note(format!("Cannot fork: {}", shown_reason(app, &refused)));

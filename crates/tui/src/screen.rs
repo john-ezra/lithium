@@ -713,11 +713,6 @@ impl Screen {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
                 Notice::Reconnected(machine) => self.reconnect(app, machine),
-                Notice::Machines { ticket, answer } => {
-                    if let Some(PendingRequest::Heard { by, .. }) = self.asked.remove(&ticket) {
-                        self.heard_by(app, &by, ticket, Machine::HERE, feature::Answer::Machines(&answer));
-                    }
-                }
             }
         }
     }
@@ -928,7 +923,8 @@ impl Screen {
             | DaemonMessage::Files { .. }
             | DaemonMessage::Linear { .. }
             | DaemonMessage::Found { .. }
-            | DaemonMessage::ScheduleActed { .. } => {}
+            | DaemonMessage::ScheduleActed { .. }
+            | DaemonMessage::Schedules { .. } => {}
             DaemonMessage::Event { thread, event }
                 if let Some(conversation) = self.conversation_of(ThreadAt::new(machine, *thread)) =>
             {
@@ -1064,12 +1060,6 @@ impl Screen {
                         self.note(shown_reason(app, refused));
                     }
                 }
-            }
-            DaemonMessage::Schedules { tasks, time_zone } => {
-                let (tasks, zone) = (tasks.clone(), time_zone.clone());
-                self.drive(app, DialogKind::Schedules, |dialogs, _| {
-                    dialogs.schedules.receive_tasks(machine, tasks, zone)
-                });
             }
             DaemonMessage::Reachability { by, listening } if machine == Machine::HERE => {
                 self.dialogs.borrow_mut().machines.reached(*by, listening.clone());
@@ -2909,7 +2899,6 @@ impl Screen {
             }
         }
         self.daemons.forget(machine);
-        self.dialogs.borrow_mut().schedules.forget_machine(machine);
         self.wanted.take_if(|id| id.machine == machine);
         self.page.message_box.forget_machine(machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
@@ -4527,9 +4516,6 @@ impl Screen {
         self.list.set_down(machine, None);
         if self.on == machine {
             self.page.message_box.menu.unasked();
-        }
-        if self.dialogs.borrow().schedules.follows(machine) {
-            self.daemons.send(machine, ClientMessage::Schedules);
         }
         let children = self.companions.children().keys();
         let unopened = children.filter(|id| id.machine == machine && self.child(**id).is_none());

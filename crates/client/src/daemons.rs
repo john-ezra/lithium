@@ -14,12 +14,13 @@ use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_re
 use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
-use crate::response::Response;
+use crate::response::{self, Response};
+use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId, Project,
     ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload,
@@ -46,6 +47,7 @@ pub struct Daemons {
     unsent: Unsent,
     grouping: Grouping,
     list: ListCopy,
+    pub(crate) schedules: Schedules,
     /// What changed of the copy as the messages taken were folded in, told before anything more is taken.
     changed: VecDeque<Change>,
     /// The reason the daemon gave for not making the new thread last started.
@@ -415,11 +417,6 @@ pub enum Notice {
     },
     /// The new connection has been asked for the list, and for each thread followed.
     Reconnected(Machine),
-    /// The answer to what [`Daemons::ask_machines`] asked under `ticket`.
-    Machines {
-        ticket: Ticket,
-        answer: Result<MachinesAnswer, String>,
-    },
 }
 
 impl Daemons {
@@ -438,6 +435,7 @@ impl Daemons {
             asked: RefCell::default(),
             unsent: Unsent::new(drafts),
             list: ListCopy::default(),
+            schedules: Schedules::default(),
             changed: VecDeque::new(),
             start_refused: None,
         }
@@ -477,11 +475,13 @@ impl Daemons {
                     self.reconnected(machine);
                     self.follow_again(machine, shown.filter(|shown| shown.machine == machine).map(|shown| shown.id));
                     self.ask_start(machine);
+                    self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
-                Heard::Machines(MachinesReply { request, answer }) => {
-                    Notice::Machines { ticket: Ticket::apart(RequestId(request)), answer }
-                }
+                Heard::Machines(MachinesReply { request, answer }) => Notice::Response {
+                    ticket: Ticket::apart(RequestId(request)),
+                    response: response::machines::read(answer),
+                },
             });
         }
     }
@@ -612,6 +612,12 @@ impl Daemons {
                     offered.accounts.clone_from(accounts);
                 });
                 ReceiveOutcome::Facts
+            }
+            DaemonMessage::Schedules { tasks, time_zone } => {
+                if self.schedules.told(machine, tasks, time_zone) {
+                    self.changed.push_back(Change::Schedules(machine));
+                }
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Accounts { agents, choosing, accounts } => {
                 self.offered_mut(machine, |offered| {
@@ -1591,6 +1597,7 @@ impl Daemons {
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
+        self.schedules.forget(machine);
         self.machines.forget(machine);
     }
 
