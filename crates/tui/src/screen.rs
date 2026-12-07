@@ -745,7 +745,7 @@ impl Screen {
             }
             Some(PendingRequest::Delete(_)) | None => return unheard(ticket),
         };
-        match self.heard_by(app, &by, ticket, ticket.machine(), feature::Answer::Response(response)) {
+        match self.heard_by(app, &by, ticket, machine, feature::Answer::Response(response)) {
             Reached::Acted => {}
             Reached::Gone => self.daemons.stop_reading(ticket),
             Reached::NotAFeature => unheard(ticket),
@@ -3094,10 +3094,11 @@ impl Screen {
         }
     }
 
-    /// A rewind no longer awaited is refused under its ticket, if at all, as nothing.
+    /// Of a rewind no longer awaited, whose refusal, if one still comes, changes nothing.
     fn unask_rewind(&mut self, id: ThreadAt, message: ItemId) {
         let asked = |ticket: &Ticket, asked: &PendingRequest| {
-            ticket.machine() == id.machine && matches!(asked, PendingRequest::Rewind(thread, at) if (*thread, *at) == (id.id, message))
+            ticket.machine() == id.machine
+                && matches!(asked, PendingRequest::Rewind(thread, at) if (*thread, *at) == (id.id, message))
         };
         self.asked.retain(|ticket, pending| !asked(ticket, pending));
     }

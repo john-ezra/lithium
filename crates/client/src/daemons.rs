@@ -81,7 +81,7 @@ pub enum NotReopened {
     Refused(String),
     /// What it holds under the thread's number is this other conversation, which is held in its place once the app
     /// lets the thread go.
-    Another(Thread),
+    Another(Box<Thread>),
 }
 
 impl Daemon {
@@ -707,7 +707,7 @@ impl Daemons {
                     && let Some(held) = daemon.followed.get(&thread.id)
                 {
                     if !same(&held.read(), thread) {
-                        daemon.not_reopened.insert(thread.id, NotReopened::Another(thread.clone()));
+                        daemon.not_reopened.insert(thread.id, NotReopened::Another(Box::new(thread.clone())));
                         self.changed.push_back(Change::NotReopened(id));
                         return ReceiveOutcome::Nothing;
                     }
@@ -911,11 +911,7 @@ impl Daemons {
                 }
                 Awaited::Models(agent) => models.unask(machine, &agent),
                 // A start is asked again of the next connection, or given back below.
-                Awaited::Again(_)
-                | Awaited::Head
-                | Awaited::Branches(_)
-                | Awaited::Switch { .. }
-                | Awaited::Start => {}
+                Awaited::Again(_) | Awaited::Head | Awaited::Branches(_) | Awaited::Switch { .. } | Awaited::Start => {}
             }
         }
         unanswered.sort();
@@ -1097,7 +1093,7 @@ impl Daemons {
             self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
         }
         if let Some(NotReopened::Another(thread)) = another {
-            self.hold(id, thread);
+            self.hold(id, *thread);
         }
         held
     }

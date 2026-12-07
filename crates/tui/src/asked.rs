@@ -18,7 +18,7 @@ pub enum PendingRequest {
         from: Option<Machine>,
     },
     Delete(ThreadId),
-    /// Of the thread to before the message, which is refused under its ticket, if at all.
+    /// Of the thread to before the message: refused under its ticket, if at all, and otherwise shown done in the thread.
     Rewind(ThreadId, ItemId),
 }
 

@@ -1,10 +1,10 @@
 //! What changed of the copy the library holds, which an app reads again. A notice names what changed and carries none
 //! of it.
 
-use crate::machine::{Machine, ProjectAt, ThreadAt};
-use lithium_protocol::{ItemId, ThreadEvent};
 #[cfg(doc)]
 use crate::daemons::Daemons;
+use crate::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_protocol::{ItemId, ThreadEvent};
 
 /// Of the copy, by the part that changed.
 #[derive(Clone, Debug, PartialEq)]
