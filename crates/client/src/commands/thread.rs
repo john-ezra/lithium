@@ -2,15 +2,18 @@
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::ThreadAt;
+#[cfg(doc)]
+use crate::response::thread::ThreadResponse;
 use lithium_protocol::{Answer, ClientMessage, ItemId, OrganizeAction, Reply, SendId};
 
 impl Daemons {
     /// Starts a thread on the same agent, in the same folder, that carries on the thread's conversation through the end
     /// of the turn `reply` answered in, leaving the thread as it was. `reply` is one of the agent's replies the thread
-    /// shows, its own or one it was forked with; the turn must have ended. Answered as a start is.
+    /// shows, its own or one it was forked with; the turn must have ended. Answered with [`ThreadResponse::Opened`], the
+    /// new thread then held and followed, or refused.
     pub fn fork_thread(&self, at: ThreadAt, reply: ItemId) -> Result<Ticket, NotSent> {
         let send_id = SendId::new()?;
-        self.command(at.machine, ClientMessage::Fork { thread: at.id, reply, send_id })
+        self.ask_fork(at.machine, ClientMessage::Fork { thread: at.id, reply, send_id })
     }
 
     /// `turn` is the item that opened the turn: the user's message or the agent's wake. Changes nothing unless that
@@ -73,9 +76,10 @@ impl Daemons {
         self.command(at.machine, ClientMessage::Organize { thread: at.id, change })
     }
 
-    /// Replaces any title, the user's own included, unless the user titles the thread or asks again meanwhile.
+    /// Replaces any title, the user's own included. Answered with [`ThreadResponse::Retitled`] when done, unless the user
+    /// titles the thread or asks again meanwhile.
     pub fn regenerate_title(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
-        self.command(at.machine, ClientMessage::RegenerateTitle { thread: at.id })
+        self.command_read(at.machine, ClientMessage::RegenerateTitle { thread: at.id })
     }
 
     /// As a thread followed shows again, so that the daemon tells of its Git head if it changed.
