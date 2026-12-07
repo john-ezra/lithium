@@ -7,6 +7,7 @@ use crate::comments::{self, Comment, MessageContext, ThreadReference};
 use crate::drafts::{Drafts, SavedDraft};
 use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
+use lithium_protocol::request;
 use lithium_protocol::{
     ClientMessage, Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload,
 };
@@ -146,7 +147,7 @@ impl Start {
         let StartChoice { folder, agent, worktree, alone, .. } = &self.choice;
         let first = alone.then(|| comments::sent(&self.first, &self.contexts));
         let (agent, folder, worktree) = (agent.clone(), folder.clone(), worktree.clone());
-        ClientMessage::Start { agent, folder, worktree, first, send_id: self.send_id }
+        ClientMessage::Start(request::Start { agent, folder, worktree, first, send_id: self.send_id })
     }
 }
 

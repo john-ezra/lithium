@@ -22,15 +22,14 @@ use lithium_client::change::Change;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{
     Action, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge, PullRequestStanding,
-    RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary,
-    UncommittedCounts,
+    RemovableWorktree, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary, UncommittedCounts,
 };
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
-use lithium_client::response::thread::ThreadResponse;
+use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -2944,8 +2943,9 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{
-        ClientMessage, DaemonMessage, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts,
+        ClientMessage, DaemonMessage, Deleted, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -3063,7 +3063,9 @@ mod tests {
 
         let mut archived: Vec<u64> = (sent.borrow().iter())
             .filter_map(|message| match message {
-                ClientMessage::Organize { thread, change: OrganizeAction::Archive } => Some(thread.0),
+                ClientMessage::Organize(request::Organize { thread, change: OrganizeAction::Archive }) => {
+                    Some(thread.0)
+                }
                 _ => None,
             })
             .collect();
@@ -3131,7 +3133,7 @@ mod tests {
         let sent = sent.borrow();
         sent.iter()
             .filter_map(|message| match message {
-                ClientMessage::Delete { thread, .. } => Some(thread.0),
+                ClientMessage::Delete(request::Delete { thread, .. }) => Some(thread.0),
                 _ => None,
             })
             .collect()
@@ -3246,7 +3248,7 @@ mod tests {
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
         let refused = "its file has been replaced by another, which is left as it is".to_owned();
-        app.proxy().send(DaemonMessage::Refused { reason: refused }).unwrap();
+        app.proxy().send(refusing(refused)).unwrap();
         let refused = settled(&app);
 
         let said = "Cannot delete it: its file has been replaced by another, which is left as it is";
@@ -3279,7 +3281,7 @@ mod tests {
         let (app, _) = confirming(80, 24);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), not_removed: None }).unwrap();
+        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted::default()))).unwrap();
         let deleted = settled(&app);
 
         assert!(deleted.contains("Deleted “Write the notes”."), "{deleted}");
@@ -3294,7 +3296,7 @@ mod tests {
         app.press("alt+l");
         app.press("d");
         settled(&app);
-        app.proxy().send(DaemonMessage::Worktree { thread: ThreadId(4), removable }).unwrap();
+        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Worktree(_)), Ok(removable))).unwrap();
         (app, sent)
     }
 
@@ -3307,7 +3309,9 @@ mod tests {
         let sent = sent.borrow();
         sent.iter()
             .filter_map(|message| match message {
-                ClientMessage::Delete { thread, remove_worktree } => Some((thread.0, *remove_worktree)),
+                ClientMessage::Delete(request::Delete { thread, remove_worktree }) => {
+                    Some((thread.0, *remove_worktree))
+                }
                 _ => None,
             })
             .collect()
@@ -3328,7 +3332,7 @@ mod tests {
         plain.press("alt+l");
         plain.press("d");
 
-        assert_eq!(asked, [ClientMessage::Worktree { thread: ThreadId(4) }]);
+        assert_eq!(asked, [ClientMessage::Worktree(request::Worktree { thread: ThreadId(4) })]);
         assert!(offered.contains("ctrl+w"), "{offered}");
         assert!(offered.contains("2 uncommitted changes") && offered.contains("1 untracked file"), "{offered}");
         assert!(!clean.contains("loses"), "{clean}");
@@ -3356,7 +3360,9 @@ mod tests {
         app.advance(ARM_AFTER);
         app.press("ctrl+w");
         let not_removed = Some("Git would not remove the worktree".to_owned());
-        app.proxy().send(DaemonMessage::Deleted { thread: ThreadId(4), not_removed }).unwrap();
+        app.proxy()
+            .send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted { not_removed })))
+            .unwrap();
         let said = rows(&settled(&app)).join(" ");
 
         assert!(said.contains("not removed: Git would not remove the worktree"), "{said}");
@@ -3380,13 +3386,13 @@ mod tests {
             app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(thread) }).unwrap();
         }
         app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
-        app.proxy().send(DaemonMessage::ProjectRemoved { project: id }).unwrap();
+        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
         let removed = settled(&app);
 
         let says = ["Remove project “project” and delete its 3 threads?", "Path: ~/project"];
         assert!(in_order(&asked, &says), "{asked}");
         assert!(sent_early.is_empty(), "removed before the confirmation had shown for half a second");
-        assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject { project: id }]);
+        assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: id })]);
         assert!(removed.contains("Removed “project”."), "{removed}");
         assert_eq!(rows(&removed)[..3], ["Projects", "site", "› failed Deploy the site test"], "{removed}");
     }

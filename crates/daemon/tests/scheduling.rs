@@ -2,7 +2,7 @@ mod client;
 
 use client::{Client, Run, SocketPath};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduledTask,
+    DaemonMessage, ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduledTask, request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
@@ -39,26 +39,18 @@ fn now() -> u64 {
 
 async fn project(client: &mut Client, path: &SocketPath) -> ProjectId {
     let folder = path.0.parent().unwrap().join("project");
-    client.send(ClientMessage::AddProject { folder: folder.to_str().unwrap().to_owned() }).await;
-    match client.message().await {
-        Some(DaemonMessage::Project { project }) => project.id,
-        other => panic!("the project was not added: {other:?}"),
-    }
+    let added = client.call(request::AddProject { folder: folder.to_str().unwrap().to_owned() }).await;
+    added.unwrap_or_else(|failure| panic!("the project was not added: {}", failure.message)).id
 }
 
 async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Schedule) -> Vec<ScheduledTask> {
     let task = NewSchedule { title: None, prompt: prompt.to_owned(), schedule, project, worktree: false, agent: None };
-    let request = client.send(ClientMessage::Schedule { act: ScheduleAct::Add { task } }).await;
-    let mut acted = false;
+    let acted = client.call(request::Schedule { act: ScheduleAct::Add { task } }).await;
+    acted.unwrap_or_else(|failure| panic!("the task was not added: {}", failure.message));
     loop {
-        let line = client.said().await.expect("the daemon closed the connection");
-        match line.message {
-            DaemonMessage::ScheduleActed { refused } if line.request == Some(request) => {
-                assert_eq!(refused, None);
-                acted = true;
-            }
-            DaemonMessage::Schedules { tasks, .. } if acted || !tasks.is_empty() => return tasks,
-            _ => {}
+        let tasks = schedules(client).await;
+        if !tasks.is_empty() {
+            return tasks;
         }
     }
 }
@@ -79,8 +71,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     client::start_daemon(&path, noting(&given));
     let mut client = Client::join(&path.0).await;
     let project = project(&mut client, &path).await;
-    client.send(ClientMessage::Schedules).await;
-    assert!(schedules(&mut client).await.is_empty());
+    assert!(client.call(request::Schedules {}).await.unwrap().tasks.is_empty());
     let run_at = now() + 1_500;
 
     let added = add(&mut client, project, "Look at the build.", Schedule::Once { run_at }).await;
@@ -92,7 +83,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     assert_eq!(given.len(), 1, "{given:?}");
     assert_eq!(given[0].0, "Look at the build.");
     assert!(given[0].1 >= run_at, "it ran {} ms before its time", run_at - given[0].1);
-    client.send(ClientMessage::List).await;
+    client.send(request::List {}).await;
     let Some(DaemonMessage::List { threads, .. }) = client.message().await else { panic!("no list") };
     assert_eq!(threads.iter().map(|thread| thread.project).collect::<Vec<_>>(), [project]);
 }
@@ -104,8 +95,7 @@ fn a_task_is_kept_across_a_restart() {
     let added = run.block_on(async {
         let mut client = Client::join(&path.0).await;
         let project = project(&mut client, &path).await;
-        client.send(ClientMessage::Schedules).await;
-        schedules(&mut client).await;
+        client.call(request::Schedules {}).await.unwrap();
         let schedule = Schedule::FixedTime { time_of_day: "09:30".to_owned(), weekdays: vec![1, 2, 3, 4, 5] };
         add(&mut client, project, "Read the overnight logs.", schedule).await
     });
@@ -114,8 +104,8 @@ fn a_task_is_kept_across_a_restart() {
     let run = Run::start(&path, noting(&given));
     let kept = run.block_on(async {
         let mut client = Client::join(&path.0).await;
-        client.send(ClientMessage::Schedules).await;
-        tokio::time::timeout(Duration::from_secs(120), schedules(&mut client)).await.unwrap()
+        let listed = tokio::time::timeout(Duration::from_secs(120), client.call(request::Schedules {})).await;
+        listed.unwrap().unwrap().tasks
     });
     assert!(run.stop());
 

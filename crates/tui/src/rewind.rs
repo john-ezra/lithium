@@ -264,7 +264,8 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_client::link::Reconnected;
-    use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemKind, ItemState, ThreadEvent};
+    use lithium_protocol::request;
+    use lithium_protocol::{ClientMessage, Item, ItemKind, ItemState, ThreadEvent};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();
@@ -296,7 +297,8 @@ mod tests {
         app.press("alt+e");
         settled(&app);
         app.press("ctrl+y");
-        let early = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind { .. }));
+        let early =
+            sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind(request::Rewind { .. })));
         app.advance(ARM_AFTER);
         settled(&app);
         app.press("ctrl+y");
@@ -305,9 +307,16 @@ mod tests {
         let rewound = settled(&app);
 
         assert!(!early, "ctrl+y rewound before the question had shown for long enough");
-        let rewinds: Vec<_> =
-            sent.borrow().iter().filter(|message| matches!(message, ClientMessage::Rewind { .. })).cloned().collect();
-        assert_eq!(rewinds, [ClientMessage::Rewind { thread: THREAD, message: ItemId(2), files: false }]);
+        let rewinds: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter(|message| matches!(message, ClientMessage::Rewind(request::Rewind { .. })))
+            .cloned()
+            .collect();
+        assert_eq!(
+            rewinds,
+            [ClientMessage::Rewind(request::Rewind { thread: THREAD, message: ItemId(2), files: false })]
+        );
         assert!(rewound.contains("Earlier answer") && !rewound.contains("Second answer"), "{rewound}");
         assert!(rows(&rewound).iter().any(|row| row.contains("Second question")), "{rewound}");
     }
@@ -324,7 +333,7 @@ mod tests {
         settled(&app);
         app.proxy().send(Reconnected).unwrap();
         settled(&app);
-        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        app.proxy().send(thread_given(earlier())).unwrap();
         settled(&app);
         app.press("enter");
         settled(&app);

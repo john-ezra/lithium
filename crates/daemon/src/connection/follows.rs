@@ -1,10 +1,11 @@
 use super::Connection;
 use crate::daemon::{Daemon, no_such_thread};
-use crate::terminal::{Feed, TerminalOpening};
+use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
 use crate::thread::ListChange;
 use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{
-    DaemonLine, DaemonMessage, Project, RequestId, TerminalEvent, TerminalNumber, ThreadId, ThreadSummary,
+    DaemonLine, DaemonMessage, Failure, Project, Replied, RequestId, ScheduleList, TerminalEvent, TerminalNumber,
+    ThreadId, ThreadSummary,
 };
 use std::io;
 use std::sync::Arc;
@@ -13,12 +14,12 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
-    /// Answered with the list and what comes with it; its changes after that answer nothing.
+    /// Answered with the list and what comes with it; its changes after that are told.
     pub(super) async fn list(&mut self, request: RequestId) -> io::Result<()> {
         let daemon = self.daemon;
         if self.listing {
-            let reason = "this connection already follows the list".to_owned();
-            return self.answer(request, DaemonMessage::Refused { reason }).await;
+            let refused = Failure::refused("this connection already follows the list");
+            return self.writer.send(&DaemonLine::Reply(Replied { request, result: Err(refused) })).await;
         }
         self.listing = true;
         let (threads, changes, projects) = daemon.list();
@@ -46,14 +47,6 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         Ok(())
     }
 
-    /// Answered with the schedules as they stand; each change after that answers nothing.
-    pub(super) fn schedules(&mut self, request: RequestId) {
-        if !self.scheduling {
-            self.scheduling = true;
-            self.follow(follow_schedules(self.daemon.clone(), request, self.outbox.clone()));
-        }
-    }
-
     pub(super) async fn take_terminal(
         &mut self,
         (thread, number): (ThreadId, TerminalNumber),
@@ -75,6 +68,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
 }
 
 impl<W> Connection<'_, W> {
+    pub(super) fn followed_terminal(&self, at: (ThreadId, TerminalNumber)) -> Result<&TerminalFollower, Failure> {
+        let unfollowed = || Failure::not_found("this connection does not follow that terminal");
+        self.terminals.get(&at).map(|(terminal, _)| terminal).ok_or_else(unfollowed)
+    }
+
     pub(super) fn leave_terminal(&mut self, at: (ThreadId, TerminalNumber)) {
         if let Some((_, task)) = self.terminals.remove(&at) {
             task.abort();
@@ -163,22 +161,21 @@ async fn follow_reachability(
     }
 }
 
-async fn follow_schedules(
+/// Each change after `changed` was last seen.
+pub(super) async fn follow_schedules(
     daemon: Arc<Daemon>,
-    request: RequestId,
+    mut changed: watch::Receiver<()>,
     outbox: mpsc::Sender<DaemonLine>,
 ) -> Option<ThreadId> {
-    let mut changed = daemon.schedules().follow();
-    let mut answering = Some(request);
     loop {
-        changed.borrow_and_update();
-        let time_zone = crate::schedules::time::zone_name();
-        let schedules = DaemonMessage::Schedules { tasks: daemon.schedules().list(), time_zone };
-        if outbox.send(DaemonLine { request: answering.take(), message: schedules }).await.is_err() {
-            return None;
-        }
         changed.changed().await.ok()?;
+        let ScheduleList { tasks, time_zone } = schedule_list(&daemon);
+        outbox.send(DaemonLine::told(DaemonMessage::Schedules { tasks, time_zone })).await.ok()?;
     }
+}
+
+pub(super) fn schedule_list(daemon: &Daemon) -> ScheduleList {
+    ScheduleList { tasks: daemon.schedules().list(), time_zone: crate::schedules::time::zone_name() }
 }
 
 fn whole_list(daemon: &Daemon, projects: Vec<Project>, threads: Vec<ThreadSummary>) -> DaemonMessage {

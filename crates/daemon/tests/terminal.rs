@@ -3,8 +3,8 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, RequestId, SendId, TerminalEvent,
-    TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, decode, encode,
+    Bytes, Change, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Deleted, Hello, RequestId, SendId,
+    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, decode, encode, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -126,9 +126,7 @@ async fn type_in(client: &mut Client, thread: ThreadId, text: &str) {
 }
 
 async fn type_into(client: &mut Client, thread: ThreadId, number: TerminalNumber, text: &str) {
-    client
-        .send(ClientMessage::TerminalInput { thread, number, bytes: Bytes::from(text.as_bytes()), reply: false })
-        .await;
+    client.send(request::TerminalInput { thread, number, bytes: Bytes::from(text.as_bytes()), reply: false }).await;
 }
 
 #[test]
@@ -138,7 +136,7 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
     let folder = folder(&path);
     let thread = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         // The shell writes on once the test says the client has left, and says when it has.
@@ -157,7 +155,7 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
         let mut client = Client::join(&path.0).await;
         let opened = client.open(thread).await;
         assert_eq!(opened.terminals, [ONE], "a thread whose terminal runs says none does");
-        client.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread);
         shown.until(&mut client, shows_line("later.")).await;
 
@@ -177,8 +175,8 @@ fn a_threads_terminals_are_shells_of_their_own_and_closing_one_leaves_the_others
         let (mut first, thread) = Client::with_thread(&path.0, "test", &folder).await;
         let mut second = Client::join(&path.0).await;
         second.open(thread.id).await;
-        first.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
-        second.send(ClientMessage::OpenTerminal { thread: thread.id, number: TWO, size: SIZE }).await;
+        first.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        second.send(request::OpenTerminal { thread: thread.id, number: TWO, size: SIZE }).await;
         let (mut one, mut two) = (TerminalScreen::of(thread.id, ONE), TerminalScreen::of(thread.id, TWO));
         one.until(&mut first, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         two.until(&mut second, |shown| shown.screens == 1 && shown.running == Some(true)).await;
@@ -188,7 +186,7 @@ fn a_threads_terminals_are_shells_of_their_own_and_closing_one_leaves_the_others
         type_into(&mut second, thread.id, TWO, "echo \"in ${kept:-two}.\"\r").await;
         two.until(&mut second, shows_line("in two.")).await;
 
-        second.send(ClientMessage::CloseTerminal { thread: thread.id, number: TWO }).await;
+        second.send(request::CloseTerminal { thread: thread.id, number: TWO }).await;
         two.until(&mut second, |shown| shown.ended && shown.running == Some(false)).await;
         type_into(&mut first, thread.id, ONE, "echo \"still $kept.\"\r").await;
         one.until(&mut first, shows_line("still one.")).await;
@@ -209,20 +207,14 @@ fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_it
     let folder = repository::repository(&path, "repository");
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", repository::text(&folder)).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         type_in(&mut client, thread.id, "echo notes > made.txt; echo made.\r").await;
         shown.until(&mut client, shows_line("made.")).await;
 
-        client.send(ClientMessage::Diff { thread: thread.id, turn: None }).await;
-        let diff = loop {
-            match client.message().await.expect("the daemon answers") {
-                DaemonMessage::Diff { thread: of, diff } if of == thread.id => break diff,
-                DaemonMessage::NoDiff { reason, .. } => panic!("there is no diff: {reason}"),
-                other => shown.take(other),
-            }
-        };
+        let diff = client.call(request::Diff { thread: thread.id, turn: None }).await;
+        let diff = diff.unwrap_or_else(|failure| panic!("there is no diff: {}", failure.message));
         let files: Vec<_> = diff.files.iter().map(|file| (file.path.as_str(), file.change)).collect();
         assert_eq!(files, [("made.txt", Change::Untracked)]);
         type_in(&mut client, thread.id, "echo after.\r").await;
@@ -243,22 +235,18 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
         let mut shown = TerminalScreen::new(thread.id);
 
         let never = TerminalId(7);
-        client
-            .send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal: never, size: SIZE })
-            .await;
+        client.send(request::FollowTerminal { thread: thread.id, number: ONE, terminal: never, size: SIZE }).await;
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following started a terminal");
 
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         type_in(&mut client, thread.id, "exit\r").await;
         shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
 
         let ended = shown.terminal.unwrap();
-        client
-            .send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal: ended, size: SIZE })
-            .await;
+        client.send(request::FollowTerminal { thread: thread.id, number: ONE, terminal: ended, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following a terminal that ended started another");
@@ -273,7 +261,7 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
     let folder = folder(&path);
     run.block_on(async {
         let (mut follower, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        follower.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        follower.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut follower, |shown| shown.screens == 1 && shown.running == Some(true)).await;
         type_in(&mut follower, thread.id, "(trap '' HUP; exec sleep 600) & printf 'job %s.\\n' $!\r").await;
@@ -286,8 +274,7 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
         let job = job(&shown).unwrap();
 
         let mut deleting = Client::join(&path.0).await;
-        deleting.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
-        let answer = deleting.message().await;
+        let answer = deleting.call(request::Delete { thread: thread.id, remove_worktree: false }).await;
         let mut gone = false;
         while !(gone && shown.ended) {
             match follower.message().await {
@@ -302,7 +289,7 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, not_removed: None }));
+        assert_eq!(answer, Ok(Deleted { not_removed: None }));
     });
     run.stop();
 }
@@ -314,7 +301,7 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let run = Run::start(&path, agents());
     let (thread, followed) = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         (thread.id, shown.terminal.unwrap())
@@ -325,7 +312,7 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let again = run.block_on(async {
         let mut back = Client::join(&path.0).await;
         back.open(thread).await;
-        back.send(ClientMessage::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE }).await;
+        back.send(request::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE }).await;
         let mut again = TerminalScreen::new(thread);
         again.until(&mut back, |shown| shown.ended || shown.screens > 0).await;
         again
@@ -361,7 +348,7 @@ fn a_terminal_opened_again_after_its_daemon_restarted_shows_the_last_ones_histor
     let run = Run::start(&path, agents());
     let thread = run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
         type_in(&mut client, thread.id, "echo \"before $((6 * 7)).\"\r").await;
@@ -375,7 +362,7 @@ fn a_terminal_opened_again_after_its_daemon_restarted_shows_the_last_ones_histor
     let shown = run.block_on(async {
         let mut back = Client::join(&path.0).await;
         back.open(thread).await;
-        back.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE }).await;
+        back.send(request::OpenTerminal { thread, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread);
         shown.until(&mut back, |shown| shown.running == Some(true)).await;
         type_in(&mut back, thread, "echo \"after $((6 * 7)).\"\r").await;
@@ -406,7 +393,7 @@ fn a_terminals_history_leaves_the_disk_as_it_is_closed_and_every_other_of_its_th
         let mut second = Client::join(&path.0).await;
         second.open(thread.id).await;
         for (client, number) in [(&mut first, ONE), (&mut second, TWO)] {
-            client.send(ClientMessage::OpenTerminal { thread: thread.id, number, size: SIZE }).await;
+            client.send(request::OpenTerminal { thread: thread.id, number, size: SIZE }).await;
             let mut shown = TerminalScreen::of(thread.id, number);
             shown.until(client, |shown| shown.screens == 1).await;
             type_into(client, thread.id, number, "echo \"kept $((6 * 7)).\"\r").await;
@@ -416,7 +403,7 @@ fn a_terminals_history_leaves_the_disk_as_it_is_closed_and_every_other_of_its_th
         until_kept(&one, holding("kept 42."));
         until_kept(&two, holding("kept 42."));
 
-        second.send(ClientMessage::CloseTerminal { thread: thread.id, number: TWO }).await;
+        second.send(request::CloseTerminal { thread: thread.id, number: TWO }).await;
         until_kept(&two, |kept| kept.is_none());
         assert!(one.exists(), "closing a terminal took another's history with it");
         (thread.id, one)
@@ -426,11 +413,10 @@ fn a_terminals_history_leaves_the_disk_as_it_is_closed_and_every_other_of_its_th
 
     let deleted = run.block_on(async {
         let mut client = Client::join(&path.0).await;
-        client.send(ClientMessage::Delete { thread, remove_worktree: false }).await;
-        client.message().await
+        client.call(request::Delete { thread, remove_worktree: false }).await
     });
 
-    assert_eq!(deleted, Some(DaemonMessage::Deleted { thread, not_removed: None }));
+    assert_eq!(deleted, Ok(Deleted { not_removed: None }));
     assert!(!one.parent().unwrap().exists(), "a deleted thread's terminal history is still on disk");
     run.stop();
 }
@@ -443,14 +429,17 @@ fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_co
         let mut client = Client::join(&path.0).await;
         let thread = ThreadId(7);
 
-        let request = client.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE }).await;
+        let request = client.send(request::OpenTerminal { thread, number: ONE, size: SIZE }).await;
 
         let answer = client.said().await.expect("the daemon answers");
-        let DaemonMessage::Terminal { thread: answered, event: TerminalEvent::Failed { reason } } = answer.message
+        let DaemonLine::Answer {
+            request: answering,
+            message: DaemonMessage::Terminal { thread: answered, event: TerminalEvent::Failed { reason } },
+        } = answer
         else {
             panic!("the daemon did not answer for the terminal: {answer:?}")
         };
-        assert_eq!((answered, answer.request, reason.as_str()), (thread, Some(request), "this daemon has no thread 7"));
+        assert_eq!((answered, answering, reason.as_str()), (thread, request, "this daemon has no thread 7"));
         assert!(client.list().await.is_empty());
     });
     run.stop();
@@ -463,7 +452,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     let folder = folder(&path);
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
+        client.send(request::OpenTerminal { thread: thread.id, number: ONE, size: SIZE }).await;
         let mut shown = TerminalScreen::new(thread.id);
         shown.until(&mut client, |shown| shown.screens == 1).await;
 
@@ -471,7 +460,7 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
         let mut watcher = Client::join(&path.0).await;
         watcher.open(thread.id).await;
         let terminal = shown.terminal.unwrap();
-        watcher.send(ClientMessage::FollowTerminal { thread: thread.id, number: ONE, terminal, size: SIZE }).await;
+        watcher.send(request::FollowTerminal { thread: thread.id, number: ONE, terminal, size: SIZE }).await;
         let mut watched = TerminalScreen::new(thread.id);
         watched.until(&mut watcher, |shown| shown.screens == 1).await;
 
@@ -565,42 +554,55 @@ impl Connection {
         connection
     }
 
-    fn send(&mut self, message: &ClientMessage) {
+    fn send(&mut self, message: impl Into<ClientMessage>) -> RequestId {
         self.asked += 1;
-        self.writer.write_all(&encode(&ClientLine { id: RequestId(self.asked), message: message.clone() })).unwrap();
+        let id = RequestId(self.asked);
+        self.writer.write_all(&encode(&ClientLine { id, message: message.into() })).unwrap();
+        id
     }
 
     fn write(&mut self, line: &[u8]) {
         self.writer.write_all(line).unwrap();
     }
 
-    fn next(&mut self) -> Option<DaemonMessage> {
+    fn line(&mut self) -> Option<DaemonLine> {
         let mut line = String::new();
         match self.lines.read_line(&mut line).unwrap() {
             0 => None,
-            _ => Some(decode::<DaemonLine>(&line).unwrap().message),
+            _ => Some(decode::<DaemonLine>(&line).unwrap()),
         }
     }
 
-    fn opened(&mut self, message: &ClientMessage) -> ThreadId {
-        self.send(message);
+    /// The next told or answered, replies passed over.
+    fn next(&mut self) -> Option<DaemonMessage> {
         loop {
-            match self.next() {
-                Some(DaemonMessage::Opened { thread }) => return thread.id,
-                Some(DaemonMessage::Event { .. }) => {}
-                other => panic!("the thread was not opened: {other:?}"),
+            match self.line()? {
+                DaemonLine::Reply(_) => {}
+                DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => return Some(message),
             }
         }
     }
 
     fn thread(&mut self, folder: &str) -> ThreadId {
-        self.opened(&ClientMessage::Start {
+        let id = self.send(request::Start {
             agent: Some("test".to_owned()),
             folder: folder.to_owned(),
             worktree: None,
             first: None,
             send_id: SendId::new().unwrap(),
-        })
+        });
+        loop {
+            match self.line() {
+                Some(DaemonLine::Reply(replied)) if replied.request == id => {
+                    let opened = replied.read::<Thread>();
+                    return opened
+                        .unwrap_or_else(|failure| panic!("the thread was not opened: {}", failure.message))
+                        .id;
+                }
+                Some(_) => {}
+                None => panic!("the daemon closed the connection"),
+            }
+        }
     }
 
     fn until(&mut self, shown: &mut [TerminalScreen], until: impl Fn(&TerminalScreen) -> bool) {
@@ -624,9 +626,9 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     let folder = folder(&path);
     let (daemon, mut client) = Spawned::start(&path);
     let thread = client.thread(&folder);
-    client.send(&ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE });
+    client.send(request::OpenTerminal { thread, number: ONE, size: SIZE });
     let typed = Bytes::from(&b"echo \"MARKER-$((6 * 7))\"\r"[..]);
-    client.send(&ClientMessage::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
+    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
     client.until(&mut [TerminalScreen::new(thread)], shows_line("MARKER-42"));
     // A line of typing the daemon cannot read fails the connection, which the daemon logs.
     let broken = format!(
@@ -664,9 +666,9 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
         }
     });
     let thread = client.thread(&folder);
-    client.send(&ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE });
+    client.send(request::OpenTerminal { thread, number: ONE, size: SIZE });
     let typed = Bytes::from(&b"sleep 600 & printf 'job %s.\\n' $!\r"[..]);
-    client.send(&ClientMessage::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
+    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
     let mut shown = [TerminalScreen::new(thread)];
     let job = |shown: &TerminalScreen| {
         let contents = shown.contents();
@@ -693,7 +695,7 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
     // A shell of its own cannot take a signal it was started ignoring, nor one blocked until it unblocks it.
     let sending = r#"sh -c 'for s in HUP INT QUIT USR1; do trap "echo took $s." $s; kill -$s $$; done; echo sent.'"#;
     let typed = Bytes::from(format!("{sending}\r").as_bytes());
-    client.send(&ClientMessage::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
+    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
     client.until(&mut shown, shows_line("sent."));
     let untaken: Vec<&str> = ["HUP", "INT", "QUIT", "USR1"]
         .into_iter()

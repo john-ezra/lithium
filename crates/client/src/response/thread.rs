@@ -1,7 +1,6 @@
-//! Answers to [`crate::commands::thread`].
+//! Replies to [`crate::commands::thread`].
 
-use super::Response;
-use lithium_protocol::{DaemonMessage, RemovableWorktree, RetitleOutcome, ThreadId};
+use lithium_protocol::{RemovableWorktree, ThreadId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThreadResponse {
@@ -18,27 +17,15 @@ pub enum ThreadResponse {
     Retitled(RetitleOutcome),
 }
 
-pub(super) fn read(message: Box<DaemonMessage>) -> Result<Response, Box<DaemonMessage>> {
-    match *message {
-        DaemonMessage::Worktree { removable, .. } => Ok(Response::Thread(ThreadResponse::Worktree(removable))),
-        DaemonMessage::Organized { .. } => Ok(Response::Thread(ThreadResponse::Organized)),
-        DaemonMessage::Deleted { not_removed, .. } => Ok(Response::Thread(ThreadResponse::Deleted(not_removed))),
-        DaemonMessage::Opened { thread } => Ok(Response::Thread(ThreadResponse::Opened(thread.id))),
-        DaemonMessage::NotRewound { reason, .. } => Ok(Response::Thread(ThreadResponse::NotRewound(reason))),
-        DaemonMessage::Retitled { retitled, .. } => Ok(Response::Thread(ThreadResponse::Retitled(retitled))),
-        _ => Err(message),
-    }
-}
-
-impl ThreadResponse {
-    pub(super) fn last(&self) -> bool {
-        match self {
-            Self::Worktree(_)
-            | Self::Organized
-            | Self::Deleted(_)
-            | Self::Opened(_)
-            | Self::NotRewound(_)
-            | Self::Retitled(_) => true,
-        }
-    }
+/// What came of titling a thread again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetitleOutcome {
+    Renamed {
+        title: String,
+    },
+    /// The provider found no better title, so the thread keeps its own.
+    Kept,
+    Failed {
+        reason: String,
+    },
 }

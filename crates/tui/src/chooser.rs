@@ -821,6 +821,7 @@ mod tests {
     use super::*;
     use crate::screen::StartPage;
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{
         Account, ClientMessage, DaemonMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
     };
@@ -854,7 +855,7 @@ mod tests {
 
     fn choose_model(app: &TestApp, named: &str) {
         app.press("alt+m");
-        app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models: listed(None) }).unwrap();
+        app.proxy().send(models_offered("test", listed(None))).unwrap();
         choose_shown(app, named);
     }
 
@@ -902,7 +903,7 @@ mod tests {
 
     fn started(sent: &[ClientMessage]) -> (Vec<Option<String>>, Vec<Option<Selection>>) {
         let agents = sent.iter().filter_map(|sent| match sent {
-            ClientMessage::Start { agent, .. } => Some(agent.clone()),
+            ClientMessage::Start(request::Start { agent, .. }) => Some(agent.clone()),
             _ => None,
         });
         (agents.collect(), carried(sent))
@@ -912,13 +913,13 @@ mod tests {
         app.type_text(text);
         app.press("enter");
         let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, agent, PROJECT) };
-        app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
+        app.proxy().send(thread_given(thread)).unwrap();
         settled(app);
     }
 
     fn carried(sent: &[ClientMessage]) -> Vec<Option<Selection>> {
         let carried = |sent: &ClientMessage| match sent {
-            ClientMessage::Send { selection, .. } => Some(selection.clone()),
+            ClientMessage::Send(request::Send { selection, .. }) => Some(selection.clone()),
             _ => None,
         };
         sent.iter().filter_map(carried).collect()
@@ -933,7 +934,9 @@ mod tests {
         app.type_text("First");
         app.press("enter");
         settled(&app);
-        let Some(ClientMessage::Send { send_id, .. }) = sent.borrow().last().cloned() else { panic!("not sent") };
+        let Some(ClientMessage::Send(request::Send { send_id, .. })) = sent.borrow().last().cloned() else {
+            panic!("not sent")
+        };
         let (item, selection) = (ItemId(2), Some(supervised.clone()));
         for taken in [
             ThreadEvent::MessageWaiting {
@@ -983,7 +986,7 @@ mod tests {
         app.type_text("Ask first");
         app.press("enter");
         let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "test", "/home/someone") };
-        app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
+        app.proxy().send(thread_given(thread)).unwrap();
         settled(&app);
 
         assert!(row.contains(mode_name(RuntimeMode::ApprovalRequired)), "{row}");
@@ -1014,7 +1017,7 @@ mod tests {
         app.type_text("Think hard");
         app.press("enter");
         let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "test", "/home/someone") };
-        app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
+        app.proxy().send(thread_given(thread)).unwrap();
         settled(&app);
 
         assert!(before.contains("first") && before.contains(mode_name(RuntimeMode::FullAccess)), "{before}");
@@ -1046,14 +1049,18 @@ mod tests {
         sent.borrow_mut().clear();
 
         app.press("alt+m");
-        app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models: listed(Some("first")) }).unwrap();
+        app.proxy().send(models_offered("test", listed(Some("first")))).unwrap();
         let frame = settled(&app);
 
         assert!(frame.lines().any(|line| line.contains("● first")), "{frame}");
         assert!(frame.contains("Reasoning") && frame.contains("● Default"), "{frame}");
-        let asked: Vec<_> =
-            sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Models { .. })).cloned().collect();
-        assert_eq!(asked, [ClientMessage::Models { agent: "test".to_owned() }]);
+        let asked: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter(|sent| matches!(sent, ClientMessage::Models(request::Models { .. })))
+            .cloned()
+            .collect();
+        assert_eq!(asked, [ClientMessage::Models(request::Models { agent: "test".to_owned() })]);
     }
 
     #[test]
@@ -1087,7 +1094,7 @@ mod tests {
                 let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
                 let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
                 for (agent, models) in [("test", listed(None)), ("other", third)] {
-                    app.proxy().send(DaemonMessage::Models { agent: agent.to_owned(), models }).unwrap();
+                    app.proxy().send(models_offered(agent, models)).unwrap();
                 }
                 let frame = settled(&app);
                 assert!(frame.contains("  test") && frame.contains("  other"), "{frame}");

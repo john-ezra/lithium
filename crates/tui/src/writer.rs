@@ -324,6 +324,7 @@ impl Feature for WriterPage {
 mod tests {
     use super::*;
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{ClientMessage, DaemonMessage};
 
     #[test]
@@ -337,7 +338,7 @@ mod tests {
         let models = vec![model("gpt-6-luna", "GPT-6 Luna"), model("gpt-6", "GPT-6")];
         let listed =
             ModelList::Listed { models, options: Default::default(), default: None, resolved: Default::default() };
-        app.proxy().send(DaemonMessage::Models { agent: "codex".to_owned(), models: listed }).unwrap();
+        app.proxy().send(models_offered("codex", listed)).unwrap();
         let frame = settled(&app);
         app.press("up");
         app.press("enter");
@@ -346,10 +347,13 @@ mod tests {
         assert!(frame.contains("● GPT-6 Luna"), "{frame}");
         let sent = sent.borrow();
         let chosen = sent.iter().rev().find_map(|sent| match sent {
-            ClientMessage::SetWriter { writer } => Some(writer.clone()),
+            ClientMessage::SetWriter(request::SetWriter { writer }) => Some(writer.clone()),
             _ => None,
         });
         assert_eq!(chosen, Some(provider_default("claude", "claude")));
-        assert!(sent.iter().any(|sent| matches!(sent, ClientMessage::Models { agent } if agent == "claude")));
+        assert!(
+            sent.iter()
+                .any(|sent| matches!(sent, ClientMessage::Models(request::Models { agent }) if agent == "claude"))
+        );
     }
 }

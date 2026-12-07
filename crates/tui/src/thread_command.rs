@@ -308,7 +308,8 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use lithium_protocol::{Choice, ClientMessage, DaemonMessage, Question};
+    use lithium_protocol::request;
+    use lithium_protocol::{Choice, Question};
     use lithiumd::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Store, Terminals, TestAgent, Turn, TurnStart};
     use lithiumd::{TurnFuture, serve};
 
@@ -348,19 +349,9 @@ mod tests {
         let thread = runtime.block_on(async {
             let mut link = Link::connect(&socket).await.unwrap();
             let folder = folder.into_os_string().into_string().unwrap();
-            let start = ClientMessage::Start {
-                agent: None,
-                folder,
-                worktree: None,
-                first: None,
-                send_id: SendId::new().unwrap(),
-            };
-            link.tell(start).await.unwrap();
-            loop {
-                if let DaemonMessage::Opened { thread } = link.next().await.unwrap() {
-                    break thread.id;
-                }
-            }
+            let start =
+                request::Start { agent: None, folder, worktree: None, first: None, send_id: SendId::new().unwrap() };
+            link.call(start).await.unwrap().id
         });
         let send = |message: &str| ThreadCommand::Send { thread, message: message.to_owned(), wait: true, json: false };
 

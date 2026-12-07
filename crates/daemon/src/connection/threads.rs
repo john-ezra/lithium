@@ -1,7 +1,7 @@
 use super::Connection;
 use crate::daemon::{Daemon, no_such_thread};
 use crate::thread::{Changes, ForkAt, Thread};
-use lithium_protocol::{DaemonLine, DaemonMessage, NewWorktree, RequestId, SendId, ThreadId};
+use lithium_protocol::{DaemonLine, DaemonMessage, Failure, NewWorktree, Replied, Replier, SendId, ThreadId};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
@@ -21,36 +21,37 @@ pub(super) enum StartKind {
 }
 
 impl Start {
-    pub(super) async fn carried_out(self, daemon: Arc<Daemon>) -> Result<Arc<Thread>, String> {
+    pub(super) async fn carried_out(self, daemon: Arc<Daemon>) -> Result<Arc<Thread>, Failure> {
         let Start { send_id, making } = self;
-        match making {
+        let carried = match making {
             StartKind::Thread { agent, folder, worktree, first } => {
                 daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
             }
             StartKind::Fork { thread, at } => daemon.fork(send_id, thread, at).await,
-        }
+        };
+        carried.map_err(Failure::refused)
     }
 }
 
 /// A start that found its thread, until it is answered. Dropped unanswered, because the thread was gone or its follower
 /// ended before reading it, it goes back to the connection, which carries the start out afresh.
 pub(super) struct UnansweredStart {
-    pub(super) id: RequestId,
-    pub(super) start: Option<Start>,
-    pub(super) back: mpsc::UnboundedSender<(RequestId, Start)>,
+    pub(super) start: Option<(Replier<lithium_protocol::Thread>, Start)>,
+    pub(super) back: mpsc::UnboundedSender<(Replier<lithium_protocol::Thread>, Start)>,
 }
 
 impl UnansweredStart {
-    fn answered(mut self) {
-        self.start = None;
+    fn answered(mut self, snapshot: lithium_protocol::Thread) -> Replied {
+        let (reply, _) = self.start.take().expect("a start is answered once");
+        reply.reply(Ok(snapshot))
     }
 }
 
 impl Drop for UnansweredStart {
     fn drop(&mut self) {
         if let Some(start) = self.start.take() {
-            // Fails only once the connection has ended, when no one waits for the answer.
-            let _ = self.back.send((self.id, start));
+            // Fails only once the connection has ended, when no one waits for the reply.
+            let _ = self.back.send(start);
         }
     }
 }
@@ -61,15 +62,9 @@ pub(super) enum ThreadRequest {
 }
 
 pub(super) enum Answer {
-    Now(Box<DaemonMessage>),
+    Now(Replied),
     /// To come from the thread's follower among the thread's events, or from the start carried out afresh.
     Handed,
-}
-
-impl Answer {
-    fn now(message: DaemonMessage) -> Self {
-        Self::Now(Box::new(message))
-    }
 }
 
 /// A thread the connection follows.
@@ -84,32 +79,32 @@ impl<W> Connection<'_, W> {
     /// follower, since the client's copy then begins again.
     pub(super) fn opened_answer(
         &mut self,
-        request: RequestId,
+        reply: Replier<lithium_protocol::Thread>,
         asked: ThreadRequest,
-        opened: Result<Arc<Thread>, String>,
+        opened: Result<Arc<Thread>, Failure>,
     ) -> Answer {
         let thread = match opened {
             Ok(thread) => thread,
-            Err(reason) => return Answer::now(DaemonMessage::Refused { reason }),
+            Err(failure) => return Answer::Now(reply.reply(Err(failure))),
         };
         let id = thread.id();
         match asked {
-            ThreadRequest::Open if self.following.contains_key(&id) => Answer::now(DaemonMessage::Refused {
-                reason: format!("this connection already follows thread {}", id.0),
-            }),
-            ThreadRequest::Open => match self.follow_thread(thread) {
-                Some(snapshot) => Answer::now(DaemonMessage::Opened { thread: snapshot }),
-                None => Answer::now(DaemonMessage::Refused { reason: no_such_thread(id) }),
-            },
+            ThreadRequest::Open if self.following.contains_key(&id) => {
+                let following = format!("this connection already follows thread {}", id.0);
+                Answer::Now(reply.reply(Err(Failure::refused(following))))
+            }
+            ThreadRequest::Open => {
+                let opened = self.follow_thread(thread).ok_or_else(|| Failure::not_found(no_such_thread(id)));
+                Answer::Now(reply.reply(opened))
+            }
             ThreadRequest::Start(start) => {
-                let unanswered = UnansweredStart { id: request, start: Some(start), back: self.back.clone() };
+                let unanswered = UnansweredStart { start: Some((reply, start)), back: self.back.clone() };
                 if let Some(follower) = self.following.get(&id) {
                     if follower.again.send(unanswered).is_err() {
                         self.following.remove(&id);
                     }
                 } else if let Some(snapshot) = self.follow_thread(thread) {
-                    unanswered.answered();
-                    return Answer::now(DaemonMessage::Opened { thread: snapshot });
+                    return Answer::Now(unanswered.answered(snapshot));
                 }
                 Answer::Handed
             }
@@ -140,9 +135,7 @@ pub(super) async fn follow(
             Some(unanswered) = asked_again.recv() => match thread.subscribe() {
                 Some((snapshot, resubscribed)) => {
                     events = resubscribed;
-                    let request = unanswered.id;
-                    unanswered.answered();
-                    DaemonLine::answer(request, DaemonMessage::Opened { thread: snapshot })
+                    DaemonLine::Reply(unanswered.answered(snapshot))
                 }
                 None => continue,
             },
@@ -151,7 +144,7 @@ pub(super) async fn follow(
                 Err(RecvError::Lagged(_)) => match thread.subscribe() {
                     Some((snapshot, resubscribed)) => {
                         events = resubscribed;
-                        DaemonMessage::Snapshot { thread: snapshot }
+                        DaemonMessage::Snapshot { thread: Box::new(snapshot) }
                     }
                     None => DaemonMessage::Gone { thread: id },
                 },
@@ -159,7 +152,7 @@ pub(super) async fn follow(
                 Err(RecvError::Closed) => DaemonMessage::Gone { thread: id },
             }),
         };
-        let gone = matches!(line.message, DaemonMessage::Gone { .. });
+        let gone = matches!(line, DaemonLine::Told(DaemonMessage::Gone { .. }));
         if outbox.send(line).await.is_err() {
             return None;
         }

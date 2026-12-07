@@ -1,4 +1,4 @@
-use crate::{PullRequestLink, PullRequestStanding, PullRequestState, Thread};
+use crate::{Diff, PullRequestLink, PullRequestStanding, PullRequestState, Thread};
 use serde::{Deserialize, Serialize};
 
 /// A pull request as GitHub has it when read. Times are in milliseconds since the Unix epoch.
@@ -247,6 +247,15 @@ pub enum PullRequestAct {
     Watch {
         watching: bool,
     },
+}
+
+/// What a pull request changes, or a page of its files where GitHub would not give it whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffPage {
+    pub diff: Diff,
+    /// The page that holds the files after these; none when these are the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

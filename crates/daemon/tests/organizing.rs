@@ -1,9 +1,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use lithium_protocol::{
-    ClientMessage, DaemonMessage, OrganizeAction, RetitleOutcome, SendId, ThreadId, ThreadState, Writer,
-};
+use lithium_protocol::{OrganizeAction, Retitled, SendId, ThreadId, ThreadState, Writer, request};
 use lithiumd::{Agents, TestAgent, WriteFn, WriteInput};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -13,15 +11,9 @@ fn agents() -> Agents {
     Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
 }
 
-async fn organize(client: &mut Client, thread: ThreadId, change: OrganizeAction) -> DaemonMessage {
-    client.send(ClientMessage::Organize { thread, change }).await;
-    loop {
-        match client.message().await {
-            Some(DaemonMessage::Event { .. } | DaemonMessage::Listed { .. }) => {}
-            Some(answer) => return answer,
-            None => panic!("the daemon closed the connection"),
-        }
-    }
+/// Why it was refused, if it was.
+async fn organize(client: &mut Client, thread: ThreadId, change: OrganizeAction) -> Result<(), String> {
+    client.call(request::Organize { thread, change }).await.map_err(|failure| failure.message)
 }
 
 #[test]
@@ -42,7 +34,7 @@ fn how_the_user_organized_a_thread_is_kept_and_listed_after_the_daemon_restarts(
             (other.id, OrganizeAction::Archive),
         ];
         for (thread, change) in changes {
-            assert_eq!(organize(&mut client, thread, change).await, DaemonMessage::Organized { thread });
+            assert_eq!(organize(&mut client, thread, change).await, Ok(()));
         }
         (one.id, other.id)
     });
@@ -68,12 +60,12 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
         let mut client = Client::join(&path.0).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Fix the flaky test").await;
-        organize(&mut client, thread.id, OrganizeAction::Settle).await;
-        organize(&mut client, thread.id, OrganizeAction::Archive).await;
+        organize(&mut client, thread.id, OrganizeAction::Settle).await.unwrap();
+        organize(&mut client, thread.id, OrganizeAction::Archive).await.unwrap();
         let send_id = SendId::new().unwrap();
         let text = "Once more".to_owned();
-        client
-            .send(ClientMessage::Send {
+        let sent = client
+            .call(request::Send {
                 thread: thread.id,
                 text,
                 send_id,
@@ -82,15 +74,9 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
                 attachments: Vec::new(),
             })
             .await;
-        loop {
-            match client.message().await {
-                Some(DaemonMessage::NotKept { send_id: refused, .. }) if refused == send_id => break,
-                Some(DaemonMessage::Event { .. }) => {}
-                other => panic!("the archived thread took the message: {other:?}"),
-            }
-        }
+        assert!(sent.is_err(), "the archived thread took the message");
         let archived = Client::join(&path.0).await.open(thread.id).await;
-        organize(&mut client, thread.id, OrganizeAction::Unarchive).await;
+        organize(&mut client, thread.id, OrganizeAction::Unarchive).await.unwrap();
         client.exchange(&mut thread, "Once more").await;
         let answered = Client::join(&path.0).await.open(thread.id).await;
 
@@ -114,7 +100,7 @@ fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     let thread = run.block_on(async {
         let mut client = Client::join(&path.0).await;
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
-        client.send(ClientMessage::SetWriter { writer }).await;
+        client.send(request::SetWriter { writer }).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Fix the flaky test in CI").await;
         client.follow_until(&mut thread, |thread| thread.titled.is_some() && !thread.titling).await;
@@ -142,22 +128,15 @@ fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_
         let mut client = Client::join(&path.0).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Plan the release").await;
-        organize(&mut client, thread.id, OrganizeAction::Rename("Release".to_owned())).await;
+        organize(&mut client, thread.id, OrganizeAction::Rename("Release".to_owned())).await.unwrap();
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
-        client.send(ClientMessage::SetWriter { writer }).await;
-        client.send(ClientMessage::RegenerateTitle { thread: thread.id }).await;
-        let retitled = loop {
-            match client.message().await {
-                Some(DaemonMessage::Retitled { retitled, .. }) => break retitled,
-                Some(DaemonMessage::Event { .. }) => {}
-                other => panic!("the thread was not titled again: {other:?}"),
-            }
-        };
+        client.send(request::SetWriter { writer }).await;
+        let retitled = client.call(request::RegenerateTitle { thread: thread.id }).await;
         (retitled, Client::join(&path.0).await.list().await)
     });
 
     let asked = asked.lock().unwrap();
-    assert_eq!(retitled, RetitleOutcome::Renamed { title: "Release Checklist".to_owned() });
+    assert_eq!(retitled, Ok(Retitled::Renamed { title: "Release Checklist".to_owned() }));
     assert_eq!(listed[0].title, "Release Checklist");
     assert!(asked[0].contains("The previous title was \"Release\"."), "{}", asked[0]);
     assert!(asked[0].contains("Thread contents:\nUSER:\nPlan the release\n\nASSISTANT:\n"), "{}", asked[0]);

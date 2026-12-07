@@ -239,7 +239,8 @@ impl Feature for Fork {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage, ForkedFrom, Item, ItemKind};
+    use lithium_protocol::request;
+    use lithium_protocol::{ClientMessage, ForkedFrom, Item, ItemKind};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();
@@ -273,14 +274,14 @@ mod tests {
             title: "Earlier question fork".to_owned(),
             side_chat: false,
         });
-        app.proxy().send(DaemonMessage::Opened { thread: fork }).unwrap();
+        app.proxy().send(thread_given(fork)).unwrap();
         let shown = settled(&app);
 
         let forks: Vec<_> = sent
             .borrow()
             .iter()
             .filter_map(|message| match message {
-                ClientMessage::Fork { thread, reply, .. } => Some((*thread, *reply)),
+                ClientMessage::Fork(request::Fork { thread, reply, .. }) => Some((*thread, *reply)),
                 _ => None,
             })
             .collect();
@@ -298,7 +299,7 @@ mod tests {
         app.press("enter");
         app.press("alt+l");
         settled(&app);
-        app.proxy().send(DaemonMessage::Refused { reason: "no reply to fork from".to_owned() }).unwrap();
+        app.proxy().send(refusing("no reply to fork from")).unwrap();
         settled(&app);
         app.press("escape");
         let shown = settled(&app);

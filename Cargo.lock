@@ -782,6 +782,8 @@ name = "lithium-testing"
 version = "0.16.0"
 dependencies = [
  "lithium-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

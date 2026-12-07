@@ -683,6 +683,7 @@ impl Feature for TerminalPage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{
         Bytes, ClientMessage, DaemonLine, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
         ThreadEvent,
@@ -730,7 +731,7 @@ mod tests {
     fn typed(sent: &RefCell<Vec<ClientMessage>>) -> Vec<(Vec<u8>, bool)> {
         let sent = sent.borrow();
         let typed = sent.iter().filter_map(|message| match message {
-            ClientMessage::TerminalInput { thread, bytes, reply, .. } if *thread == THREAD => {
+            ClientMessage::TerminalInput(request::TerminalInput { thread, bytes, reply, .. }) if *thread == THREAD => {
                 Some((bytes.0.clone(), *reply))
             }
             _ => None,
@@ -765,7 +766,7 @@ mod tests {
         let (app, sent) = showing(200, 30, earlier());
         app.press("alt+t");
         let asked = sent.borrow().iter().find_map(|message| match message {
-            ClientMessage::OpenTerminal { size, .. } => Some(*size),
+            ClientMessage::OpenTerminal(request::OpenTerminal { size, .. }) => Some(*size),
             _ => None,
         });
         terminal(&app, 1, screen(asked.expect("the terminal was asked for"), LISTED));
@@ -789,7 +790,8 @@ mod tests {
     fn sizes(sent: &RefCell<Vec<ClientMessage>>) -> Vec<TerminalSize> {
         let sent = sent.borrow();
         let sizes = sent.iter().filter_map(|message| match message {
-            ClientMessage::OpenTerminal { size, .. } | ClientMessage::ResizeTerminal { size, .. } => Some(*size),
+            ClientMessage::OpenTerminal(request::OpenTerminal { size, .. })
+            | ClientMessage::ResizeTerminal(request::ResizeTerminal { size, .. }) => Some(*size),
             _ => None,
         });
         sizes.collect()
@@ -806,7 +808,10 @@ mod tests {
         let resized = settled(&app);
 
         assert!(
-            matches!(sent.borrow()[..], [ClientMessage::ResizeTerminal { thread: THREAD, .. }]),
+            matches!(
+                sent.borrow()[..],
+                [ClientMessage::ResizeTerminal(request::ResizeTerminal { thread: THREAD, .. })]
+            ),
             "{:?}",
             sent.borrow()
         );
@@ -816,7 +821,7 @@ mod tests {
         );
     }
 
-    fn back_with(app: &TestApp, answer: DaemonMessage) {
+    fn back_with(app: &TestApp, answer: Replying) {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(lithium_client::link::Reconnected).unwrap();
         app.proxy().send(answer).unwrap();
@@ -825,7 +830,11 @@ mod tests {
     fn opens(sent: &RefCell<Vec<ClientMessage>>) -> Vec<ClientMessage> {
         let sent = sent.borrow();
         let opens = sent.iter().filter(|message| {
-            matches!(message, ClientMessage::OpenTerminal { .. } | ClientMessage::FollowTerminal { .. })
+            matches!(
+                message,
+                ClientMessage::OpenTerminal(request::OpenTerminal { .. })
+                    | ClientMessage::FollowTerminal(request::FollowTerminal { .. })
+            )
         });
         opens.cloned().collect()
     }
@@ -839,14 +848,17 @@ mod tests {
         app.proxy().send(lithium_client::link::Reconnected).unwrap();
         settled(&app);
         let before = opens(&sent);
-        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        app.proxy().send(thread_given(earlier())).unwrap();
         settled(&app);
 
         assert!(down.contains("notes.txt"), "what the terminal drew went with the link:\n{down}");
         assert_eq!(before, []);
         let followed = opens(&sent);
         assert!(
-            matches!(followed[..], [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, .. }]),
+            matches!(
+                followed[..],
+                [ClientMessage::FollowTerminal(request::FollowTerminal { thread: THREAD, terminal: ID, .. })]
+            ),
             "{followed:?}"
         );
     }
@@ -855,7 +867,7 @@ mod tests {
     fn a_terminal_that_ended_while_the_link_was_down_keeps_what_it_drew_and_only_the_user_starts_another() {
         let (app, sent) = opened(30);
 
-        back_with(&app, DaemonMessage::Opened { thread: earlier() });
+        back_with(&app, thread_given(earlier()));
         settled(&app);
         terminal(&app, 2, ENDED);
         let ended = settled(&app);
@@ -876,8 +888,8 @@ mod tests {
             matches!(
                 asked[..],
                 [
-                    ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, .. },
-                    ClientMessage::OpenTerminal { thread: THREAD, .. },
+                    ClientMessage::FollowTerminal(request::FollowTerminal { thread: THREAD, terminal: ID, .. }),
+                    ClientMessage::OpenTerminal(request::OpenTerminal { thread: THREAD, .. }),
                 ]
             ),
             "{asked:?}"
@@ -889,8 +901,8 @@ mod tests {
         let started_by = Some(lithium_protocol::SendId::new().unwrap());
         let other =
             lithium_protocol::Thread { started_by, ..lithium_protocol::Thread::new(THREAD, "test", "/srv/other") };
-        let refused = DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() };
-        for answer in [refused, DaemonMessage::Opened { thread: other.clone() }] {
+        let refused = refusing("this daemon has no thread 1");
+        for answer in [refused, thread_given(other.clone())] {
             let (app, sent) = opened(30);
 
             back_with(&app, answer);
@@ -918,7 +930,10 @@ mod tests {
             assert!(!rows(&shown)[0].starts_with("terminal"), "the terminal stayed:\n{shown}");
             let said = "The daemon no longer has this thread: this conversation was deleted.";
             assert!(rows(&shown)[1].starts_with(said), "{shown}");
-            assert_eq!(*sent.borrow(), [ClientMessage::LeaveTerminal { thread: THREAD, number: TerminalNumber(1) }]);
+            assert_eq!(
+                *sent.borrow(),
+                [ClientMessage::LeaveTerminal(request::LeaveTerminal { thread: THREAD, number: TerminalNumber(1) })]
+            );
         }
     }
 
@@ -953,7 +968,7 @@ mod tests {
             terminal(app, 1, TerminalEvent::Failed { reason });
         }
         fn link_drops(app: &TestApp) {
-            back_with(app, DaemonMessage::Opened { thread: earlier() });
+            back_with(app, thread_given(earlier()));
         }
         let cases = [(failed as fn(&TestApp), "cannot start a shell"), (link_drops, "dropped before it opened")];
         for (fails, said) in cases {
@@ -1060,7 +1075,10 @@ mod tests {
 
         assert_eq!(kept, []);
         assert!(
-            sent.borrow().contains(&ClientMessage::CloseTerminal { thread: THREAD, number: TerminalNumber(1) }),
+            sent.borrow().contains(&ClientMessage::CloseTerminal(request::CloseTerminal {
+                thread: THREAD,
+                number: TerminalNumber(1)
+            })),
             "{:?}",
             sent.borrow()
         );
@@ -1084,12 +1102,14 @@ mod tests {
         settled(&app);
 
         let opened = shown.iter().filter_map(|message| match message {
-            ClientMessage::OpenTerminal { number, size, .. } => Some((*number, *size)),
+            ClientMessage::OpenTerminal(request::OpenTerminal { number, size, .. }) => Some((*number, *size)),
             _ => None,
         });
         let half = TerminalSize { cols: 45, rows: 29 };
         assert_eq!(opened.collect::<Vec<_>>(), [(TerminalNumber(1), half), (TerminalNumber(2), half)]);
-        let leave = |number| ClientMessage::LeaveTerminal { thread: THREAD, number: TerminalNumber(number) };
+        let leave = |number| {
+            ClientMessage::LeaveTerminal(request::LeaveTerminal { thread: THREAD, number: TerminalNumber(number) })
+        };
         assert_eq!(sent.borrow()[shown.len()..], [leave(1), leave(2)], "{:?}", sent.borrow());
     }
 
@@ -1117,12 +1137,12 @@ mod tests {
         app.type_text("x");
         let typed = settled(&app);
 
-        let to_two = ClientMessage::TerminalInput {
+        let to_two = ClientMessage::TerminalInput(request::TerminalInput {
             thread: THREAD,
             number: TerminalNumber(2),
             bytes: Bytes::from(&b"x"[..]),
             reply: false,
-        };
+        });
         assert_eq!(sent.borrow()[..], [to_two]);
         assert!(!boxed(&typed).contains('x'), "{typed}");
     }

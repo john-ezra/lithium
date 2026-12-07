@@ -1,0 +1,218 @@
+mod client;
+
+use client::{Client, SocketPath, start_daemon, temp_folder};
+use lithium_protocol::{
+    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, Defaults, ItemId, LinearAsk, MergeMethod,
+    OrganizeAction, ProjectId, PullRequestAct, Reply, RuntimeMode, ScheduleAct, ScheduleId, SendId, TerminalNumber,
+    TerminalSize, ThreadId, Writer, request,
+};
+use lithiumd::{Agents, TestAgent};
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// Each kind of request the daemon replies to once, by its place in [`each_request`]. A kind added fails to compile
+/// here until it is placed, and the test fails until it is asked.
+fn kind(asked: &ClientMessage) -> Option<usize> {
+    use ClientMessage as M;
+    Some(match asked {
+        M::Start(_) => 0,
+        M::Open(_) => 1,
+        M::Leave(_) => 2,
+        M::Fork(_) => 3,
+        M::SideChat(_) => 4,
+        M::Send(_) => 5,
+        M::SendNow(_) => 6,
+        M::EditWaiting(_) => 7,
+        M::RemoveWaiting(_) => 8,
+        M::Interrupt(_) => 9,
+        M::Stop(_) => 10,
+        M::StopSubagent(_) => 11,
+        M::Resume(_) => 12,
+        M::Answer(_) => 13,
+        M::Delete(_) => 14,
+        M::Rewind(_) => 15,
+        M::Worktree(_) => 16,
+        M::Reply(_) => 17,
+        M::Look(_) => 18,
+        M::Models(_) => 19,
+        M::Commands(_) => 20,
+        M::Files(_) => 21,
+        M::Head(_) => 22,
+        M::Branches(_) => 23,
+        M::Search(_) => 24,
+        M::Diff(_) => 25,
+        M::PullRequest(_) => 26,
+        M::PullRequestDiff(_) => 27,
+        M::PullRequestAct(_) => 28,
+        M::Content(_) => 29,
+        M::File(_) => 30,
+        M::LeaveTerminal(_) => 31,
+        M::CloseTerminal(_) => 32,
+        M::TerminalInput(_) => 33,
+        M::ResizeTerminal(_) => 34,
+        M::AddProject(_) => 35,
+        M::Browse(_) => 36,
+        M::RenameProject(_) => 37,
+        M::RemoveProject(_) => 38,
+        M::NoProject(_) => 39,
+        M::ProjectFromThread(_) => 40,
+        M::Linear(_) => 41,
+        M::SetProjectDefaults(_) => 42,
+        M::SetProjectActions(_) => 43,
+        M::SetDefaultMode(_) => 44,
+        M::Seen(_) => 45,
+        M::MarkUnread(_) => 46,
+        M::Organize(_) => 47,
+        M::ChangeAccount(_) => 48,
+        M::SetWriter(_) => 49,
+        M::RegenerateTitle(_) => 50,
+        M::Schedules(_) => 51,
+        M::Schedule(_) => 52,
+        M::Repositories(_) => 53,
+        // Answered as they go, by as many answers as what they follow comes to.
+        M::List(_) | M::Switch(_) | M::GitStatus(_) | M::GitAct(_) | M::OpenTerminal(_) | M::FollowTerminal(_) => {
+            return None;
+        }
+    })
+}
+
+const KINDS: usize = 54;
+
+/// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
+/// none reaches beyond the test's folder.
+fn each_request(folder: &str) -> Vec<ClientMessage> {
+    let (thread, item, project, number) = (ThreadId(4242), ItemId(7), ProjectId(4242), TerminalNumber(1));
+    let size = TerminalSize { cols: 80, rows: 24 };
+    let send_id = || SendId::new().unwrap();
+    let folder = || folder.to_owned();
+    let (host, repository, number_of) = ("github.com".to_owned(), "owner/name".to_owned(), 1);
+    vec![
+        request::Start {
+            agent: Some("test".to_owned()),
+            folder: folder(),
+            worktree: None,
+            first: None,
+            send_id: send_id(),
+        }
+        .into(),
+        request::Open { thread }.into(),
+        request::Leave { thread }.into(),
+        request::Fork { thread, reply: item, send_id: send_id() }.into(),
+        request::SideChat { thread, send_id: send_id() }.into(),
+        request::Send {
+            thread,
+            text: "Hello".to_owned(),
+            send_id: send_id(),
+            selection: None,
+            attachments: Vec::new(),
+            steer: None,
+        }
+        .into(),
+        request::SendNow { thread, item, turn: item }.into(),
+        request::EditWaiting { thread, item, text: "Edited".to_owned() }.into(),
+        request::RemoveWaiting { thread, item }.into(),
+        request::Interrupt { thread, turn: item }.into(),
+        request::Stop { thread }.into(),
+        request::StopSubagent { thread, task: 1 }.into(),
+        request::Resume { thread }.into(),
+        request::Answer { thread, item, answer: Answer::Allow }.into(),
+        request::Delete { thread, remove_worktree: false }.into(),
+        request::Rewind { thread, message: item, files: false }.into(),
+        request::Worktree { thread }.into(),
+        request::Reply { thread, item, question: 0, reply: Reply::Chose(vec![0]) }.into(),
+        request::Look { thread }.into(),
+        request::Models { agent: "test".to_owned() }.into(),
+        request::Commands { agent: "test".to_owned(), folder: folder() }.into(),
+        request::Files { folder: folder(), query: "x".to_owned() }.into(),
+        request::Head { folder: folder() }.into(),
+        request::Branches { folder: folder() }.into(),
+        request::Search { query: "x".to_owned() }.into(),
+        request::Diff { thread, turn: None }.into(),
+        request::PullRequest { thread, host: host.clone(), repository: repository.clone(), number: number_of }.into(),
+        request::PullRequestDiff {
+            thread,
+            host: host.clone(),
+            repository: repository.clone(),
+            number: number_of,
+            page: None,
+        }
+        .into(),
+        request::PullRequestAct {
+            thread,
+            host,
+            repository,
+            number: number_of,
+            act: PullRequestAct::Merge { method: MergeMethod::Squash, head: "0".to_owned() },
+        }
+        .into(),
+        request::Content { sha256: ContentHash([0; 32]) }.into(),
+        request::File { thread, path: "README.md".to_owned() }.into(),
+        request::LeaveTerminal { thread, number }.into(),
+        request::CloseTerminal { thread, number }.into(),
+        request::TerminalInput { thread, number, bytes: Bytes(b"x".to_vec()), reply: false }.into(),
+        request::ResizeTerminal { thread, number, size }.into(),
+        request::AddProject { folder: folder() }.into(),
+        request::Browse { path: folder(), from: None }.into(),
+        request::RenameProject { project, title: "Renamed".to_owned() }.into(),
+        request::RemoveProject { project }.into(),
+        request::NoProject {}.into(),
+        request::ProjectFromThread { thread }.into(),
+        request::Linear { ask: LinearAsk::Disconnect }.into(),
+        request::SetProjectDefaults { project, defaults: Defaults::default() }.into(),
+        request::SetProjectActions { project, actions: Vec::new() }.into(),
+        request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }.into(),
+        request::Seen { thread, turn: item }.into(),
+        request::MarkUnread { thread }.into(),
+        request::Organize { thread, change: OrganizeAction::Pin }.into(),
+        request::ChangeAccount { change: AccountChange::Remove { account: "nobody".to_owned() } }.into(),
+        request::SetWriter { writer: Writer { agent: "test".to_owned(), model: None, options: Default::default() } }
+            .into(),
+        request::RegenerateTitle { thread }.into(),
+        request::Schedules {}.into(),
+        request::Schedule { act: ScheduleAct::RunNow { task: ScheduleId(4242) } }.into(),
+        request::Repositories {}.into(),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_request_but_those_answered_as_they_go_is_replied_to_exactly_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
+    let mut client = Client::join(&path.0).await;
+    let asked = each_request(&temp_folder());
+    let mut placed: Vec<usize> = asked.iter().map(|asked| kind(asked).expect("answered as it goes")).collect();
+    placed.sort_unstable();
+    assert_eq!(placed, (0..KINDS).collect::<Vec<_>>(), "not each kind is asked, once");
+
+    let mut lines = Vec::new();
+    let mut unreplied = HashMap::new();
+    for asked in asked {
+        let tag = serde_json::to_value(&asked).unwrap()["type"].as_str().unwrap().to_owned();
+        let (id, line) = client.asking(asked);
+        unreplied.insert(id, tag);
+        lines.extend(line);
+    }
+    client.write(&lines).await;
+    // Asked last, and replied to before the next line is read, so that a second reply to any asked before has had
+    // the same time to come as the first.
+    let mut replied: HashMap<_, usize> = HashMap::new();
+    let mut last = None;
+    while !unreplied.is_empty() || last.is_none_or(|last| !replied.contains_key(&last)) {
+        if unreplied.is_empty() && last.is_none() {
+            last = Some(client.send(request::Leave { thread: ThreadId(4242) }).await);
+        }
+        let said = tokio::time::timeout(Duration::from_secs(60), client.said()).await;
+        let Ok(said) = said else { panic!("never replied to: {:?}", unreplied.values().collect::<Vec<_>>()) };
+        match said.expect("the daemon closed the connection") {
+            DaemonLine::Reply(reply) => {
+                unreplied.remove(&reply.request);
+                *replied.entry(reply.request).or_default() += 1;
+            }
+            DaemonLine::Answer { request, message } => panic!("{request:?} was answered as it goes: {message:?}"),
+            DaemonLine::Told(_) => {}
+        }
+    }
+
+    let twice: Vec<_> = replied.into_iter().filter(|(_, replies)| *replies > 1).collect();
+    assert!(twice.is_empty(), "replied to more than once: {twice:?}");
+}

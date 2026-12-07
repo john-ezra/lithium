@@ -2,9 +2,8 @@ mod client;
 mod repository;
 
 use client::{Client, SocketPath, start_daemon};
-use lithium_protocol::{
-    ClientMessage, DaemonMessage, Diff, ItemId, ItemKind, NewWorktree, SendId, Thread, ThreadEvent,
-};
+use lithium_protocol::request;
+use lithium_protocol::{Diff, ItemId, ItemKind, NewWorktree, SendId, Thread};
 use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Turn, TurnFuture, TurnStart};
 use repository::{git, repository, text};
 use std::path::PathBuf;
@@ -54,14 +53,8 @@ impl Agent for Writer {
 /// Asks again, since a turn's checkpoint may be made a moment after the turn ends.
 async fn turn_paths(client: &mut Client, thread: &Thread, turn: ItemId) -> Vec<String> {
     for tries in 1.. {
-        client.send(ClientMessage::Diff { thread: thread.id, turn: Some(turn) }).await;
-        let said: Result<Diff, String> = loop {
-            match client.message().await.expect("the daemon answers") {
-                DaemonMessage::Diff { diff, .. } => break Ok(diff),
-                DaemonMessage::NoDiff { reason, .. } => break Err(reason),
-                _ => {}
-            }
-        };
+        let said = client.call(request::Diff { thread: thread.id, turn: Some(turn) }).await;
+        let said: Result<Diff, String> = said.map_err(|failure| failure.message);
         match said {
             Ok(diff) => return diff.files.into_iter().map(|file| file.path).collect(),
             Err(reason) if reason.contains("no checkpoint") && tries < 100 => {
@@ -84,19 +77,14 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     start_daemon(&path, agents);
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = ClientMessage::Start {
+    let start = request::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
         worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    client.send(start).await;
-    let mut thread = loop {
-        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
-            break thread;
-        }
-    };
+    let mut thread = client.call(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -123,19 +111,14 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
     start_daemon(&path, agents);
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = ClientMessage::Start {
+    let start = request::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
         worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    client.send(start).await;
-    let mut thread = loop {
-        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
-            break thread;
-        }
-    };
+    let mut thread = client.call(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -144,8 +127,8 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
     git(&folder, &["add", "first.txt"]);
     std::fs::write(folder.join("first.txt"), "unstaged").unwrap();
 
-    client.send(ClientMessage::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
-    while !matches!(client.message().await.expect("the daemon answers"), DaemonMessage::NotRewound { .. }) {}
+    let rewound = client.call(request::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
+    assert!(rewound.is_err(), "the provider's refusal was not said");
 
     assert_eq!(std::fs::read_to_string(folder.join("first.txt")).unwrap(), "unstaged");
     assert_eq!(git(&folder, &["show", ":first.txt"]), "staged", "what the user staged is gone");
@@ -162,20 +145,19 @@ async fn a_side_chat_keeps_its_thread_from_restoring_files_only_once_it_has_run_
     start_daemon(&path, agents);
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = ClientMessage::Start {
+    let start = request::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
         worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    client.send(start).await;
-    let mut thread = opened(&mut client).await;
+    let mut thread = client.call(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
-    client.send(ClientMessage::SideChat { thread: thread.id, send_id: SendId::new().unwrap() }).await;
-    let mut chat = opened(&mut client).await;
+    let chat = client.call(request::SideChat { thread: thread.id, send_id: SendId::new().unwrap() }).await;
+    let mut chat = chat.expect("the side chat did not start");
 
     client.exchange(&mut chat, "asked").await;
     let second = thread.turns[1];
@@ -183,27 +165,11 @@ async fn a_side_chat_keeps_its_thread_from_restoring_files_only_once_it_has_run_
     let restored = !folder.join("second.txt").exists();
     client.exchange(&mut thread, "third").await;
     client.exchange(&mut chat, "run").await;
-    client.send(ClientMessage::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
-    loop {
-        match client.message().await.expect("the daemon answers") {
-            DaemonMessage::NotRewound { .. } => break,
-            DaemonMessage::Event { event: ThreadEvent::Rewound { .. }, .. } => {
-                panic!("rewound over a side chat's work")
-            }
-            _ => {}
-        }
-    }
+    let rewound = client.call(request::Rewind { thread: thread.id, message: thread.turns[1], files: true }).await;
+    assert!(rewound.is_err(), "rewound over a side chat's work");
 
     assert!(restored, "a side chat that only answered kept its thread's files from being restored");
     assert!(folder.join("third.txt").exists() && folder.join("run.txt").exists());
-}
-
-async fn opened(client: &mut Client) -> Thread {
-    loop {
-        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
-            return thread;
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -218,19 +184,14 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
     let mut started = Vec::new();
     for message in ["deleted", "kept"] {
         let send_id = SendId::new().unwrap();
-        let start = ClientMessage::Start {
+        let start = request::Start {
             agent: Some("writer".to_owned()),
             folder: text(&project).to_owned(),
             worktree: None,
             first: None,
             send_id,
         };
-        client.send(start).await;
-        let mut thread = loop {
-            if let Some(DaemonMessage::Opened { thread }) = client.message().await {
-                break thread;
-            }
-        };
+        let mut thread = client.call(start).await.expect("the thread did not start");
         client.exchange(&mut thread, message).await;
         turn_paths(&mut client, &thread, thread.turns[0]).await;
         started.push((thread.id, format!("refs/lithium/checkpoints/{send_id}/")));
@@ -239,8 +200,7 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
     let checkpoints = || git(&project, &["for-each-ref", "--format=%(refname)", "refs/lithium/checkpoints/"]);
     assert!(checkpoints().contains(deleted_refs.as_str()), "{}", checkpoints());
 
-    client.send(ClientMessage::Delete { thread: *deleted, remove_worktree: false }).await;
-    while !matches!(client.message().await.expect("the daemon answers"), DaemonMessage::Deleted { .. }) {}
+    client.call(request::Delete { thread: *deleted, remove_worktree: false }).await.expect("not deleted");
     for _ in 0..250 {
         if !checkpoints().contains(deleted_refs.as_str()) {
             break;
@@ -315,39 +275,27 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
     client::start_daemon_with(&path, agents, held.git());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = ClientMessage::Start {
+    let start = request::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
         worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    client.send(start).await;
-    let mut thread = loop {
-        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
-            break thread;
-        }
-    };
+    let mut thread = client.call(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     std::fs::write(folder.join("mine.txt"), "the user's").unwrap();
 
     held.arm();
     let (text, send_id) = ("first".to_owned(), SendId::new().unwrap());
-    let send =
-        ClientMessage::Send { thread: thread.id, text, send_id, selection: None, steer: None, attachments: vec![] };
+    let send = request::Send { thread: thread.id, text, send_id, selection: None, steer: None, attachments: vec![] };
     client.send(send).await;
     held.entered().await;
-    client.send(ClientMessage::Stop { thread: thread.id }).await;
+    client.send(request::Stop { thread: thread.id }).await;
     // The daemon takes what a client sends in order, so it has stopped the thread once it answers this rewind, which it
     // refuses.
-    client.send(ClientMessage::Rewind { thread: thread.id, message: ItemId(u64::MAX), files: false }).await;
-    loop {
-        match client.message().await.expect("the daemon answers") {
-            DaemonMessage::NotRewound { .. } => break,
-            DaemonMessage::Event { thread: id, event } if id == thread.id => thread.apply(&event),
-            other => panic!("expected the rewind refused, got {other:?}"),
-        }
-    }
+    let rewound = client.call(request::Rewind { thread: thread.id, message: ItemId(u64::MAX), files: false }).await;
+    assert!(rewound.is_err(), "expected the rewind refused");
     held.release();
     client.follow_until(&mut thread, |thread| !thread.turns.is_empty() && thread.running_turn.is_none()).await;
 

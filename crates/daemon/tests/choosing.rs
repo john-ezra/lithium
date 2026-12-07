@@ -1,9 +1,9 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
+use lithium_protocol::request;
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId,
-    ThreadEvent,
+    DaemonMessage, ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId, ThreadEvent,
 };
 use lithiumd::{Agents, TestAgent};
 use std::time::Duration;
@@ -16,11 +16,8 @@ fn agents() -> Agents {
 }
 
 async fn models(client: &mut Client, agent: &str) -> ModelList {
-    client.send(ClientMessage::Models { agent: agent.to_owned() }).await;
-    match client.message().await {
-        Some(DaemonMessage::Models { agent: listed, models }) if listed == agent => models,
-        other => panic!("the daemon did not list the models: {other:?}"),
-    }
+    let listed = client.call(request::Models { agent: agent.to_owned() }).await;
+    listed.unwrap_or_else(|failure| panic!("the daemon did not list the models: {}", failure.message))
 }
 
 #[test]
@@ -39,7 +36,7 @@ fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_resta
         for (text, selection) in [("First", None), ("Second", Some(&planning)), ("Third", Some(&supervised))] {
             let (text, send_id, selection) = (text.to_owned(), SendId::new().unwrap(), selection.cloned());
             client
-                .send(ClientMessage::Send {
+                .send(request::Send {
                     steer: None,
                     attachments: Vec::new(),
                     thread: thread.id,
@@ -116,7 +113,7 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
     let reloaded = Run::start(&path, agents());
     let listed = reloaded.block_on(async {
         let mut client = Client::join(&path.0).await;
-        client.send(ClientMessage::List).await;
+        client.send(request::List {}).await;
         match client.message().await {
             Some(DaemonMessage::List { remembered, .. }) => remembered.get("test").map(RememberedChoice::selection),
             other => panic!("the daemon did not list its threads: {other:?}"),

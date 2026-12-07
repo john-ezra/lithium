@@ -4,10 +4,11 @@ use ItemKind::{
     AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
 };
 use client::{Client, Run, SocketPath, supervised, temp_folder};
+use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, Choice, ClientMessage, DaemonMessage, ItemId, ItemKind, ItemState, Limit,
-    LimitReading, Limits, OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Task,
-    TaskStatus, Thread, ThreadId, Todo, TodoState, UsedPercent, Window,
+    AcceptedAnswers, Answer, Attachment, Choice, DaemonMessage, ItemId, ItemKind, ItemState, Limit, LimitReading,
+    Limits, OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Task, TaskStatus, Thread,
+    ThreadId, Todo, TodoState, UsedPercent, Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -510,7 +511,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: prompt.clone(),
@@ -520,7 +521,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
     assert_eq!(
@@ -549,7 +550,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: prompt.clone(),
@@ -559,7 +560,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
     let command = "Run node -e \"console.log('interrupt fixture tool started'); setTimeout(() => {}, 30000)\"";
@@ -600,7 +601,7 @@ async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_tu
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     let id = thread.id;
-    let send = |text: &str, steer| ClientMessage::Send {
+    let send = |text: &str, steer| request::Send {
         attachments: Vec::new(),
         thread: id,
         text: text.to_owned(),
@@ -697,7 +698,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
             continue;
         };
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: (*prompt).to_owned(),
@@ -709,7 +710,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
         let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
         client.follow_until(&mut thread, asked).await;
         let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+        client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
         client.settle(&mut thread).await;
     }
     (thread, played(&given).await[0][4..].to_vec())
@@ -858,7 +859,7 @@ async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
         };
         let send_id = SendId::new().unwrap();
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 thread: thread.id,
                 text: prompt.to_owned(),
                 send_id,
@@ -873,7 +874,7 @@ async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
         let following = tokio::time::timeout(Duration::from_secs(10), client.follow_until(&mut thread, open));
         following.await.unwrap_or_else(|_| panic!("\"{prompt}\" was not asked"));
         let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
-        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+        client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
         client.settle(&mut thread).await;
     }
 
@@ -947,7 +948,7 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "Tidy up".to_owned(),
@@ -957,7 +958,7 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
     assert_eq!(
@@ -1421,7 +1422,7 @@ async fn replying(recording: Recording, replies: Vec<Reply>) -> (Thread, Vec<Vec
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     let selection = Some(Selection { plan: true, ..supervised().unwrap() });
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: prompt,
@@ -1433,7 +1434,7 @@ async fn replying(recording: Recording, replies: Vec<Reply>) -> (Thread, Vec<Vec
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
     let item = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
     for (question, reply) in replies.into_iter().enumerate() {
-        client.send(ClientMessage::Reply { thread: thread.id, item, question: question as u32, reply }).await;
+        client.send(request::Reply { thread: thread.id, item, question: question as u32, reply }).await;
     }
     client.settle(&mut thread).await;
     (thread, played(&given).await)
@@ -1511,7 +1512,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     let before = running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: prompts[0].clone(),
@@ -1522,7 +1523,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
         let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
+        client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
         client.settle(&mut thread).await;
         client.exchange_on(&mut thread, &prompts[1], supervised()).await;
         thread
@@ -1712,7 +1713,7 @@ async fn answering_recorded(path: &SocketPath, recording: Recording, answer: Ans
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: prompt,
@@ -1723,7 +1724,7 @@ async fn answering_recorded(path: &SocketPath, recording: Recording, answer: Ans
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-    client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+    client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
     client.settle(&mut thread).await;
     let given = given.lock().unwrap().clone();
     (thread, given)
@@ -1884,7 +1885,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
@@ -1896,7 +1897,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
         client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
         until("Codex was asked who is signed in to it", || sent_to(&launches, 1).len() == 3).await;
         let interrupted = std::time::Instant::now();
-        client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+        client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
         client.settle(&mut thread).await;
         let ended = interrupted.elapsed();
         // Long enough for a Codex that answers late to have been sent anything more.
@@ -1961,7 +1962,7 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -1971,7 +1972,7 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     client.exchange_on(&mut thread, "Second", supervised()).await;
 
@@ -1998,7 +1999,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -2010,7 +2011,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
     let interrupted = std::time::Instant::now();
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     let ended = interrupted.elapsed();
     client.exchange_on(&mut thread, "Second", supervised()).await;
@@ -2073,7 +2074,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     start_daemon(&path, stand_in(&launches, "ignores"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -2085,7 +2086,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
 
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     let ended = emptied(started.group).await;
     client.exchange_on(&mut thread, "Second", supervised()).await;
@@ -2111,7 +2112,7 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),

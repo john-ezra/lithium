@@ -1,4 +1,4 @@
-//! What the daemons answer the library's commands, read into its own [`Response`]. Each area's file reads the answers
+//! What the daemons reply to the library's commands, read into its own [`Response`]. Each area's file reads the replies
 //! to the commands of the file of the same name in [`crate::commands`], so that nothing of the wire leaves the two.
 
 pub mod agent;
@@ -13,9 +13,9 @@ pub mod search;
 pub mod terminal;
 pub mod thread;
 
-use lithium_protocol::DaemonMessage;
+use lithium_protocol::{DaemonMessage, Failure};
 
-/// What a daemon answered to a command, under the ticket the command gave out.
+/// What a daemon replied to a command, under the ticket the command gave out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     /// The daemon would not do it. `reason` is in words for the user. Any command may be refused so.
@@ -34,38 +34,25 @@ pub enum Response {
 }
 
 impl Response {
-    /// Of an answer to a command, the message itself where no area reads it.
-    pub(crate) fn read(message: Box<DaemonMessage>) -> Result<Self, Box<DaemonMessage>> {
-        match *message {
-            DaemonMessage::Refused { reason } => Ok(Self::Refused(reason)),
-            _ => agent::read(message)
-                .or_else(files::read)
-                .or_else(git::read)
-                .or_else(linear::read)
-                .or_else(project::read)
-                .or_else(pull_request::read)
-                .or_else(schedule::read)
-                .or_else(search::read)
-                .or_else(terminal::read)
-                .or_else(thread::read),
+    /// Of a request answered as it goes, each of its answers but those the library only folds.
+    pub(crate) fn answer(message: DaemonMessage) -> Option<Self> {
+        match message {
+            DaemonMessage::Terminal { event, .. } => Some(Self::Terminal(terminal::TerminalResponse::Event(event))),
+            message => git::answer(message),
         }
     }
 
-    /// Whether nothing more answers the command.
+    /// Of a request answered as it goes, whether nothing more answers it.
     pub(crate) fn last(&self) -> bool {
         match self {
-            Self::Refused(_) => true,
-            Self::Agent(agent) => agent.last(),
-            Self::Files(files) => files.last(),
             Self::Git(git) => git.last(),
-            Self::Linear(linear) => linear.last(),
-            Self::Machines(machines) => machines.last(),
-            Self::Project(project) => project.last(),
-            Self::PullRequest(pull_request) => pull_request.last(),
-            Self::Schedule(schedule) => schedule.last(),
-            Self::Search(search) => search.last(),
             Self::Terminal(terminal) => terminal.last(),
-            Self::Thread(thread) => thread.last(),
+            _ => true,
         }
     }
+}
+
+/// The reply as `read` reads it, or the daemon's refusal.
+pub(crate) fn read<T>(reply: Result<T, Failure>, read: impl FnOnce(T) -> Response) -> Response {
+    reply.map_or_else(|failure| Response::Refused(failure.message), read)
 }

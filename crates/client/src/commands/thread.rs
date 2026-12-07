@@ -2,9 +2,9 @@
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::ThreadAt;
-#[cfg(doc)]
-use crate::response::thread::ThreadResponse;
-use lithium_protocol::{Answer, ClientMessage, ItemId, OrganizeAction, Reply, SendId};
+use crate::response::thread::{RetitleOutcome, ThreadResponse};
+use crate::response::{self, Response};
+use lithium_protocol::{Answer, Failure, ItemId, OrganizeAction, Reply, Retitled, SendId, request};
 
 impl Daemons {
     /// Starts a thread on the same agent, in the same folder, that carries on the thread's conversation through the end
@@ -13,77 +13,101 @@ impl Daemons {
     /// new thread then held and followed, or refused.
     pub fn fork_thread(&self, at: ThreadAt, reply: ItemId) -> Result<Ticket, NotSent> {
         let send_id = SendId::new()?;
-        self.ask_fork(at.machine, ClientMessage::Fork { thread: at.id, reply, send_id })
+        self.ask_fork(at.machine, request::Fork { thread: at.id, reply, send_id })
     }
 
     /// `turn` is the item that opened the turn: the user's message or the agent's wake. Changes nothing unless that
     /// turn runs when the interrupt arrives. Open permission requests end unanswered, the turn ends with an
     /// interruption, and waiting messages are held.
     pub fn interrupt_turn(&self, at: ThreadAt, turn: ItemId) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Interrupt { thread: at.id, turn })
+        self.tell(at.machine, request::Interrupt { thread: at.id, turn })
     }
 
     /// Holds waiting messages, ends pull request watches, stops every unfinished delegated task down the tree, and
     /// interrupts the running turn.
     pub fn stop_thread(&self, at: ThreadAt) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Stop { thread: at.id })
+        self.tell(at.machine, request::Stop { thread: at.id })
     }
 
-    /// The task ends as the provider then says; otherwise the daemon says why not.
+    /// The task ends as the provider then says; otherwise the daemon says why not, as
+    /// [`crate::daemons::Daemons::not_stopped`] then reads it.
     pub fn stop_subagent(&self, at: ThreadAt, task: u32) -> Result<Ticket, NotSent> {
-        self.command(at.machine, ClientMessage::StopSubagent { thread: at.id, task })
+        let stopped = move |daemons: &mut Daemons, _, stopped: Result<(), Failure>| {
+            if let Err(not_stopped) = stopped {
+                daemons.refused_stop(at, task, not_stopped.message);
+            }
+        };
+        self.call_quietly(at.machine, request::StopSubagent { thread: at.id, task }, stopped)
     }
 
     /// Lets go of the messages the thread holds, which are then answered in order.
     pub fn resume_thread(&self, at: ThreadAt) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Resume { thread: at.id })
+        self.tell(at.machine, request::Resume { thread: at.id })
     }
 
     /// Takes effect only while the permission request `item` is open and the answer fits it.
     pub fn answer_request(&self, at: ThreadAt, item: ItemId, answer: Answer) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Answer { thread: at.id, item, answer })
+        self.tell(at.machine, request::Answer { thread: at.id, item, answer })
     }
 
     /// `question` counts from 0 and must be the first of `item` without a reply, the item must be open, and the reply
     /// must fit it; otherwise nothing changes.
     pub fn reply_to_question(&self, at: ThreadAt, item: ItemId, question: u32, reply: Reply) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Reply { thread: at.id, item, question, reply })
+        self.tell(at.machine, request::Reply { thread: at.id, item, question, reply })
     }
 
     /// With `remove_worktree`, Git removes the worktree the daemon made for the thread, whatever it holds, once nothing
     /// of the thread runs; its branch stays.
+    /// Gone from the list on the reply, as an app shows it gone, not only once the daemon tells the list.
     pub fn delete_thread(&self, at: ThreadAt, remove_worktree: bool) -> Result<Ticket, NotSent> {
-        self.command_folded(at.machine, ClientMessage::Delete { thread: at.id, remove_worktree })
+        self.call(at.machine, request::Delete { thread: at.id, remove_worktree }, move |daemons, _, deleted| {
+            Some(response::read(deleted, |deleted| {
+                daemons.unlist(at.machine, at.id);
+                Response::Thread(ThreadResponse::Deleted(deleted.not_removed))
+            }))
+        })
     }
 
     /// Whether deleting the thread could remove a worktree the daemon made for it.
     pub fn find_removable_worktree(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
-        self.command_read(at.machine, ClientMessage::Worktree { thread: at.id })
+        self.call(at.machine, request::Worktree { thread: at.id }, |_, _, removable| {
+            Some(response::read(removable, |removable| Response::Thread(ThreadResponse::Worktree(removable))))
+        })
     }
 
     /// Once the thread shows to the user. Takes effect only if `turn` opened the thread's last ended turn.
     pub fn mark_seen(&self, at: ThreadAt, turn: ItemId) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Seen { thread: at.id, turn })
+        self.tell(at.machine, request::Seen { thread: at.id, turn })
     }
 
     /// Only where the thread allows it.
     pub fn mark_unread(&self, at: ThreadAt) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::MarkUnread { thread: at.id })
+        self.tell(at.machine, request::MarkUnread { thread: at.id })
     }
 
     /// Answered once the thread's file holds the change, or refused when nothing changes.
     pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Result<Ticket, NotSent> {
-        self.command_read(at.machine, ClientMessage::Organize { thread: at.id, change })
+        self.call(at.machine, request::Organize { thread: at.id, change }, |_, _, organized| {
+            Some(response::read(organized, |()| Response::Thread(ThreadResponse::Organized)))
+        })
     }
 
     /// Replaces any title, the user's own included. Answered with [`ThreadResponse::Retitled`] when done, unless the user
-    /// titles the thread or asks again meanwhile.
+    /// titles the thread or asks again meanwhile, when nothing is told.
     pub fn regenerate_title(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
-        self.command_read(at.machine, ClientMessage::RegenerateTitle { thread: at.id })
+        self.call(at.machine, request::RegenerateTitle { thread: at.id }, |_, _, retitled| {
+            let outcome = match retitled {
+                Ok(Retitled::Renamed { title }) => RetitleOutcome::Renamed { title },
+                Ok(Retitled::Kept) => RetitleOutcome::Kept,
+                Ok(Retitled::Overtaken) => return None,
+                Err(failure) => RetitleOutcome::Failed { reason: failure.message },
+            };
+            Some(Response::Thread(ThreadResponse::Retitled(outcome)))
+        })
     }
 
     /// As a thread followed shows again, so that the daemon tells of its Git head if it changed.
     pub fn look_at_thread(&self, at: ThreadAt) -> Result<(), NotSent> {
-        self.tell(at.machine, ClientMessage::Look { thread: at.id })
+        self.tell(at.machine, request::Look { thread: at.id })
     }
 }

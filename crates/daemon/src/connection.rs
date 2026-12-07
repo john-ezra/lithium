@@ -1,5 +1,5 @@
-//! A client's connection to the daemon. Each request a threads client sends carries an id that every answer to it
-//! carries back, so answers come as each is ready; `dispatch` says, for each kind of request, how it is carried out.
+//! A client's connection to the daemon. Each request a threads client sends carries an id that its reply carries back,
+//! so replies come as each is ready; `dispatch` says, for each kind of request, how it is carried out and replied to.
 
 mod dispatch;
 mod follows;
@@ -12,15 +12,17 @@ use crate::terminal::TerminalFollower;
 use crate::thread::Thread;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
 use lithium_protocol::{
-    ClientLine, DaemonLine, DaemonMessage, DecodeError, Hello, RequestId, TerminalNumber, ThreadId, decode, encode,
+    ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Failure, Hello, Replied, Replier, RequestId,
+    TerminalNumber, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use threads::{Answer, Follower, Start, ThreadRequest};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 
 /// Beyond this a slow client falls behind in the thread's or the list's own feed, and is later sent a fresh snapshot or
@@ -70,8 +72,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                 let ClientLine { id, message } = decode(&line).map_err(|error| unreadable(lines.number, error))?;
                 connection.take(id, message).await?;
             }
-            Some((id, start, opened)) = connection.started.recv() => connection.opened(id, start, opened).await?,
-            Some((id, start)) = connection.returned.recv() => connection.start(id, start),
+            Some((reply, start, opened)) = connection.started.recv() => connection.opened(reply, start, opened).await?,
+            Some((reply, start)) = connection.returned.recv() => connection.start(reply, start),
             Some(message) = connection.queue.recv() => connection.pass_on(message).await?,
             Some(ended) = connection.followed.join_next_with_id(), if !connection.followed.is_empty() => {
                 connection.stopped_following(ended).await?;
@@ -95,11 +97,11 @@ struct Connection<'d, W> {
     /// client's next lines wait.
     leaving: Option<task::Id>,
     /// Each start carried out on its own comes back to be answered here, where the threads followed are.
-    starts: mpsc::UnboundedSender<(RequestId, Start, Result<Arc<Thread>, String>)>,
-    started: mpsc::UnboundedReceiver<(RequestId, Start, Result<Arc<Thread>, String>)>,
+    starts: mpsc::UnboundedSender<Started>,
+    started: mpsc::UnboundedReceiver<Started>,
     /// Brings back each start that went unanswered because its thread was gone.
-    back: mpsc::UnboundedSender<(RequestId, Start)>,
-    returned: mpsc::UnboundedReceiver<(RequestId, Start)>,
+    back: mpsc::UnboundedSender<(Replier<lithium_protocol::Thread>, Start)>,
+    returned: mpsc::UnboundedReceiver<(Replier<lithium_protocol::Thread>, Start)>,
     followed: JoinSet<Option<ThreadId>>,
     following: HashMap<ThreadId, Follower>,
     terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, AbortHandle)>,
@@ -107,12 +109,53 @@ struct Connection<'d, W> {
     scheduling: bool,
     /// Dropping one ends every `git` still reading for it.
     reading: JoinSet<()>,
-    /// The diff last asked for, which the next one asked cuts short.
-    diffing: Option<AbortHandle>,
+    /// Held by the diff last asked for; the next one asked drops it, which replies to the earlier as overtaken.
+    diffing: Option<oneshot::Sender<std::convert::Infallible>>,
 }
 
-/// The ways a request is carried out, each answered under the request's id. One answered at once is answered by
-/// [`Connection::answer`] before the next line is read.
+/// A start carried out on its own: its reply, what was asked, and the thread made or why not.
+type Started = (Replier<lithium_protocol::Thread>, Start, Result<Arc<Thread>, Failure>);
+
+/// A reply still to come.
+type Coming = Pin<Box<dyn Future<Output = Replied> + Send>>;
+
+/// How a request is replied to. Each holds the request's one reply, or what makes it, so that a request cannot go
+/// unanswered.
+enum Replying {
+    /// Before the next line is read.
+    Now(Replied),
+    /// Once read, unless the connection ends first.
+    Read(Coming),
+    /// Once done, whether or not the client stays, since one cut off part way would leave things as no one asked.
+    Run(Coming),
+    /// Carried out on its own, and replied to by the thread's follower or once it comes back.
+    Start(Replier<lithium_protocol::Thread>, Start),
+    /// One of the requests answered as they go, which answer themselves.
+    Answering,
+}
+
+impl Replying {
+    fn read<T: Serialize + 'static>(
+        reply: Replier<T>,
+        reading: impl Future<Output = Result<T, Failure>> + Send + 'static,
+    ) -> Self
+    where
+        Replier<T>: Send,
+    {
+        Self::Read(Box::pin(async move { reply.reply(reading.await) }))
+    }
+
+    fn run<T: Serialize + 'static>(
+        reply: Replier<T>,
+        running: impl Future<Output = Result<T, Failure>> + Send + 'static,
+    ) -> Self
+    where
+        Replier<T>: Send,
+    {
+        Self::Run(Box::pin(async move { reply.reply(running.await) }))
+    }
+}
+
 impl<'d, W> Connection<'d, W> {
     fn new(daemon: &'d Arc<Daemon>, linked: bool, writer: Writer<W>) -> Self {
         let (outbox, queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
@@ -141,40 +184,14 @@ impl<'d, W> Connection<'d, W> {
 
     /// A start or a fork, carried out on its own whether or not the client stays, as an action is, and answered once
     /// it comes back.
-    fn start(&mut self, id: RequestId, start: Start) {
+    fn start(&mut self, reply: Replier<lithium_protocol::Thread>, start: Start) {
         let (daemon, starts) = (self.daemon.clone(), self.starts.clone());
         tokio::spawn(async move {
             let carried = tokio::spawn(start.clone().carried_out(daemon)).await;
-            let opened = carried.unwrap_or_else(|_| Err("the daemon failed in starting the thread".to_owned()));
-            // Fails only once the connection has ended, when no one waits for the answer.
-            let _ = starts.send((id, start, opened));
-        });
-    }
-
-    /// Answered as it finishes. Ends with the connection.
-    fn read<A>(&mut self, id: RequestId, reading: impl Future<Output = A> + Send + 'static) -> AbortHandle
-    where
-        A: Into<Option<DaemonMessage>>,
-    {
-        let outbox = self.outbox.clone();
-        self.reading.spawn(async move {
-            if let Some(answer) = reading.await.into() {
-                let _ = outbox.send(DaemonLine::answer(id, answer)).await;
-            }
-        })
-    }
-
-    /// Answered as what is read is, but runs to its end whether or not the client stays, since one cut off part way
-    /// would leave things as no one asked.
-    fn detach<A>(&self, id: RequestId, running: impl Future<Output = A> + Send + 'static)
-    where
-        A: Into<Option<DaemonMessage>>,
-    {
-        let outbox = self.outbox.clone();
-        tokio::spawn(async move {
-            if let Some(answer) = running.await.into() {
-                let _ = outbox.send(DaemonLine::answer(id, answer)).await;
-            }
+            let failed = |_| Err(Failure::failed("the daemon failed in starting the thread"));
+            let opened = carried.unwrap_or_else(failed);
+            // Fails only once the connection has ended, when no one waits for the reply.
+            let _ = starts.send((reply, start, opened));
         });
     }
 
@@ -185,13 +202,41 @@ impl<'d, W> Connection<'d, W> {
 }
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
+    /// The one place a request's reply is sent from, or handed to what sends it once it is ready.
+    async fn take(&mut self, request: RequestId, message: ClientMessage) -> io::Result<()> {
+        match self.dispatch(request, message).await? {
+            Replying::Now(replied) => self.writer.send(&DaemonLine::Reply(replied)).await?,
+            Replying::Read(reading) => {
+                let outbox = self.outbox.clone();
+                self.reading.spawn(async move {
+                    let _ = outbox.send(DaemonLine::Reply(reading.await)).await;
+                });
+            }
+            Replying::Run(running) => {
+                let outbox = self.outbox.clone();
+                tokio::spawn(async move {
+                    let _ = outbox.send(DaemonLine::Reply(running.await)).await;
+                });
+            }
+            Replying::Start(reply, start) => self.start(reply, start),
+            Replying::Answering => {}
+        }
+        Ok(())
+    }
+
+    /// One of the answers to a request answered as it goes.
     async fn answer(&mut self, id: RequestId, answer: DaemonMessage) -> io::Result<()> {
         self.writer.send(&DaemonLine::answer(id, answer)).await
     }
 
-    async fn opened(&mut self, id: RequestId, start: Start, opened: Result<Arc<Thread>, String>) -> io::Result<()> {
-        match self.opened_answer(id, ThreadRequest::Start(start), opened) {
-            Answer::Now(answer) => self.answer(id, *answer).await,
+    async fn opened(
+        &mut self,
+        reply: Replier<lithium_protocol::Thread>,
+        start: Start,
+        opened: Result<Arc<Thread>, Failure>,
+    ) -> io::Result<()> {
+        match self.opened_answer(reply, ThreadRequest::Start(start), opened) {
+            Answer::Now(replied) => self.writer.send(&DaemonLine::Reply(replied)).await,
             Answer::Handed => Ok(()),
         }
     }
@@ -306,7 +351,7 @@ mod tests {
     use crate::store::Store;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use lithium_protocol::{ClientMessage, SendId};
+    use lithium_protocol::{Call, SendId, request};
     use std::time::Duration;
 
     #[tokio::test(flavor = "current_thread")]
@@ -326,16 +371,17 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let making = StartKind::Thread { agent: None, folder: "/".to_owned(), worktree: None, first: None };
         let start = Start { send_id, making };
-        again.send(UnansweredStart { id: RequestId(1), start: Some(start), back }).unwrap();
+        let reply = request::Open { thread: thread.id() }.replier(RequestId(1));
+        again.send(UnansweredStart { start: Some((reply, start)), back }).unwrap();
         queue.recv().await.unwrap();
         following.await.unwrap();
         let mut handed = Vec::new();
         while let Ok(line) = queue.try_recv() {
-            handed.push(line.message);
+            handed.push(line);
         }
 
-        assert_eq!(handed, [DaemonMessage::Gone { thread: thread.id() }]);
-        let came_back = returned.try_recv().map(|(id, start)| (id, start.send_id));
+        assert_eq!(handed, [DaemonLine::told(DaemonMessage::Gone { thread: thread.id() })]);
+        let came_back = returned.try_recv().map(|(reply, start)| (reply.request(), start.send_id));
         assert_eq!(came_back, Ok((RequestId(1), send_id)), "the start sent again was neither answered nor given back");
     }
 
@@ -350,8 +396,13 @@ mod tests {
             let daemon = Arc::new(Daemon::open(store.clone(), agents, git, terminals).unwrap());
             let folder = directory.0.to_str().unwrap().to_owned();
             let send_id = SendId::new().unwrap();
-            let start =
-                ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, first: None, send_id };
+            let start = ClientMessage::Start(request::Start {
+                agent: None,
+                folder: folder.clone(),
+                worktree: None,
+                first: None,
+                send_id,
+            });
             let (client, served) = tokio::io::duplex(1 << 20);
             let (reader, mut writer) = tokio::io::split(client);
             let mut lines = BufReader::new(reader).lines();
@@ -363,12 +414,10 @@ mod tests {
             let found = match follows {
                 true => {
                     writer.write_all(&line(1, start.clone())).await.unwrap();
-                    let Ok(DaemonLine { message: DaemonMessage::Opened { thread }, .. }) =
-                        next(serving.as_mut(), &mut lines).await
-                    else {
+                    let Ok(DaemonLine::Reply(started)) = next(serving.as_mut(), &mut lines).await else {
                         panic!("not started")
                     };
-                    thread.id
+                    started.read::<lithium_protocol::Thread>().expect("not started").id
                 }
                 // As another client starts it.
                 false => daemon.start(send_id, None, &folder, None, None).await.unwrap().id(),
@@ -387,16 +436,15 @@ mod tests {
             delete_now(&daemon, &store, found);
             let (mut answer, mut gone) = (None, false);
             while answer.is_none() || gone != follows {
-                let said = next(serving.as_mut(), &mut lines).await.unwrap();
-                match said.message {
-                    DaemonMessage::Gone { thread } if thread == found => gone = true,
-                    message if said.request == Some(RequestId(2)) => answer = Some(message),
+                match next(serving.as_mut(), &mut lines).await.unwrap() {
+                    DaemonLine::Told(DaemonMessage::Gone { thread }) if thread == found => gone = true,
+                    DaemonLine::Reply(replied) if replied.request == RequestId(2) => answer = Some(replied),
                     _ => {}
                 }
             }
 
-            let fresh = match answer {
-                Some(DaemonMessage::Opened { thread }) => (thread.id != found, thread.started_by == Some(send_id)),
+            let fresh = match answer.map(|replied| replied.read::<lithium_protocol::Thread>()) {
+                Some(Ok(thread)) => (thread.id != found, thread.started_by == Some(send_id)),
                 other => panic!("follows: {follows}: the start was answered with {other:?}"),
             };
             assert_eq!(fresh, (true, true), "follows: {follows}");
@@ -444,13 +492,13 @@ mod tests {
             let terminals = crate::Terminals::with_shell(["/bin/false"]);
             let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
             let folder = directory.0.to_str().unwrap().to_owned();
-            let start = ClientMessage::Start {
+            let start = ClientMessage::Start(request::Start {
                 agent: None,
                 folder,
                 worktree: None,
                 first: None,
                 send_id: SendId::new().unwrap(),
-            };
+            });
             let mut written =
                 [encode(&Hello::current()), encode(&ClientLine { id: RequestId(1), message: start })].concat();
             if !ended {

@@ -2,9 +2,10 @@ use crate::screen::StartPage;
 use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_client::link::Link;
 use lithium_client::machine::{Machine, Machines};
+use lithium_protocol::request;
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, RequestId, SendId, Thread,
-    ThreadEvent, ThreadId, decode, encode,
+    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Deleted, Failure, Hello, ItemKind, PROTOCOL_VERSION,
+    RequestId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
 };
 use lithiumd::{
     Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
@@ -426,7 +427,7 @@ async fn carry(
             line = near_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
                 let next = match decode::<ClientLine>(&line).map(|line| line.message) {
-                    Ok(ClientMessage::Send { text, .. }) => {
+                    Ok(ClientMessage::Send(request::Send { text, .. })) => {
                         sent.lock().unwrap().push(text);
                         std::mem::replace(&mut *next.lock().unwrap(), Next::Carry)
                     }
@@ -441,8 +442,8 @@ async fn carry(
             line = far_lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
                 if muffled {
-                    let said = decode::<DaemonLine>(&line).map(|line| line.message);
-                    if let Ok(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { .. }, .. }) = said {
+                    let said = decode::<DaemonLine>(&line);
+                    if let Ok(DaemonLine::Told(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { .. }, .. })) = said {
                         let _ = telling.send(Told::Kept);
                     }
                     continue;
@@ -484,33 +485,53 @@ impl Client {
         Self { lines, writer, asked: 0 }
     }
 
-    async fn send(&mut self, message: ClientMessage) {
+    async fn send(&mut self, message: impl Into<ClientMessage>) -> RequestId {
         self.asked += 1;
-        self.writer.write_all(&encode(&ClientLine { id: RequestId(self.asked), message })).await.unwrap();
+        let id = RequestId(self.asked);
+        self.writer.write_all(&encode(&ClientLine { id, message: message.into() })).await.unwrap();
+        id
     }
 
+    async fn line(&mut self) -> DaemonLine {
+        decode(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    /// What the daemon replies, past every line before it.
+    async fn call<C: Call>(&mut self, asked: C) -> Result<C::Reply, Failure> {
+        let id = self.send(asked).await;
+        loop {
+            if let DaemonLine::Reply(replied) = self.line().await
+                && replied.request == id
+            {
+                return replied.read();
+            }
+        }
+    }
+
+    /// The next message, past any reply.
     async fn message(&mut self) -> DaemonMessage {
-        decode::<DaemonLine>(&self.lines.next_line().await.unwrap().unwrap()).unwrap().message
+        loop {
+            match self.line().await {
+                DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => return message,
+                DaemonLine::Reply(_) => {}
+            }
+        }
     }
 
     async fn start(&mut self, places: &Places) -> Thread {
         let send_id = SendId::new().unwrap();
-        self.send(ClientMessage::Start {
+        let start = request::Start {
             agent: Some("test".to_owned()),
             folder: places.folder(),
             worktree: None,
             first: None,
             send_id,
-        })
-        .await;
-        match self.message().await {
-            DaemonMessage::Opened { thread } => thread,
-            other => panic!("the daemon did not start the thread: {other:?}"),
-        }
+        };
+        self.call(start).await.unwrap_or_else(|refused| panic!("the daemon did not start the thread: {refused:?}"))
     }
 
     async fn exchange(&mut self, thread: ThreadId, text: &str) {
-        self.send(ClientMessage::Send {
+        self.send(request::Send {
             steer: None,
             thread,
             text: text.to_owned(),
@@ -804,11 +825,8 @@ fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
 fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     daemon.runtime.block_on(async {
         let mut client = Client::join(places).await;
-        client.send(ClientMessage::Open { thread }).await;
-        match client.message().await {
-            DaemonMessage::Opened { thread } => !thread.terminals.is_empty(),
-            other => panic!("the daemon did not open the thread: {other:?}"),
-        }
+        let opened = client.call(request::Open { thread }).await;
+        !opened.unwrap_or_else(|refused| panic!("the daemon did not open the thread: {refused:?}")).terminals.is_empty()
     })
 }
 
@@ -848,19 +866,18 @@ fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
 
     let deleted = daemon.runtime.block_on(async {
         let mut client = Client::join(&places).await;
-        client.send(ClientMessage::Delete { thread: ThreadId(1), remove_worktree: false }).await;
-        client.message().await
+        client.call(request::Delete { thread: ThreadId(1), remove_worktree: false }).await
     });
     let gone = interface.once("the thread let go", |frame| frame.contains("this conversation was deleted"));
     let listed = daemon.runtime.block_on(async {
         let mut client = Client::join(&places).await;
-        client.send(ClientMessage::List).await;
+        client.send(request::List {}).await;
         client.message().await
     });
     drop(interface);
     daemon.stop();
 
-    assert_eq!(deleted, DaemonMessage::Deleted { thread: ThreadId(1), not_removed: None });
+    assert_eq!(deleted, Ok(Deleted::default()));
     assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
     assert!(!rows(&gone)[0].contains("reconnecting"), "the interface lost its link:\n{gone}");
     assert!(matches!(listed, DaemonMessage::List { threads, .. } if threads.is_empty()), "the thread is still listed");

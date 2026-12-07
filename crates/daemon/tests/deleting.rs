@@ -2,8 +2,8 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    Attachment, Bytes, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
-    Upload,
+    Attachment, Bytes, DaemonLine, DaemonMessage, Deleted, Failure, ItemKind, ReplyOf, SendId, Thread, ThreadEvent,
+    ThreadId, ThreadSummary, Upload, request,
 };
 use lithiumd::{Agent, Agents, TestAgent, Turn, TurnFuture, TurnStart};
 use std::path::PathBuf;
@@ -73,14 +73,23 @@ fn content_files(path: &SocketPath) -> Vec<String> {
     files
 }
 
-async fn delete(client: &mut Client, thread: ThreadId) -> Vec<DaemonMessage> {
-    client.send(ClientMessage::Delete { thread, remove_worktree: false }).await;
+/// What the client was told until the deletion was replied to, and the reply.
+async fn delete(client: &mut Client, thread: ThreadId) -> (Vec<DaemonMessage>, Result<Deleted, Failure>) {
+    let asked = request::Delete { thread, remove_worktree: false };
+    let id = client.send(asked).await;
     let mut read = Vec::new();
-    while !matches!(read.last(), Some(DaemonMessage::Deleted { .. } | DaemonMessage::Refused { .. })) {
-        read.push(client.message().await.expect("the daemon answers the deletion"));
+    loop {
+        match client.said().await.expect("the daemon answers the deletion") {
+            DaemonLine::Reply(replied) if replied.request == id => {
+                return (read, replied.read::<ReplyOf<request::Delete>>());
+            }
+            DaemonLine::Reply(_) => {}
+            DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => read.push(message),
+        }
     }
-    read
 }
+
+const DELETED: Result<Deleted, Failure> = Ok(Deleted { not_removed: None });
 
 async fn read_until(client: &mut Client, wanted: &[&dyn Fn(&DaemonMessage) -> bool]) -> Vec<DaemonMessage> {
     let mut read: Vec<DaemonMessage> = Vec::new();
@@ -107,7 +116,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         assert_eq!(watcher.list().await.len(), 1);
         watcher.open(thread.id).await;
         deleter
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: "Run it".to_owned(),
@@ -130,7 +139,8 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         }
         read_until(&mut watcher, &[&call]).await;
 
-        let mut deleter_read = delete(&mut deleter, thread.id).await;
+        let (mut deleter_read, deleted) = delete(&mut deleter, thread.id).await;
+        assert_eq!(deleted, DELETED, "the client that asked was not answered");
         let gone = |message: &DaemonMessage| matches!(message, DaemonMessage::Gone { thread } if *thread == running.id);
         let unlisted =
             |message: &DaemonMessage| matches!(message, DaemonMessage::Unlisted { thread } if *thread == running.id);
@@ -141,7 +151,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         // Each asks what a client not yet told of the deletion would.
         for client in [&mut deleter, &mut watcher] {
             client
-                .send(ClientMessage::Send {
+                .send(request::Send {
                     steer: None,
                     thread: running.id,
                     text: "After".to_owned(),
@@ -150,18 +160,18 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
                     attachments: Vec::new(),
                 })
                 .await;
-            client.send(ClientMessage::Interrupt { thread: running.id, turn: running.running_turn.unwrap() }).await;
-            client.send(ClientMessage::Open { thread: running.id }).await;
+            client.send(request::Interrupt { thread: running.id, turn: running.running_turn.unwrap() }).await;
         }
-        let opened = [deleter.message().await, watcher.message().await];
+        let mut opened = Vec::new();
+        for client in [&mut deleter, &mut watcher] {
+            opened.push(client.call(request::Open { thread: running.id }).await);
+        }
         let listed = Client::join(&path.0).await.list().await;
         (running.id, deleter_read, watcher_read, (opened, listed))
     });
     run.stop();
 
     assert!(!thread_file(&path, id).exists(), "the deleted thread's file is still there");
-    let deleted = deleter.contains(&DaemonMessage::Deleted { thread: id, not_removed: None });
-    assert!(deleted, "the client that asked was not answered: {deleter:?}");
     for (who, read) in [("the client that asked", &deleter), ("the other client", &watcher)] {
         let gone = read.iter().position(|message| *message == DaemonMessage::Gone { thread: id }).unwrap();
         let events_after = read[gone..].iter().any(|message| matches!(message, DaemonMessage::Event { .. }));
@@ -172,7 +182,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
     assert!(!listed_after, "the other client was sent the thread's summary after it was unlisted: {watcher:?}");
     let (opened, listed) = after;
     for opened in opened {
-        assert!(matches!(opened, Some(DaemonMessage::Refused { .. })), "the deleted thread was opened: {opened:?}");
+        assert!(opened.is_err(), "the deleted thread was opened: {opened:?}");
     }
     assert_eq!(listed, Vec::<ThreadSummary>::new(), "the deleted thread is still listed");
 }
@@ -184,8 +194,8 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
     let deleted = first.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client.exchange(&mut thread, "Hello").await;
-        let answer = delete(&mut client, thread.id).await;
-        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, not_removed: None }));
+        let (_, deleted) = delete(&mut client, thread.id).await;
+        assert_eq!(deleted, DELETED);
         thread.id
     });
     first.stop();
@@ -194,8 +204,7 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
     let (listed, opened, started) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
         let listed = client.list().await;
-        client.send(ClientMessage::Open { thread: deleted }).await;
-        let opened = client.message().await;
+        let opened = client.call(request::Open { thread: deleted }).await;
         // On a connection of its own, as a client following the list may hear of the thread before it opens it.
         let started = Client::join(&path.0).await.start("test", &temp_folder()).await;
         (listed, opened, started)
@@ -203,7 +212,7 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
     second.stop();
 
     assert_eq!(listed, Vec::<ThreadSummary>::new(), "the deleted thread is listed");
-    assert!(matches!(opened, Some(DaemonMessage::Refused { .. })), "the deleted thread was opened: {opened:?}");
+    assert!(opened.is_err(), "the deleted thread was opened: {opened:?}");
     assert!(started.id.0 > deleted.0, "the deleted thread's id {deleted:?} was given again as {:?}", started.id);
 }
 
@@ -221,8 +230,8 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
                 threads.push(thread);
             }
             assert_eq!(stored_image(&threads[0]), stored_image(&threads[1]), "the same image is two files");
-            let answer = delete(&mut client, threads[0].id).await;
-            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: threads[0].id, not_removed: None }));
+            let (_, deleted) = delete(&mut client, threads[0].id).await;
+            assert_eq!(deleted, DELETED);
             (threads[0].id, threads[1].id, stored_image(&threads[1]))
         });
         let after_first = content_files(&path);
@@ -233,8 +242,8 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
         let shown = run.block_on(async {
             let mut client = Client::join(&path.0).await;
             let shown = stored_image(&client.open(second).await);
-            let answer = delete(&mut client, second).await;
-            assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: second, not_removed: None }));
+            let (_, deleted) = delete(&mut client, second).await;
+            assert_eq!(deleted, DELETED);
             shown
         });
         run.stop();
@@ -261,7 +270,7 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conv
         };
         let (text, send_id) = ("Look".to_owned(), SendId::new().unwrap());
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text,
@@ -274,8 +283,8 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conv
             thread.apply(&event);
         }
         let kept = content_files(&path);
-        let answer = delete(&mut client, thread.id).await;
-        assert_eq!(answer.last(), Some(&DaemonMessage::Deleted { thread: thread.id, not_removed: None }));
+        let (_, deleted) = delete(&mut client, thread.id).await;
+        assert_eq!(deleted, DELETED);
         (thread, kept)
     });
     run.stop();
@@ -323,6 +332,6 @@ fn deleting_a_thread_the_daemon_does_not_have_is_refused_and_the_connection_kept
     });
     run.stop();
 
-    assert!(matches!(&answer[..], [DaemonMessage::Refused { .. }]), "{answer:?}");
+    assert!(matches!(&answer, (read, Err(_)) if read.is_empty()), "{answer:?}");
     assert_eq!(listed, Vec::<ThreadSummary>::new());
 }

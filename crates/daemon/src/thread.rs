@@ -994,8 +994,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{
-        AcceptedAnswers, ItemKind, ItemState, Limit, Question, RetitleOutcome, Setting, TerminalNumber, ThreadState,
-        UsedPercent, Window,
+        AcceptedAnswers, ItemKind, ItemState, Limit, Question, Setting, TerminalNumber, ThreadState, UsedPercent,
+        Window,
     };
 
     fn unlisted() -> ListSender {
@@ -2472,7 +2472,7 @@ mod tests {
             state.titling.begin(&mut state.log, sent).expect("the thread's first message was not titled")
         };
         record.peek().organize(OrganizeAction::Rename("Flaky test".to_owned()), crate::projects::now()).unwrap();
-        let titled = RetitleOutcome::Renamed { title: "Flaky Test Fix".to_owned() };
+        let titled = crate::naming::TitleOutcome::Renamed { title: "Flaky Test Fix".to_owned() };
         let given = {
             let state = &mut *record.peek();
             state.titling.titled(&mut state.log, titling.request, &titled)

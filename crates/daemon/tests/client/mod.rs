@@ -2,11 +2,12 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, Home, ItemId, RequestId, RuntimeMode, Selection,
-    SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
+    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Failure, Hello, Home, ItemId, Replied, RequestId,
+    RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -173,16 +174,20 @@ pub fn temp_folder() -> String {
     std::fs::canonicalize(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
 }
 
+/// Replies are kept until asked for, and what came meanwhile until read, so that a test reads the replies it waits
+/// for and the messages it follows apart, whichever of them comes first.
 pub struct Client {
     lines: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
     asked: u64,
+    replies: HashMap<RequestId, Replied>,
+    held: VecDeque<DaemonLine>,
 }
 
 impl Client {
     pub async fn connect(path: &Path) -> Self {
         let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
-        Self { lines: BufReader::new(reader).lines(), writer, asked: 0 }
+        Self { lines: BufReader::new(reader).lines(), writer, asked: 0, replies: HashMap::new(), held: VecDeque::new() }
     }
 
     pub async fn join(path: &Path) -> Self {
@@ -225,53 +230,42 @@ impl Client {
     }
 
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
-        self.send(ClientMessage::Start {
-            agent: Some(agent.to_owned()),
-            folder: folder.to_owned(),
-            worktree: None,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        })
-        .await;
-        self.opened().await
+        let send_id = SendId::new().unwrap();
+        let (agent, folder) = (Some(agent.to_owned()), folder.to_owned());
+        let started = self.call(request::Start { agent, folder, worktree: None, first: None, send_id }).await;
+        started.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> Thread {
-        self.send(ClientMessage::Open { thread }).await;
-        self.opened().await
+        let opened = self.call(request::Open { thread }).await;
+        opened.unwrap_or_else(|failure| panic!("the daemon did not open the thread: {}", failure.message))
     }
 
     /// Also waits for the messages the daemon sends with the list, such as what new threads start on and which machines
-    /// it reaches.
+    /// it reaches, each an answer to the asking. What else comes meanwhile is passed over.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
-        self.send(ClientMessage::List).await;
-        let threads = match self.message().await {
-            Some(DaemonMessage::List { threads, .. }) => threads,
-            other => panic!("the daemon did not list its threads: {other:?}"),
-        };
-        match self.message().await {
-            Some(DaemonMessage::NewThreads { .. }) => {}
-            other => panic!("the daemon did not say what new threads start on: {other:?}"),
+        let asked = self.send(request::List {}).await;
+        let mut answers = Vec::new();
+        while answers.len() < 7 {
+            match self.said().await.expect("the daemon closed the connection") {
+                DaemonLine::Answer { request, message } if request == asked => answers.push(message),
+                DaemonLine::Reply(replied) if replied.request == asked => panic!("the list was refused: {replied:?}"),
+                _ => {}
+            }
         }
-        match self.message().await {
-            Some(DaemonMessage::Writer { .. }) => {}
-            other => panic!("the daemon did not say who writes: {other:?}"),
-        }
-        match self.message().await {
-            Some(DaemonMessage::Scratch { .. }) => {}
-            other => panic!("the daemon did not say where threads without a project are kept: {other:?}"),
-        }
-        match self.message().await {
-            Some(DaemonMessage::NotLoaded { .. }) => {}
-            other => panic!("the daemon did not say which threads it did not load: {other:?}"),
-        }
-        match self.message().await {
-            Some(DaemonMessage::Machines { .. }) => {}
-            other => panic!("the daemon did not say which machines it reaches: {other:?}"),
-        }
-        match self.message().await {
-            Some(DaemonMessage::Reachability { .. }) => threads,
-            other => panic!("the daemon did not say how its machine can be reached: {other:?}"),
+        match <[DaemonMessage; 7]>::try_from(answers).unwrap() {
+            [
+                DaemonMessage::List { threads, .. },
+                DaemonMessage::NewThreads { .. },
+                DaemonMessage::Writer { .. },
+                DaemonMessage::Scratch { .. },
+                DaemonMessage::NotLoaded { .. },
+                DaemonMessage::Machines { .. },
+                DaemonMessage::Reachability { .. },
+            ] => threads,
+            // The list, what new threads start on, who writes, where threads without a project are kept, which threads
+            // it did not load, which machines it reaches, and how its machine can be reached, in that order.
+            other => panic!("the daemon did not list as it does: {other:?}"),
         }
     }
 
@@ -285,63 +279,69 @@ impl Client {
         }
     }
 
-    async fn opened(&mut self) -> Thread {
-        match self.message().await {
-            Some(DaemonMessage::Opened { thread }) => thread,
-            other => panic!("the daemon did not open the thread: {other:?}"),
-        }
-    }
-
     pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
         self.exchange_on(thread, text, None).await;
     }
 
     pub async fn exchange_on(&mut self, thread: &mut Thread, text: &str, selection: Option<Selection>) {
         let (text, send_id) = (text.to_owned(), SendId::new().unwrap());
-        self.send(ClientMessage::Send {
-            steer: None,
-            attachments: Vec::new(),
-            thread: thread.id,
-            text,
-            send_id,
-            selection,
-        })
-        .await;
+        let asked = request::Send { steer: None, attachments: Vec::new(), thread: thread.id, text, send_id, selection };
+        self.send(asked).await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
         }
     }
 
     pub async fn fork(&mut self, thread: ThreadId, reply: ItemId) -> Thread {
-        self.send(ClientMessage::Fork { thread, reply, send_id: SendId::new().unwrap() }).await;
-        self.opened().await
+        let forked = self.call(request::Fork { thread, reply, send_id: SendId::new().unwrap() }).await;
+        forked.unwrap_or_else(|failure| panic!("the daemon did not fork the thread: {}", failure.message))
     }
 
     pub async fn rewind(&mut self, thread: &mut Thread, message: ItemId, files: bool) {
-        self.send(ClientMessage::Rewind { thread: thread.id, message, files }).await;
+        let rewound = self.call(request::Rewind { thread: thread.id, message, files }).await;
+        rewound.unwrap_or_else(|failure| panic!("not rewound: {}", failure.message));
         loop {
             match self.message().await.expect("the daemon answers") {
                 DaemonMessage::Event { thread: id, event: event @ ThreadEvent::Rewound { .. } } if id == thread.id => {
                     return thread.apply(&event);
                 }
-                DaemonMessage::NotRewound { reason, .. } => panic!("not rewound: {reason}"),
                 _ => {}
             }
         }
     }
 
-    /// The id its answers carry.
-    pub async fn send(&mut self, message: ClientMessage) -> RequestId {
+    /// Asks, and waits for the reply.
+    pub async fn call<C: Call>(&mut self, asked: C) -> Result<C::Reply, Failure> {
+        let id = self.send(asked).await;
+        self.reply(id).await.read()
+    }
+
+    /// The reply to the request sent under `id`, whatever came before it kept to be read.
+    pub async fn reply(&mut self, id: RequestId) -> Replied {
+        if let Some(replied) = self.replies.remove(&id) {
+            return replied;
+        }
+        loop {
+            match decode(&self.line().await.expect("the daemon ended before it replied")).expect("decode") {
+                DaemonLine::Reply(replied) if replied.request == id => return replied,
+                DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
+                other => self.held.push_back(other),
+            }
+        }
+    }
+
+    /// The id its reply carries.
+    pub async fn send(&mut self, message: impl Into<ClientMessage>) -> RequestId {
         let (id, line) = self.asking(message);
         self.write(&line).await;
         id
     }
 
     /// The line that asks, for a test that writes several at once.
-    pub fn asking(&mut self, message: ClientMessage) -> (RequestId, Vec<u8>) {
+    pub fn asking(&mut self, message: impl Into<ClientMessage>) -> (RequestId, Vec<u8>) {
         self.asked += 1;
         let id = RequestId(self.asked);
-        (id, encode(&ClientLine { id, message }))
+        (id, encode(&ClientLine { id, message: message.into() }))
     }
 
     pub async fn write(&mut self, line: &[u8]) {
@@ -355,12 +355,21 @@ impl Client {
             .expect("read")
     }
 
+    /// The next told or answered, any reply before it kept.
     pub async fn message(&mut self) -> Option<DaemonMessage> {
-        Some(self.said().await?.message)
+        loop {
+            match self.said().await? {
+                DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
+                DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => return Some(message),
+            }
+        }
     }
 
-    /// With the request it answers, if any.
+    /// The next line, reply or not.
     pub async fn said(&mut self) -> Option<DaemonLine> {
+        if let Some(held) = self.held.pop_front() {
+            return Some(held);
+        }
         Some(decode(&self.line().await?).expect("decode"))
     }
 

@@ -1,6 +1,7 @@
 //! Taken only as a dev-dependency, so none of it is part of what the crates build for anyone else.
 
-use lithium_protocol::temporary_path_for_sockets;
+use lithium_protocol::{DaemonLine, Failure, Replied, RequestId, temporary_path_for_sockets};
+use serde::Serialize;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,14 @@ use std::time::{Duration, Instant};
 /// A daemon's task may still write in a test's folder for a moment after the test has failed in the middle of what it
 /// asked.
 const SETTLING: Duration = Duration::from_secs(5);
+
+/// The daemon's one reply to the request sent under `request`, as it comes over the socket. The daemon makes it of the
+/// type the request names; a test names it by the value it gives, which the reader then reads as its own type. A line
+/// the daemon pushes unasked is [`DaemonLine::told`].
+pub fn reply<T: Serialize>(request: RequestId, result: Result<T, Failure>) -> DaemonLine {
+    let result = result.map(|value| serde_json::value::to_raw_value(&value).expect("protocol values always encode"));
+    DaemonLine::Reply(Replied { request, result })
+}
 
 /// Named with every link resolved, as the system and Git name it, so that paths compare where the temporary directory
 /// is reached through a link, as macOS's is. Every socket path inside it comes from `socket`, so none is longer than

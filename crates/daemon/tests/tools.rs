@@ -8,8 +8,8 @@ use client::{Client, HUNG, Run, SocketPath, temp_folder};
 use lithium_protocol::machines::{AgentLinksState, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project,
-    RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode,
+    Attachment, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project, RemoteChild, RuntimeMode, Selection,
+    SendId, TaskStatus, Thread, ThreadId, encode, request,
 };
 use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
@@ -186,7 +186,7 @@ async fn send(client: &mut Client, thread: &Thread, text: &str) {
 async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Option<Selection>) {
     let send_id = SendId::new().unwrap();
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             attachments: Vec::new(),
             thread: thread.id,
@@ -200,7 +200,7 @@ async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Op
 async fn interrupt(client: &mut Client, thread: &mut Thread) {
     client.follow_until(thread, |thread| thread.running_turn.is_some()).await;
     let turn = thread.running_turn.unwrap();
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn }).await;
+    client.send(request::Interrupt { thread: thread.id, turn }).await;
     client.follow_until(thread, |thread| thread.running_turn.is_none()).await;
 }
 
@@ -604,8 +604,7 @@ async fn paired_with(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
-    there.send(ClientMessage::AddProject { folder: temp_folder() }).await;
-    let Some(DaemonMessage::Project { project }) = there.message().await else { panic!("no project there") };
+    let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
     (claude, there, project)
 }
 
@@ -639,8 +638,7 @@ async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_whi
     };
     until("learned of the far machine from the group", async || (names(&third).await.len() == 2).then_some(())).await;
     let mut there = Client::join(&far.0).await;
-    there.send(ClientMessage::AddProject { folder: temp_folder() }).await;
-    let Some(DaemonMessage::Project { project }) = there.message().await else { panic!("no project there") };
+    let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
     let (_client, _thread) = sent(&here.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&here).await);
     bridge.initialize().await;
@@ -814,15 +812,8 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 
     let mut user = Client::join(&path.0).await;
     let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
-    user.send(ClientMessage::Send {
-        steer: None,
-        attachments: Vec::new(),
-        thread: child,
-        text,
-        send_id,
-        selection: None,
-    })
-    .await;
+    user.send(request::Send { steer: None, attachments: Vec::new(), thread: child, text, send_id, selection: None })
+        .await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
     send(&mut client, &thread, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
@@ -912,10 +903,7 @@ async fn a_thread_an_agent_launches_without_a_project_works_in_a_new_folder_of_i
     let launched = answer["result"]["structuredContent"]["threadId"].as_u64().expect("a thread was launched");
     let alone = Client::join(&path.0).await.open(ThreadId(launched)).await;
     let mut asking = Client::join(&path.0).await;
-    asking.send(ClientMessage::NoProject).await;
-    let Some(DaemonMessage::Project { project }) = asking.message().await else {
-        panic!("no project for such threads")
-    };
+    let project = asking.call(request::NoProject {}).await.expect("no project for such threads");
     interrupt(&mut client, &mut thread).await;
 
     let folder = Path::new(&alone.folder);
@@ -944,7 +932,7 @@ async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
         assert_eq!(answer["result"]["isError"], false, "{answer}");
     }
     interrupt(&mut client, &mut thread).await;
-    client.send(ClientMessage::Resume { thread: thread.id }).await;
+    client.send(request::Resume { thread: thread.id }).await;
     client.follow_until(&mut thread, |thread| thread.waiting.is_empty() && thread.running_turn.is_none()).await;
 
     let sent = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str());
@@ -1033,7 +1021,7 @@ async fn stopping_a_thread_stops_the_tasks_it_delegated_down_the_tree_and_wakes_
     bridge.write(&encode(&json!({"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": call}))).await;
     until("began making the worktree", async || checking_out.exists().then_some(())).await;
 
-    client.send(ClientMessage::Stop { thread: thread.id }).await;
+    client.send(request::Stop { thread: thread.id }).await;
     client.follow_until(&mut thread, |thread| thread.task(2).is_some_and(|task| task.delivered.is_some())).await;
     std::fs::write(&release, "").unwrap();
     let ended = |thread: &Thread| {
@@ -1095,7 +1083,7 @@ async fn deleting_a_child_ends_its_task_as_stopped_and_wakes_the_parent() {
     interrupt(&mut client, &mut thread).await;
 
     let mut deleting = Client::join(&path.0).await;
-    deleting.send(ClientMessage::Delete { thread: child, remove_worktree: false }).await;
+    deleting.send(request::Delete { thread: child, remove_worktree: false }).await;
     client.follow_until(&mut thread, |thread| told(thread, 1).is_some()).await;
 
     let ended = thread.task(1).unwrap().ended.clone().unwrap();
@@ -1118,8 +1106,7 @@ async fn deleting_a_thread_deletes_the_threads_delegated_from_it_and_theirs_and_
     let (child, mut child_bridge, _child_client, _) = holding_child(&path, &mut bridge).await;
     let (grandchild, _grandchild_bridge, _grandchild_client, _) = holding_child(&path, &mut child_bridge).await;
 
-    client.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
-    while !matches!(client.message().await, Some(DaemonMessage::Deleted { .. })) {}
+    client.call(request::Delete { thread: thread.id, remove_worktree: false }).await.expect("not deleted");
 
     let mut listed: Vec<ThreadId> = Client::join(&path.0).await.list().await.iter().map(|listed| listed.id).collect();
     listed.sort_unstable_by_key(|id| id.0);
@@ -1287,14 +1274,13 @@ fn linear_answer(body: &Value) -> Value {
 }
 
 async fn linear_ask(client: &mut Client, ask: LinearAsk) -> (LinearAnswer, String) {
-    let request = client.send(ClientMessage::Linear { ask }).await;
+    let request = client.send(request::Linear { ask }).await;
     loop {
         let line = client.line().await.expect("the daemon closed the connection");
-        let said: lithium_protocol::DaemonLine = lithium_protocol::decode(&line).unwrap();
-        if let DaemonMessage::Linear { answer } = said.message
-            && said.request == Some(request)
+        if let lithium_protocol::DaemonLine::Reply(replied) = lithium_protocol::decode(&line).unwrap()
+            && replied.request == request
         {
-            return (answer, line);
+            return (replied.read().expect("Linear was not answered"), line);
         }
     }
 }

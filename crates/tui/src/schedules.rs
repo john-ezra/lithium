@@ -877,6 +877,7 @@ impl Feature for Schedules {
 #[cfg(test)]
 mod tests {
     use crate::testing::{EPOCH, PROJECT, in_settings, listing, project, project_of, settled, threads};
+    use lithium_protocol::request;
     use lithium_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
 
     #[test]
@@ -895,7 +896,8 @@ mod tests {
         app.press("enter");
 
         let sent = sent.borrow();
-        let Some(ClientMessage::Schedule { act: ScheduleAct::Add { task }, .. }) = sent.last() else {
+        let Some(ClientMessage::Schedule(request::Schedule { act: ScheduleAct::Add { task }, .. })) = sent.last()
+        else {
             panic!("no task was sent: {sent:?}");
         };
         assert_eq!(task.schedule, Schedule::Once { run_at: (EPOCH + 86_400) * 1_000 });
@@ -916,7 +918,8 @@ mod tests {
         app.press("enter");
 
         let sent = sent.borrow();
-        let Some(ClientMessage::Schedule { act: ScheduleAct::Add { task }, .. }) = sent.last() else {
+        let Some(ClientMessage::Schedule(request::Schedule { act: ScheduleAct::Add { task }, .. })) = sent.last()
+        else {
             panic!("no task was sent: {sent:?}");
         };
         assert_eq!(task.project, project_of(PROJECT));
