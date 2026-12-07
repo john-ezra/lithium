@@ -38,7 +38,7 @@ fn now() -> u64 {
 async fn project(client: &mut Client, path: &SocketPath) -> ProjectId {
     let folder = path.0.parent().unwrap().join("project");
     let added = client.call(request::AddProject { folder: folder.to_str().unwrap().to_owned() }).await;
-    added.unwrap_or_else(|failure| panic!("the project was not added: {}", failure.message)).id
+    added.unwrap_or_else(|failure| panic!("the project was not added: {}", failure.message))
 }
 
 async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Schedule) -> Vec<ScheduledTask> {

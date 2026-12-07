@@ -324,14 +324,14 @@ impl Accounts {
         agents.names().into_iter().filter(|agent| agent == own || accounts.contains(agent)).collect()
     }
 
-    /// The file keeps `change` before it is carried out, and the list is told of it. The error says, for the user, why
-    /// nothing changed.
+    /// The file keeps `change` before it is carried out, and the list is told of it. The account's id, and the list's
+    /// number that holds the change; the error says, for the user, why nothing changed.
     pub(crate) fn change(
         &self,
         agents: &Agents,
         remembered: &Remembered,
         change: AccountChange,
-    ) -> Result<String, String> {
+    ) -> Result<(String, u64), String> {
         // Every change but a new name starts the account's program otherwise, which may sign it in to another account
         // of the provider's.
         let starts_otherwise = !matches!(change, AccountChange::Rename { .. });
@@ -342,9 +342,8 @@ impl Accounts {
         }
         agents.follow_commands(&self.list);
         // The agents that write are told again, as an account added or removed is one more or one fewer.
-        self.list.send(ListChange::Accounts);
-        remembered.tell_writer();
-        Ok(id)
+        let listed = self.list.send(ListChange::Accounts);
+        Ok((id, listed.max(remembered.tell_writer())))
     }
 
     fn forget_limits(&self, name: &str) {

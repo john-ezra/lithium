@@ -1,7 +1,7 @@
 mod client;
 
 use client::{Client, SocketPath, start_daemon};
-use lithium_protocol::{Project, SendId, Thread, request};
+use lithium_protocol::{SendId, Thread, request};
 use lithiumd::{Agents, TestAgent};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,9 +32,10 @@ async fn each_thread_without_a_project_works_in_a_new_folder_of_its_own() {
     start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
 
-    let Ok(Project { id: project, folder: scratch, .. }) = client.call(request::NoProject {}).await else {
+    let Ok(project) = client.call(request::NoProject {}).await else {
         panic!("the daemon offered no project for threads without one")
     };
+    let scratch = Client::project(&path.0, project).await.folder;
     let before: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();
     let one = start_alone(&mut client, &scratch, "Does this start in a folder of its own?").await;
     let other = start_alone(&mut client, &scratch, "Does this start in a folder of its own?").await;

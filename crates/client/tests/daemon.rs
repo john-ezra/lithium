@@ -302,8 +302,9 @@ fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_com
         client.daemons.organize_thread(id, change).unwrap();
     }
     let added = client.daemons.add_project(Machine::HERE, places.work("gamma")).unwrap();
-    let Response::Project(ProjectResponse::Project(gamma)) = client.answer(added) else { panic!("not added") };
-    let gamma = ProjectAt::new(Machine::HERE, gamma.id);
+    let Response::Project(ProjectResponse::Made(gamma)) = client.answer(added) else { panic!("not added") };
+    let gamma = ProjectAt::new(Machine::HERE, gamma);
+    assert!(client.daemons.project(gamma).is_some(), "the list holds the project once its adding is told");
     let renamed = client.daemons.rename_project(gamma, "Gamma".to_owned()).unwrap();
     client.answer(renamed);
     // The daemon carries out each of these on its own, so each is answered before the next is asked.
@@ -398,8 +399,7 @@ fn the_scheduled_tasks_followed_are_the_daemons_own_after_it_comes_back() {
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
     let added = client.daemons.add_project(Machine::HERE, places.work("alpha")).unwrap();
-    let Response::Project(ProjectResponse::Project(project)) = client.answer(added) else { panic!("not added") };
-    let project = project.id;
+    let Response::Project(ProjectResponse::Made(project)) = client.answer(added) else { panic!("not added") };
     client.daemons.follow_schedules(Machine::HERE).unwrap();
     while client.daemons.schedules(Machine::HERE).is_none() {
         client.notice();

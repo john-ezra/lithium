@@ -128,6 +128,11 @@ impl Schedules {
         (count, tasks)
     }
 
+    /// Of the changes made so far.
+    pub(crate) fn count(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
     pub(crate) fn follow(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -215,18 +220,20 @@ impl Schedules {
             .ok()
     }
 
-    pub(crate) fn move_threads(&self, threads: &[ThreadId], project: ProjectId) -> Result<(), String> {
+    /// The number of the change, where there was one.
+    pub(crate) fn move_threads(&self, threads: &[ThreadId], project: ProjectId) -> Result<Option<u64>, String> {
         let moves =
             |task: &ScheduledTask| task.project != project && task.thread.is_some_and(|of| threads.contains(&of));
         if !self.lock().tasks.iter().any(|kept| moves(&kept.task)) {
-            return Ok(());
+            return Ok(None);
         }
-        self.change(|held| {
+        let moved = self.change_counted(|held| {
             for kept in held.tasks.iter_mut().filter(|kept| moves(&kept.task)) {
                 kept.task.project = project;
             }
             Ok(())
-        })
+        });
+        moved.map(|((), count)| Some(count))
     }
 
     pub(crate) fn reserve(&self, id: ScheduleId) -> Option<Reservation<'_>> {

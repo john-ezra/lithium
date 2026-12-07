@@ -50,13 +50,14 @@ impl Remembered {
         self.mode.get()
     }
 
-    /// `None` where nothing changed. The agent last used is told with it, read under its own lock, which a choice
-    /// remembered meanwhile holds as it is told.
-    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> Option<u64> {
-        self.mode.set(mode, || {
+    /// The list's number that holds the mode, the one it is now at where nothing changed. The agent last used is told
+    /// with it, read under its own lock, which a choice remembered meanwhile holds as it is told.
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> u64 {
+        let set = self.mode.set(mode, || {
             let choices = self.choices.lock();
             self.list.send(ListChange::NewThreads(mode, choices.last.clone()))
-        })
+        });
+        set.unwrap_or_else(|| self.list.count())
     }
 
     /// Who writes text for the user.
@@ -64,12 +65,14 @@ impl Remembered {
         self.writer.get()
     }
 
-    /// One whose agent writes nothing is not taken. `None` where nothing changed.
+    /// The list's number that holds the writer, the one it is now at where nothing changed. `None` where its agent
+    /// writes nothing, which is not taken.
     pub(crate) fn set_writer(&self, writer: Writer, agents: &Agents) -> Option<u64> {
         if !agents.writes(&writer.agent) {
             return None;
         }
-        self.writer.set(writer.clone(), || self.list.send(ListChange::Writer(writer)))
+        let set = self.writer.set(writer.clone(), || self.list.send(ListChange::Writer(writer)));
+        Some(set.unwrap_or_else(|| self.list.count()))
     }
 
     /// As the agents that write change.

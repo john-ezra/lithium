@@ -69,16 +69,16 @@ impl Projects {
     }
 
     /// Each of `folders` must be absolute, with its links resolved. The file keeps a new project before it is told of,
-    /// and where it cannot, none is made.
-    pub(crate) fn of_folders<'a>(&self, folders: impl IntoIterator<Item = &'a str>) -> io::Result<Vec<Project>> {
+    /// and where it cannot, none is made. With the list's number that holds them all.
+    pub(crate) fn of_folders<'a>(&self, folders: impl IntoIterator<Item = &'a str>) -> io::Result<(Vec<Project>, u64)> {
         self.titled(folders.into_iter().map(|folder| (folder, title_of(folder))))
     }
 
-    pub(crate) fn of_folder_titled(&self, folder: &str, title: &str) -> io::Result<Project> {
-        self.titled([(folder, title.to_owned())]).map(|mut found| found.remove(0))
+    pub(crate) fn of_folder_titled(&self, folder: &str, title: &str) -> io::Result<(Project, u64)> {
+        self.titled([(folder, title.to_owned())]).map(|(mut found, listed)| (found.remove(0), listed))
     }
 
-    fn titled<'a>(&self, folders: impl IntoIterator<Item = (&'a str, String)>) -> io::Result<Vec<Project>> {
+    fn titled<'a>(&self, folders: impl IntoIterator<Item = (&'a str, String)>) -> io::Result<(Vec<Project>, u64)> {
         let mut held = self.lock();
         let (mut found, mut made) = (Vec::new(), Vec::new());
         let mut next = held.next;
@@ -102,7 +102,7 @@ impl Projects {
             found.push(project);
         }
         if made.is_empty() {
-            return Ok(found);
+            return Ok((found, self.list.count()));
         }
         let before = (held.next, held.projects.len());
         held.next = next;
@@ -112,25 +112,24 @@ impl Projects {
             held.projects.truncate(before.1);
             return Err(error);
         }
-        for project in made {
-            self.list.send(ListChange::Project(project));
-        }
-        Ok(found)
+        let listed = made.into_iter().map(|project| self.list.send(ListChange::Project(project))).max();
+        Ok((found, listed.expect("a project was made")))
     }
 
     /// Made, with those above it, where it is not there. `~` names the home directory.
-    pub(crate) async fn add(self: &Arc<Self>, folder: String) -> Result<Project, String> {
+    pub(crate) async fn add(self: &Arc<Self>, folder: String) -> Result<(ProjectId, u64), String> {
         self.off("adding the project", move |projects| {
             let folder = made_folder(&folder)?;
             let found = projects.of_folders([folder.as_str()]);
             found
-                .map(|mut found| found.remove(0))
+                .map(|(found, listed)| (found[0].id, listed))
                 .map_err(|error| format!("the daemon cannot keep the project: {error}"))
         })
         .await
     }
 
-    pub(crate) async fn rename(self: &Arc<Self>, id: ProjectId, title: String) -> Result<Project, String> {
+    /// The list's number of the change.
+    pub(crate) async fn rename(self: &Arc<Self>, id: ProjectId, title: String) -> Result<u64, String> {
         self.off("renaming the project", move |projects| {
             let title = title.trim();
             if title.is_empty() {
@@ -145,14 +144,12 @@ impl Projects {
                 held.projects[at].title = was;
                 return Err(format!("the daemon cannot keep the new name: {error}"));
             }
-            let project = held.projects[at].clone();
-            projects.list.send(ListChange::Project(project.clone()));
-            Ok(project)
+            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
         })
         .await
     }
 
-    pub(crate) async fn set_defaults(self: &Arc<Self>, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
+    pub(crate) async fn set_defaults(self: &Arc<Self>, id: ProjectId, defaults: Defaults) -> Result<u64, String> {
         self.off("setting the project's defaults", move |projects| {
             let mut held = projects.lock();
             let Some(at) = held.projects.iter().position(|project| project.id == id) else {
@@ -163,9 +160,7 @@ impl Projects {
                 held.projects[at].defaults = was;
                 return Err(format!("the daemon cannot keep the project's defaults: {error}"));
             }
-            let project = held.projects[at].clone();
-            projects.list.send(ListChange::Project(project.clone()));
-            Ok(project)
+            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
         })
         .await
     }
@@ -175,7 +170,7 @@ impl Projects {
         self: &Arc<Self>,
         id: ProjectId,
         actions: Vec<ProjectAction>,
-    ) -> Result<Project, String> {
+    ) -> Result<u64, String> {
         self.off("setting the project's actions", move |projects| {
             let ids: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
             if ids.len() != actions.len() {
@@ -193,9 +188,7 @@ impl Projects {
                 held.projects[at].actions = was;
                 return Err(format!("the daemon cannot keep the project's actions: {error}"));
             }
-            let project = held.projects[at].clone();
-            projects.list.send(ListChange::Project(project.clone()));
-            Ok(project)
+            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
         })
         .await
     }
@@ -225,7 +218,7 @@ impl Projects {
         Some(self.list.send(ListChange::Project(project)))
     }
 
-    pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<(), String> {
+    pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<u64, String> {
         self.off("removing the project", move |projects| {
             let mut held = projects.lock();
             let Some(at) = held.projects.iter().position(|project| project.id == id) else {
@@ -236,8 +229,7 @@ impl Projects {
                 held.projects.insert(at, project);
                 return Err(format!("the daemon cannot keep the project's removal: {error}"));
             }
-            projects.list.send(ListChange::ProjectGone(id));
-            Ok(())
+            Ok(projects.list.send(ListChange::ProjectGone(id)))
         })
         .await
     }

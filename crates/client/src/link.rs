@@ -6,8 +6,8 @@ use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
-    WorkspaceUpdate, decode, encode, request,
+    ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate,
+    Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -477,7 +477,7 @@ impl Link {
         }
     }
 
-    pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
+    pub async fn add_project(&mut self, folder: &str) -> io::Result<ProjectId> {
         self.call(request::AddProject { folder: folder.to_owned() }).await
     }
 

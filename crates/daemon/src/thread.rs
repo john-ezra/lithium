@@ -70,6 +70,11 @@ impl ListSender {
         counted.count
     }
 
+    /// Of the changes made so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.0.lock().expect("the workspace's count is consistent").count
+    }
+
     /// The changes from now on.
     pub(crate) fn subscribe(&self) -> ListChanges {
         let counted = self.0.lock().expect("the workspace's count is consistent");
@@ -515,15 +520,15 @@ impl Thread {
         Ok(state.log.at())
     }
 
-    pub(crate) fn move_to(&self, project: ProjectId) -> Result<(), String> {
+    pub(crate) fn move_to(&self, project: ProjectId) -> Result<At, String> {
         let state = &mut self.record.peek();
-        if state.log.thread().project == project {
-            return Ok(());
+        if state.log.thread().project != project {
+            if state.working() {
+                return Err("it still has work in progress. Finish or stop it first.".to_owned());
+            }
+            state.log.publish_whole(ThreadEvent::ProjectChanged { project })?;
         }
-        if state.working() {
-            return Err("it still has work in progress. Finish or stop it first.".to_owned());
-        }
-        Ok(state.log.publish_whole(ThreadEvent::ProjectChanged { project })?)
+        Ok(state.log.at())
     }
 
     /// An interrupt of a turn that has ended, or has yet to start, changes nothing, then or later.

@@ -32,8 +32,9 @@ pub(super) enum Read {
 /// A stream opened, until its end.
 pub(super) struct Following {
     /// The number of the last item that came, folded unless the stream was left: of a stream numbered by what it
-    /// follows, where the copy stands in it.
-    folded: u64,
+    /// follows, where the copy stands in it. `None` until the first, as a stream that opens at a count of 0 has folded
+    /// nothing before it.
+    folded: Option<u64>,
     /// Whether what it says is told under its ticket, and its ticket among those unanswered if the connection ends
     /// first.
     pub(super) told: bool,
@@ -67,7 +68,7 @@ impl Daemons {
     ) -> Result<Ticket, NotSent> {
         let stream = self.sent(machine, asked.into()).ok_or(NotSent::Down)?;
         self.offers.change(machine, |_| ());
-        self.read_stream(machine, stream, 0, reading, reader(read));
+        self.read_stream(machine, stream, None, reading, reader(read));
         Ok(Ticket::of(machine, stream))
     }
 
@@ -76,7 +77,7 @@ impl Daemons {
         &self,
         machine: Machine,
         stream: RequestId,
-        folded: u64,
+        folded: Option<u64>,
         Reading { told, held }: Reading,
         read: StreamReader,
     ) {
@@ -93,9 +94,12 @@ impl Daemons {
     /// Folded, and told where the stream is read.
     pub(super) fn streamed(&mut self, machine: Machine, stream: RequestId, line: &StreamLine) -> Option<Response> {
         let mut following = self.streams.get_mut().get_mut(&machine)?.remove(&stream)?;
-        debug_assert!(line.follows(following.folded).is_ok(), "the link let a stream that skipped through");
+        debug_assert!(
+            line.follows(following.folded.unwrap_or(0)).is_ok(),
+            "the link let a stream that skipped through"
+        );
         let item = line.number();
-        following.folded = item.unwrap_or(following.folded);
+        following.folded = item.or(following.folded);
         // What comes of a stream after it was left is read by nothing: a thread opened again since is on a new stream.
         if following.left {
             if item.is_some() {
@@ -136,18 +140,21 @@ impl Daemons {
         true
     }
 
-    /// Whether the copy holds every change `at` names: each source's stream has folded it in, or none is followed.
+    /// Whether the copy holds every change `at` names: each source's stream, followed or being opened, has folded it
+    /// in, or none is.
     pub(super) fn reached(&self, machine: Machine, at: &At) -> bool {
         let (daemon, streams) = (self.each.get(&machine), self.streams.borrow());
         let streams = streams.get(&machine);
         at.points().iter().all(|point| {
             let stream = daemon.and_then(|daemon| match point.source {
-                Source::Thread(id) => daemon.following.get(&id).or_else(|| daemon.opening.get(&id)),
+                Source::Thread(id) => {
+                    daemon.following.get(&id).or_else(|| daemon.opening.get(&id)).or_else(|| daemon.reopening.get(&id))
+                }
                 Source::Workspace => daemon.workspace.as_ref(),
                 Source::Schedules => daemon.schedules.as_ref(),
             });
             let following = stream.and_then(|stream| streams?.get(stream));
-            following.is_none_or(|following| following.folded >= point.number)
+            following.is_none_or(|following| following.folded.is_some_and(|folded| folded >= point.number))
         })
     }
 

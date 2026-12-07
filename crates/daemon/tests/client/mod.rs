@@ -2,9 +2,9 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId, Replied, RequestId,
-    RuntimeMode, ScheduleList, ScheduledTask, Selection, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId,
-    ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId, Project, ProjectId,
+    Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection, SendId, Streamed, Subscription, Thread,
+    ThreadEvent, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -304,6 +304,12 @@ impl Client {
             Streamed::Item(WorkspaceUpdate::Snapshot { workspace }) => *workspace,
             other => panic!("the workspace's stream did not begin whole: {other:?}"),
         }
+    }
+
+    /// As the workspace stands, read on a connection of its own.
+    pub async fn project(path: &Path, id: ProjectId) -> Project {
+        let projects = Self::join(path).await.workspace().await.projects;
+        projects.into_iter().find(|project| project.id == id).expect("the workspace holds the project")
     }
 
     /// Follows the scheduled tasks, and waits for them as they stand. What else comes meanwhile is passed over.

@@ -384,7 +384,7 @@ pub struct ResizeTerminal {
 
 /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with its
 /// parents, and a path to anything but a folder is refused. A folder a project has already, links resolved, adds
-/// nothing. Answered with the new project or the one that has the folder.
+/// nothing. Answered with the id of the new project or the one that has the folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddProject {
     pub folder: String,
@@ -400,7 +400,7 @@ pub struct Browse {
     pub from: Option<String>,
 }
 
-/// `title` is trimmed and must not be empty. Answered with the project as renamed.
+/// `title` is trimmed and must not be empty.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenameProject {
     pub project: ProjectId,
@@ -415,14 +415,14 @@ pub struct RemoveProject {
 }
 
 /// The project of the folder [`crate::Workspace::scratch`] names, made with the title `No project` the first time it is
-/// asked for. Refused where the daemon offers no threads without a project.
+/// asked for. Answered with its id. Refused where the daemon offers no threads without a project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoProject {}
 
 /// Only for a thread without a project. The project, new or the one that has the thread's folder, takes the thread and
 /// every other thread without a project in that folder, archived or not, each told as
 /// [`ThreadEvent::ProjectChanged`]. Nothing on disk moves and Git is not set up. Refused while any of them runs a turn
-/// or has a message waiting. Answered with the project.
+/// or has a message waiting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectFromThread {
     pub thread: ThreadId,
@@ -434,15 +434,14 @@ pub struct Linear {
     pub ask: LinearAsk,
 }
 
-/// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered with the project as
-/// it then stands.
+/// Overrides, for the project's new threads, the daemon's defaults and what it remembers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetProjectDefaults {
     pub project: ProjectId,
     pub defaults: Defaults,
 }
 
-/// In place of the project's actions. Answered with the project as it then stands.
+/// In place of the project's actions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetProjectActions {
     pub project: ProjectId,
@@ -477,8 +476,8 @@ pub struct Organize {
     pub change: OrganizeAction,
 }
 
-/// Answered with the account's id once the daemon's file of accounts holds the change, which
-/// [`WorkspaceUpdate::Accounts`] tells; refused when nothing changes.
+/// Answered once the daemon's file of accounts holds the change, which [`WorkspaceUpdate::Accounts`] tells; refused
+/// when nothing changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeAccount {
     pub change: AccountChange,

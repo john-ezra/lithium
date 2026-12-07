@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 95;
+pub const PROTOCOL_VERSION: u32 = 96;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +212,17 @@ requests! {
         PullRequest => PullRequestDetail,
         StopSubagent => (),
         Linear => LinearAnswer,
+        AddProject => ProjectId,
+        NoProject => ProjectId,
+        ProjectFromThread => (),
+        RenameProject => (),
+        SetProjectDefaults => (),
+        SetProjectActions => (),
+        RemoveProject => (),
+        SetDefaultMode => (),
+        SetWriter => (),
+        ChangeAccount => (),
+        Schedule => (),
     }
     replied {
         SendNow => (),
@@ -230,18 +241,7 @@ requests! {
         CloseTerminal => (),
         TerminalInput => (),
         ResizeTerminal => (),
-        AddProject => Project,
         Browse => FolderListing,
-        RenameProject => Project,
-        RemoveProject => (),
-        NoProject => Project,
-        ProjectFromThread => Project,
-        SetProjectDefaults => Project,
-        SetProjectActions => Project,
-        SetDefaultMode => (),
-        ChangeAccount => String,
-        SetWriter => (),
-        Schedule => (),
         Repositories => Vec<ProjectRepository>,
         Switch => GitStanding,
         LeaveStream => (),

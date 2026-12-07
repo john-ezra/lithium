@@ -341,11 +341,14 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         }
         Request::Start { agent, folder } => {
             // `project.folder`, not `folder`, is the daemon's name for it, with every link in its path resolved.
-            let project = runtime.block_on(link.add_project(&folder))?;
+            let added = runtime.block_on(link.add_project(&folder))?;
+            let (projects, threads) = runtime.block_on(link.list())?;
+            let project = projects.into_iter().find(|project| project.id == added);
+            let project = project.ok_or("the daemon added the project, then listed it no more")?;
             // A named agent asks for a new thread on it, which no existing thread of the project is.
             let first = match agent {
                 Some(_) => None,
-                None => first_thread(&runtime.block_on(link.list())?.1, project.id),
+                None => first_thread(&threads, project.id),
             };
             match first {
                 Some(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),

@@ -441,7 +441,7 @@ impl Daemon {
         let alone = scratch.is_some_and(|scratch| scratch == folder);
         let (project, folder, worktree) = match alone {
             true => {
-                let project = self.scratch.project(&self.git, &self.projects).await?.id;
+                let project = self.scratch.project(&self.git, &self.projects).await?.0.id;
                 (project, own_folder(folder, first.unwrap_or_default(), send_id).await?, None)
             }
             false => (self.project_of(folder.clone()).await?, folder, worktree),
@@ -695,14 +695,14 @@ impl Daemon {
         let projects = self.projects.clone();
         let found = tokio::task::spawn_blocking(move || projects.of_folders([folder.as_str()])).await;
         match found.map_err(io::Error::other).flatten() {
-            Ok(found) => Ok(found[0].id),
+            Ok((found, _)) => Ok(found[0].id),
             Err(error) => Err(format!("the daemon cannot keep a new project: {error}")),
         }
     }
 
     /// A thread whose project already has that folder was left partly moved by an earlier turning, which this ends.
     /// Threads moved before an error stay moved.
-    pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<Project, String> {
+    pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<At, String> {
         let stands = |thread: &Thread| {
             let held = thread.hold_summary()?;
             let summary = held.summary();
@@ -733,24 +733,27 @@ impl Daemon {
         }
         let projects = self.projects.clone();
         let made = tokio::task::spawn_blocking(move || match title.is_empty() {
-            true => projects.of_folders([folder.as_str()]).map(|mut found| found.remove(0)),
+            true => projects.of_folders([folder.as_str()]).map(|(mut found, listed)| (found.remove(0), listed)),
             false => projects.of_folder_titled(&folder, &title),
         });
-        let Ok(Ok(project)) = made.await else { return Err("Could not create the project.".to_owned()) };
+        let Ok(Ok((project, listed))) = made.await else { return Err("Could not create the project.".to_owned()) };
+        let mut at = At::of(Source::Workspace, listed);
         let threads: Vec<ThreadId> = moving.iter().map(|(id, ..)| *id).collect();
-        if self.schedules.move_threads(&threads, project.id).is_err() {
-            return Err("Could not move the thread's scheduled tasks.".to_owned());
+        match self.schedules.move_threads(&threads, project.id) {
+            Ok(moved) => at = at.and(moved.map(|moved| At::of(Source::Schedules, moved)).unwrap_or_default()),
+            Err(_) => return Err("Could not move the thread's scheduled tasks.".to_owned()),
         }
         for (_, other, title) in &moving {
-            if other.move_to(project.id).is_err() {
-                return Err(format!("Could not move \"{title}\". Try again."));
+            match other.move_to(project.id) {
+                Ok(moved) => at = at.and(moved),
+                Err(_) => return Err(format!("Could not move \"{title}\". Try again.")),
             }
         }
-        Ok(project)
+        Ok(at)
     }
 
     /// Threads deleted before an error stay deleted.
-    pub(crate) async fn remove_project(&self, id: ProjectId) -> Result<(), String> {
+    pub(crate) async fn remove_project(&self, id: ProjectId) -> Result<At, String> {
         if self.projects.get(id).is_none() {
             return Err(no_such_project(id));
         }
@@ -762,15 +765,17 @@ impl Daemon {
             .collect();
         // Newest first, so that a child goes before the thread it was delegated from.
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.0));
+        let mut at = At::default();
         for thread in threads {
             match self.delete(thread, false).await {
                 // One another client deleted meanwhile is gone already.
                 Err(_) if self.thread(thread).is_none() => {}
                 Err(reason) => return Err(format!("thread {} was not deleted, nor the project: {reason}", thread.0)),
-                Ok(_) => {}
+                Ok((_, deleted)) => at = at.and(deleted),
             }
         }
-        self.projects.remove(id).await
+        let gone = self.projects.remove(id).await?;
+        Ok(at.and(At::of(Source::Workspace, gone)))
     }
 
     pub(crate) fn schedules(&self) -> &Schedules {
@@ -1071,7 +1076,7 @@ fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git
             Some(project) => project,
             None => {
                 let home = home_of(&thread.thread.folder, thread.origin.worktree.as_ref(), git);
-                projects.of_folders([home.as_str()])?[0].id
+                projects.of_folders([home.as_str()])?.0[0].id
             }
         };
         placed.insert(thread.thread.id, project);
@@ -1428,7 +1433,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let (daemon, _store, _) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
-            let scratch = runtime.block_on(daemon.scratch().project(daemon.git(), daemon.projects())).unwrap().folder;
+            let scratch = runtime.block_on(daemon.scratch().project(daemon.git(), daemon.projects())).unwrap().0.folder;
             let alone = |text: &str| {
                 let start = SendId::new().unwrap();
                 let thread = runtime.block_on(daemon.start(start, None, &scratch, None, Some(text))).unwrap();
@@ -1456,8 +1461,9 @@ mod tests {
                 told() && ![&turned, &child, &other].iter().any(|thread| thread.working())
             });
 
-            let project = runtime.block_on(daemon.project_from_thread(turned.id())).unwrap();
+            runtime.block_on(daemon.project_from_thread(turned.id())).unwrap();
 
+            let project = daemon.project(turned.project()).unwrap();
             assert_eq!((project.title.as_str(), &project.folder), ("Sort the photos", &turned.folder()));
             (turned.id(), child.id(), other.id(), turned.folder(), scratch, placed(&daemon))
         };
@@ -1517,7 +1523,8 @@ mod tests {
         let secret = "a value no client is told";
 
         serving(&|runtime, daemon| {
-            let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change);
+            let change =
+                |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).map(|(id, _)| id);
             let add = AccountChange::Add { provider: "claude".to_owned(), name: "Work".to_owned() };
             let id = change(add).unwrap();
             let (account, name, value) = (id.clone(), "ANTHROPIC_API_KEY".to_owned(), secret.to_owned());
@@ -1588,7 +1595,7 @@ mod tests {
         };
         let agents = Agents::new().provide("antigravity", provider);
         let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change);
+        let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).map(|(id, _)| id);
         let add = AccountChange::Add { provider: "antigravity".to_owned(), name: "Work".to_owned() };
         let account = change(add).unwrap();
         for (name, value) in [("HTTPS_PROXY", "http://user:a-long-password@127.0.0.1:8"), ("SHORT", "seven77")] {
