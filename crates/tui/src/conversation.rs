@@ -2402,10 +2402,7 @@ impl Feature for Conversation {
             feature::Answer::Response(Response::Files(FilesResponse::Content { sha256, read })) => {
                 self.took_content(app, sha256, read.as_deref().map_err(String::as_str));
             }
-            feature::Answer::Response(_)
-            | feature::Answer::Said(_)
-            | feature::Answer::Machines(_)
-            | feature::Answer::Dropped => {}
+            feature::Answer::Response(_) | feature::Answer::Said(_) | feature::Answer::Dropped => {}
         }
     }
 }
