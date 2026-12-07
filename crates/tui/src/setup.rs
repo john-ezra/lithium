@@ -12,9 +12,10 @@ use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{Project, ProjectAction};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
-use lithium_protocol::{DaemonMessage, Project, ProjectAction};
+use lithium_client::response::Response;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -251,11 +252,11 @@ impl Feature for SetupPage {
         let Some(at) = self.saving.iter().position(|asked| *asked == ticket) else { return };
         self.saving.remove(at);
         let reason = match answer {
-            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
-            Answer::Dropped => DROPPED,
+            Answer::Response(Response::Refused(reason)) => reason,
+            Answer::Dropped => DROPPED.to_owned(),
             _ => return,
         };
-        let said = format!("Cannot keep its setup command: {}", shown_reason(app, reason));
+        let said = format!("Cannot keep its setup command: {}", shown_reason(app, &reason));
         cx.queue(Ask::Say(SaidIn::Settings, said));
     }
 }

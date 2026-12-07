@@ -376,7 +376,7 @@ impl Feature for Changes {
         }
         let said = match answer {
             Answer::Response(Response::Git(GitResponse::Diff(said))) => said,
-            Answer::Response(_) | Answer::Said(_) => return,
+            Answer::Response(_) | Answer::Said => return,
             Answer::Dropped => return self.unanswered(app, DROPPED),
         };
         self.diff.answered(app, said.as_ref().map_err(String::as_str));

@@ -53,7 +53,7 @@ impl Daemons {
     /// With `remove_worktree`, Git removes the worktree the daemon made for the thread, whatever it holds, once nothing
     /// of the thread runs; its branch stays.
     pub fn delete_thread(&self, at: ThreadAt, remove_worktree: bool) -> Result<Ticket, NotSent> {
-        self.command(at.machine, ClientMessage::Delete { thread: at.id, remove_worktree })
+        self.command_folded(at.machine, ClientMessage::Delete { thread: at.id, remove_worktree })
     }
 
     /// Whether deleting the thread could remove a worktree the daemon made for it.
@@ -73,7 +73,7 @@ impl Daemons {
 
     /// Answered once the thread's file holds the change, or refused when nothing changes.
     pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Result<Ticket, NotSent> {
-        self.command(at.machine, ClientMessage::Organize { thread: at.id, change })
+        self.command_read(at.machine, ClientMessage::Organize { thread: at.id, change })
     }
 
     /// Replaces any title, the user's own included. Answered with [`ThreadResponse::Retitled`] when done, unless the user

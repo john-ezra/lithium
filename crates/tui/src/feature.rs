@@ -19,9 +19,7 @@ use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use lithium_protocol::{
-    Action, BranchList, DaemonMessage, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread,
-};
+use lithium_protocol::{Action, BranchList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread};
 use opentui::prelude::App;
 use std::sync::Arc;
 
@@ -72,8 +70,9 @@ pub trait Feature {
     }
 }
 
-pub enum Answer<'a> {
-    Said(&'a DaemonMessage),
+pub enum Answer {
+    /// An answer to a request whose answers are not read as responses.
+    Said,
     /// To a command whose answers are read.
     Response(Response),
     /// The link dropped before the daemon answered, or, of a request, before it answered again.
@@ -386,6 +385,8 @@ pub enum Ask {
     ChooseDefaults(ProjectAt),
     /// Said in the place's own notice line, where the shell puts it as [`SaidIn`] says.
     Say(SaidIn, String),
+    /// The projects list says the project, by the name it showed by, is removed.
+    Removed(String),
     /// The new thread the page shows starts, with what its box holds as its first message, and with `then_new` a new
     /// thread's page follows once it has.
     Start {
@@ -465,9 +466,9 @@ pub trait Context {
     }
 
     /// The ticket its answer comes back to [`Feature::heard`] under, once handed to the link, and the project shows as being
-    /// removed, wherever it is read, until the daemon answers. `named` is the name it shows by, which the removal is said under.
-    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
-        let ticket = self.model().daemons.remove_project(project, named)?;
+    /// removed, wherever it is read, until the daemon answers.
+    fn remove_project(&mut self, project: ProjectAt) -> Option<Ticket> {
+        let ticket = self.model().daemons.remove_project(project)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
         Some(ticket)
     }

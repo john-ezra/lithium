@@ -170,6 +170,8 @@ enum Awaited {
     Answer,
     /// As [`Awaited::Answer`], by a command, whose answers are each told as a [`Response`] until the last.
     Command,
+    /// As [`Awaited::Command`], of a command whose answers the library also folds.
+    Folding,
     /// As [`Awaited::Answer`]; asked again, it is not asked twice.
     Opening(ThreadId),
     /// As [`Awaited::Answer`], of a fork of a thread.
@@ -191,12 +193,8 @@ enum Awaited {
     Start,
     /// Beside `parent`, with the message it is sent first, which goes back to the parent's box if it is not made.
     SideChat(ThreadId, Option<SubmittedMessage>),
-    /// As [`Awaited::Answer`], of the project being removed, with the name it showed by, which it is not listed under
-    /// by the time it is removed.
-    Removing {
-        project: ProjectId,
-        named: String,
-    },
+    /// As [`Awaited::Folding`], of the project being removed.
+    Removing(ProjectId),
 }
 
 /// Whether a request's answers are told as responses.
@@ -213,14 +211,14 @@ impl Awaited {
     fn read(&self) -> Read {
         match self {
             Self::Command => Read::Answers,
-            Self::Opening(_) | Self::Fork | Self::SideChat(..) | Self::Rewind(..) | Self::Switch { .. } => Read::Folded,
-            Self::Answer
-            | Self::Again(_)
-            | Self::Head
-            | Self::Branches(_)
-            | Self::Models(_)
-            | Self::Start
-            | Self::Removing { .. } => Read::Not,
+            Self::Folding
+            | Self::Removing(_)
+            | Self::Opening(_)
+            | Self::Fork
+            | Self::SideChat(..)
+            | Self::Rewind(..)
+            | Self::Switch { .. } => Read::Folded,
+            Self::Answer | Self::Again(_) | Self::Head | Self::Branches(_) | Self::Models(_) | Self::Start => Read::Not,
         }
     }
 }
@@ -236,6 +234,13 @@ fn told_as_changes(message: &DaemonMessage) -> bool {
             | DaemonMessage::NotStopped { .. }
             | DaemonMessage::Head { .. }
             | DaemonMessage::Branches { .. }
+            | DaemonMessage::List { .. }
+            | DaemonMessage::NotLoaded { .. }
+            | DaemonMessage::Listed { .. }
+            | DaemonMessage::Unlisted { .. }
+            | DaemonMessage::ProjectListed { .. }
+            | DaemonMessage::ProjectUnlisted { .. }
+            | DaemonMessage::Repositories { .. }
     )
 }
 
@@ -384,13 +389,12 @@ pub enum ReceiveOutcome {
     Facts,
     /// The message answers what the app asked under this ticket, or, with `None`, nothing the app asked.
     Answered(Option<Ticket>),
-    /// As [`ReceiveOutcome::Answered`], and the project the app asked to remove, by the name it showed by, is removed.
-    Removed(String, Option<Ticket>),
     /// The message answers, or tells how far along is, what the app sent under this ticket through
     /// [`Daemons::request`].
     Requested(Ticket),
     /// This machine's daemon listed the group again. Machines that joined are linked to, and those that went are
-    /// these, each unlinked and still known, by its name too, until [`Daemons::forget`] forgets it.
+    /// these, each unlinked and gone from the thread list, and still known, by its name too, until
+    /// [`Daemons::forget`] forgets it.
     Paired(Vec<Gone>),
 }
 
@@ -522,6 +526,12 @@ impl Daemons {
         Ok(Ticket::of(machine, request))
     }
 
+    /// As [`Self::command_read`], of a command whose answers the library also folds, telling what it folded as changes.
+    pub(crate) fn command_folded(&self, machine: Machine, message: ClientMessage) -> Result<Ticket, NotSent> {
+        let request = self.awaiting(machine, message, Awaited::Folding).ok_or(NotSent::Down)?;
+        Ok(Ticket::of(machine, request))
+    }
+
     /// Applied, and told as a [`Response`] where it answers a command whose answers are read. An event of a thread is
     /// told only as what it changed of the copy of a thread followed, as [`Notice::Changed`], and so is any other
     /// message [`told_as_changes`] that is not read as a response. `None` where it is told only as changes.
@@ -563,7 +573,8 @@ impl Daemons {
     /// as [`Notice::Said`], as an answer to a command whose answers are not read is.
     pub fn stop_reading(&mut self, ticket: Ticket) {
         let Some(machine) = ticket.link() else { return };
-        self.answered_if(machine, Some(RequestId(ticket.request)), |asked| matches!(asked, Awaited::Command));
+        let read = |asked: &Awaited| matches!(asked, Awaited::Command | Awaited::Folding | Awaited::Removing(_));
+        self.answered_if(machine, Some(RequestId(ticket.request)), read);
     }
 
     /// Whether the request's answers are read into responses.
@@ -637,7 +648,8 @@ impl Daemons {
                     offered.remembered.clone_from(remembered);
                     offered.accounts.clone_from(accounts);
                 });
-                ReceiveOutcome::Facts
+                self.ask_repositories(machine);
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Schedules { tasks, time_zone } => {
                 if self.schedules.told(machine, tasks, time_zone) {
@@ -816,37 +828,29 @@ impl Daemons {
             }
             DaemonMessage::ProjectListed { project } => {
                 self.list_project(machine, project);
+                self.ask_repositories(machine);
                 ReceiveOutcome::Nothing
             }
             DaemonMessage::ProjectUnlisted { project } => {
                 self.unlist_project(machine, *project);
                 ReceiveOutcome::Nothing
             }
-            // Also told, under no request, of what another client asked.
+            // Read as responses where they answer, and folded here, as they are also told, under no request, of what
+            // another client asked.
             DaemonMessage::Project { project } => {
                 self.list_project(machine, project);
-                self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::ProjectRemoved { project } => {
                 self.unlist_project(machine, *project);
-                match self.answered(machine, request) {
-                    Some(Awaited::Removing { project: asked, named }) if asked == *project => {
-                        ReceiveOutcome::Removed(named, request.map(|request| Ticket::of(machine, request)))
-                    }
-                    _ => ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request))),
-                }
+                ReceiveOutcome::Nothing
             }
             // Gone on the answer, as an app shows it gone, not only when the `Unlisted` that follows comes.
             DaemonMessage::Deleted { thread, .. } => {
                 self.unlist(machine, *thread);
-                self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
+                ReceiveOutcome::Nothing
             }
-            DaemonMessage::Organized { .. } => {
-                self.answered(machine, request);
-                ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
-            }
+            DaemonMessage::Organized { .. } => ReceiveOutcome::Nothing,
             DaemonMessage::Gone { thread } => {
                 if let Some(daemon) = self.each.get_mut(&machine) {
                     daemon.following.remove(thread);
@@ -877,10 +881,12 @@ impl Daemons {
                 Some(request) => ReceiveOutcome::Requested(Ticket::of(machine, request)),
                 None => ReceiveOutcome::Nothing,
             },
+            // Told as a change whether or not it was taken, as every one the list is told is.
             DaemonMessage::Repositories { projects } => {
                 if let Some(request) = request {
                     self.grouping.answered(machine, Ticket::of(machine, request), projects);
                 }
+                self.changed.push_back(Change::Grouping(machine));
                 ReceiveOutcome::Nothing
             }
             // Of another machine's daemon's pairings, which this one has no say in.
@@ -923,6 +929,7 @@ impl Daemons {
         self.transport.get_mut().unlink(machine);
         let disconnected = Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false };
         let dropped = self.disconnected(machine, disconnected.clone());
+        self.list.change(|list| list.forget(machine));
         Gone { machine, disconnected, dropped }
     }
 
@@ -947,9 +954,10 @@ impl Daemons {
             match awaited {
                 Awaited::Answer
                 | Awaited::Command
+                | Awaited::Folding
                 | Awaited::Opening(_)
                 | Awaited::Fork
-                | Awaited::Removing { .. }
+                | Awaited::Removing(_)
                 | Awaited::Rewind(..) => unanswered.push(Ticket::of(machine, id)),
                 Awaited::Switch { folder, .. } => {
                     unanswered.push(Ticket::of(machine, id));
@@ -1636,7 +1644,6 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
-        self.list.change(|list| list.forget(machine));
         self.grouping.forget(machine);
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
@@ -1772,18 +1779,17 @@ impl Daemons {
         })
     }
 
-    /// As [`Self::ask`], and the project shows as being removed until the daemon answers. `named` is the name it
-    /// shows by.
-    pub fn remove_project(&self, project: ProjectAt, named: String) -> Option<Ticket> {
+    /// As [`Self::command_folded`], and the project shows as being removed until the daemon answers.
+    pub fn remove_project(&self, project: ProjectAt) -> Option<Ticket> {
         let remove = ClientMessage::RemoveProject { project: project.id };
-        let removing = Awaited::Removing { project: project.id, named };
+        let removing = Awaited::Removing(project.id);
         self.awaiting(project.machine, remove, removing).map(|request| Ticket::of(project.machine, request))
     }
 
     pub fn removing(&self, project: ProjectAt) -> bool {
         let asked = self.asked.borrow();
         let awaited = asked.get(&project.machine).into_iter().flat_map(|asked| asked.values());
-        awaited.into_iter().any(|awaited| matches!(awaited, Awaited::Removing { project: id, .. } if *id == project.id))
+        awaited.into_iter().any(|awaited| matches!(awaited, Awaited::Removing(id) if *id == project.id))
     }
 
     /// Moves the folder's checkout to `branch`, or with `create` to a new branch of that name at its commit. The

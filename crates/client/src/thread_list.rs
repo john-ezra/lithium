@@ -20,6 +20,26 @@ pub struct ThreadList {
 }
 
 impl ThreadList {
+    /// The project on `machine` whose folder is `folder`.
+    pub fn project_in(&self, machine: Machine, folder: &str) -> Option<&Project> {
+        let mut projects = self.projects.iter().filter(|(at, _)| at.machine == machine);
+        projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
+    }
+
+    /// The side chats beside `thread` that are not archived, newest first.
+    pub fn side_chats(&self, thread: ThreadAt) -> Vec<(ThreadAt, &ThreadSummary)> {
+        let beside = |(at, summary): &(&ThreadAt, &ThreadSummary)| {
+            at.machine == thread.machine
+                && summary.side_chat
+                && summary.parent == Some(thread.id)
+                && summary.place.archived.is_none()
+        };
+        let mut chats: Vec<(ThreadAt, &ThreadSummary)> =
+            self.threads.iter().filter(beside).map(|(at, summary)| (*at, summary)).collect();
+        chats.sort_by_key(|(at, _)| std::cmp::Reverse(at.id.0));
+        chats
+    }
+
     pub(crate) fn replace(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);

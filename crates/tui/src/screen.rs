@@ -56,8 +56,8 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
-    Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Project, Reply, Selection,
-    SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState, ThreadSummary,
+    Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Reply, Selection, SendId, Task,
+    TerminalNumber, Thread, ThreadId, ThreadState, ThreadSummary,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -198,6 +198,7 @@ pub fn build(
             onward: None,
             daemons,
             list,
+            new_in: None,
             panes: Panes::default(),
             laid: frame::PaneLayout::default(),
             companions,
@@ -598,6 +599,8 @@ struct Screen {
     onward: Option<Onward>,
     daemons: Daemons,
     list: List,
+    /// The project the new thread shown is in, which tells whether a project gone took it.
+    new_in: Option<ProjectAt>,
     panes: Panes,
     laid: frame::PaneLayout,
     companions: Companions,
@@ -717,9 +720,9 @@ impl Screen {
         }
     }
 
-    /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread or
-    /// rewind. What the answer changed of the library's copy is told after it, as a change, which the rest of the screen
-    /// is caught up with.
+    /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
+    /// rewind, or deletion of a side chat. What the answer changed of the library's copy is told after it, as a change,
+    /// which the rest of the screen is caught up with.
     fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
         let machine = ticket.machine();
         let by = match self.asked.remove(&ticket) {
@@ -738,7 +741,10 @@ impl Screen {
                 }
                 return;
             }
-            Some(PendingRequest::Delete(_)) | None => return unheard(ticket),
+            Some(PendingRequest::Delete(id)) => {
+                return self.side_chat_deleted(app, ThreadAt::new(machine, id), response);
+            }
+            None => return unheard(ticket),
         };
         match self.heard_by(app, &by, ticket, machine, feature::Answer::Response(response)) {
             Reached::Acted => {}
@@ -747,10 +753,30 @@ impl Screen {
         }
     }
 
+    fn side_chat_deleted(&mut self, app: &App, id: ThreadAt, response: Response) {
+        match response {
+            Response::Thread(ThreadResponse::Deleted(not_removed)) => {
+                if let Some(started_by) = self.list.deleted(app, id, not_removed.as_deref()) {
+                    self.forget(started_by);
+                }
+                self.list_changed(app);
+            }
+            Response::Refused(reason) => self.refused(app, id.machine, PendingRequest::Delete(id.id), &reason),
+            _ => {}
+        }
+    }
+
     /// What a change makes of the screen itself, before any feature hears it: which thread the page or a pane shows,
-    /// and what it says of what the library asked on its own.
+    /// what it says of what the library asked on its own, and what it draws and asks of what a machine lists anew.
     fn arrange(&mut self, app: &App, change: &Change) {
         match *change {
+            Change::List(machine) => {
+                if machine == self.on {
+                    self.ask_head();
+                }
+                self.accounts_listed(app, machine);
+                self.marks.page(app);
+            }
             Change::Thread { at, change: ThreadChange::Whole } => self.install(app, at),
             Change::Thread { at, change: ThreadChange::Reopened } => self.reopened(app, at),
             Change::Started(at) => self.started(app, at),
@@ -792,7 +818,7 @@ impl Screen {
                 if told {
                     self.answer_to(app, machine, None, message);
                 }
-                let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
+                let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said);
                 if reached == Reached::NotAFeature && !told {
                     self.answer_to(app, machine, None, message);
                 }
@@ -809,16 +835,12 @@ impl Screen {
                 self.marks.page(app);
             }
             ReceiveOutcome::Answered(ticket) => self.answered(app, machine, ticket, message),
-            ReceiveOutcome::Removed(named, ticket) => {
-                self.list.removed(&named);
-                self.answered(app, machine, ticket, message);
-            }
             // Heard once, unless the feature keeps hearing it; where it is not yet a feature, its answers go where they
             // went before.
             ReceiveOutcome::Requested(ticket) => {
                 let reached = match self.asked.remove(&ticket) {
                     Some(PendingRequest::Heard { by, .. }) => {
-                        self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message))
+                        self.heard_by(app, &by, ticket, machine, feature::Answer::Said)
                     }
                     _ => Reached::NotAFeature,
                 };
@@ -841,12 +863,6 @@ impl Screen {
                 if let Some(asked) = asked {
                     self.refused(app, machine, asked, reason);
                 }
-            }
-            DaemonMessage::Project { project } => self.project_answered(app, machine, project.clone()),
-            DaemonMessage::ProjectRemoved { project } => {
-                self.project_gone(app, ProjectAt::new(machine, *project));
-                self.list.remove_project(ProjectAt::new(machine, *project));
-                self.list_changed(app);
             }
             DaemonMessage::Organized { .. } => self.list_changed(app),
             DaemonMessage::Deleted { thread, not_removed } => {
@@ -928,44 +944,16 @@ impl Screen {
             | DaemonMessage::Commands { .. }
             | DaemonMessage::Schedules { .. }
             | DaemonMessage::Event { .. } => {}
-            DaemonMessage::List { projects, threads, .. } => {
-                if machine == self.on {
-                    self.ask_head();
-                }
-                self.accounts_listed(app, machine);
-                let shown = self.shown_id();
-                self.list.replace(machine, projects.clone(), threads.clone(), shown);
-                self.ask_repositories(machine);
-                self.list_changed(app);
-            }
-            DaemonMessage::NotLoaded { threads } => {
-                self.list.not_loaded(machine, threads.clone());
-                self.marks.page(app);
-            }
-            DaemonMessage::Repositories { .. } => {
-                self.list.regrouped();
-                self.list_changed(app);
-            }
-            DaemonMessage::ProjectListed { project } => {
-                self.list.update_project(machine, project.clone());
-                self.ask_repositories(machine);
-                self.list_changed(app);
-            }
-            DaemonMessage::ProjectUnlisted { project } => {
-                self.project_gone(app, ProjectAt::new(machine, *project));
-                self.list.remove_project(ProjectAt::new(machine, *project));
-                self.list_changed(app);
-            }
-            DaemonMessage::Listed { thread } => {
-                self.list.update(machine, thread.clone());
-                self.list_changed(app);
-            }
+            // The library folds them into its copy and tells what changed.
+            DaemonMessage::List { .. }
+            | DaemonMessage::Repositories { .. }
+            | DaemonMessage::NotLoaded { .. }
+            | DaemonMessage::Listed { .. }
+            | DaemonMessage::Unlisted { .. }
+            | DaemonMessage::ProjectListed { .. }
+            | DaemonMessage::ProjectUnlisted { .. } => {}
             DaemonMessage::Content { sha256, text } => self.took_content(app, *sha256, Ok(text)),
             DaemonMessage::NoContent { sha256, reason } => self.took_content(app, *sha256, Err(reason)),
-            DaemonMessage::Unlisted { thread } => {
-                self.list.remove(ThreadAt::new(machine, *thread));
-                self.list_changed(app);
-            }
             DaemonMessage::Worktree { thread, removable } => {
                 self.list.offered(ThreadAt::new(machine, *thread), removable.clone());
                 self.list_changed(app);
@@ -1884,6 +1872,10 @@ impl Screen {
                     self.list.tell(said);
                     self.list_changed(app);
                 }
+                Ask::Removed(named) => {
+                    self.list.removed(&named);
+                    self.marks.list(app);
+                }
                 Ask::Say(SaidIn::Settings, said) if self.stack().dialog() == Some(DialogKind::Settings) => {
                     self.dialogs.borrow_mut().settings.tell(&said);
                     self.marks.over(app);
@@ -1925,6 +1917,8 @@ impl Screen {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
         }
         self.redraw_for(app, change);
+        // After the list, which places its cursor by what it last saw before the page moves.
+        self.page_changed(app, change);
         self.catch_up(app, true);
     }
 
@@ -2090,7 +2084,8 @@ impl Screen {
         let reached = |command| bindings.key_of(command, works).filter(|_| self.stack().dialog().is_none());
         let shown = self.shown_id();
         // As T3 Code's thread says its side chat waits: one whose pane is not on screen asks nowhere to be seen.
-        let side_chats = shown.map(|shown| self.list.side_chats(shown)).unwrap_or_default();
+        let listed = self.list.read();
+        let side_chats = shown.map(|shown| listed.side_chats(shown)).unwrap_or_default();
         let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
             summary.state == ThreadState::Asking && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
         };
@@ -2103,7 +2098,7 @@ impl Screen {
             }
             PageContents::New(_) => {
                 let folder = self.daemons.unsent().new_thread().folder.clone();
-                (String::new(), self.list.project_in(self.on, &folder).map(|project| project.title.clone()))
+                (String::new(), listed.project_in(self.on, &folder).map(|project| project.title.clone()))
             }
         };
         let keyed = match self.stack().keys() {
@@ -2257,7 +2252,7 @@ impl Screen {
     /// The project the new thread shown is in, which is none while it has no folder.
     fn new_project(&self) -> Option<ProjectAt> {
         let new = self.new_shown()?;
-        self.list.project_in(self.on, &new.folder).map(|project| ProjectAt::new(self.on, project.id))
+        self.list.read().project_in(self.on, &new.folder).map(|project| ProjectAt::new(self.on, project.id))
     }
 
     /// What was typed stays in the box, as T3 Code moves a draft.
@@ -2272,6 +2267,7 @@ impl Screen {
         // The menu's commands are the old daemon's, offered in its folder.
         self.page.message_box.menu.forget();
         self.on = machine;
+        self.see_new();
         self.ask_models();
         self.ask_head();
         self.redraw(app);
@@ -2890,7 +2886,8 @@ impl Screen {
     }
 
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
-        let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
+        let on = self.list.on(id.machine);
+        let Some(project) = on.project(id.id).filter(|_| self.up(id.machine)) else { return };
         let defaults = project.defaults.clone();
         let title = self.list.project_named(app, id).map(|(title, on)| format!("{title}{on}")).unwrap_or_default();
         let own = defaults.model.as_ref().map(|model| model.agent.as_str());
@@ -2986,7 +2983,8 @@ impl Screen {
 
     /// The thread `id` is a side chat beside, as its summary or its copy here says.
     fn side_chat_parent(&self, id: ThreadAt) -> Option<ThreadAt> {
-        let listed = self.list.summary(id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
+        let list = self.list.read();
+        let listed = list.threads.get(&id).filter(|summary| summary.side_chat).and_then(|summary| summary.parent);
         let held = || self.daemons.thread(id).and_then(|thread| thread.side_chat_of());
         listed.or_else(held).map(|parent| ThreadAt::new(id.machine, parent))
     }
@@ -2994,7 +2992,7 @@ impl Screen {
     /// Yes while neither the list nor a copy of the thread has come, as they have not as the interface starts, so that
     /// a pane remembered then is not lost before it can be told.
     fn may_be_side_chat_of(&self, id: ThreadAt, parent: ThreadAt) -> bool {
-        let known = self.list.summary(id).is_some() || self.daemons.thread(id).is_some();
+        let known = self.list.read().threads.contains_key(&id) || self.daemons.thread(id).is_some();
         !known || self.side_chat_parent(id) == Some(parent)
     }
 
@@ -3068,8 +3066,9 @@ impl Screen {
         let PageContents::Thread(conversation) = &*self.page.shown else { return None };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
+        let listed = self.list.read();
         let related = |id: ThreadId, state: &'static str| {
-            let summary = self.list.summary(ThreadAt::new(self.on, id))?;
+            let summary = listed.threads.get(&ThreadAt::new(self.on, id))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
             let (thread, task, ran, stops, subagent) = (Some(ThreadAt::new(self.on, id)), None, None, false, false);
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
@@ -3077,7 +3076,7 @@ impl Screen {
         let parent = thread.delegated_from.as_ref().and_then(|from| related(from.thread, "parent"));
         let source = thread.forked_from.as_ref().and_then(|from| related(from.thread, "forked from"));
         // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
-        let side_chats = self.list.side_chats(ThreadAt::new(self.on, thread.id));
+        let side_chats = listed.side_chats(ThreadAt::new(self.on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
             let state = if summary.state == ThreadState::Asking { "side chat, asking" } else { "side chat" };
             related(at.id, state)
@@ -3093,7 +3092,7 @@ impl Screen {
         let reached = self.children();
         let children = children.into_iter().rev().map(|task| {
             let at = reached.of(task);
-            let child = at.and_then(|at| self.list.summary(at)).map(|child| child.state);
+            let child = at.and_then(|at| listed.threads.get(&at)).map(|child| child.state);
             let (state, runs) = match (&task.ended, child) {
                 (Some(ended), _) => (conversation::outcome(ended.status), false),
                 (None, Some(ThreadState::Asking)) => ("asking", true),
@@ -3456,7 +3455,8 @@ impl Screen {
                     StoredChild::Task(task) => children.of(thread.tasks.iter().find(|named| named.id == task)?)?,
                     StoredChild::SideChat { side_chat } => ThreadAt::new(here.machine, ThreadId(side_chat)),
                 };
-                let listed = !self.list.has_listed(id.machine) || self.list.summary(id).is_some();
+                let list = self.list.read();
+                let listed = !list.listed.contains(&id.machine) || list.threads.contains_key(&id);
                 let beside = matches!(beside, StoredChild::Task(_)) || self.may_be_side_chat_of(id, here);
                 (listed && beside).then_some(id)
             }),
@@ -3663,7 +3663,7 @@ impl Screen {
                     others.push(Offer { companion, name, aside: Aside::Kind("agent") });
                 }
             }
-            for (id, summary) in self.list.side_chats(ThreadAt::new(self.on, thread.id)) {
+            for (id, summary) in self.list.read().side_chats(ThreadAt::new(self.on, thread.id)) {
                 let (companion, name) = (Companion::Child(id), one_line(app, &summary.title));
                 others.push(Offer { companion, name, aside: Aside::Kind("side chat") });
             }
@@ -3743,6 +3743,7 @@ impl Screen {
             self.page.message_box.menu.forget();
         }
         self.on = machine;
+        self.see_new();
         self.ask_models();
         self.page.find.close();
         self.visited = None;
@@ -3932,7 +3933,8 @@ impl Screen {
     /// The folder is the project's, where a thread's own may be a worktree of it.
     fn project_here(&self) -> (String, Option<String>) {
         let (folder, agent, project) = self.here();
-        let project = project.and_then(|project| self.list.on(project.machine).project(project.id));
+        let on = project.map(|project| (self.list.on(project.machine), project.id));
+        let project = on.as_ref().and_then(|(on, id)| on.project(*id));
         (project.map_or(folder, |project| project.folder.clone()), agent)
     }
 
@@ -4090,11 +4092,6 @@ impl Screen {
         }
     }
 
-    fn project_answered(&mut self, app: &App, machine: Machine, project: Project) {
-        self.list.update_project(machine, project);
-        self.list_changed(app);
-    }
-
     /// As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
     fn enter(&mut self, app: &App, id: ProjectAt) {
         let Some(folder) = self.list.on(id.machine).project(id.id).map(|project| project.folder.clone()) else {
@@ -4120,13 +4117,36 @@ impl Screen {
         }
     }
 
-    fn project_gone(&mut self, app: &App, id: ProjectAt) {
-        let Some(new) = self.new_shown() else { return };
-        if id.machine != self.on
-            || self.list.project_in(id.machine, &new.folder).is_none_or(|project| project.id != id.id)
-        {
-            return;
+    /// What the page shows of the list: its note of threads not loaded, and a new thread, put away where its project
+    /// went.
+    fn page_changed(&mut self, app: &App, change: &Change) {
+        match *change {
+            Change::Thread { .. }
+            | Change::Schedules(_)
+            | Change::Started(_)
+            | Change::NotStarted
+            | Change::NotReopened(_)
+            | Change::NotStopped { .. }
+            | Change::Offers(_)
+            | Change::Scratch(_)
+            | Change::Models { .. }
+            | Change::Commands { .. }
+            | Change::Head(_)
+            | Change::Branches(_) => return,
+            Change::NotLoaded(_) => self.marks.page(app),
+            Change::Project(id) if !self.list.read().projects.contains_key(&id) => self.project_gone(app, id),
+            Change::List(_) | Change::Summary(_) | Change::Project(_) | Change::Grouping(_) => {}
         }
+        self.see_new();
+    }
+
+    /// Saved while it can still be told, as a project gone from the list no longer says which folder was its.
+    fn see_new(&mut self) {
+        self.new_in = self.new_project();
+    }
+
+    fn project_gone(&mut self, app: &App, id: ProjectAt) {
+        let Some(new) = self.new_shown().filter(|_| self.new_in == Some(id)) else { return };
         let (named, carried) = (new.named.clone(), new.carried.clone());
         let listed = self.stack().keys() == Layer::Column(Column::Threads);
         if self.show_home(app, Some(id), named, carried) && listed {
@@ -4178,7 +4198,7 @@ impl Screen {
 
     /// The project the user last sent a message in, or else the one most recently at work.
     fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let recent = || self.list.home(besides).map(|(machine, project)| (machine, project.folder.clone()));
+        let recent = || self.list.home(besides);
         self.last_used(besides).or_else(recent)
     }
 
@@ -4188,8 +4208,8 @@ impl Screen {
             Some(name) => self.machines.named(name)?,
             None => Machine::HERE,
         };
-        let project = self.list.project_in(machine, &last.folder)?;
-        (Some(ProjectAt::new(machine, project.id)) != besides).then(|| (machine, last.folder.clone()))
+        let project = self.list.read().project_in(machine, &last.folder)?.id;
+        (Some(ProjectAt::new(machine, project)) != besides).then(|| (machine, last.folder.clone()))
     }
 
     fn unlisted(&self) -> bool {
@@ -4424,8 +4444,9 @@ impl Screen {
                 self.page.body.clear();
                 // Not the thread's own folder, which may be a worktree deleted with it, or one made for it alone where
                 // it had no project.
-                let project = self.list.on(id.machine).project(thread.project);
-                let folder = project.map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
+                let on = self.list.on(id.machine);
+                let folder =
+                    on.project(thread.project).map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
                 let new = Showing::New(Box::new(NewThread::named(Some(thread.agent.clone()), folder)));
                 self.replace_shown(app, leave, id.machine, new);
                 self.empty_box(app);
@@ -4668,7 +4689,8 @@ impl Screen {
     fn list_changed(&mut self, app: &App) {
         self.find_home(app);
         self.browse(app);
-        let rows = self.list.row_threads().map(|(id, thread, asks)| {
+        let listed = self.list.read();
+        let rows = self.list.row_threads(&listed).map(|(id, thread, asks)| {
             (id, thread.title.as_str(), WatchedThread { state: thread.state, asks, unseen: thread.unseen })
         });
         self.notifications.watch(app, self.focused, rows);
@@ -4681,10 +4703,6 @@ impl Screen {
 
     fn browse(&mut self, app: &App) {
         self.list_acts(app, |list, cx| list.browse(cx));
-    }
-
-    fn ask_repositories(&mut self, machine: Machine) {
-        self.daemons.ask_repositories(machine);
     }
 
     fn list_typed(&mut self, app: &App) {
@@ -4752,8 +4770,8 @@ impl Context for Screen {
         self.queued.push(ask);
     }
 
-    fn remove_project(&mut self, project: ProjectAt, named: String) -> Option<Ticket> {
-        let ticket = self.daemons.remove_project(project, named)?;
+    fn remove_project(&mut self, project: ProjectAt) -> Option<Ticket> {
+        let ticket = self.daemons.remove_project(project)?;
         self.queue(Ask::Hear(ticket, Some(project.machine)));
         self.removal_asked = true;
         Some(ticket)
@@ -4875,7 +4893,7 @@ mod tests {
     use lithium_protocol::Bytes;
     use lithium_protocol::{
         AcceptedAnswers, Answer, DaemonLine, FileEntry, ForkedFrom, Head, ItemId, ItemKind, Limit, LimitReading,
-        Limits, ModelList, Models, NewWorktree, ProjectRepository, Question, RemoteChild, Reply, RequestId,
+        Limits, ModelList, Models, NewWorktree, Project, ProjectRepository, Question, RemoteChild, Reply, RequestId,
         RuntimeMode, Setting, Settings, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, Upload, UsedPercent,
         Window,
     };
@@ -7218,6 +7236,26 @@ mod tests {
         app.press("enter");
 
         assert!(sent.borrow().contains(&ClientMessage::RemoveProject { project: id }), "{shown}");
+        let starts_in =
+            |message: &ClientMessage| matches!(message, ClientMessage::Start { folder, .. } if folder == PROJECT);
+        assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
+    }
+
+    #[test]
+    fn a_project_removed_while_one_of_its_threads_shows_leaves_the_page_out_of_it() {
+        let (app, sent) = listing(80, 24, threads());
+        let id = project_of(PROJECT);
+        // As the daemon tells it, all before the screen draws again.
+        for thread in [1, 2, 4] {
+            app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(thread) }).unwrap();
+        }
+        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        app.proxy().send(DaemonMessage::ProjectRemoved { project: id }).unwrap();
+        let shown = settled(&app);
+        app.type_text("hello");
+        app.press("enter");
+
         let starts_in =
             |message: &ClientMessage| matches!(message, ClientMessage::Start { folder, .. } if folder == PROJECT);
         assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
