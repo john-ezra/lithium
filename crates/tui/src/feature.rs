@@ -70,9 +70,11 @@ pub trait Feature {
         false
     }
 
-    /// Asked of every feature there is, whether or not it shows, before the screen draws, so that it draws again what
-    /// moved of what it draws from, as the revision it last drew from says, however it moved and whatever else did.
-    /// Says whether it drew, which is then shown. Nothing tells a feature what changed.
+    /// Asked of every feature there is, whether or not it shows, each time the screen draws, so that it draws again what
+    /// moved of what it draws from, however it moved and whatever else did. Nothing tells a feature what changed, and
+    /// nothing decides for it whether anything did: what it compares is all it draws from, the screen's own state
+    /// included (its machine, the page's thread, whether it has the keys), against what it last drew. Where it declines
+    /// to draw, as while covered, it records nothing, so that it draws once it no longer declines. Says whether it drew.
     fn refresh(&mut self, _app: &App, _cx: &mut dyn Context) -> bool {
         false
     }

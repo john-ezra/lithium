@@ -146,8 +146,9 @@ pub struct List {
     /// The rows and the cursor's thread as last drawn or changed, which a change to the copy is placed against, as the
     /// copy no longer holds what it changed from.
     seen: Seen,
-    /// Of the copy, the times it was listed anew, and the grouping, as the list last placed its cursor against them.
-    seen_at: (Revision, Vec<Revision>, (Revision, Revision)),
+    /// Of the copy, the times each machine listed it anew, and the grouping, as the list last placed its cursor against
+    /// them.
+    seen_at: (Revision, HashMap<Machine, Revision>, (Revision, Revision)),
     grouping: Grouping,
     /// Else a project's folder shows only while it has active threads or a new thread is being started in it.
     every_project: bool,
@@ -2887,12 +2888,16 @@ impl Feature for List {
 
     /// The cursor keeps its place among the rows it was among.
     fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
-        let relisted = self.machines.all().into_iter().map(|machine| self.copy.relisted(machine)).collect();
+        let relisted: HashMap<Machine, Revision> =
+            self.machines.all().into_iter().map(|machine| (machine, self.copy.relisted(machine))).collect();
         let at = (self.copy.revision(), relisted, self.grouping.revision());
         if at == self.seen_at {
             return false;
         }
-        if at.1 != self.seen_at.1 {
+        // A machine that joins or leaves the group lists nothing anew of the others.
+        let anew =
+            at.1.iter().any(|(machine, relisted)| self.seen_at.1.get(machine).is_some_and(|seen| seen != relisted));
+        if anew {
             self.listed_anew(cx.model().shown());
         }
         self.seen_at = at;

@@ -223,7 +223,7 @@ pub fn build(
             columns: Columns::default(),
             interface,
             visited: None,
-            refreshed: Revision::default(),
+            page_drawn: Revision::default(),
             relisted: (Machine::HERE, Revision::default()),
             drafts_shown: HashMap::new(),
             history: Vec::new(),
@@ -612,8 +612,8 @@ struct Screen {
     interface: Interface,
     /// The last turn of the thread shown to end while the user had it on screen.
     visited: Option<ItemId>,
-    /// Of everything the library holds, as the page last drew from it.
-    refreshed: Revision,
+    /// Of everything the library holds, as the page and the dialog last drew from it.
+    page_drawn: Revision,
     /// Of the page's machine, as the page last saw its daemon list anew.
     relisted: (Machine, Revision),
     /// What each box on screen last showed of its draft.
@@ -682,7 +682,7 @@ impl Screen {
     fn hear(&mut self, app: &App) {
         // Every view draws what the library holds before anything else is told, which may act on what one shows. What
         // the library follows waits for what is told, which may show another thread.
-        while let Some(notice) = self.daemons.notice() {
+        while let Some(notice) = self.daemons.notice(&self.shown()) {
             match notice {
                 Notice::Changed(change) => {
                     self.arrange(app, &change);
@@ -702,7 +702,7 @@ impl Screen {
                 }
             }
         }
-        self.refresh(app);
+        self.marks.refresh(app);
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
@@ -1764,24 +1764,17 @@ impl Screen {
     }
 
     /// Before anything is drawn: the library follows what the screen shows, and each view draws again what moved of
-    /// what it draws from, as T3 Code's components render again when what they read of its store changes. What the
-    /// page and a dialog draw from is more than any one part with a revision of its own, so they draw again whenever
-    /// anything moved.
+    /// what it draws from, as T3 Code's components render again when what they read of its store changes. Nothing
+    /// here decides for a view whether it moved: a view's own comparison is the only one, as what moved may be the
+    /// screen's own (the page, a pane, the dialog on top, what has the keys) with nothing moved in the library.
     fn refresh(&mut self, app: &App) {
-        let shown = self.shown();
-        if self.daemons.revision() != self.refreshed || self.daemons.shows() != &shown {
-            self.daemons.show(shown);
-        }
+        self.daemons.show(self.shown());
         self.views_catch_up(app);
     }
 
     /// Each view draws again what moved of what it draws from.
     fn views_catch_up(&mut self, app: &App) {
         self.show_drafts(app);
-        let revision = self.daemons.revision();
-        if mem::replace(&mut self.refreshed, revision) == revision {
-            return;
-        }
         for instance in self.instances() {
             self.lend_to(app, &instance, |feature, cx| feature.refresh(app, cx));
         }
@@ -1792,9 +1785,14 @@ impl Screen {
             self.ask_head();
         }
         self.page_moved(app);
-        self.marks.page(app);
-        if self.stack().dialog().is_some() {
-            self.marks.over(app);
+        // What the page and a dialog draw from is more than any one part with a revision of its own, so they draw again
+        // whenever anything moved.
+        let revision = self.daemons.revision();
+        if mem::replace(&mut self.page_drawn, revision) != revision {
+            self.marks.page(app);
+            if self.stack().dialog().is_some() {
+                self.marks.over(app);
+            }
         }
     }
 
@@ -1850,7 +1848,8 @@ impl Screen {
     fn show_drafts(&mut self, app: &App) {
         let of = self.page.draft_of(self.on);
         let draft = self.daemons.unsent().draft(of).shown();
-        if self.drafts_shown.get(&of).is_some_and(|shown| *shown != draft) {
+        // A box not yet looked at is set to what the library holds, which may have moved since the box was made.
+        if self.drafts_shown.get(&of).is_none_or(|shown| *shown != draft) {
             self.show_draft(app, of);
         }
         let side_chats = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
@@ -1858,7 +1857,7 @@ impl Screen {
             .map(|(id, _)| (DraftOf::Thread(*id), self.daemons.unsent().draft(DraftOf::Thread(*id)).shown()))
             .collect();
         for (of, draft) in &shown {
-            if self.drafts_shown.get(of).is_some_and(|before| before != draft) {
+            if self.drafts_shown.get(of).is_none_or(|before| before != draft) {
                 self.show_draft(app, *of);
             }
         }
@@ -5765,6 +5764,7 @@ mod tests {
     fn head_read(app: &TestApp, standing: GitStanding) {
         app.advance(HEADS_EVERY);
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Head(_)), Ok(standing))).unwrap();
+        settled(app);
     }
 
     fn in_repository(app: &TestApp) {
@@ -6608,6 +6608,7 @@ mod tests {
         let (parent, child, other, list) = delegating_twice();
         let (app, _) = showing(200, 30, parent.clone());
         app.proxy().send(list.clone()).unwrap();
+        settled(&app);
         for thread in [child.clone(), other.clone()] {
             app.proxy().send(thread_given(thread)).unwrap();
         }
@@ -6636,6 +6637,31 @@ mod tests {
         assert!(!going.contains("Writing the notes"), "the pane shows another child's conversation:\n{going}");
         assert_eq!(back.matches("Reviewing the notes").count(), 1, "{back}");
         assert!(back.contains("Reviewed, and all is well"), "{back}");
+    }
+
+    /// The quiet fault is an agent waiting on an answer the user cannot see to give: what the screen shows moved, and
+    /// nothing in the library did, as the parent's copy was held all along by what was typed for it.
+    #[test]
+    fn a_childs_request_asks_again_on_its_parents_page_once_the_page_comes_back_to_the_parent() {
+        let (parent, child, list) = delegating();
+        let (app, _) = showing(80, 24, parent);
+        app.proxy().send(list).unwrap();
+        settled(&app);
+        app.proxy().send(thread_given(child)).unwrap();
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.type_text("draft");
+        for key in ["alt+a", "ctrl+enter"] {
+            app.press(key);
+            settled(&app);
+        }
+        let on_child = settled(&app);
+        app.press("alt+-");
+        let back = settled(&app);
+
+        assert!(rows(&on_child)[0].contains("Write the notes"), "{on_child}");
+        assert!(rows(&back)[0].contains("Earlier question"), "{back}");
+        assert!(back.contains("? Write the notes: Write notes.txt"), "{back}");
     }
 
     #[test]

@@ -42,10 +42,15 @@ impl Page {
 }
 
 impl Daemons {
-    /// Follows what `shown` draws from, and leaves what nothing does.
+    /// Follows what `shown` draws from, and leaves what nothing does. Told before every frame, it follows again only
+    /// where what is shown, or anything the library holds, moved since it last did.
     pub fn show(&mut self, shown: Shown) {
-        self.shown = shown;
+        if self.followed.as_ref().is_some_and(|(followed, at)| *followed == shown && *at == self.revision) {
+            return;
+        }
+        self.shown = shown.clone();
         self.follow_shown();
+        self.followed = Some((shown, self.revision));
     }
 
     /// What the app last said it shows.

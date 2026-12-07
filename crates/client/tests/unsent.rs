@@ -60,7 +60,7 @@ impl Client {
 
     fn hear(&mut self, heard: Heard) {
         _ = self.inbox.hear(Machine::HERE, heard);
-        while self.daemons.notice().is_some() {}
+        while self.daemons.notice(&self.daemons.shows().clone()).is_some() {}
     }
 }
 

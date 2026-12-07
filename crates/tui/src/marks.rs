@@ -71,6 +71,11 @@ impl Marks {
         self.due(app);
     }
 
+    /// A flush with nothing marked yet, in which each view draws again what moved of what it draws from.
+    pub fn refresh(&mut self, app: &App) {
+        self.due(app);
+    }
+
     pub fn all(&mut self, app: &App) {
         self.mark_all();
         self.due(app);

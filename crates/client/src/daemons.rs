@@ -73,6 +73,8 @@ pub struct Daemons {
     reachability: Option<Reachability>,
     machines_listed: Option<MachinesListed>,
     shown: Shown,
+    /// What was shown, and the revision, as the library last followed it.
+    followed: Option<(Shown, Revision)>,
     /// Rises with everything heard.
     revision: Revision,
 }
@@ -556,6 +558,7 @@ impl Daemons {
             reachability: None,
             machines_listed: None,
             shown: Shown::default(),
+            followed: None,
             revision: Revision::default(),
         };
         for machine in daemons.machines.all() {
@@ -582,9 +585,14 @@ impl Daemons {
     }
 
     /// The oldest thing heard that waits, applied, or `None` once what waited at the first call since the last `None`
-    /// is all taken; anything heard after that first call wakes the app again. A connection that came back is asked
-    /// for the thread the page shows first.
-    pub fn notice(&mut self) -> Option<Notice> {
+    /// is all taken; anything heard after that first call wakes the app again. What is heard is judged by what `shown`
+    /// says the app shows as it is taken, which a notice before it may have changed: a connection that came back is
+    /// asked for the thread the page shows first, and a box on screen takes what its thread took. What the library
+    /// follows waits for [`Daemons::show`], since what is told may show another thread.
+    pub fn notice(&mut self, shown: &Shown) -> Option<Notice> {
+        if self.shown != *shown {
+            self.shown = shown.clone();
+        }
         let notice = self.take();
         if notice.is_some() {
             self.revision.bump();
@@ -731,7 +739,9 @@ impl Daemons {
                 None
             }
             Awaited::Branches(folder) => {
-                let listed: BranchList = replied.read().ok()?;
+                // A refusal is kept as the list, so that nothing asks for it again on its own: the branch list asks as
+                // it opens.
+                let listed = replied.read().unwrap_or_else(|refused| BranchList::Unsaid { reason: refused.message });
                 let branches = &mut self.daemon(machine).branches;
                 if branches.insert(folder.clone(), listed.clone()).as_ref() != Some(&listed) {
                     self.changed.push_back(Change::Branches(FolderAt { machine, folder }));
@@ -741,7 +751,10 @@ impl Daemons {
             Awaited::Models(agent) => {
                 match replied.read::<ModelList>() {
                     Ok(models) => self.listed_models(machine, agent, models),
-                    Err(_) => self.models.unask(machine, &agent),
+                    // Kept as the list, so that nothing asks for it again on its own: the chooser asks as it opens.
+                    Err(refused) => {
+                        self.listed_models(machine, agent, ModelList::Unavailable { reason: refused.message })
+                    }
                 }
                 None
             }

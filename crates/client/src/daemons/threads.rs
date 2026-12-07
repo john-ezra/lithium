@@ -154,7 +154,10 @@ impl Daemons {
         self.daemon(id.machine);
         let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, Opening::Open, told).ok()?;
         let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
-        self.daemon(id.machine).threads.entry(id.id).or_default().stream = Some(stream);
+        let replaced = self.daemon(id.machine).threads.entry(id.id).or_default().stream.replace(stream);
+        if let Some(replaced) = replaced {
+            self.leave_stream(id.machine, replaced.request);
+        }
         Some(ticket)
     }
 
