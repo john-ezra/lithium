@@ -893,7 +893,14 @@ impl Screen {
             | DaemonMessage::Files { .. }
             | DaemonMessage::Linear { .. }
             | DaemonMessage::Found { .. }
-            | DaemonMessage::ScheduleActed { .. } => {}
+            | DaemonMessage::ScheduleActed { .. }
+            | DaemonMessage::Accounts { .. }
+            | DaemonMessage::Scratch { .. }
+            | DaemonMessage::Writer { .. }
+            | DaemonMessage::Remembered { .. }
+            | DaemonMessage::NewThreads { .. }
+            | DaemonMessage::Models { .. }
+            | DaemonMessage::Commands { .. } => {}
             DaemonMessage::Event { thread, event }
                 if let Some(conversation) = self.conversation_of(ThreadAt::new(machine, *thread)) =>
             {
@@ -944,9 +951,6 @@ impl Screen {
                 self.list.regrouped();
                 self.list_changed(app);
             }
-            DaemonMessage::Scratch { .. } => {
-                self.list_changed(app);
-            }
             DaemonMessage::ProjectListed { project } => {
                 self.list.update_project(machine, project.clone());
                 self.ask_repositories(machine);
@@ -957,22 +961,10 @@ impl Screen {
                 self.list.remove_project(ProjectAt::new(machine, *project));
                 self.list_changed(app);
             }
-            DaemonMessage::Accounts { .. } => self.accounts_listed(app, machine),
             DaemonMessage::Retitled { retitled, .. } => {
                 self.list.retitled(app, retitled);
                 self.list_changed(app);
             }
-            DaemonMessage::Writer { writer, writers } => {
-                let shows = self.stack().dialog() == Some(DialogKind::Writer);
-                let mut dialogs = self.dialogs.borrow_mut();
-                if machine == dialogs.writer.on() {
-                    dialogs.writer.set_writer(writer.clone(), writers.clone());
-                    if shows {
-                        self.marks.over(app);
-                    }
-                }
-            }
-            DaemonMessage::Remembered { .. } | DaemonMessage::NewThreads { .. } => {}
             DaemonMessage::Listed { thread } => {
                 self.list.update(machine, thread.clone());
                 self.list_changed(app);
@@ -997,22 +989,6 @@ impl Screen {
             DaemonMessage::NotChanged { thread, text, reason, .. } => {
                 self.not_changed(app, ThreadAt::new(machine, *thread), text.as_deref(), reason);
             }
-            DaemonMessage::Models { agent, .. } => {
-                self.name_models(app);
-                let mut dialogs = self.dialogs.borrow_mut();
-                if machine == dialogs.chooser.on() && self.stack().dialog() == Some(DialogKind::Chooser) {
-                    dialogs.chooser.listed(app, agent);
-                }
-                if machine == dialogs.writer.on() && self.stack().dialog() == Some(DialogKind::Writer) {
-                    dialogs.writer.listed(agent);
-                    self.marks.over(app);
-                }
-            }
-            DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
-                self.page.message_box.menu.listed(agent, folder, commands.clone());
-                self.marks.page(app);
-            }
-            DaemonMessage::Commands { .. } => {}
             DaemonMessage::Head { folder, standing } => {
                 let shown = machine == self.on && self.shown_folder().as_ref() == Some(folder);
                 if shown && matches!(standing, GitStanding::At(_)) && self.daemons.branches(machine, folder).is_none() {
@@ -1988,7 +1964,22 @@ impl Screen {
         for instance in every {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
         }
+        self.redraw_for(app, change);
         self.catch_up(app, true);
+    }
+
+    /// What the screen draws itself of a change: the page, which shows what the daemons offer and the names of models,
+    /// the list, which the scratch folder groups, and the cards of a conversation's children, which name their models.
+    fn redraw_for(&mut self, app: &App, change: &Change) {
+        match change {
+            Change::Offers(_) => self.marks.page(app),
+            Change::Scratch(_) => self.list_changed(app),
+            Change::Models { .. } => {
+                self.name_models(app);
+                self.marks.page(app);
+            }
+            _ => {}
+        }
     }
 
     /// What follows anything heard that may have changed the library's copy, a response to an asker aside: the shown

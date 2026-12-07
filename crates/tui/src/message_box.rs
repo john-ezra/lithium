@@ -14,6 +14,7 @@ use crate::page;
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
+use lithium_client::change::Change;
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
@@ -392,6 +393,17 @@ impl MessageBox {
 }
 
 impl Feature for MessageBox {
+    /// A listing of an agent's commands on the page's machine, which the menu offers.
+    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let Change::Commands { at, agent } = change else { return false };
+        if at.machine != cx.model().on() {
+            return false;
+        }
+        let Some(commands) = cx.daemons().agent_commands(at, agent).cloned() else { return false };
+        self.menu.listed(agent, &at.folder, commands);
+        true
+    }
+
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         let editing = || model.draft().edit.is_some();
         let takes = || model.reachable() && model.allows(Action::Send);
