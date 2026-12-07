@@ -7,8 +7,8 @@ use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, PullRequestAct, Replies, RequestId, Source,
-    Streamed, Subscription,
+    At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, Replies, RequestId, Source, Streamed,
+    Subscription,
 };
 use std::io;
 use std::path::Path;
@@ -263,9 +263,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
 
             ClientMessage::StopSubagent(asked) => {
-                let (reply, natives) = (asked.replier(request), daemon.natives().clone());
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
                 let request::StopSubagent { thread, task } = asked;
-                Replying::read(reply, async move { natives.stop(thread, task).await.map_err(Failure::refused) })
+                Replying::read(reply, async move {
+                    // Confirmed only once the parent's task has ended.
+                    let stopped = daemon.natives().stop(thread, task).await.map_err(Failure::refused);
+                    done(stopped.map(|()| ((), daemon.thread(thread).map(|parent| parent.at()).unwrap_or_default())))
+                })
             }
             ClientMessage::Rewind(asked) => {
                 let reply = asked.replier(request);
@@ -326,10 +330,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::PullRequest { thread: id, host, repository, number } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
                 };
                 let read = pull_requests::detail(daemon.clone(), thread.folder(), host, repository, number);
-                Replying::read(reply, async move { read.await.map_err(Failure::failed) })
+                Replying::read(reply, async move { done(read.await.map_err(Failure::failed)) })
             }
             ClientMessage::PullRequestDiff(asked) => {
                 let reply = asked.replier(request);
@@ -447,10 +451,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 };
                 let daemon = daemon.clone();
                 Replying::run(reply, async move {
-                    // Only a watch changes the thread now; the rest is GitHub's, which the thread hears of later.
-                    let watch = matches!(act, PullRequestAct::Watch { .. });
-                    let acted = pull_requests::act(&daemon, &thread, &target, act).await.map_err(Failure::failed);
-                    (acted, if watch { thread.at() } else { At::default() })
+                    done(pull_requests::act(&daemon, &thread, &target, act).await.map_err(Failure::failed))
                 })
             }
         })

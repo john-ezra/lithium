@@ -1808,7 +1808,7 @@ mod tests {
         let folder = daemon.thread(thread).unwrap().folder();
         let read =
             crate::pull_requests::detail(daemon.clone(), folder, "github.com".to_owned(), "owner/repo".to_owned(), 7);
-        let read = runtime.block_on(read).unwrap();
+        let (read, _) = runtime.block_on(read).unwrap();
 
         let stands: BTreeMap<&str, (Option<Verdict>, bool)> = read
             .reviewers

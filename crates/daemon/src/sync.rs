@@ -12,7 +12,7 @@ use crate::github::Target;
 use crate::github::pulls::{self, Summary};
 use crate::thread::Thread;
 use crate::watch::{closes_any, now, target_of};
-use lithium_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
+use lithium_protocol::{At, ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -95,10 +95,11 @@ impl SyncQueue {
     }
 }
 
-pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSnapshot) {
-    for thread in daemon.threads() {
-        thread.pull_requests().read(&target.host, &target.repository(), target.number, snapshot);
-    }
+/// Where the threads that took it did.
+pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSnapshot) -> At {
+    let read =
+        |thread: Arc<Thread>| thread.pull_requests().read(&target.host, &target.repository(), target.number, snapshot);
+    daemon.threads().into_iter().filter_map(read).fold(At::default(), At::and)
 }
 
 /// Must be called inside a Tokio runtime.
