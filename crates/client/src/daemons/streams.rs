@@ -40,7 +40,7 @@ pub(super) struct Following {
     /// Asked to end, as nothing reads it.
     left: bool,
     /// Folds into a copy the library holds, so that it ends only once the library lets the copy go, however its ticket
-    /// is read.
+    /// is read. Its ticket is answered once, as it opens; what it says after is read from the copy.
     held: bool,
     read: StreamReader,
 }
@@ -106,6 +106,7 @@ impl Daemons {
         let told = following.told;
         let response = match (following.read)(self, Ticket::of(machine, stream), line) {
             Read::Folded(response) => {
+                following.told &= !(following.held && response.is_some());
                 self.streams.get_mut().entry(machine).or_default().insert(stream, following);
                 response
             }
