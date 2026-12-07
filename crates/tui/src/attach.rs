@@ -2,7 +2,7 @@
 //! image by an ordinary paste, so a paste of nothing but the paths of files, as a terminal pastes a file dropped on it,
 //! attaches those files.
 
-use lithium_protocol::{Attachment, Bytes, Upload};
+use lithium_client::data::{Attachment, Bytes, Upload};
 use opentui::native::ClipboardOutcome;
 use opentui::prelude::App;
 use std::path::{Path, PathBuf};

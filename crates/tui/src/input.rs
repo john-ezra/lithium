@@ -1,4 +1,4 @@
-use lithium_protocol::{Attachment, Input};
+use lithium_client::data::{Attachment, Input};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::fmt;

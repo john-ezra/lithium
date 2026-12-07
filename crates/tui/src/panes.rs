@@ -4,8 +4,8 @@
 use crate::frame;
 use crate::pull_request::PullRequestId;
 use crate::viewer::FileId;
+use lithium_client::data::TerminalNumber;
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::TerminalNumber;
 use serde::{Deserialize, Serialize};
 
 /// Each shows in one pane at most, as the daemon keeps one terminal of each number for a thread, so a pane is known by

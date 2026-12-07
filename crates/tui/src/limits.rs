@@ -1,5 +1,5 @@
 use crate::fit::columns;
-use lithium_protocol::{ContextUsage, LimitReading, Limits, Models};
+use lithium_client::data::{ContextUsage, LimitReading, Limits, Models};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cmp::Reverse;

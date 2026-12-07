@@ -20,15 +20,15 @@ use crate::window::Window;
 use lithium_client::change::{Change, ThreadChange};
 use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
-use lithium_client::link::{DROPPED, UNREACHED};
-use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::response::Response;
-use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
-use lithium_protocol::{
+use lithium_client::data::{
     Action, CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
     PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
+use lithium_client::link::{DROPPED, UNREACHED};
+use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -954,7 +954,7 @@ fn words(act: &PullRequestAct) -> (&'static str, &'static str, &'static str) {
 }
 
 /// GitHub re-runs some checks and refuses others, so each refusal is said.
-fn reran(app: &App, checks: &[lithium_protocol::CheckRerun]) -> ActStatus {
+fn reran(app: &App, checks: &[lithium_client::data::CheckRerun]) -> ActStatus {
     let refused: Vec<_> = checks.iter().filter_map(|check| Some((&check.name, check.refused.as_ref()?))).collect();
     let ran = checks.len() - refused.len();
     let running = format!("Re-running {ran} failed {}", plural(ran, "check"));
@@ -1368,7 +1368,7 @@ impl Feature for PullRequestPane {
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let response = match answer {
             Answer::Response(Response::PullRequest(response)) => response,
-            Answer::Response(_) | Answer::Said => return,
+            Answer::Response(_) => return,
             Answer::Dropped => return self.dropped(app, ticket, cx),
         };
         match response {

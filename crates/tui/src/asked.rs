@@ -4,8 +4,8 @@
 use crate::companions::Opened;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
+use lithium_client::data::{ItemId, ThreadId};
 use lithium_client::machine::Machine;
-use lithium_protocol::{ItemId, ThreadId};
 use std::cell::RefCell;
 use std::rc::Weak;
 

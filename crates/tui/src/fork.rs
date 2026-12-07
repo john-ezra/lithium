@@ -10,11 +10,11 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{Action, ItemId, Thread, ThreadId};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
-use lithium_protocol::{Action, ItemId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -228,7 +228,7 @@ impl Feature for Fork {
                 return;
             }
             Answer::Response(Response::Refused(reason)) => reason,
-            Answer::Response(_) | Answer::Said => return,
+            Answer::Response(_) => return,
             Answer::Dropped => DROPPED.to_owned(),
         };
         cx.note(format!("Cannot fork: {}", shown_reason(app, &refused)));

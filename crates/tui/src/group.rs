@@ -1,8 +1,8 @@
 //! The groups the list shows, in its order, of the projects the client library's [`Grouping`] says are one.
 
+use lithium_client::data::Project;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::machine::{Machine, ProjectAt};
-use lithium_protocol::Project;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 

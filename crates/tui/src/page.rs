@@ -25,14 +25,14 @@ use crate::shown::{PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
+use lithium_client::data::{
+    Action, GitStanding, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus, Thread,
+    ThreadId, ThreadState,
+};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
-use lithium_protocol::{
-    Action, GitStanding, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus, Thread,
-    ThreadId, ThreadState,
-};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

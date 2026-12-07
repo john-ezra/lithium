@@ -20,6 +20,11 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::change::Change;
 use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::data::{
+    Action, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge, PullRequestStanding,
+    RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary,
+    UncommittedCounts,
+};
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
@@ -27,11 +32,6 @@ use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::thread_list::{ListCopy, ThreadList};
-use lithium_protocol::{
-    Action, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge, PullRequestStanding,
-    RemovableWorktree, RetitleOutcome, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary,
-    UncommittedCounts,
-};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -2920,6 +2920,12 @@ impl Feature for List {
             | Change::Scratch(_)
             | Change::Models { .. }
             | Change::Commands { .. }
+            | Change::NotKept { .. }
+            | Change::NotChanged { .. }
+            | Change::Gone(_)
+            | Change::Reachability
+            | Change::Went(_)
+            | Change::Group
             | Change::Head(_)
             | Change::Branches(_) => return false,
         }

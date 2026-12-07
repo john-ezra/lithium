@@ -2,7 +2,7 @@
 //! its code spans that read as a path. Each is found in the spans a reply's Markdown draws, through its inline hook, so
 //! what is chosen is what shows; a file becomes a link the terminal itself can follow where it is on this machine.
 
-use lithium_protocol::{ItemId, PullRequestAddress};
+use lithium_client::data::{ItemId, PullRequestAddress};
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
 use std::cell::RefCell;

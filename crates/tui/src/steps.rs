@@ -2,7 +2,7 @@
 //! watched it shows.
 
 use crate::visibility::Visibility;
-use lithium_protocol::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 

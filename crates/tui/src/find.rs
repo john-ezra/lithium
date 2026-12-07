@@ -2,7 +2,7 @@ use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
 use crate::theme::{BAR, RIGHT, Themed, mixed};
-use lithium_protocol::folded;
+use lithium_client::data::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
