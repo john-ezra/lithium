@@ -224,6 +224,18 @@ impl Awaited {
     }
 }
 
+/// Whether the message, unless it answers what the app asked under a ticket, is folded and told only as the changes
+/// it made, so that the app acts on it once, as it hears each change.
+fn told_as_changes(message: &DaemonMessage) -> bool {
+    matches!(
+        message,
+        DaemonMessage::Opened { .. }
+            | DaemonMessage::Refused { .. }
+            | DaemonMessage::Snapshot { .. }
+            | DaemonMessage::NotStopped { .. }
+    )
+}
+
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
 /// view that holds one reads the thread as the daemon last told it.
 #[derive(Clone, Debug)]
@@ -466,7 +478,10 @@ impl Daemons {
                 continue;
             }
             return Some(match heard {
-                Heard::Said(line) => self.said(machine, *line),
+                Heard::Said(line) => match self.said(machine, *line) {
+                    Some(notice) => notice,
+                    None => continue,
+                },
                 Heard::Dropped(disconnected) => {
                     let dropped = self.disconnected(machine, disconnected.clone());
                     Notice::Dropped { machine, disconnected, dropped }
@@ -507,12 +522,16 @@ impl Daemons {
     }
 
     /// Applied, and told as a [`Response`] where it answers a command whose answers are read.
-    fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Notice {
+    /// `None` where it is told only as the changes it made.
+    fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Option<Notice> {
         let read = request.map(|request| (request, self.reads(machine, request)));
         let (told, outcome) = (self.changed.len(), self.receive(machine, request, &message));
         let message = Box::new(message);
         let Some((request, read)) = read.filter(|(_, read)| *read != Read::Not) else {
-            return Notice::Said { machine, message, outcome };
+            if matches!(outcome, ReceiveOutcome::Nothing) && told_as_changes(&message) {
+                return None;
+            }
+            return Some(Notice::Said { machine, message, outcome });
         };
         // Read, an answer the library folds would never reach what folds it again outside the library, such as an app's
         // list, unless the request is one whose answers are read as well as folded.
@@ -522,7 +541,7 @@ impl Daemons {
         if cfg!(debug_assertions) && folded && read != Read::Folded {
             panic!("a command whose answer is folded was sent to be read: {message:?}");
         }
-        match Response::read(message) {
+        Some(match Response::read(message) {
             Ok(response) => {
                 if response.last() {
                     self.answered(machine, Some(request));
@@ -530,7 +549,7 @@ impl Daemons {
                 Notice::Response { ticket: Ticket::of(machine, request), response }
             }
             Err(message) => Notice::Said { machine, message, outcome },
-        }
+        })
     }
 
     /// Of a ticket whose answers are read, that they no longer are, as nothing waits on them. Any still to come is told
