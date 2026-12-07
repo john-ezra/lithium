@@ -17,6 +17,8 @@ pub enum Change {
     Project(ProjectAt),
     /// What the machine's daemon has on disk and does not list.
     NotLoaded(Machine),
+    /// The machine's scheduled tasks or its time zone, as its daemon last told them.
+    Schedules(Machine),
     /// What the machine's daemon offers: its agents, accounts, the choices it remembers, what a new thread starts on,
     /// and its writer. Its scratch folder is told apart.
     Offers(Machine),
