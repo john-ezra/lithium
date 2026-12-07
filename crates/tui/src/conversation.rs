@@ -20,7 +20,7 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
-use lithium_client::change::ThreadChange;
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::comments;
 use lithium_client::daemons::{ThreadCopy, Ticket};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
@@ -524,7 +524,7 @@ impl Conversation {
     }
 
     /// The thread's copy already holds the change.
-    pub fn changed(&mut self, app: &App, change: ThreadChange) {
+    fn draw_change(&mut self, app: &App, change: ThreadChange) {
         if let ThreadChange::Rewound(_) = change {
             self.marked = None;
             self.draw_afresh(app);
@@ -2386,6 +2386,15 @@ impl Feature for Conversation {
             }
             _ => {}
         }
+    }
+
+    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let &Change::Thread { at, change } = change else { return false };
+        if at != ThreadAt::new(cx.model().on(), self.thread.read().id) {
+            return false;
+        }
+        self.draw_change(app, change);
+        true
     }
 
     fn heard(&mut self, app: &App, _: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {

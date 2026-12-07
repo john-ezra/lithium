@@ -19,7 +19,6 @@ use crate::pull_request::{PullRequestId, PullRequestPane};
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
-use lithium_client::change::ThreadChange;
 use lithium_client::daemons::Daemons;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::TerminalNumber;
@@ -64,11 +63,6 @@ pub trait CompanionPane {
     }
 
     fn paste(&mut self, _app: &App, _text: &str, _around: &mut PaneSurroundings) {}
-
-    /// What changed of the thread shown, and whether the pane took it, as a key: where it changes what the pane shows.
-    fn changed(&mut self, _app: &App, _change: ThreadChange, _around: &mut PaneSurroundings) -> bool {
-        false
-    }
 
     /// Before it is drawn among the panes, which may have given it another room.
     fn placed(&mut self, _around: &mut PaneSurroundings) {}
@@ -417,16 +411,6 @@ impl Companions {
         {
             self.kept.insert(companion, serial);
         }
-    }
-
-    /// What changed of the thread shown, for each pane, and those that took it.
-    pub fn changed(&mut self, app: &App, change: ThreadChange, around: &mut PaneSurroundings) -> Vec<Companion> {
-        let every = self.every().into_iter();
-        every
-            .filter(|companion| {
-                self.lend(*companion, around, |pane, around| pane.changed(app, change, around)) == Some(true)
-            })
-            .collect()
     }
 
     pub fn reconnected(&mut self, app: &App, around: &mut PaneSurroundings) {

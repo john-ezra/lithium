@@ -17,7 +17,7 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
-use lithium_client::change::ThreadChange;
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -1282,30 +1282,6 @@ impl CompanionPane for PullRequestPane {
         pointed
     }
 
-    /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
-    /// or stop the watch by how the thread holds it. A pull request both linked and found on the branch is read apart
-    /// in each, so only the one that changed is compared.
-    fn changed(&mut self, app: &App, change: ThreadChange, around: &mut companions::PaneSurroundings) -> bool {
-        if let ThreadChange::PullRequestWatched(number) = change {
-            return number == self.id.number();
-        }
-        let thread = {
-            let model = around.model();
-            model.shown().and_then(|shown| model.thread(shown))
-        };
-        let Some(thread) = thread else { return false };
-        let held = match change {
-            ThreadChange::PullRequestSynced(number) if number == self.id.number() => {
-                thread.pull_requests.iter().find(|link| self.id.names(link))
-            }
-            ThreadChange::BranchPullRequest => thread.branch_pull_request.as_ref().filter(|link| self.id.names(link)),
-            _ => return false,
-        };
-        let Some(snapshot) = held.and_then(|link| link.snapshot.as_ref()) else { return false };
-        self.synced(app, snapshot, around);
-        true
-    }
-
     /// Its bar names it as the details do, and says how it stands as last read.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let theme = app.theme();
@@ -1360,6 +1336,34 @@ impl CompanionPane for PullRequestPane {
 }
 
 impl Feature for PullRequestPane {
+    /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
+    /// or stop the watch by how the thread holds it. A pull request both linked and found on the branch is read apart
+    /// in each, so only the one that changed is compared.
+    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let &Change::Thread { at, change } = change else { return false };
+        let thread = {
+            let model = cx.model();
+            if model.shown() != Some(at) {
+                return false;
+            }
+            if let ThreadChange::PullRequestWatched(number) = change {
+                return number == self.id.number();
+            }
+            model.thread(at)
+        };
+        let Some(thread) = thread else { return false };
+        let held = match change {
+            ThreadChange::PullRequestSynced(number) if number == self.id.number() => {
+                thread.pull_requests.iter().find(|link| self.id.names(link))
+            }
+            ThreadChange::BranchPullRequest => thread.branch_pull_request.as_ref().filter(|link| self.id.names(link)),
+            _ => return false,
+        };
+        let Some(snapshot) = held.and_then(|link| link.snapshot.as_ref()) else { return false };
+        self.synced(app, snapshot, cx);
+        true
+    }
+
     /// Each part takes only the answer to its own latest request.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let response = match answer {

@@ -16,6 +16,7 @@ use crate::list::{List, ThreadStanding};
 use crate::message_box;
 use crate::page;
 use crate::theme::{self, Themed};
+use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_protocol::{ItemId, ItemKind, Thread};
@@ -350,6 +351,11 @@ impl Feature for ChildPane {
                 }
             }
         }
+    }
+
+    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let Some(conversation) = self.conversation().cloned() else { return false };
+        conversation.borrow_mut().changed(app, change, &mut At::new(cx, self.id.machine))
     }
 
     /// What the pane hears its conversation asked: the pane's own deletion closes it, so is heard by none.

@@ -704,12 +704,7 @@ impl Screen {
                     self.catch_up(app, follow);
                 }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
-                Notice::Changed(change) => {
-                    if let Change::Thread { at, change } = change {
-                        self.thread_changed(app, at, change);
-                    }
-                    self.changed(app, &change);
-                }
+                Notice::Changed(change) => self.changed(app, &change),
                 Notice::Dropped { machine, disconnected, dropped } => {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
@@ -1961,6 +1956,9 @@ impl Screen {
             .collect();
         for instance in every {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
+        }
+        if let &Change::Thread { at, change } = change {
+            self.thread_changed(app, at, change);
         }
         self.catch_up(app, true);
     }
@@ -4321,33 +4319,22 @@ impl Screen {
         self.follow_menu(app, false);
     }
 
-    /// Of a thread followed, on the page or in a child's pane. A rewind gives its message back though neither shows it.
+    /// What a thread's change does beyond what its views draw, which spans the boxes and the drafts: a rewind gives its
+    /// message back though nothing shows the thread, a waiting message being edited that went is let go, words taken as
+    /// an answer leave the box, and a child's change may ask on its parent's page with what is typed there.
     fn thread_changed(&mut self, app: &App, at: ThreadAt, change: ThreadChange) {
-        if let Some(conversation) = self.conversation_of(at) {
-            conversation.borrow_mut().changed(app, change);
-            if let ThreadChange::Rewound(message) = change {
-                self.rewound(app, at, message, None);
-            }
-            self.follow_edit(app);
-            self.answer_taken(app, at, change);
-            self.marks.page(app);
-            let (took, _) = self.lend_panes(app, |companions, around| companions.changed(app, change, around));
-            for companion in took {
-                self.marks.pane(app, companion);
-            }
-            if change == ThreadChange::Issues && self.stack().dialog() == Some(DialogKind::Issues) {
-                self.marks.over(app);
-            }
-            return;
-        }
-        if let Some(conversation) = self.child(at) {
-            conversation.borrow_mut().changed(app, change);
-            self.answer_taken(app, at, change);
-            self.show_typed(app);
-            self.marks.pane(app, Companion::Child(at));
-        }
         if let ThreadChange::Rewound(message) = change {
             self.rewound(app, at, message, None);
+        }
+        let (page, child) = (self.conversation_of(at).is_some(), self.child(at).is_some());
+        if page {
+            self.follow_edit(app);
+        }
+        if page || child {
+            self.answer_taken(app, at, change);
+        }
+        if child && !page {
+            self.show_typed(app);
         }
     }
 
