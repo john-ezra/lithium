@@ -85,6 +85,7 @@ enum Awaiting {
     Worktree(ThreadAt),
     /// The folder browser's, which tells its answers apart by their tickets.
     Browse,
+    Retitle,
 }
 
 /// What the page shows, as the list last saw it, which a folder typed from `.` starts from.
@@ -1154,7 +1155,7 @@ impl List {
             .collect()
     }
 
-    pub fn retitled(&mut self, app: &App, retitled: &RetitleOutcome) {
+    fn retitled(&mut self, app: &App, retitled: &RetitleOutcome) {
         self.said = match retitled {
             RetitleOutcome::Renamed { .. } => return,
             RetitleOutcome::Kept => Some(StatusLine {
@@ -2616,8 +2617,12 @@ impl List {
             }
             Command::Delete => return self.ask_delete(app, Target::Thread(id), cx),
             Command::Retitle => {
-                let sent = cx.daemons().regenerate_title(id).is_ok();
-                return self.sent(sent, "Not regenerated");
+                let asked = cx.daemons().regenerate_title(id);
+                if let Ok(ticket) = asked {
+                    cx.hear(ticket);
+                    self.awaiting.insert(ticket, Awaiting::Retitle);
+                }
+                return self.sent(asked.is_ok(), "Not regenerated");
             }
             Command::Unread => {
                 let sent = cx.daemons().mark_unread(id).is_ok();
@@ -2852,6 +2857,9 @@ impl Feature for List {
             }
             (Awaiting::Browse, Answer::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
                 self.browsed(machine, ticket, listed);
+            }
+            (Awaiting::Retitle, Answer::Response(Response::Thread(ThreadResponse::Retitled(retitled)))) => {
+                self.retitled(app, &retitled);
             }
             _ => {}
         }
