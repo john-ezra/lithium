@@ -45,7 +45,8 @@ fn hear(daemons: &mut Daemons, inbox: &Inbox, line: DaemonLine) {
 }
 
 fn said(item: u64, text: &str) -> ThreadUpdate {
-    let event = ThreadEvent::ItemStarted { item: ItemId(item), kind: ItemKind::AssistantText, text: text.into(), at: None };
+    let event =
+        ThreadEvent::ItemStarted { item: ItemId(item), kind: ItemKind::AssistantText, text: text.into(), at: None };
     ThreadUpdate::Event { event }
 }
 
