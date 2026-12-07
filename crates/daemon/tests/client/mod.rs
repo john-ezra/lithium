@@ -463,9 +463,15 @@ impl Client {
         line.read().expect("the stream's item is of its type")
     }
 
-    /// The next line read, every stream's numbers checked to rise by one, so that no test passes over a lost item.
     async fn decoded(&mut self) -> Option<DaemonLine> {
-        let line: DaemonLine = decode(&self.line().await?).expect("decode");
+        Some(self.line_as_sent().await?.1)
+    }
+
+    /// The next line read, as sent and decoded, every stream's numbers checked to rise by one, so that no test passes
+    /// over a lost item.
+    pub async fn line_as_sent(&mut self) -> Option<(String, DaemonLine)> {
+        let sent = self.line().await?;
+        let line: DaemonLine = decode(&sent).expect("decode");
         match &line {
             DaemonLine::Stream { stream, line: StreamLine::Item { number, .. } } => {
                 let last = self.numbered.insert(*stream, *number).unwrap_or(0);
@@ -480,7 +486,7 @@ impl Client {
         {
             self.threads.insert(*stream, Some(thread.id));
         }
-        Some(line)
+        Some((sent, line))
     }
 
     /// The next line but a reply, any reply before it kept.
