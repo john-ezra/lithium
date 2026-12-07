@@ -6,8 +6,8 @@ use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    Replied, RequestId, SendId, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate,
-    decode, encode, request,
+    Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
+    WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -58,25 +58,7 @@ pub struct Link {
     held: Vec<DaemonLine>,
     /// Each message sent and not yet replied to, by the request that sent it.
     sending: HashMap<RequestId, (ThreadId, SendId)>,
-    numbering: Numbering,
-}
-
-/// Of each stream the connection carries, the number of its last item. An item that cannot follow it means a line was
-/// lost, which would leave what the stream keeps up to date silently wrong, so the connection is given up and the next
-/// one opens each stream afresh.
-#[derive(Default)]
-struct Numbering(HashMap<RequestId, u64>);
-
-impl Numbering {
-    fn check(&mut self, line: &DaemonLine) -> Result<(), String> {
-        let DaemonLine::Stream { stream, line } = line else { return Ok(()) };
-        line.follows(self.0.get(stream).copied().unwrap_or(0))?;
-        match line.number() {
-            Some(number) => _ = self.0.insert(*stream, number),
-            None => _ = self.0.remove(stream),
-        }
-        Ok(())
-    }
+    numbering: StreamNumbers,
 }
 
 /// `reason` is in words for the user.
@@ -86,7 +68,7 @@ pub struct Disconnected {
     pub retrying: bool,
 }
 
-/// The new connection follows no thread and not the list. What the app sends after it hears this goes over it.
+/// The new connection follows no thread and not the workspace. What the app sends after it hears this goes over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnected;
 
@@ -438,7 +420,7 @@ impl Link {
             return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
         }
         let lines = reader.lines();
-        let (held, sending, numbering) = (Vec::new(), HashMap::new(), Numbering::default());
+        let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
         Ok(Self { lines, received: 1, writer, on: None, held, sending, numbering })
     }
 
@@ -722,7 +704,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
 async fn receive(
     lines: &mut Lines<BufReader<OwnedReadHalf>>,
     mut received: u64,
-    mut numbering: Numbering,
+    mut numbering: StreamNumbers,
     told: &Told,
 ) -> Option<String> {
     loop {

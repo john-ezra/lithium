@@ -76,7 +76,7 @@ pub use schedule::{
 };
 pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
-pub use stream::{End, Ended, Sourced, StreamLine, Streamed, Streamer, Subscription};
+pub use stream::{End, Ended, Sourced, StreamLine, StreamNumbers, Streamed, Streamer, Subscription};
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
 use serde::{Deserialize, Serialize};

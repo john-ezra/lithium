@@ -15,6 +15,7 @@ use crate::{Call, DaemonLine, Failure, RequestId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 /// A request that opens a stream.
@@ -103,6 +104,25 @@ pub enum StreamLine {
         value: Box<RawValue>,
     },
     End(End),
+}
+
+/// Of each stream a connection carries, the number of its last item. An item that cannot follow it means a line was
+/// lost, which would leave what the stream keeps up to date silently wrong, so the reader gives up the connection and
+/// the next one opens each stream afresh.
+#[derive(Default)]
+pub struct StreamNumbers(HashMap<RequestId, u64>);
+
+impl StreamNumbers {
+    /// Says why where the line cannot follow what came before it on its stream.
+    pub fn check(&mut self, line: &DaemonLine) -> Result<(), String> {
+        let DaemonLine::Stream { stream, line } = line else { return Ok(()) };
+        line.follows(self.0.get(stream).copied().unwrap_or(0))?;
+        match line.number() {
+            Some(number) => _ = self.0.insert(*stream, number),
+            None => _ = self.0.remove(stream),
+        }
+        Ok(())
+    }
 }
 
 impl StreamLine {
