@@ -30,6 +30,17 @@ pub enum Change {
     NotStopped { at: ThreadAt, task: u32 },
     /// The machine's scheduled tasks or its time zone, as its daemon last told them.
     Schedules(Machine),
+    /// What the machine's daemon offers: its agents, accounts, the choices it remembers, what a new thread starts on,
+    /// and its writer. Its scratch folder is told apart.
+    Offers(Machine),
+    /// The folder the machine's daemon keeps threads without a project in, or that it keeps none.
+    Scratch(Machine),
+    /// The daemon listed the agent's models. Told each time it lists them, whether or not the list differs, as a view
+    /// that asked waits for the listing.
+    Models { machine: Machine, agent: String },
+    /// The daemon listed the agent's commands and skills in the folder. Told each time it lists them, whether or not
+    /// the list differs, as a view that asked waits for the listing.
+    Commands { at: FolderAt, agent: String },
     /// Where the folder's Git checkout stands, or the branch it is switching to, or that it no longer is.
     Head(FolderAt),
     /// The branches the folder's repository lists, or why it lists none.

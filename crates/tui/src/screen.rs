@@ -49,7 +49,7 @@ use lithium_client::daemons::{
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport};
-use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::machine::{ChildLocator, FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
@@ -919,6 +919,13 @@ impl Screen {
             | DaemonMessage::Linear { .. }
             | DaemonMessage::Found { .. }
             | DaemonMessage::ScheduleActed { .. }
+            | DaemonMessage::Accounts { .. }
+            | DaemonMessage::Scratch { .. }
+            | DaemonMessage::Writer { .. }
+            | DaemonMessage::Remembered { .. }
+            | DaemonMessage::NewThreads { .. }
+            | DaemonMessage::Models { .. }
+            | DaemonMessage::Commands { .. }
             | DaemonMessage::Schedules { .. }
             | DaemonMessage::Event { .. } => {}
             DaemonMessage::List { projects, threads, .. } => {
@@ -939,9 +946,6 @@ impl Screen {
                 self.list.regrouped();
                 self.list_changed(app);
             }
-            DaemonMessage::Scratch { .. } => {
-                self.list_changed(app);
-            }
             DaemonMessage::ProjectListed { project } => {
                 self.list.update_project(machine, project.clone());
                 self.ask_repositories(machine);
@@ -952,18 +956,6 @@ impl Screen {
                 self.list.remove_project(ProjectAt::new(machine, *project));
                 self.list_changed(app);
             }
-            DaemonMessage::Accounts { .. } => self.accounts_listed(app, machine),
-            DaemonMessage::Writer { writer, writers } => {
-                let shows = self.stack().dialog() == Some(DialogKind::Writer);
-                let mut dialogs = self.dialogs.borrow_mut();
-                if machine == dialogs.writer.on() {
-                    dialogs.writer.set_writer(writer.clone(), writers.clone());
-                    if shows {
-                        self.marks.over(app);
-                    }
-                }
-            }
-            DaemonMessage::Remembered { .. } | DaemonMessage::NewThreads { .. } => {}
             DaemonMessage::Listed { thread } => {
                 self.list.update(machine, thread.clone());
                 self.list_changed(app);
@@ -985,22 +977,6 @@ impl Screen {
             DaemonMessage::NotChanged { thread, text, reason, .. } => {
                 self.not_changed(app, ThreadAt::new(machine, *thread), text.as_deref(), reason);
             }
-            DaemonMessage::Models { agent, .. } => {
-                self.name_models(app);
-                let mut dialogs = self.dialogs.borrow_mut();
-                if machine == dialogs.chooser.on() && self.stack().dialog() == Some(DialogKind::Chooser) {
-                    dialogs.chooser.listed(app, agent);
-                }
-                if machine == dialogs.writer.on() && self.stack().dialog() == Some(DialogKind::Writer) {
-                    dialogs.writer.listed(agent);
-                    self.marks.over(app);
-                }
-            }
-            DaemonMessage::Commands { agent, folder, commands } if machine == self.on => {
-                self.page.message_box.menu.listed(agent, folder, commands.clone());
-                self.marks.page(app);
-            }
-            DaemonMessage::Commands { .. } => {}
             // Folded into the library's copy, whose change is told.
             DaemonMessage::Head { .. } | DaemonMessage::Branches { .. } | DaemonMessage::Switched { .. } => {}
             DaemonMessage::Reachability { by, listening } if machine == Machine::HERE => {
@@ -1948,11 +1924,29 @@ impl Screen {
         for instance in every {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
         }
-        if let &Change::Thread { at, change } = change {
-            self.thread_changed(app, at, change);
-        }
-        self.standing_changed(app, change);
+        self.redraw_for(app, change);
         self.catch_up(app, true);
+    }
+
+    /// What the screen draws itself of a change: a thread followed, on the page or in a child's pane, the page, which
+    /// shows what the daemons offer, the names of models and the folder's Git standing, the list, which the scratch
+    /// folder groups, and the cards of a conversation's children, which name their models.
+    fn redraw_for(&mut self, app: &App, change: &Change) {
+        match *change {
+            Change::Thread { at, change } => self.thread_changed(app, at, change),
+            Change::Offers(_) => self.marks.page(app),
+            Change::Scratch(_) => self.list_changed(app),
+            Change::Models { .. } => {
+                self.name_models(app);
+                self.marks.page(app);
+            }
+            Change::Head(ref at) => self.head_changed(app, at),
+            Change::Branches(_) => {
+                self.page.notes.retain(|note| note != BRANCHES_LOADING);
+                self.marks.page(app);
+            }
+            _ => {}
+        }
     }
 
     /// What follows anything heard that may have changed the library's copy, a response to an asker aside: the shown
@@ -2206,25 +2200,16 @@ impl Screen {
 
     /// What the page and its waiting notes show of a folder's Git standing. The note that the folder is still
     /// switching goes once the copy no longer says it switches to the branch the page last showed.
-    fn standing_changed(&mut self, app: &App, change: &Change) {
-        match change {
-            Change::Head(at) => {
-                if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
-                    let switching = self.daemons.switching(at.machine, &at.folder);
-                    let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
-                    if let Some(note) = ended.map(still_switching) {
-                        self.page.notes.retain(|shown| *shown != note);
-                    }
-                    self.ask_branches_unknown();
-                }
-                self.marks.page(app);
+    fn head_changed(&mut self, app: &App, at: &FolderAt) {
+        if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
+            let switching = self.daemons.switching(at.machine, &at.folder);
+            let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
+            if let Some(note) = ended.map(still_switching) {
+                self.page.notes.retain(|shown| *shown != note);
             }
-            Change::Branches(_) => {
-                self.page.notes.retain(|note| note != BRANCHES_LOADING);
-                self.marks.page(app);
-            }
-            _ => {}
+            self.ask_branches_unknown();
         }
+        self.marks.page(app);
     }
 
     /// A thread waits while its folder moves to another branch, which would change under it, and in a new worktree

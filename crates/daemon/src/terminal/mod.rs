@@ -26,7 +26,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
 const READ_AT_ONCE: usize = 16 * 1024;
 
@@ -40,6 +40,7 @@ pub struct Terminals {
     groups: Groups,
     shell: Shell,
     next: Arc<AtomicU64>,
+    relays: Arc<watch::Sender<usize>>,
 }
 
 impl Terminals {
@@ -60,11 +61,14 @@ impl Terminals {
 
     fn running(shell: Shell) -> Self {
         let next = Arc::new(AtomicU64::new(first_name()));
-        Self { groups: Groups::default(), shell, next }
+        Self { groups: Groups::default(), shell, next, relays: Arc::default() }
     }
 
+    /// A terminal ended as the daemon stops writes its history only once its session has ended, so stopping waits for
+    /// that too.
     pub async fn stop(&self) {
         self.groups.stop().await;
+        let _ = self.relays.subscribe().wait_for(|relays| *relays == 0).await;
     }
 
     pub fn kill_now(&self) {
@@ -118,15 +122,31 @@ impl Terminals {
             }
             ending.close();
         });
-        let (relaying, groups) = (shared.clone(), self.groups.clone());
-        let relayed = std::thread::Builder::new()
-            .name("lithiumd-terminal".to_owned())
-            .spawn(move || relay(&relaying, pty.master, &wake, told, size, &groups));
+        let (relaying, groups, running) = (shared.clone(), self.groups.clone(), RunningRelay::new(&self.relays));
+        let relayed = std::thread::Builder::new().name("lithiumd-terminal".to_owned()).spawn(move || {
+            relay(&relaying, pty.master, &wake, told, size, &groups);
+            drop(running);
+        });
         if let Err(error) = relayed {
             shared.lock().ends = None;
             return Err(error);
         }
         Ok(Terminal { shared })
+    }
+}
+
+struct RunningRelay(Arc<watch::Sender<usize>>);
+
+impl RunningRelay {
+    fn new(relays: &Arc<watch::Sender<usize>>) -> Self {
+        relays.send_modify(|relays| *relays += 1);
+        Self(relays.clone())
+    }
+}
+
+impl Drop for RunningRelay {
+    fn drop(&mut self) {
+        self.0.send_modify(|relays| *relays -= 1);
     }
 }
 

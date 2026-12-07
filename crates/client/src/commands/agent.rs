@@ -12,16 +12,17 @@ impl Daemons {
         self.command(machine, ClientMessage::Models { agent }).map(drop)
     }
 
-    /// The commands and skills the agent offers in the folder, answered once.
-    pub fn list_commands(&self, at: FolderAt, agent: String) -> Result<Ticket, NotSent> {
+    /// The commands and skills the agent offers in the folder, held in [`Daemons::agent_commands`] once listed and
+    /// whenever the daemon lists them again.
+    pub fn list_commands(&self, at: FolderAt, agent: String) -> Result<(), NotSent> {
         let FolderAt { machine, folder } = at;
-        self.command(machine, ClientMessage::Commands { agent, folder })
+        self.tell(machine, ClientMessage::Commands { agent, folder })
     }
 
     /// Answered once the daemon's file of accounts holds the change, or refused when nothing changes. The accounts as
     /// changed are held in [`Daemons::offers`].
     pub fn change_account(&self, machine: Machine, change: AccountChange) -> Result<Ticket, NotSent> {
-        self.command(machine, ClientMessage::ChangeAccount { change })
+        self.command_read(machine, ClientMessage::ChangeAccount { change })
     }
 
     /// Kept on the machine and held, as the daemon tells it, in [`Daemons::offers`]. A writer whose agent cannot write
