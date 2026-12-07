@@ -2915,7 +2915,11 @@ impl Feature for List {
             | Change::Started(_)
             | Change::NotStarted
             | Change::NotReopened(_)
-            | Change::NotStopped { .. } => return false,
+            | Change::NotStopped { .. }
+            | Change::Offers(_)
+            | Change::Scratch(_)
+            | Change::Models { .. }
+            | Change::Commands { .. } => return false,
         }
         self.see();
         true

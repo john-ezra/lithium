@@ -7,6 +7,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt};
@@ -267,15 +268,11 @@ impl Chooser {
         self.draw(app);
     }
 
-    pub fn on(&self) -> Machine {
-        self.on
-    }
-
     pub fn agents(&self) -> &[String] {
         &self.agents
     }
 
-    pub fn listed(&mut self, app: &App, agent: &str) {
+    fn listed(&mut self, app: &App, agent: &str) {
         if self.agents.iter().any(|offered| offered == agent) {
             self.heard.insert(agent.to_owned());
             if let Some((agent, model)) = self.current().filter(|_| !self.placed) {
@@ -702,6 +699,16 @@ impl Feature for Chooser {
             }
             _ => {}
         }
+    }
+
+    /// A listing of an agent's models, while the view shows on its machine.
+    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let Change::Models { machine, agent } = change else { return false };
+        if *machine != self.on || !cx.model().has_keys() {
+            return false;
+        }
+        self.listed(app, agent);
+        true
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {

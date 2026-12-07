@@ -3,7 +3,7 @@
 
 #[cfg(doc)]
 use crate::daemons::Daemons;
-use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_protocol::{ItemId, ThreadEvent};
 
 /// Of the copy, by the part that changed.
@@ -32,6 +32,17 @@ pub enum Change {
     NotStopped { at: ThreadAt, task: u32 },
     /// The machine's scheduled tasks or its time zone, as its daemon last told them.
     Schedules(Machine),
+    /// What the machine's daemon offers: its agents, accounts, the choices it remembers, what a new thread starts on,
+    /// and its writer. Its scratch folder is told apart.
+    Offers(Machine),
+    /// The folder the machine's daemon keeps threads without a project in, or that it keeps none.
+    Scratch(Machine),
+    /// The daemon listed the agent's models. Told each time it lists them, whether or not the list differs, as a view
+    /// that asked waits for the listing.
+    Models { machine: Machine, agent: String },
+    /// The daemon listed the agent's commands and skills in the folder. Told each time it lists them, whether or not
+    /// the list differs, as a view that asked waits for the listing.
+    Commands { at: FolderAt, agent: String },
 }
 
 /// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as
