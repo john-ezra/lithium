@@ -17,6 +17,8 @@ pub enum Change {
     Project(ProjectAt),
     /// What the machine's daemon has on disk and does not list.
     NotLoaded(Machine),
+    /// The machine's scheduled tasks or its time zone, as its daemon last told them.
+    Schedules(Machine),
     /// Where the folder's Git checkout stands, or the branch it is switching to, or that it no longer is.
     Head(FolderAt),
     /// The branches the folder's repository lists, or why it lists none.
