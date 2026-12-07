@@ -40,7 +40,7 @@ pub enum Change {
     Gone(ThreadAt),
     /// How this machine's daemon may be reached by the group, as [`Daemons::reachability`] reads.
     Reachability,
-    /// The machine left the group. Its link was dropped, as the [`Daemons::next`] before told, and is not dialed again;
+    /// The machine left the group. Its link was dropped, as the [`Daemons::notice`] before told, and is not dialed again;
     /// it is known, by its name too, until [`Daemons::forget`].
     Went(Machine),
     /// This machine's daemon listed the group of machines again, as [`Daemons::machines_listed`] reads.

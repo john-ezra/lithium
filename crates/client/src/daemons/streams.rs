@@ -67,7 +67,7 @@ impl Daemons {
         read: impl FnMut(&mut Daemons, Ticket, Streamed<S::Item, S::Outcome>) -> Option<Response> + 'static,
     ) -> Result<Ticket, NotSent> {
         let stream = self.sent(machine, asked.into()).ok_or(NotSent::Down)?;
-        self.offers.change(machine, |_| ());
+        self.offers.know(machine);
         self.read_stream(machine, stream, None, reading, reader(read));
         Ok(Ticket::of(machine, stream))
     }
@@ -147,15 +147,22 @@ impl Daemons {
         let streams = streams.get(&machine);
         at.points().iter().all(|point| {
             let stream = daemon.and_then(|daemon| match point.source {
-                Source::Thread(id) => {
-                    daemon.following.get(&id).or_else(|| daemon.opening.get(&id)).or_else(|| daemon.reopening.get(&id))
-                }
-                Source::Workspace => daemon.workspace.as_ref(),
-                Source::Schedules => daemon.schedules.as_ref(),
+                Source::Thread(id) => Some(daemon.threads.get(&id)?.stream?.request),
+                Source::Workspace => daemon.workspace,
+                Source::Schedules => daemon.schedules,
             });
-            let following = stream.and_then(|stream| streams?.get(stream));
+            let following = stream.and_then(|stream| streams?.get(&stream));
             following.is_none_or(|following| following.folded.is_some_and(|folded| folded >= point.number))
         })
+    }
+
+    /// That what the stream says is told under its ticket from here, as it is now asked for.
+    pub(super) fn tell_stream(&self, machine: Machine, stream: RequestId) {
+        if let Some(following) =
+            self.streams.borrow_mut().get_mut(&machine).and_then(|streams| streams.get_mut(&stream))
+        {
+            following.told = true;
+        }
     }
 
     /// That the stream ends; until its end comes, what it says is read by nothing.

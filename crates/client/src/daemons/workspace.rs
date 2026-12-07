@@ -89,7 +89,7 @@ impl Daemons {
             not_loaded,
         } = workspace;
         self.daemon(machine);
-        self.list.change(|list| list.replace(machine, &projects, &threads));
+        self.list.relist(machine, &projects, &threads);
         self.changed.push_back(Change::List(machine));
         self.offer(machine, |offered| {
             offered.agent_names = agents;

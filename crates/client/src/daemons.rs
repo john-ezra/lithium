@@ -2,11 +2,11 @@
 //! the models its agents list, the group's machines, the Git standing of the folders asked about, the one copy of each
 //! thread followed, what was asked and awaits its answer, and what was sent that the daemon has yet to show it took.
 //! Everything sent to a daemon goes through here. Whenever its [`crate::inbox::Waker`] wakes the app, the app takes
-//! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed. A reply that
+//! what was heard through [`Daemons::notice`], on its own thread, which applies it and says what changed. A reply that
 //! says where its change took effect is held until the copy has folded that change in, so that what it answers is
 //! never told before the copy shows it.
 
-use crate::change::Change;
+use crate::change::{Change, ThreadChange};
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
@@ -16,6 +16,7 @@ use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
 use crate::response::{self, Response};
+use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{
@@ -37,9 +38,12 @@ use std::sync::Arc;
 use streams::Following;
 pub(crate) use streams::Reading;
 
+mod shown;
 mod streams;
 mod threads;
 mod workspace;
+
+pub use shown::{Page, Shown};
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -68,6 +72,9 @@ pub struct Daemons {
     went: VecDeque<Gone>,
     reachability: Option<Reachability>,
     machines_listed: Option<MachinesListed>,
+    shown: Shown,
+    /// Rises with everything heard.
+    revision: Revision,
 }
 
 #[derive(Default)]
@@ -75,17 +82,8 @@ struct Daemon {
     down: Option<Disconnected>,
     heads: HashMap<String, GitStanding>,
     branches: HashMap<String, BranchList>,
-    /// The copy of each thread something on screen draws from. Kept while the link is down, so that the next
-    /// connection is asked for each again.
-    followed: HashMap<ThreadId, ThreadCopy>,
-    /// Those the current connection follows, by the stream each copy folds in. Nothing about a thread is sent until its
-    /// connection follows it, as a daemon that came back on other state may have another conversation under the same
-    /// number.
-    following: HashMap<ThreadId, RequestId>,
-    /// The stream of each thread the app asked for that has yet to send it.
-    opening: HashMap<ThreadId, RequestId>,
-    /// The stream of each thread held that the connection opens again, which has yet to send it.
-    reopening: HashMap<ThreadId, RequestId>,
+    /// Each thread the app needs followed, by what is held of it and the current connection's stream of it.
+    threads: HashMap<ThreadId, Followed>,
     /// The current connection's stream of the workspace.
     workspace: Option<RequestId>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
@@ -105,6 +103,24 @@ struct Daemon {
     not_kept: HashMap<(ThreadId, SendId), String>,
     /// Why the daemon last did not edit or remove each message waiting.
     not_changed: HashMap<(ThreadId, ItemId), NotChanged>,
+}
+
+/// A thread the app needs followed: one it shows, one under it, or one something sent or typed for holds open.
+#[derive(Default)]
+struct Followed {
+    /// `None` until its stream first sends it. Kept while the link is down, so that the next connection is asked for it
+    /// again.
+    copy: Option<ThreadCopy>,
+    /// The current connection's stream of it. Nothing about the thread is sent until its stream has sent the thread,
+    /// as a daemon that came back on other state may have another conversation under the same number.
+    stream: Option<ThreadStream>,
+}
+
+#[derive(Clone, Copy)]
+struct ThreadStream {
+    request: RequestId,
+    /// Whether it has sent the thread, after which the copy folds in what it says.
+    opened: bool,
 }
 
 /// What the daemon did not do to a message waiting, and why.
@@ -141,6 +157,21 @@ pub enum NotReopened {
 }
 
 impl Daemon {
+    fn copy(&self, id: ThreadId) -> Option<&ThreadCopy> {
+        self.threads.get(&id)?.copy.as_ref()
+    }
+
+    /// Each thread a copy is held of.
+    fn held(&self) -> impl Iterator<Item = ThreadId> + '_ {
+        self.threads.iter().filter(|(_, followed)| followed.copy.is_some()).map(|(id, _)| *id)
+    }
+
+    /// The stream the thread's copy folds in, once it has sent the thread.
+    fn following(&self, id: ThreadId) -> Option<RequestId> {
+        let stream = self.threads.get(&id)?.stream?;
+        stream.opened.then_some(stream.request)
+    }
+
     /// A choice carried by a message the daemon took is from then what the thread runs on, so it is no longer held
     /// here.
     fn settle(&mut self, thread: ThreadId, holds: impl Fn(SendId) -> bool) {
@@ -258,25 +289,84 @@ enum Awaited {
 /// The one copy of a thread followed, with every event the daemon sends of it folded in once. Clones share it, so a
 /// view that holds one reads the thread as the daemon last told it.
 #[derive(Clone, Debug)]
-pub struct ThreadCopy(Rc<RefCell<Arc<Thread>>>);
+pub struct ThreadCopy(Rc<RefCell<HeldThread>>);
+
+#[derive(Debug)]
+struct HeldThread {
+    thread: Arc<Thread>,
+    revision: Revision,
+    /// Where the copy was last replaced whole, which no hint reaches back past.
+    whole: Revision,
+    /// Of each change since, the part of the thread it touched, the oldest let go first past [`HINTS`].
+    hints: VecDeque<(Revision, ThreadChange)>,
+}
+
+/// The most changes a view is told the parts of. A view draws again once per event, so it falls this far behind only
+/// where it did not show, and then it draws whole.
+const HINTS: usize = 256;
+
+/// What changed of a thread's copy since a view last drew from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Since {
+    Nothing,
+    /// The part of the thread each change touched, oldest first, so that a view draws only those again. A hint
+    /// saves drawing and never says more: everything is read from the copy.
+    Hints(Vec<ThreadChange>),
+    /// The copy was replaced whole, or changed more than the hints reach: drawn again whole.
+    Afresh,
+}
 
 impl ThreadCopy {
     fn new(thread: Thread) -> Self {
-        Self(Rc::new(RefCell::new(Arc::new(thread))))
+        let held = HeldThread {
+            thread: Arc::new(thread),
+            revision: Revision::default(),
+            whole: Revision::default(),
+            hints: VecDeque::new(),
+        };
+        Self(Rc::new(RefCell::new(held)))
     }
 
     /// The thread as it stands, which no later event changes. An event folded in while a snapshot is still held
     /// copies the thread, so one is read and let go rather than kept.
     pub fn read(&self) -> Arc<Thread> {
-        self.0.borrow().clone()
+        self.0.borrow().thread.clone()
     }
 
-    fn change(&self, change: impl FnOnce(&mut Thread)) {
-        change(Arc::make_mut(&mut self.0.borrow_mut()));
+    pub fn revision(&self) -> Revision {
+        self.0.borrow().revision
+    }
+
+    /// Of a view that last drew from the copy at `drawn`.
+    pub fn since(&self, drawn: Revision) -> Since {
+        let held = self.0.borrow();
+        if drawn == held.revision {
+            return Since::Nothing;
+        }
+        let reached = held.hints.front().map_or(held.revision, |(oldest, _)| *oldest);
+        if drawn > held.revision || drawn < held.whole || drawn.next() < reached {
+            return Since::Afresh;
+        }
+        Since::Hints(held.hints.iter().filter(|(at, _)| *at > drawn).map(|(_, hint)| *hint).collect())
+    }
+
+    fn change(&self, hint: ThreadChange, change: impl FnOnce(&mut Thread)) {
+        let mut held = self.0.borrow_mut();
+        change(Arc::make_mut(&mut held.thread));
+        held.revision.bump();
+        let at = held.revision;
+        if held.hints.len() == HINTS {
+            held.hints.pop_front();
+        }
+        held.hints.push_back((at, hint));
     }
 
     fn replace(&self, thread: &Thread) {
-        self.change(|held| held.clone_from(thread));
+        let mut held = self.0.borrow_mut();
+        Arc::make_mut(&mut held.thread).clone_from(thread);
+        held.revision.bump();
+        held.whole = held.revision;
+        held.hints.clear();
     }
 }
 
@@ -360,36 +450,59 @@ impl DaemonOffer {
 
 /// What each machine's daemon offers. Clones share it, so a view that holds one reads what the daemon last said.
 #[derive(Clone, Debug, Default)]
-pub struct Offers(Rc<RefCell<HashMap<Machine, DaemonOffer>>>);
+pub struct Offers(Rc<RefCell<HeldOffers>>);
+
+#[derive(Debug, Default)]
+struct HeldOffers {
+    of: HashMap<Machine, DaemonOffer>,
+    revision: Revision,
+}
 
 impl Offers {
     /// `None` until anything is known of the machine's daemon.
     pub fn of(&self, machine: Machine) -> Option<DaemonOffer> {
-        self.0.borrow().get(&machine).cloned()
+        self.0.borrow().of.get(&machine).cloned()
     }
 
     /// Of the machine's daemon, as it last listed them.
     pub fn accounts(&self, machine: Machine) -> Vec<Account> {
-        self.0.borrow().get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
+        self.0.borrow().of.get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
     }
 
     /// Whether `folder` is the machine's daemon's scratch folder, the project of threads without one.
     pub fn is_scratch(&self, machine: Machine, folder: &str) -> bool {
-        self.0.borrow().get(&machine).is_some_and(|offer| offer.scratch.as_deref() == Some(folder))
+        self.0.borrow().of.get(&machine).is_some_and(|offer| offer.scratch.as_deref() == Some(folder))
     }
 
     /// Whether the machine's daemon lets the user choose the agent's model and settings.
     pub fn chooses(&self, machine: Machine, agent: &str) -> bool {
-        self.0.borrow().get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
+        self.0.borrow().of.get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
     }
 
     /// Whether `folder` is the one the machine's daemon keeps threads without a project in.
     pub(crate) fn scratch_is(&self, machine: Machine, folder: &str) -> bool {
-        self.0.borrow().get(&machine).and_then(|offer| offer.scratch.as_deref()) == Some(folder)
+        self.0.borrow().of.get(&machine).and_then(|offer| offer.scratch.as_deref()) == Some(folder)
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.0.borrow().revision
+    }
+
+    fn forget(&self, machine: Machine) {
+        let mut held = self.0.borrow_mut();
+        held.of.remove(&machine);
+        held.revision.bump();
+    }
+
+    /// Known from here, with nothing offered until its daemon says.
+    fn know(&self, machine: Machine) {
+        self.0.borrow_mut().of.entry(machine).or_default();
     }
 
     fn change<T>(&self, machine: Machine, change: impl FnOnce(&mut DaemonOffer) -> T) -> T {
-        change(self.0.borrow_mut().entry(machine).or_default())
+        let mut held = self.0.borrow_mut();
+        held.revision.bump();
+        change(held.of.entry(machine).or_default())
     }
 }
 
@@ -442,6 +555,8 @@ impl Daemons {
             went: VecDeque::new(),
             reachability: None,
             machines_listed: None,
+            shown: Shown::default(),
+            revision: Revision::default(),
         };
         for machine in daemons.machines.all() {
             daemons.follow_workspace(machine);
@@ -460,10 +575,24 @@ impl Daemons {
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
     }
 
+    /// Of everything the library holds, which rises with anything heard: a view that draws from more than a part with a
+    /// revision of its own draws again where this moved.
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
     /// The oldest thing heard that waits, applied, or `None` once what waited at the first call since the last `None`
-    /// is all taken; anything heard after that first call wakes the app again. `shown` is the thread on screen, which a
-    /// connection that came back is asked for first.
-    pub fn next(&mut self, shown: Option<ThreadAt>) -> Option<Notice> {
+    /// is all taken; anything heard after that first call wakes the app again. A connection that came back is asked
+    /// for the thread the page shows first.
+    pub fn notice(&mut self) -> Option<Notice> {
+        let notice = self.take();
+        if notice.is_some() {
+            self.revision.bump();
+        }
+        notice
+    }
+
+    fn take(&mut self) -> Option<Notice> {
         loop {
             if let Some(Gone { machine, disconnected, dropped }) = self.went.pop_front() {
                 return Some(Notice::Dropped { machine, disconnected, dropped });
@@ -475,6 +604,7 @@ impl Daemons {
                 return Some(notice);
             }
             let (machine, heard) = self.inbox.take()?;
+            self.revision.bump();
             // Heard of a link that ended as its machine was forgotten.
             if !self.machines.has(machine) {
                 continue;
@@ -490,7 +620,8 @@ impl Daemons {
                 }
                 Heard::Reconnected => {
                     self.reconnected(machine);
-                    self.follow_again(machine, shown.filter(|shown| shown.machine == machine).map(|shown| shown.id));
+                    let first = self.shown.page.thread().filter(|shown| shown.machine == machine).map(|shown| shown.id);
+                    self.follow_again(machine, first);
                     self.ask_start(machine);
                     self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
@@ -675,7 +806,7 @@ impl Daemons {
 
     fn awaiting(&self, machine: Machine, message: ClientMessage, asked: Asked) -> Option<RequestId> {
         let id = self.sent(machine, message)?;
-        self.offers.change(machine, |_| ());
+        self.offers.know(machine);
         self.asked.borrow_mut().entry(machine).or_default().insert(id, asked);
         Some(id)
     }
@@ -686,7 +817,7 @@ impl Daemons {
     }
 
     fn daemon(&mut self, machine: Machine) -> &mut Daemon {
-        self.offers.change(machine, |_| ());
+        self.offers.know(machine);
         self.each.entry(machine).or_default()
     }
 
@@ -755,9 +886,10 @@ impl Daemons {
         let daemon = self.daemon(machine);
         let retrying = disconnected.retrying;
         daemon.down = Some(disconnected);
-        daemon.following.clear();
-        daemon.opening.clear();
-        daemon.reopening.clear();
+        daemon.threads.retain(|_, followed| {
+            followed.stream = None;
+            followed.copy.is_some()
+        });
         (daemon.workspace, daemon.schedules) = (None, None);
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
         daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
@@ -839,33 +971,29 @@ impl Daemons {
 
     /// As [`ThreadCopy::read`].
     pub fn thread(&self, id: ThreadAt) -> Option<Arc<Thread>> {
-        Some(self.each.get(&id.machine)?.followed.get(&id.id)?.read())
+        Some(self.each.get(&id.machine)?.copy(id.id)?.read())
     }
 
     /// For a view that reads the thread for as long as it shows it.
     pub fn copy(&self, id: ThreadAt) -> Option<ThreadCopy> {
-        self.each.get(&id.machine)?.followed.get(&id.id).cloned()
+        self.each.get(&id.machine)?.copy(id.id).cloned()
     }
 
     fn hold(&mut self, id: ThreadAt, thread: Thread) {
         let started_by = thread.started_by;
-        self.daemon(id.machine).followed.insert(id.id, ThreadCopy::new(thread));
+        self.daemon(id.machine).threads.entry(id.id).or_default().copy = Some(ThreadCopy::new(thread));
         self.unsent.read(id, started_by);
     }
 
     /// Every thread a copy is held of.
     pub fn followed(&self) -> Vec<ThreadAt> {
-        let held = self
-            .each
-            .iter()
-            .flat_map(|(machine, daemon)| daemon.followed.keys().map(|id| ThreadAt::new(*machine, *id)));
+        let held = self.each.iter().flat_map(|(machine, daemon)| daemon.held().map(|id| ThreadAt::new(*machine, id)));
         held.collect()
     }
 
     /// The threads of the machine a copy is held of, by number.
     pub fn held_on(&self, machine: Machine) -> Vec<ThreadId> {
-        let mut held: Vec<ThreadId> =
-            self.each.get(&machine).map(|daemon| daemon.followed.keys().copied().collect()).unwrap_or_default();
+        let mut held: Vec<ThreadId> = self.each.get(&machine).map(|daemon| daemon.held().collect()).unwrap_or_default();
         held.sort_by_key(|id| id.0);
         held
     }
@@ -878,7 +1006,7 @@ impl Daemons {
         let another = daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
         let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
-        let held = daemon.followed.remove(&id.id);
+        let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
         let Draft { text, files: typed_files, contexts: typed_contexts, edit } = self.unsent.remove(id);
         let mut texts = Vec::new();
         let (mut files, mut contexts) = (Vec::new(), Vec::new());
@@ -906,8 +1034,16 @@ impl Daemons {
             };
             self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
         }
-        if let Some(NotReopened::Another(thread)) = another {
-            self.hold(id, *thread);
+        match another {
+            Some(NotReopened::Another(thread)) => {
+                self.hold(id, *thread);
+                self.daemon(id.machine).threads.entry(id.id).or_default().stream = stream;
+            }
+            _ => {
+                if let Some(stream) = stream {
+                    self.leave_stream(id.machine, stream.request);
+                }
+            }
         }
         held
     }
@@ -1433,7 +1569,7 @@ impl Daemons {
         self.unsent.forget_machine(machine);
         self.grouping.forget(machine);
         self.each.remove(&machine);
-        self.offers.0.borrow_mut().remove(&machine);
+        self.offers.forget(machine);
         self.models.forget(machine);
         self.commands.retain(|(at, _), _| at.machine != machine);
         self.schedules.forget(machine);

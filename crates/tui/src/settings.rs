@@ -619,6 +619,27 @@ impl Feature for Settings {
         named.then(|| crate::keys::entry_of(command).hint)
     }
 
+    /// Asks for the models of what it names while it shows, as only those are named, and a provider may start its
+    /// program to list them: the writer's agent on the page's machine, and each project's default agent. It draws
+    /// from more than any one part, so the screen draws it again whenever anything moved.
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        if !cx.model().has_keys() {
+            return false;
+        }
+        let on = cx.model().on();
+        let writer = cx.model().offered(on).and_then(|offered| Some(offered.writer?.writer.agent));
+        let list = cx.daemons().thread_list().read();
+        let defaults = list.projects.iter().filter_map(|(at, project)| {
+            let agent = project.defaults.model.as_ref()?.agent.clone();
+            Some((at.machine, agent))
+        });
+        let named: Vec<(Machine, String)> = writer.map(|agent| (on, agent)).into_iter().chain(defaults).collect();
+        for (machine, agent) in named {
+            cx.daemons().ask_models(machine, agent);
+        }
+        false
+    }
+
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         let listed = cx.model().listed();
         match (command, listed) {

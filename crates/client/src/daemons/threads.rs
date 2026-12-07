@@ -3,7 +3,7 @@
 //! earlier one is left once a later one opens.
 
 use super::streams::{Reading, reader};
-use super::{Daemons, NotReopened, NotSent, SubmittedMessage, ThreadCopy, Ticket};
+use super::{Daemons, Followed, NotReopened, NotSent, SubmittedMessage, ThreadCopy, ThreadStream, Ticket};
 use crate::catch_up::same;
 use crate::change::{Change, ThreadChange};
 use crate::link::Opened;
@@ -117,31 +117,54 @@ impl Daemons {
     fn reopen(&mut self, id: ThreadAt) {
         let asked = request::Open { thread: id.id };
         if let Ok(ticket) = self.follow_thread(id.machine, asked, Opening::Again(id.id), false) {
-            self.daemon(id.machine).reopening.insert(id.id, RequestId(ticket.request));
+            let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
+            self.daemon(id.machine).threads.entry(id.id).or_default().stream = Some(stream);
         }
     }
 
-    /// The ticket of the thread's opening, asked now or before. `None` where it could not be asked.
+    /// The ticket of the thread's opening, asked now or before, by the app or by the library as it follows what the app
+    /// shows. `None` where it could not be asked.
     pub fn open(&mut self, id: ThreadAt) -> Option<Ticket> {
-        if let Some(stream) = self.each.get(&id.machine).and_then(|daemon| daemon.opening.get(&id.id)) {
-            return Some(Ticket::of(id.machine, *stream));
+        if let Some(stream) = self.opening(id) {
+            self.tell_stream(id.machine, stream);
+            return Some(Ticket::of(id.machine, stream));
         }
+        self.ask_open(id, true)
+    }
+
+    /// The stream of a thread asked for that has yet to send it.
+    fn opening(&self, id: ThreadAt) -> Option<RequestId> {
+        let followed = self.each.get(&id.machine)?.threads.get(&id.id)?;
+        let stream = followed.stream.filter(|stream| !stream.opened && followed.copy.is_none())?;
+        Some(stream.request)
+    }
+
+    /// Whether the thread is followed, or asked for: held by the current connection, or on its way.
+    pub(super) fn asked_for(&self, id: ThreadAt) -> bool {
+        self.each
+            .get(&id.machine)
+            .and_then(|daemon| daemon.threads.get(&id.id))
+            .is_some_and(|followed| followed.stream.is_some())
+    }
+
+    pub(super) fn ask_open(&mut self, id: ThreadAt, told: bool) -> Option<Ticket> {
         if !self.up(id.machine) {
             return None;
         }
         self.daemon(id.machine);
-        let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, Opening::Open, true).ok()?;
-        self.daemon(id.machine).opening.insert(id.id, RequestId(ticket.request));
+        let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, Opening::Open, told).ok()?;
+        let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
+        self.daemon(id.machine).threads.entry(id.id).or_default().stream = Some(stream);
         Some(ticket)
     }
 
     /// Of a thread the link opened before the app began, whose stream the app reads from here on.
     pub fn follow(&mut self, id: ThreadAt, Opened { thread, stream, number }: Opened) -> ThreadCopy {
-        let daemon = self.daemon(id.machine);
-        daemon.following.insert(id.id, stream);
         let started_by = thread.started_by;
         let copy = ThreadCopy::new(thread);
-        daemon.followed.insert(id.id, copy.clone());
+        let followed =
+            Followed { copy: Some(copy.clone()), stream: Some(ThreadStream { request: stream, opened: true }) };
+        self.daemon(id.machine).threads.insert(id.id, followed);
         self.unsent.read(id, started_by);
         let read = reader(thread_reader(None, Some(id.id)));
         self.read_stream(id.machine, stream, Some(number), Reading { told: false, held: true }, read);
@@ -150,15 +173,15 @@ impl Daemons {
 
     /// Whether the current connection follows the thread.
     pub fn follows(&self, id: ThreadAt) -> bool {
-        self.each.get(&id.machine).is_some_and(|daemon| daemon.following.contains_key(&id.id))
+        self.each.get(&id.machine).is_some_and(|daemon| daemon.following(id.id).is_some())
     }
 
-    /// No longer drawn from: its stream ends, where the current connection follows it.
-    pub fn leave(&mut self, id: ThreadAt) {
+    /// No longer drawn from: its copy goes, and its stream ends where the current connection follows it.
+    pub(super) fn leave(&mut self, id: ThreadAt) {
         let Some(daemon) = self.each.get_mut(&id.machine) else { return };
-        daemon.followed.remove(&id.id);
-        if let Some(stream) = daemon.following.remove(&id.id) {
-            self.leave_stream(id.machine, stream);
+        let stream = daemon.threads.remove(&id.id).and_then(|followed| followed.stream);
+        if let Some(stream) = stream {
+            self.leave_stream(id.machine, stream.request);
         }
     }
 
@@ -166,8 +189,10 @@ impl Daemons {
     /// message.
     fn unopened(&mut self, machine: Machine, stream: RequestId) -> Option<(ThreadId, Option<SubmittedMessage>)> {
         let daemon = self.daemon(machine);
-        daemon.opening.retain(|_, opening| *opening != stream);
-        daemon.reopening.retain(|_, reopening| *reopening != stream);
+        daemon.threads.retain(|_, followed| {
+            followed.stream = followed.stream.filter(|asked| asked.request != stream);
+            followed.copy.is_some() || followed.stream.is_some()
+        });
         daemon.side_chats.remove(&stream)
     }
 
@@ -175,12 +200,13 @@ impl Daemons {
     fn opened(&mut self, machine: Machine, stream: RequestId, opening: Opening, thread: Thread) -> Option<Response> {
         let side_chat = self.unopened(machine, stream);
         let id = ThreadAt::new(machine, thread.id);
-        if let Some(earlier) = self.daemon(machine).following.insert(thread.id, stream) {
-            self.leave_stream(machine, earlier);
+        let followed = self.daemon(machine).threads.entry(thread.id).or_default();
+        if let Some(earlier) = followed.stream.replace(ThreadStream { request: stream, opened: true }) {
+            self.leave_stream(machine, earlier.request);
         }
         let daemon = self.daemon(machine);
         if let Opening::Again(_) = opening
-            && let Some(held) = daemon.followed.get(&thread.id)
+            && let Some(held) = daemon.copy(thread.id)
         {
             if !same(&held.read(), &thread) {
                 daemon.not_reopened.insert(thread.id, NotReopened::Another(Box::new(thread)));
@@ -190,15 +216,13 @@ impl Daemons {
             held.replace(&thread);
             daemon.settle(thread.id, |send_id| thread.holds(send_id));
             self.resend(id);
+            self.boxes_take(id, ThreadChange::Reopened);
             self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Reopened });
             return None;
         }
-        match daemon.followed.get(&thread.id) {
+        match daemon.copy(thread.id) {
             Some(held) => held.replace(&thread),
-            None => {
-                daemon.followed.insert(thread.id, ThreadCopy::new(thread.clone()));
-                self.unsent.read(id, thread.started_by);
-            }
+            None => self.hold(id, thread.clone()),
         }
         if let Opening::Start = opening {
             self.unsent.carry_new(id);
@@ -246,13 +270,14 @@ impl Daemons {
     /// The thread whole again, sent in place of the events the connection fell too far behind to be sent.
     fn replaced(&mut self, machine: Machine, stream: RequestId, thread: &Thread) {
         let Some(daemon) = self.each.get_mut(&machine) else { return };
-        if daemon.following.get(&thread.id) != Some(&stream) {
+        if daemon.following(thread.id) != Some(stream) {
             return;
         }
-        let Some(held) = daemon.followed.get(&thread.id) else { return };
+        let Some(held) = daemon.copy(thread.id) else { return };
         held.replace(thread);
         daemon.settle(thread.id, |send_id| thread.holds(send_id));
         let at = ThreadAt::new(machine, thread.id);
+        self.boxes_take(at, ThreadChange::Whole);
         self.changed.push_back(Change::Thread { at, change: ThreadChange::Whole });
     }
 
@@ -263,13 +288,15 @@ impl Daemons {
         if let ThreadEvent::MessageWaiting { send_id: Some(taken), .. } = event {
             daemon.settle(thread, |send_id| send_id == *taken);
         }
-        if daemon.following.get(&thread) != Some(&stream) {
+        if daemon.following(thread) != Some(stream) {
             return;
         }
-        if let Some(held) = daemon.followed.get(&thread) {
-            held.change(|held| held.apply(event));
+        if let Some(held) = daemon.copy(thread) {
+            let change = ThreadChange::of(event);
+            held.change(change, |held| held.apply(event));
             let at = ThreadAt::new(machine, thread);
-            self.changed.push_back(Change::Thread { at, change: ThreadChange::of(event) });
+            self.boxes_take(at, change);
+            self.changed.push_back(Change::Thread { at, change });
         }
     }
 
@@ -277,13 +304,14 @@ impl Daemons {
     /// whose stream ended otherwise is opened again, as one a dropped link took, so the copy goes on following it.
     fn thread_ended(&mut self, machine: Machine, stream: RequestId, thread: ThreadId, end: &Ended<()>) {
         let Some(daemon) = self.each.get_mut(&machine) else { return };
-        if daemon.following.get(&thread) != Some(&stream) {
+        if daemon.following(thread) != Some(stream) {
             return;
         }
-        daemon.following.remove(&thread);
+        let Some(followed) = daemon.threads.get_mut(&thread) else { return };
+        followed.stream = None;
         if let Ended::Deleted = end {
             self.changed.push_back(Change::Gone(ThreadAt::new(machine, thread)));
-        } else if daemon.followed.contains_key(&thread) {
+        } else if followed.copy.is_some() {
             self.reopen(ThreadAt::new(machine, thread));
         }
     }

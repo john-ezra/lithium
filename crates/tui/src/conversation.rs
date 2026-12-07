@@ -20,9 +20,9 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
-use lithium_client::change::{Change, ThreadChange};
+use lithium_client::change::ThreadChange;
 use lithium_client::comments;
-use lithium_client::daemons::{ThreadCopy, Ticket};
+use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
     Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
     TaskStatus, Thread, ThreadId, Todo,
@@ -30,6 +30,7 @@ use lithium_client::data::{
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
+use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -142,6 +143,10 @@ pub struct Conversation {
     items: HashMap<ItemId, ItemDisplay>,
     /// The first `drawn` of the thread's items, in order, have been given a way to show.
     drawn: usize,
+    /// Of the copy, as the conversation last drew from it.
+    drawn_at: Revision,
+    /// Of the names its children's cards show, as they were last drawn.
+    named_at: (Revision, Revision),
     /// Only a rewind changes it.
     at: HashMap<ItemId, usize>,
     runs: Vec<Run>,
@@ -251,6 +256,8 @@ impl Conversation {
                 column,
                 items: HashMap::new(),
                 drawn: 0,
+                drawn_at: Revision::default(),
+                named_at: Default::default(),
                 at: HashMap::new(),
                 runs: Vec::new(),
                 run_lines: HashMap::new(),
@@ -330,8 +337,9 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    pub fn set_children(&mut self, app: &App, children: ChildLocator) {
-        self.children = children;
+    /// The cards draw again, as they name the machine and the model each child runs on.
+    fn name_children(&mut self, app: &App) {
+        self.named_at = self.children.revision();
         if self.marked.is_some_and(|mark| !self.marks().contains(&mark)) {
             self.mark(app, None);
         }
@@ -478,6 +486,7 @@ impl Conversation {
     }
 
     fn draw_afresh(&mut self, app: &App) {
+        self.drawn_at = self.thread.revision();
         self.width = self.room.width();
         self.column.clear();
         self.steps.afresh();
@@ -524,22 +533,36 @@ impl Conversation {
     }
 
     /// The thread's copy already holds the change.
-    fn draw_change(&mut self, app: &App, change: ThreadChange) {
-        if let ThreadChange::Rewound(_) = change {
+    /// What changed of the copy since it last drew, drawn: only the items, cards, and setup each change touched, as a
+    /// reply streams in many small pieces, and the rest from the whole thread.
+    fn draw_since(&mut self, app: &App) {
+        let hints = match self.thread.since(self.drawn_at) {
+            Since::Nothing => return,
+            Since::Afresh => return self.show(app, self.thread.clone()),
+            Since::Hints(hints) => hints,
+        };
+        self.drawn_at = self.thread.revision();
+        if hints.iter().any(|hint| matches!(hint, ThreadChange::Rewound(_))) {
             self.marked = None;
             self.draw_afresh(app);
             return;
         }
         self.add_new(app);
-        match change {
-            ThreadChange::Item(item) | ThreadChange::Answered(item) => self.draw(app, item),
-            ThreadChange::Setup => {
-                if let Some(setup) = self.open_setup() {
-                    self.draw(app, setup);
-                }
+        let (mut items, mut cards) = (Vec::new(), Vec::new());
+        for hint in hints {
+            match hint {
+                ThreadChange::Item(item) | ThreadChange::Answered(item) => items.push(item),
+                ThreadChange::Setup => items.extend(self.open_setup()),
+                ThreadChange::Task(task) => cards.push(task),
+                _ => {}
             }
-            ThreadChange::Task(task) => self.draw_card(app, task),
-            _ => {}
+        }
+        let (mut drawn, mut carded) = (HashSet::new(), HashSet::new());
+        for item in items.into_iter().filter(|item| drawn.insert(*item)) {
+            self.draw(app, item);
+        }
+        for task in cards.into_iter().filter(|task| carded.insert(*task)) {
+            self.draw_card(app, task);
         }
         self.follow_asking(app);
         self.lay_out(app);
@@ -2388,13 +2411,15 @@ impl Feature for Conversation {
         }
     }
 
-    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let &Change::Thread { at, change } = change else { return false };
-        if at != ThreadAt::new(cx.model().on(), self.thread.read().id) {
-            return false;
+    fn refresh(&mut self, app: &App, _: &mut dyn Context) -> bool {
+        let (moved, named) = (self.thread.revision() != self.drawn_at, self.children.revision() != self.named_at);
+        if moved {
+            self.draw_since(app);
         }
-        self.draw_change(app, change);
-        true
+        if named {
+            self.name_children(app);
+        }
+        moved || named
     }
 
     fn heard(&mut self, app: &App, _: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {

@@ -4,6 +4,7 @@
 
 use crate::daemons::{Offers, Ticket};
 use crate::machine::{Machine, ProjectAt};
+use crate::revision::Revision;
 use lithium_protocol::ProjectRepository;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ struct Record {
     named: HashMap<String, Repository>,
     /// The request last asked of each machine, since an answer to an earlier one may come after it.
     asked: HashMap<Machine, Ticket>,
+    revision: Revision,
 }
 
 impl Grouping {
@@ -68,6 +70,7 @@ impl Grouping {
             return;
         }
         record.asked.remove(&machine);
+        record.revision.bump();
         record.repositories.retain(|at, _| at.machine != machine);
         for ProjectRepository { project, repository } in projects {
             let Some(repository) = repository else { continue };
@@ -81,5 +84,11 @@ impl Grouping {
         let mut record = self.record.borrow_mut();
         record.repositories.retain(|at, _| at.machine != machine);
         record.asked.remove(&machine);
+        record.revision.bump();
+    }
+
+    /// Of which projects are of one repository, and of the folder each machine keeps threads without one in.
+    pub fn revision(&self) -> (Revision, Revision) {
+        (self.record.borrow().revision, self.offers.revision())
     }
 }

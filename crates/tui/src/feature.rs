@@ -64,8 +64,16 @@ pub trait Feature {
     fn heard(&mut self, _app: &App, _ticket: Ticket, _machine: Machine, _answer: Answer, _cx: &mut dyn Context) {}
 
     /// What changed of the library's copy, offered to every feature there is, whether or not it shows. Says whether
-    /// what the feature shows changed with it, which is then drawn again; most changes are of something else.
+    /// what the feature shows changed with it, which is then drawn again; most changes are of something else. Being
+    /// replaced by [`Feature::refresh`], feature by feature.
     fn changed(&mut self, _app: &App, _change: &Change, _cx: &mut dyn Context) -> bool {
+        false
+    }
+
+    /// Asked of every feature there is, whether or not it shows, before the screen draws, so that it draws again what
+    /// moved of what it draws from, as the revision it last drew from says, however it moved and whatever else did.
+    /// Says whether it drew, which is then shown. Nothing tells a feature what changed.
+    fn refresh(&mut self, _app: &App, _cx: &mut dyn Context) -> bool {
         false
     }
 }

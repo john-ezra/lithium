@@ -1,4 +1,4 @@
-//! What the links hear waits here until the app's own thread takes it through [`crate::daemons::Daemons::next`], which
+//! What the links hear waits here until the app's own thread takes it through [`crate::daemons::Daemons::notice`], which
 //! applies it there. The links run on the library's thread and only ever wake the app, so what the app reads changes
 //! only while it is inside that call, and never while it draws.
 
@@ -14,7 +14,7 @@ const CAPACITY: usize = 4096;
 pub trait Waker: Send + Sync {
     /// Called on the library's thread, holding nothing of the library's, when something is heard and no wake the app
     /// has yet to act on stands for it. It must return at once and call nothing of the library's; the app then calls
-    /// [`crate::daemons::Daemons::next`] on its own thread until it answers `None`. Answers whether the wake reached
+    /// [`crate::daemons::Daemons::notice`] on its own thread until it answers `None`. Answers whether the wake reached
     /// the app; one that did not is tried again with the next thing heard.
     fn wake(&self) -> bool;
 }

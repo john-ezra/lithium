@@ -125,7 +125,7 @@ impl Client {
 
     /// What is heard already, if anything.
     fn taken(&mut self) -> Option<Notice> {
-        let notice = self.daemons.next(None)?;
+        let notice = self.daemons.notice()?;
         if let Notice::Changed(change) = &notice {
             self.changes.push(change.clone());
         }

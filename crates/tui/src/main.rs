@@ -18,7 +18,6 @@ mod details;
 mod dialog;
 mod dialogs;
 mod diff_view;
-mod family;
 mod feature;
 mod find;
 mod fit;

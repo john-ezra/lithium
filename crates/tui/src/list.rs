@@ -7,7 +7,6 @@ use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, AnchoredPopup, Layer};
-use crate::family::Family;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
@@ -18,18 +17,19 @@ use crate::limits::duration;
 use crate::not_loaded;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_client::change::Change;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{
     Action, FolderListing, Head, OrganizeAction, Project, ProjectId, PullRequestBadge, PullRequestStanding,
     RemovableWorktree, SendId, Thread, ThreadId, ThreadPlace, ThreadState, ThreadSummary, UncommittedCounts,
 };
+use lithium_client::family::Family;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
+use lithium_client::revision::Revision;
 use lithium_client::thread_list::{ListCopy, ThreadList};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -146,6 +146,8 @@ pub struct List {
     /// The rows and the cursor's thread as last drawn or changed, which a change to the copy is placed against, as the
     /// copy no longer holds what it changed from.
     seen: Seen,
+    /// Of the copy, the times it was listed anew, and the grouping, as the list last placed its cursor against them.
+    seen_at: (Revision, Vec<Revision>, (Revision, Revision)),
     grouping: Grouping,
     /// Else a project's folder shows only while it has active threads or a new thread is being started in it.
     every_project: bool,
@@ -182,8 +184,6 @@ enum Chosen {
     Nothing,
     /// Where it stood, which tells a thread settled or archived just now from one that already was.
     Thread(ThreadAt, ThreadPlace),
-    /// The projects of its group, which tell whether one that left took the row with it.
-    Projects(Vec<ProjectAt>),
 }
 
 struct Deletion {
@@ -606,6 +606,7 @@ impl List {
             keys_margin,
             copy: daemons.thread_list(),
             seen: Seen::default(),
+            seen_at: Default::default(),
             grouping: daemons.grouping(),
             every_project: false,
             cursor: None,
@@ -727,23 +728,23 @@ impl List {
         };
     }
 
-    fn summary_changed(&mut self, id: ThreadAt) {
+    /// The cursor against the rows as last seen, once the copy moved: it stays on a row that still shows, and else goes
+    /// to the nearest that does, after it first. A thread parked, settled or archived since, gives way to the next
+    /// active thread of its section.
+    fn place(&mut self) {
+        self.regrouped();
         let Some(cursor) = self.cursor else { return };
         let list = self.copy.read();
-        let Some(place) = list.threads.get(&id).map(|thread| thread.place) else {
-            let before = std::mem::take(&mut self.seen.rows);
-            return self.leave_in(Spot::Thread(id), &before);
-        };
-        let held = match self.seen.chosen {
-            Chosen::Thread(chosen, held) if chosen == id => Some(held),
-            _ => None,
+        let parked = match (cursor, &self.seen.chosen) {
+            (Spot::Thread(id), Chosen::Thread(chosen, held)) if *chosen == id => {
+                list.threads.get(&id).is_some_and(|thread| {
+                    (held.settled.is_none() && thread.place.settled.is_some())
+                        || (held.archived.is_none() && thread.place.archived.is_some())
+                })
+            }
+            _ => false,
         };
         let (before, after) = (std::mem::take(&mut self.seen.rows), self.order());
-        let parked = cursor == Spot::Thread(id)
-            && held.is_some_and(|held| {
-                (held.settled.is_none() && place.settled.is_some())
-                    || (held.archived.is_none() && place.archived.is_some())
-            });
         if !parked && after.contains(&cursor) {
             return;
         }
@@ -759,15 +760,6 @@ impl List {
         self.cursor = next.or_else(|| before[..at].iter().rev().find(shown)).copied();
     }
 
-    fn project_changed(&mut self, id: ProjectAt) {
-        let Some(cursor) = self.cursor.filter(|_| !self.copy.read().projects.contains_key(&id)) else { return };
-        let took = matches!(&self.seen.chosen, Chosen::Projects(members) if members.contains(&id));
-        if took && !self.order().contains(&cursor) {
-            let before = std::mem::take(&mut self.seen.rows);
-            self.leave_in(cursor, &before);
-        }
-    }
-
     /// The rows as they stand, for a change to the copy to be placed against.
     fn see(&mut self) {
         let list = self.copy.read();
@@ -780,19 +772,7 @@ impl List {
             Some(Spot::Thread(at)) => {
                 list.threads.get(&at).map_or(Chosen::Nothing, |thread| Chosen::Thread(at, thread.place))
             }
-            Some(Spot::Project(key)) => match self.group(list, key) {
-                Some(group) => Chosen::Projects(group.members().iter().map(|(at, _)| *at).collect()),
-                None => Chosen::Nothing,
-            },
-            Some(Spot::Settled) | None => Chosen::Nothing,
-        }
-    }
-
-    fn leave_in(&mut self, spot: Spot, order: &[Spot]) {
-        if self.cursor == Some(spot) {
-            let at = order.iter().position(|row| *row == spot);
-            let next = at.and_then(|at| order.get(at + 1).or_else(|| order.get(at.checked_sub(1)?)));
-            self.cursor = next.copied();
+            Some(Spot::Project(_) | Spot::Settled) | None => Chosen::Nothing,
         }
     }
 
@@ -1166,8 +1146,10 @@ impl List {
 
     /// The grouping changed, so a project chosen alone may have joined its repository's group.
     fn regrouped(&mut self) {
-        if let Some(Spot::Project(GroupKey::Own(chosen))) = self.cursor {
-            self.cursor = self.key_of(chosen).map(Spot::Project);
+        if let Some(Spot::Project(GroupKey::Own(chosen))) = self.cursor
+            && let Some(key) = self.key_of(chosen)
+        {
+            self.cursor = Some(Spot::Project(key));
         }
     }
 
@@ -2904,32 +2886,17 @@ impl Feature for List {
     }
 
     /// The cursor keeps its place among the rows it was among.
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        match *change {
-            Change::List(_) => self.listed_anew(cx.model().shown()),
-            Change::Summary(id) => self.summary_changed(id),
-            Change::Project(id) => self.project_changed(id),
-            Change::Grouping(_) => self.regrouped(),
-            Change::NotLoaded(_)
-            | Change::Thread { .. }
-            | Change::Schedules(_)
-            | Change::Started(_)
-            | Change::NotStarted
-            | Change::NotReopened(_)
-            | Change::NotStopped { .. }
-            | Change::Offers(_)
-            | Change::Scratch(_)
-            | Change::Models { .. }
-            | Change::Commands { .. }
-            | Change::NotKept { .. }
-            | Change::NotChanged { .. }
-            | Change::Gone(_)
-            | Change::Reachability
-            | Change::Went(_)
-            | Change::Group
-            | Change::Head(_)
-            | Change::Branches(_) => return false,
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        let relisted = self.machines.all().into_iter().map(|machine| self.copy.relisted(machine)).collect();
+        let at = (self.copy.revision(), relisted, self.grouping.revision());
+        if at == self.seen_at {
+            return false;
         }
+        if at.1 != self.seen_at.1 {
+            self.listed_anew(cx.model().shown());
+        }
+        self.seen_at = at;
+        self.place();
         self.see();
         true
     }
@@ -3384,6 +3351,6 @@ mod tests {
         assert!(sent_early.is_empty(), "removed before the confirmation had shown for half a second");
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: id })]);
         assert!(removed.contains("Removed “project”."), "{removed}");
-        assert_eq!(rows(&removed)[..3], ["Projects", "site", "› failed Deploy the site test"], "{removed}");
+        assert_eq!(rows(&removed)[..3], ["Projects", "› site", "failed Deploy the site test"], "{removed}");
     }
 }

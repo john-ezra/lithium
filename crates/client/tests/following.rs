@@ -1,6 +1,6 @@
 //! The copy the library holds of a thread, as its streams are heard with no app around it.
 
-use lithium_client::daemons::{Daemons, Notice, Ticket};
+use lithium_client::daemons::{Daemons, Notice, Shown, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Disconnected, Heard, Listener, Opened, Transport};
@@ -44,7 +44,7 @@ impl Waker for Asleep {
 
 fn hear(daemons: &mut Daemons, inbox: &Inbox, line: DaemonLine) {
     _ = inbox.hear(Machine::HERE, Heard::Said(Box::new(line)));
-    while daemons.next(None).is_some() {}
+    while daemons.notice().is_some() {}
 }
 
 /// What the app is told of each, in order: the texts the copy holds as it hears an answer, and the tickets a drop
@@ -58,7 +58,7 @@ enum Told {
 fn told(daemons: &mut Daemons, inbox: &Inbox, id: ThreadAt, heard: Heard) -> Vec<Told> {
     _ = inbox.hear(Machine::HERE, heard);
     let mut told = Vec::new();
-    while let Some(notice) = daemons.next(None) {
+    while let Some(notice) = daemons.notice() {
         match notice {
             Notice::Response { ticket, response: Response::Thread(ThreadResponse::Organized) } => {
                 let texts = daemons.thread(id).unwrap().items.iter().map(|item| item.text.clone()).collect();
@@ -129,7 +129,7 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
     let first = RequestId(1);
     daemons.follow(id, Opened { thread: thread.clone(), stream: first, number: 1 });
 
-    daemons.leave(id);
+    daemons.show(Shown::default());
     daemons.open(id).unwrap();
     let again = sent.borrow().last().unwrap().id;
     hear(&mut daemons, &inbox, lithium_testing::reply(again, Ok(())));
@@ -161,7 +161,7 @@ fn a_reply_at_a_streams_first_count_waits_for_its_opening() {
     let told_made = |daemons: &mut Daemons, line: DaemonLine| {
         _ = inbox.hear(Machine::HERE, Heard::Said(Box::new(line)));
         let mut made = false;
-        while let Some(notice) = daemons.next(None) {
+        while let Some(notice) = daemons.notice() {
             if let Notice::Response { ticket, response: Response::Project(ProjectResponse::Made(id)) } = notice {
                 assert_eq!((ticket, id), (added, project));
                 made = true;
