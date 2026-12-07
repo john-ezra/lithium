@@ -10,24 +10,25 @@ use crate::sync;
 use crate::thread::Thread;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    Diff, LinkSource, MergeMethod, PullRequestAct, PullRequestActOutcome, PullRequestDetail, PullRequestLink,
+    At, Diff, LinkSource, MergeMethod, PullRequestAct, PullRequestActOutcome, PullRequestDetail, PullRequestLink,
     PullRequestState,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What it reads of the pull request's state goes to every thread that links it, as the agent's own reads do.
+/// What it reads of the pull request's state goes to every thread that links it, as the agent's own reads do, and
+/// where those threads took it.
 pub(crate) async fn detail(
     daemon: Arc<Daemon>,
     folder: String,
     host: String,
     repository: String,
     number: u64,
-) -> Result<PullRequestDetail, String> {
+) -> Result<(PullRequestDetail, At), String> {
     let target = Target::of(&host, &repository, number).ok_or_else(|| unnamed(&repository))?;
     let detail = pulls::detail(daemon.git(), Path::new(&folder), &target).await?;
-    sync::record(&daemon, &target, &detail.snapshot());
-    Ok(detail.shown())
+    let at = sync::record(&daemon, &target, &detail.snapshot());
+    Ok((detail.shown(), at))
 }
 
 /// A page of its diff, and the next page where there is more.
@@ -48,7 +49,7 @@ pub(crate) fn unnamed(repository: &str) -> String {
 }
 
 /// Refused once its head has moved from `expected`. Gives how it stands after, which is open still where GitHub holds
-/// the merge, as a merge queue does.
+/// the merge, as a merge queue does, and where the threads that link it took that.
 pub(crate) async fn merge(
     daemon: &Daemon,
     folder: &Path,
@@ -56,13 +57,13 @@ pub(crate) async fn merge(
     expected: &str,
     method: MergeMethod,
     auto: bool,
-) -> Result<PullRequestState, String> {
+) -> Result<(PullRequestState, At), String> {
     let git = daemon.git();
     let head = pulls::pinned_head(git, folder, target, expected).await?;
     pulls::merge(git, folder, target, &head, method, auto).await?;
     let (_, snapshot) = pulls::head_and_snapshot(git, folder, target).await?;
-    sync::record(daemon, target, &snapshot);
-    Ok(snapshot.state)
+    let at = sync::record(daemon, target, &snapshot);
+    Ok((snapshot.state, at))
 }
 
 /// Replies on a review thread, or without one comments on the pull request; then, given `resolved`, resolves the review
@@ -251,22 +252,24 @@ pub(crate) fn agent_link(target: &Target) -> PullRequestLink {
     }
 }
 
-/// What the user asks from the interface. A failure is in words for the user.
+/// What the user asks from the interface, and where it changed a thread before it was done: a merge in each thread
+/// that links the pull request, a watch in its own. What else it asks is GitHub's, which the threads hear of later. A
+/// failure is in words for the user.
 pub(crate) async fn act(
     daemon: &Daemon,
     thread: &Thread,
     target: &Target,
     act: PullRequestAct,
-) -> Result<PullRequestActOutcome, String> {
-    fn done<T>(_: T) -> PullRequestActOutcome {
-        PullRequestActOutcome::Done
+) -> Result<(PullRequestActOutcome, At), String> {
+    fn done<T>(_: T) -> (PullRequestActOutcome, At) {
+        (PullRequestActOutcome::Done, At::default())
     }
     let folder = PathBuf::from(thread.folder());
     let folder = folder.as_path();
     match act {
         PullRequestAct::Merge { method, head } => {
-            let state = merge(daemon, folder, target, &head, method, false).await?;
-            Ok(PullRequestActOutcome::Merged { state })
+            let (state, at) = merge(daemon, folder, target, &head, method, false).await?;
+            Ok((PullRequestActOutcome::Merged { state }, at))
         }
         PullRequestAct::Comment { body } => respond(daemon, folder, target, None, Some(&body), None).await.map(done),
         PullRequestAct::Reply { discussion, body } => {
@@ -283,15 +286,18 @@ pub(crate) async fn act(
         }
         PullRequestAct::Rerun => {
             let reruns = rerun(daemon, folder, target, None).await?;
-            Ok(PullRequestActOutcome::Reran { checks: reruns.into_iter().map(Rerun::shown).collect() })
+            let checks = reruns.into_iter().map(Rerun::shown).collect();
+            Ok((PullRequestActOutcome::Reran { checks }, At::default()))
         }
-        PullRequestAct::Watch { watching: false } => unwatch(thread, target).map(done).map_err(str::to_owned),
+        PullRequestAct::Watch { watching: false } => {
+            unwatch(thread, target).map(|_| (PullRequestActOutcome::Done, thread.at())).map_err(str::to_owned)
+        }
         PullRequestAct::Watch { watching: true } => match watch(daemon, thread, target, None).await {
             Ok(WatchOutcome { ended: Some(state), .. }) => {
                 let state = if state == PullRequestState::Merged { "merged" } else { "closed" };
                 Err(format!("It has {state}, so there is nothing to watch."))
             }
-            Ok(_) => Ok(PullRequestActOutcome::Done),
+            Ok(_) => Ok((PullRequestActOutcome::Done, thread.at())),
             Err(NotWatched::FromChild) => {
                 Err("A subagent's thread cannot watch pull requests; its parent's watches them.".to_owned())
             }

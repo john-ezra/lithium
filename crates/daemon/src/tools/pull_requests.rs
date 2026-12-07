@@ -756,7 +756,7 @@ fn merge(caller: Caller, given: Map<String, Value>) -> CallFuture {
             return Err(failed(why));
         }
         let expected = &asked.expected_head_sha;
-        let state =
+        let (state, _) =
             acting::merge(&caller.daemon, &folder, &target, expected, method, asked.auto).await.map_err(failed)?;
         let mut said = identity(&target);
         said["state"] = json!(state);

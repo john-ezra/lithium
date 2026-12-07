@@ -209,6 +209,9 @@ requests! {
         Organize => (),
         RegenerateTitle => Retitled,
         PullRequestAct => PullRequestActOutcome,
+        PullRequest => PullRequestDetail,
+        StopSubagent => (),
+        Linear => LinearAnswer,
         AddProject => ProjectId,
         NoProject => ProjectId,
         ProjectFromThread => (),
@@ -223,7 +226,6 @@ requests! {
     }
     replied {
         SendNow => (),
-        StopSubagent => (),
         Worktree => Option<RemovableWorktree>,
         Look => (),
         Models => ModelList,
@@ -233,7 +235,6 @@ requests! {
         Branches => BranchList,
         Search => Found,
         Diff => Diff,
-        PullRequest => PullRequestDetail,
         PullRequestDiff => DiffPage,
         Content => String,
         File => String,
@@ -241,7 +242,6 @@ requests! {
         TerminalInput => (),
         ResizeTerminal => (),
         Browse => FolderListing,
-        Linear => LinearAnswer,
         Repositories => Vec<ProjectRepository>,
         Switch => GitStanding,
         LeaveStream => (),
