@@ -6,12 +6,24 @@ use super::{Daemons, NotSent, Ticket};
 use crate::machine::Machine;
 use crate::response::Response;
 use lithium_protocol::{End, Ended, Replied, RequestId, StreamLine, Streamed, Subscription, request};
+use serde::de::DeserializeOwned;
 
 /// Folds a line of the stream into the copy, and says what to tell of it under the stream's ticket.
-type StreamReader = Box<dyn FnMut(&mut Daemons, Ticket, &StreamLine) -> Read>;
+pub(super) type StreamReader = Box<dyn FnMut(&mut Daemons, Ticket, &StreamLine) -> Read>;
+
+/// Reads each line as an `I` until the end, an `O`; a line that is neither is read as the stream's failure.
+pub(super) fn reader<I: DeserializeOwned, O: DeserializeOwned>(
+    mut read: impl FnMut(&mut Daemons, Ticket, Streamed<I, O>) -> Option<Response> + 'static,
+) -> StreamReader {
+    Box::new(move |daemons, ticket, line| match line.read() {
+        Ok(Streamed::Item(item)) => Read::Folded(read(daemons, ticket, Streamed::Item(item))),
+        Ok(Streamed::End(end)) => Read::Ended(read(daemons, ticket, Streamed::End(end))),
+        Err(failure) => Read::Ended(read(daemons, ticket, Streamed::End(Ended::Failed(failure)))),
+    })
+}
 
 /// What a line of a stream came to.
-enum Read {
+pub(super) enum Read {
     Folded(Option<Response>),
     /// Nothing more is read of it: it said its end, or what it said was not of its type.
     Ended(Option<Response>),
@@ -19,13 +31,16 @@ enum Read {
 
 /// A stream opened, until its end.
 pub(super) struct Following {
-    /// The number of the last item folded.
+    /// The number of the last item that came, folded unless the stream was left.
     folded: u64,
     /// Whether what it says is told under its ticket, and its ticket among those unanswered if the connection ends
     /// first.
     pub(super) told: bool,
     /// Asked to end, as nothing reads it.
     left: bool,
+    /// Folds into a copy the library holds, so that it ends only once the library lets the copy go, however its ticket
+    /// is read.
+    held: bool,
     read: StreamReader,
 }
 
@@ -37,18 +52,35 @@ impl Daemons {
         &self,
         machine: Machine,
         asked: S,
-        mut read: impl FnMut(&mut Daemons, Ticket, Streamed<S::Item, S::Outcome>) -> Option<Response> + 'static,
+        read: impl FnMut(&mut Daemons, Ticket, Streamed<S::Item, S::Outcome>) -> Option<Response> + 'static,
     ) -> Result<Ticket, NotSent> {
-        let reader: StreamReader = Box::new(move |daemons, ticket, line| match line.read() {
-            Ok(Streamed::Item(item)) => Read::Folded(read(daemons, ticket, Streamed::Item(item))),
-            Ok(Streamed::End(end)) => Read::Ended(read(daemons, ticket, Streamed::End(end))),
-            Err(failure) => Read::Ended(read(daemons, ticket, Streamed::End(Ended::Failed(failure)))),
-        });
+        self.subscribing(machine, asked, Reading { told: true, held: false }, read)
+    }
+
+    pub(super) fn subscribing<S: Subscription + 'static>(
+        &self,
+        machine: Machine,
+        asked: S,
+        reading: Reading,
+        read: impl FnMut(&mut Daemons, Ticket, Streamed<S::Item, S::Outcome>) -> Option<Response> + 'static,
+    ) -> Result<Ticket, NotSent> {
         let stream = self.sent(machine, asked.into()).ok_or(NotSent::Down)?;
         self.offers.change(machine, |_| ());
-        let following = Following { folded: 0, told: true, left: false, read: reader };
-        self.streams.borrow_mut().entry(machine).or_default().insert(stream, following);
+        self.read_stream(machine, stream, 0, reading, reader(read));
         Ok(Ticket::of(machine, stream))
+    }
+
+    /// Of a stream already open, whose items through `folded` were read before it came to the table.
+    pub(super) fn read_stream(
+        &self,
+        machine: Machine,
+        stream: RequestId,
+        folded: u64,
+        Reading { told, held }: Reading,
+        read: StreamReader,
+    ) {
+        let following = Following { folded, told, left: false, held, read };
+        self.streams.borrow_mut().entry(machine).or_default().insert(stream, following);
     }
 
     /// Of the reply to a request that opened a stream, which says only whether it did.
@@ -63,6 +95,13 @@ impl Daemons {
         if let StreamLine::Item { number, .. } = line {
             debug_assert_eq!(*number, following.folded + 1, "the link let a gap in the stream's numbers through");
             following.folded = *number;
+        }
+        // What comes of a stream after it was left is read by nothing: a thread opened again since is on a new stream.
+        if following.left {
+            if let StreamLine::Item { .. } = line {
+                self.streams.get_mut().entry(machine).or_default().insert(stream, following);
+            }
+            return None;
         }
         let told = following.told;
         let response = match (following.read)(self, Ticket::of(machine, stream), line) {
@@ -80,9 +119,9 @@ impl Daemons {
         response.filter(|_| told)
     }
 
-    /// Of a stream nothing reads any more, that it ends; until its end comes, what it says is folded and not told.
-    /// Whether the ticket was a stream's.
-    pub(super) fn leave_stream(&mut self, ticket: Ticket) -> bool {
+    /// Of a stream whose ticket nothing reads any more: what it says is no longer told, and it ends unless it feeds a
+    /// copy the library holds. Whether the ticket was a stream's.
+    pub(super) fn stop_reading_stream(&mut self, ticket: Ticket) -> bool {
         let Some(machine) = ticket.link() else { return false };
         let stream = RequestId(ticket.request);
         let Some(following) = self.streams.get_mut().get_mut(&machine).and_then(|streams| streams.get_mut(&stream))
@@ -90,9 +129,30 @@ impl Daemons {
             return false;
         };
         following.told = false;
-        if !std::mem::replace(&mut following.left, true) {
-            let _ = self.send(machine, request::LeaveStream { stream });
+        if !following.held {
+            self.leave_stream(machine, stream);
         }
         true
     }
+
+    /// That the stream ends; until its end comes, what it says is read by nothing.
+    pub(super) fn leave_stream(&mut self, machine: Machine, stream: RequestId) {
+        let Some(following) = self.streams.get_mut().get_mut(&machine).and_then(|streams| streams.get_mut(&stream))
+        else {
+            return;
+        };
+        following.told = false;
+        if !std::mem::replace(&mut following.left, true) {
+            let _ = self.send(machine, request::LeaveStream { stream });
+        }
+    }
+}
+
+/// How what a stream says is read.
+#[derive(Clone, Copy)]
+pub(super) struct Reading {
+    /// Told under its ticket.
+    pub(super) told: bool,
+    /// Into a copy the library holds.
+    pub(super) held: bool,
 }

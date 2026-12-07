@@ -809,7 +809,6 @@ impl FilePane {
 
 #[cfg(test)]
 mod tests {
-    use crate::screen::StartPage;
     use crate::testing::*;
     use lithium_protocol::ClientMessage;
     use lithium_protocol::request;
@@ -819,7 +818,7 @@ mod tests {
     fn a_file_is_read_on_the_machine_of_the_thread_that_names_it() {
         let mut thread = earlier();
         thread.items[1].text = "Changed `src/main.rs:3`.".to_owned();
-        let start = StartPage::Thread(Box::new(thread));
+        let start = thread_page(thread);
         let (app, machines, sent) = among(160, 24, start, &["mini"], |machines| machines.named("mini").unwrap());
         app.press("alt+u");
         app.press("enter");

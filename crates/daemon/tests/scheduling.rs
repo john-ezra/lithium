@@ -1,6 +1,6 @@
 mod client;
 
-use client::{Client, Run, SocketPath};
+use client::{Client, Heard, Run, SocketPath};
 use lithium_protocol::{
     DaemonMessage, ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduledTask, request,
 };
@@ -58,7 +58,7 @@ async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Sc
 async fn schedules(client: &mut Client) -> Vec<ScheduledTask> {
     loop {
         match client.message().await {
-            Some(DaemonMessage::Schedules { tasks, .. }) => return tasks,
+            Some(Heard::Told(DaemonMessage::Schedules { tasks, .. })) => return tasks,
             Some(_) => {}
             None => panic!("the daemon closed the connection"),
         }
@@ -84,7 +84,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     assert_eq!(given[0].0, "Look at the build.");
     assert!(given[0].1 >= run_at, "it ran {} ms before its time", run_at - given[0].1);
     client.send(request::List {}).await;
-    let Some(DaemonMessage::List { threads, .. }) = client.message().await else { panic!("no list") };
+    let Some(Heard::Told(DaemonMessage::List { threads, .. })) = client.message().await else { panic!("no list") };
     assert_eq!(threads.iter().map(|thread| thread.project).collect::<Vec<_>>(), [project]);
 }
 

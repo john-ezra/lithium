@@ -13,8 +13,8 @@
 //! and replace whatever identifies the user, the machine, or the account.
 
 use lithium_protocol::{
-    Answer, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, Reply, RequestId, RuntimeMode, Selection,
-    SendId, ThreadEvent, decode, encode, request,
+    Answer, ClientLine, ClientMessage, DaemonLine, Hello, Reply, RequestId, RuntimeMode, Selection, SendId, Streamed,
+    ThreadEvent, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
 use std::io::Write;
@@ -168,10 +168,21 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
             }
         };
         let message: DaemonLine = decode(&line).map_err(|error| error.to_string())?;
-        match message {
+        let update = match message {
             DaemonLine::Reply(replied) if replied.request == RequestId(1) => {
-                let opened: lithium_protocol::Thread =
-                    replied.read().map_err(|failure| format!("the daemon refused: {}", failure.message))?;
+                replied.read::<()>().map_err(|failure| format!("the daemon refused: {}", failure.message))?;
+                continue;
+            }
+            DaemonLine::Stream { line, .. } => match line.read::<ThreadUpdate, ()>() {
+                Ok(Streamed::Item(update)) => update,
+                Ok(Streamed::End(end)) => return Err(format!("the thread's stream ended: {end:?}")),
+                Err(failure) => return Err(failure.message),
+            },
+            _ => continue,
+        };
+        match update {
+            ThreadUpdate::Snapshot { thread: whole } if thread.is_some() => thread = Some(*whole),
+            ThreadUpdate::Snapshot { thread: opened } => {
                 let send = ClientMessage::Send(request::Send {
                     steer: None,
                     thread: opened.id,
@@ -181,9 +192,9 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
                     attachments: Vec::new(),
                 });
                 writer.write_all(&asking(send)).await.map_err(failed)?;
-                thread = Some(opened);
+                thread = Some(*opened);
             }
-            DaemonLine::Told(DaemonMessage::Event { event, .. }) => {
+            ThreadUpdate::Event { event } => {
                 let Some(thread) = thread.as_mut() else { continue };
                 thread.apply(&event);
                 let answer = match event {
@@ -214,7 +225,6 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
                     at = Some(tokio::time::Instant::now() + after);
                 }
             }
-            _ => {}
         }
     }
 }

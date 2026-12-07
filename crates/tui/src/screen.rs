@@ -52,7 +52,7 @@ use lithium_client::data::{
 };
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
-use lithium_client::link::{DROPPED, Disconnected, Transport};
+use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
 use lithium_client::machine::{ChildLocator, FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
@@ -78,7 +78,7 @@ macro_rules! around {
 }
 
 pub enum StartPage {
-    Thread(Box<Thread>),
+    Thread(Box<Opened>),
     New { agent: Option<String>, folder: String },
     Home { agent: Option<String> },
 }
@@ -136,8 +136,8 @@ pub fn build(
     let dialogs = Dialogs::new(app, &popup, named, &clicks, now.clone(), home.clone(), &daemons);
     let homing = matches!(start, StartPage::Home { .. });
     let shown = match start {
-        StartPage::Thread(thread) => {
-            let copy = daemons.follow(ThreadAt::new(on, thread.id), *thread);
+        StartPage::Thread(opened) => {
+            let copy = daemons.follow(ThreadAt::new(on, opened.thread.id), *opened);
             PageContents::Thread(Conversation::new(
                 app,
                 &room,
@@ -5135,7 +5135,7 @@ mod tests {
             attached(4, inline(INPUT)),
         ];
         for message in asking {
-            if let DaemonMessage::Event { event, .. } = message {
+            if let ThreadSaid::Event { event, .. } = message {
                 thread.apply(&event);
             }
         }
@@ -5535,7 +5535,7 @@ mod tests {
                 ThreadEvent::TurnCompleted { at: None },
             ],
         );
-        app.proxy().send(DaemonMessage::Snapshot { thread: Box::new(answered) }).unwrap();
+        app.proxy().send(ThreadSaid::Snapshot(Box::new(answered))).unwrap();
         let caught_up = settled(&app);
         app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
         let ended = settled(&app);
@@ -5958,7 +5958,7 @@ mod tests {
             held: false,
             unattended: false,
         };
-        app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
+        app.proxy().send(event_of(ThreadId(7), hello)).unwrap();
         let started_thread = settled(&app);
         app.press("enter");
 
@@ -6197,7 +6197,7 @@ mod tests {
         palette_open(&app, "Earlier question", 1);
         app.proxy().send(thread_given(Thread::new(ThreadId(1), "test", PROJECT))).unwrap();
         settled(&app);
-        app.proxy().send(DaemonMessage::Gone { thread: ThreadId(1) }).unwrap();
+        app.proxy().send(ThreadSaid::Gone(ThreadId(1))).unwrap();
         settled(&app);
         app.press("alt+w");
         let shown = choice(&settled(&app));
@@ -6562,7 +6562,7 @@ mod tests {
         app.type_text("Sent and not shown");
         app.press("enter");
         app.type_text("Typed for it");
-        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
         app.proxy().send(DaemonMessage::Unlisted { thread: THREAD }).unwrap();
         let gone = settled(&app);
         app.press("alt+r");
@@ -6589,7 +6589,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(thread_given(notes(4))).unwrap();
         settled(&app);
-        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
         let gone = settled(&app);
         app.press("alt+l");
         for _ in 0..2 {
@@ -6751,8 +6751,8 @@ mod tests {
             text: text.into(),
             at: None,
         };
-        app.proxy().send(DaemonMessage::Event { thread: ThreadId(6), event: said(3, "Reviewing the notes") }).unwrap();
-        app.proxy().send(DaemonMessage::Event { thread: ThreadId(5), event: said(3, "Writing the notes") }).unwrap();
+        app.proxy().send(event_of(ThreadId(6), said(3, "Reviewing the notes"))).unwrap();
+        app.proxy().send(event_of(ThreadId(5), said(3, "Writing the notes"))).unwrap();
         let going = settled(&app);
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
@@ -6782,7 +6782,7 @@ mod tests {
         app.press("ctrl+y");
         let answered = unnamed(&sent.borrow());
         let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None };
-        app.proxy().send(DaemonMessage::Event { thread: ThreadId(5), event: answer }).unwrap();
+        app.proxy().send(event_of(ThreadId(5), answer)).unwrap();
         let after = settled(&app);
 
         assert_eq!(asked_open, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
@@ -7016,8 +7016,7 @@ mod tests {
 
     #[test]
     fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_down_leaves_the_other() {
-        let (app, machines, sent) =
-            among(100, 24, StartPage::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |projects, threads| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7057,7 +7056,7 @@ mod tests {
     fn a_child_has_no_row_while_its_parent_is_held_archived_or_not_and_one_once_it_is_not() {
         const APP: &str = "/Users/someone/app";
         let machines = &["studio", "mini"];
-        let (app, machines, _) = among(100, 24, StartPage::Thread(Box::new(earlier())), machines, |_| Machine::HERE);
+        let (app, machines, _) = among(100, 24, thread_page(earlier()), machines, |_| Machine::HERE);
         let (studio, mini) = (machines.named("studio").unwrap(), machines.named("mini").unwrap());
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7096,7 +7095,7 @@ mod tests {
 
     #[test]
     fn a_child_on_another_machine_that_asks_is_told_of_on_its_parents_page() {
-        let (app, machines, _) = among(100, 24, StartPage::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let (app, machines, _) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7150,7 +7149,7 @@ mod tests {
         for thread in [1, 2, 4] {
             app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(thread) }).unwrap();
         }
-        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
         app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
         let shown = settled(&app);
@@ -7165,8 +7164,7 @@ mod tests {
     fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or_of_the_page_shown() {
         const SCRATCH: &str = "/home/someone/.lithium/scratch";
         let alone = Thread { folder: format!("{SCRATCH}/sort"), project: project_of(SCRATCH), ..earlier() };
-        let (app, machines, sent) =
-            among(100, 24, StartPage::Thread(Box::new(alone.clone())), &["mini"], |_| Machine::HERE);
+        let (app, machines, sent) = among(100, 24, thread_page(alone.clone()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |title: &str| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7212,7 +7210,7 @@ mod tests {
 
     #[test]
     fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_without_a_remote_stays_apart() {
-        let (app, machines, _) = among(100, 24, StartPage::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let (app, machines, _) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7404,8 +7402,7 @@ mod tests {
     #[test]
     fn the_issues_of_one_machine_neither_show_nor_act_on_another_machines_thread_of_the_same_number() {
         use lithium_protocol::{Binding, IssueRow, LinearAnswer, LinearAsk, LinearStatus, TeamIssues};
-        let (app, machines, sent) =
-            among(100, 24, StartPage::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |projects, threads| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7511,8 +7508,7 @@ mod tests {
 
     #[test]
     fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
-        let (app, machines, sent) =
-            among(100, 24, StartPage::Thread(Box::new(earlier())), &["A", "B"], |_| Machine::HERE);
+        let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["A", "B"], |_| Machine::HERE);
         let (a, b) = (machines.named("A").unwrap(), machines.named("B").unwrap());
         let list = |folder: &str, title: &str| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
@@ -7704,7 +7700,7 @@ mod tests {
             held: false,
             unattended: false,
         };
-        app.proxy().send(DaemonMessage::Event { thread: ThreadId(2), event: waits }).unwrap();
+        app.proxy().send(event_of(ThreadId(2), waits)).unwrap();
         (app, sent)
     }
 
@@ -7728,13 +7724,13 @@ mod tests {
     #[test]
     fn a_side_chat_is_followed_while_its_pane_shows_and_left_once_the_pane_closes() {
         let (app, sent) = side_chat_with_a_message();
-        let left = || sent.borrow().contains(&ClientMessage::Leave(request::Leave { thread: ThreadId(2) }));
+        let left = || sent.borrow().contains(&leaving(ThreadId(2)));
         let (kind, text) = (ItemKind::AssistantText, "It is main.rs.".to_owned());
         for event in [
             ThreadEvent::TurnStarted { message: ItemId(1), at: None },
             ThreadEvent::ItemStarted { item: ItemId(2), kind, text, at: None },
         ] {
-            app.proxy().send(DaemonMessage::Event { thread: ThreadId(2), event }).unwrap();
+            app.proxy().send(event_of(ThreadId(2), event)).unwrap();
         }
         let beside = settled(&app);
         let left_beside = left();

@@ -679,8 +679,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::request;
     use lithium_protocol::{
-        Bytes, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure, TerminalEvent, TerminalId, TerminalNumber,
-        TerminalSize, ThreadEvent,
+        Bytes, ClientMessage, DaemonLine, Ended, Failure, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
+        ThreadEvent,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -912,7 +912,7 @@ mod tests {
     fn the_terminal_goes_when_its_thread_is_deleted() {
         for gone_first in [true, false] {
             let (app, sent) = opened(30);
-            let gone = DaemonLine::told(DaemonMessage::Gone { thread: THREAD });
+            let gone = said_of_thread(ThreadSaid::Gone(THREAD));
             let told = if gone_first { [gone, ended(1)] } else { [ended(1), gone] };
 
             for message in told {

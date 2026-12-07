@@ -1628,7 +1628,7 @@ mod tests {
                 ended: None,
             };
             let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
-            give(DaemonLine::told(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })))
+            give(said_of_thread(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })))
         };
         app.press("alt+p");
         read(1000);

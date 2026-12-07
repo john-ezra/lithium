@@ -70,7 +70,7 @@ impl<W> Connection<'_, W> {
             Some(TerminalOpening::Failed(reason)) => Err(Failure::failed(reason)),
             None => Err(Failure::not_found(no_such_thread(at.0))),
         };
-        self.open_stream(request, asked, source)
+        Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
     }
 
     pub(super) fn followed_terminal(&self, at: (ThreadId, TerminalNumber)) -> Result<&TerminalFollower, Failure> {
@@ -94,7 +94,7 @@ async fn follow_list(
     daemon: Arc<Daemon>,
     mut changes: broadcast::Receiver<ListChange>,
     outbox: mpsc::Sender<DaemonLine>,
-) -> Option<ThreadId> {
+) -> Option<()> {
     loop {
         let message = match changes.recv().await {
             Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
@@ -133,7 +133,7 @@ async fn follow_machines(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<()>,
     outbox: mpsc::Sender<DaemonLine>,
-) -> Option<ThreadId> {
+) -> Option<()> {
     loop {
         changes.changed().await.ok()?;
         if let Ok(told) = daemon.machines.told()
@@ -148,7 +148,7 @@ async fn follow_reachability(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<ReachableBy>,
     outbox: mpsc::Sender<DaemonLine>,
-) -> Option<ThreadId> {
+) -> Option<()> {
     loop {
         changes.changed().await.ok()?;
         let (by, listening) = daemon.machines.reachability();
@@ -161,7 +161,7 @@ pub(super) async fn follow_schedules(
     daemon: Arc<Daemon>,
     mut changed: watch::Receiver<()>,
     outbox: mpsc::Sender<DaemonLine>,
-) -> Option<ThreadId> {
+) -> Option<()> {
     loop {
         changed.changed().await.ok()?;
         let ScheduleList { tasks, time_zone } = schedule_list(&daemon);

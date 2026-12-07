@@ -174,7 +174,7 @@ impl Client {
     /// As the daemon holds it, asked on a connection of its own.
     fn daemons_copy(&self, id: ThreadAt) -> Thread {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async { Link::connect(&self.socket).await?.open(id.id).await }).unwrap()
+        runtime.block_on(async { Link::connect(&self.socket).await?.open(id.id).await }).unwrap().thread
     }
 
     /// Started as the user starts one, with `first` typed into the new thread's box, and held once the daemon made it.

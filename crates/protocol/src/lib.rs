@@ -14,8 +14,8 @@
 //! the daemon acts once per identifier, across connections and its own restarts.
 //!
 //! The list tells of changes in the order they happened, across threads as within one, and of a change to a thread
-//! before anyone who follows the thread. How the list's messages and a thread's events interleave on one connection is
-//! not promised.
+//! before the thread's streams do. How the list's messages and a thread's stream interleave on one connection is not
+//! promised.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
 //! never by what it held.
@@ -87,7 +87,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 92;
+pub const PROTOCOL_VERSION: u32 = 93;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ pub enum DaemonLine {
     Stream { stream: RequestId, line: StreamLine },
     /// One of the answers to a request [answered as it goes](ClientMessage::answered_as_it_goes).
     Answer { request: RequestId, message: DaemonMessage },
-    /// Of what the connection follows, such as a thread's events or a change to the list.
+    /// Of what the connection follows that no stream carries, such as a change to the list.
     Told(DaemonMessage),
 }
 
@@ -208,11 +208,6 @@ macro_rules! requests {
 
 requests! {
     replied {
-        Start => Thread,
-        Open => Thread,
-        Leave => (),
-        Fork => Thread,
-        SideChat => Thread,
         Send => (),
         SendNow => (),
         EditWaiting => (),
@@ -266,6 +261,10 @@ requests! {
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {
+        Start => (ThreadUpdate, ()),
+        Open => (ThreadUpdate, ()),
+        Fork => (ThreadUpdate, ()),
+        SideChat => (ThreadUpdate, ()),
         OpenTerminal => (TerminalEvent, ()),
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),
@@ -384,14 +383,6 @@ pub struct AcceptedAnswers {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonMessage {
-    /// Replaces the client's copy; the events after it apply to it. May come at any time.
-    Snapshot {
-        thread: Box<Thread>,
-    },
-    Event {
-        thread: ThreadId,
-        event: ThreadEvent,
-    },
     /// Threads and projects come in increasing order of id and replace the client's list. The first of `agents` is the
     /// one a start naming none uses; `choosing` names those that take the user's choice of what they run on;
     /// `remembered` holds, by agent name, the choices remembered for each it remembers anything of. May come again at
@@ -408,23 +399,13 @@ pub enum DaemonMessage {
         threads: Vec<ThreadSummary>,
     },
     /// Sent to list followers after the [`DaemonMessage::List`] that answers them, and again whenever it changes.
-    Writer {
-        writer: Writer,
-        writers: Vec<String>,
-    },
+    Writer { writer: Writer, writers: Vec<String> },
     /// Replaces what the client was told of them before. Sent to list followers whenever an account changes or its
     /// provider tells of its limits.
-    Accounts {
-        agents: Vec<String>,
-        choosing: Vec<String>,
-        accounts: Vec<Account>,
-    },
+    Accounts { agents: Vec<String>, choosing: Vec<String>, accounts: Vec<Account> },
     /// Replaces what the client was told of the agent. Sent to list followers; the agent is the one the user last sent
     /// a message on.
-    Remembered {
-        agent: String,
-        remembered: RememberedChoice,
-    },
+    Remembered { agent: String, remembered: RememberedChoice },
     /// Sent to list followers after each [`DaemonMessage::List`] and whenever it changes. `agent` is the one the user
     /// last sent a message on, if the daemon remembers one.
     NewThreads {
@@ -434,9 +415,7 @@ pub enum DaemonMessage {
     },
     /// Sent to list followers after the [`DaemonMessage::List`] that answers them: the threads the daemon has on disk
     /// and does not list, which stay so while it runs.
-    NotLoaded {
-        threads: Vec<ThreadNotLoaded>,
-    },
+    NotLoaded { threads: Vec<ThreadNotLoaded> },
     /// Sent to list followers after the [`DaemonMessage::List`] that answers them. A project with this folder holds the
     /// threads without a project, whatever its title, and a start in it starts such a thread. Without a folder the
     /// daemon offers no such threads, and a client offers no way to start one.
@@ -445,53 +424,26 @@ pub enum DaemonMessage {
         folder: Option<String>,
     },
     /// Replaces any summary of the thread the client's list holds.
-    Listed {
-        thread: ThreadSummary,
-    },
+    Listed { thread: ThreadSummary },
     /// Replaces any project of the same id. A project is listed before any thread of it.
-    ProjectListed {
-        project: Project,
-    },
+    ProjectListed { project: Project },
     /// It leaves the client's list once each of its threads has.
-    ProjectUnlisted {
-        project: ProjectId,
-    },
+    ProjectUnlisted { project: ProjectId },
     /// Sent to list followers once the provider says they changed.
-    Commands {
-        agent: String,
-        folder: String,
-        commands: CommandList,
-    },
+    Commands { agent: String, folder: String, commands: CommandList },
     /// A client that falls too far behind the list is sent a whole [`DaemonMessage::List`] in place of the changes it
     /// missed, deletions among them, so a list must be kept from both, never from this alone.
-    Unlisted {
-        thread: ThreadId,
-    },
-    /// Sent after the thread's last event. Nothing more of it comes but the replies to what was asked of it before, and
-    /// the lines of the streams of it already open, such as its terminals' ends.
-    Gone {
-        thread: ThreadId,
-    },
+    Unlisted { thread: ThreadId },
     /// Newest first. `time_zone` is the IANA name of the machine's time zone, which a task's time of day is in.
     /// Replaces what the client was told before.
-    Schedules {
-        tasks: Vec<ScheduledTask>,
-        time_zone: String,
-    },
+    Schedules { tasks: Vec<ScheduledTask>, time_zone: String },
     /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever it
     /// is set or the daemon listens at another address. Never sent over a link from another machine.
-    Reachability {
-        by: machines::ReachableBy,
-        listening: Vec<std::net::SocketAddr>,
-    },
+    Reachability { by: machines::ReachableBy, listening: Vec<std::net::SocketAddr> },
     /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever a
     /// member comes, goes, or changes, a link with a member starts or ends, or a code is made, used, or revoked. A code
     /// running out sends nothing: `codes` says when each does. Never sent over a link from another machine.
-    Machines {
-        members: Vec<machines::Member>,
-        dialed_at: Vec<std::net::SocketAddr>,
-        codes: Vec<machines::UnusedCode>,
-    },
+    Machines { members: Vec<machines::Member>, dialed_at: Vec<std::net::SocketAddr>, codes: Vec<machines::UnusedCode> },
 }
 
 /// `repository` is the primary remote as `host/path`, lowercase, without a scheme, a user, or a trailing `.git`, so two
@@ -723,6 +675,20 @@ pub enum ThreadState {
 
 /// In characters of the first message's opening line; a longer one is cut and ends in an ellipsis.
 pub const TITLE_LIMIT: usize = 200;
+
+/// An item of a thread's stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThreadUpdate {
+    /// Replaces the client's copy; the events after it apply to it. The stream's first item, and sent again in place of
+    /// the events a connection fell too far behind to be sent.
+    Snapshot {
+        thread: Box<Thread>,
+    },
+    Event {
+        event: ThreadEvent,
+    },
+}
 
 /// A change that starts or ends a turn or an item, as [`Self::at_mut`] names them, holds `at`: milliseconds since the
 /// Unix epoch by the daemon's clock, absent from changes recorded before the daemon kept times.

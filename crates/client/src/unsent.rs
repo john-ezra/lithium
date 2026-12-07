@@ -8,9 +8,7 @@ use crate::drafts::{Drafts, SavedDraft};
 use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
 use lithium_protocol::request;
-use lithium_protocol::{
-    ClientMessage, Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload,
-};
+use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -143,11 +141,11 @@ pub(crate) struct Start {
 }
 
 impl Start {
-    pub(crate) fn message(&self) -> ClientMessage {
+    pub(crate) fn message(&self) -> request::Start {
         let StartChoice { folder, agent, worktree, alone, .. } = &self.choice;
         let first = alone.then(|| comments::sent(&self.first, &self.contexts));
         let (agent, folder, worktree) = (agent.clone(), folder.clone(), worktree.clone());
-        ClientMessage::Start(request::Start { agent, folder, worktree, first, send_id: self.send_id })
+        request::Start { agent, folder, worktree, first, send_id: self.send_id }
     }
 }
 

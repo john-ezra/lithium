@@ -3,7 +3,7 @@ mod client;
 use ItemKind::{
     AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
 };
-use client::{Client, Run, SocketPath, supervised, temp_folder};
+use client::{Client, Heard, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, Choice, DaemonMessage, ItemId, ItemKind, ItemState, Limit, LimitReading,
@@ -822,7 +822,7 @@ async fn commands_codex_leaves_running_show_until_codex_says_they_ended() {
 
 async fn counts(watcher: &mut Client, thread: ThreadId, running: u32) {
     loop {
-        if let Some(DaemonMessage::Listed { thread: listed }) = watcher.message().await
+        if let Some(Heard::Told(DaemonMessage::Listed { thread: listed })) = watcher.message().await
             && listed.id == thread
             && listed.commands_running == running
         {

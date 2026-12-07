@@ -84,7 +84,7 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    let mut thread = client.call(start).await.expect("the thread did not start");
+    let mut thread = client.opened(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -118,7 +118,7 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    let mut thread = client.call(start).await.expect("the thread did not start");
+    let mut thread = client.opened(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -152,11 +152,11 @@ async fn a_side_chat_keeps_its_thread_from_restoring_files_only_once_it_has_run_
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    let mut thread = client.call(start).await.expect("the thread did not start");
+    let mut thread = client.opened(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
-    let chat = client.call(request::SideChat { thread: thread.id, send_id: SendId::new().unwrap() }).await;
+    let chat = client.opened(request::SideChat { thread: thread.id, send_id: SendId::new().unwrap() }).await;
     let mut chat = chat.expect("the side chat did not start");
 
     client.exchange(&mut chat, "asked").await;
@@ -191,7 +191,7 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
             first: None,
             send_id,
         };
-        let mut thread = client.call(start).await.expect("the thread did not start");
+        let mut thread = client.opened(start).await.expect("the thread did not start");
         client.exchange(&mut thread, message).await;
         turn_paths(&mut client, &thread, thread.turns[0]).await;
         started.push((thread.id, format!("refs/lithium/checkpoints/{send_id}/")));
@@ -282,7 +282,7 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    let mut thread = client.call(start).await.expect("the thread did not start");
+    let mut thread = client.opened(start).await.expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     std::fs::write(folder.join("mine.txt"), "the user's").unwrap();
 

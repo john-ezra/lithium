@@ -4,7 +4,7 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
-use client::{Client, Run, SocketPath, supervised, temp_folder};
+use client::{Client, Heard, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, Choice, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits,
@@ -211,7 +211,7 @@ async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_i
 
     let (agent, folder, commands) = loop {
         match following.message().await {
-            Some(DaemonMessage::Commands { agent, folder, commands }) => break (agent, folder, commands),
+            Some(Heard::Told(DaemonMessage::Commands { agent, folder, commands })) => break (agent, folder, commands),
             Some(_) => {}
             None => panic!("the daemon closed the connection"),
         }

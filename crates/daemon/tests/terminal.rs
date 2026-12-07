@@ -3,9 +3,9 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Deleted, Ended, Failure, Hello, RequestId,
-    SendId, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, decode,
-    encode, request,
+    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Failure, Hello, RequestId, SendId,
+    StreamLine, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate,
+    decode, encode, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -42,6 +42,8 @@ struct TerminalScreen {
     ended: bool,
     running: Option<bool>,
     terminal: Option<TerminalId>,
+    /// The stream of the terminal, once its first screen has said which.
+    stream: Option<RequestId>,
 }
 
 impl TerminalScreen {
@@ -51,7 +53,14 @@ impl TerminalScreen {
 
     /// Of the one terminal its client follows.
     fn of(thread: ThreadId, number: TerminalNumber) -> Self {
-        Self { thread, number, screen: screen(SIZE), screens: 0, ended: false, running: None, terminal: None }
+        let (screen, terminal, stream) = (screen(SIZE), None, None);
+        Self { thread, number, screen, screens: 0, ended: false, running: None, terminal, stream }
+    }
+
+    /// Of the stream the request sent under `stream` opens, for a terminal that may have no screen to name it.
+    fn on(mut self, stream: RequestId) -> Self {
+        self.stream = Some(stream);
+        self
     }
 
     fn contents(&self) -> String {
@@ -60,20 +69,26 @@ impl TerminalScreen {
 
     /// Of a client that follows no other terminal.
     fn take(&mut self, line: DaemonLine) {
-        let message = match line {
-            DaemonLine::Stream { line, .. } => return self.take_streamed(line.read().expect("a terminal's stream")),
-            DaemonLine::Told(message) => message,
+        let (stream, line) = match line {
+            DaemonLine::Stream { stream, line } => (stream, line),
             DaemonLine::Reply(_) => return,
             other => panic!("expected the terminal of thread {:?}, got {other:?}", self.thread),
         };
-        match message {
-            DaemonMessage::Event { thread, event: ThreadEvent::Terminal { number, running } }
-                if thread == self.thread && number == self.number =>
+        // A thread's items are never a terminal's, so the first screen names the terminal's stream.
+        if let Ok(Streamed::Item(TerminalEvent::Screen { .. })) = line.read::<TerminalEvent, ()>() {
+            self.stream = Some(stream);
+        }
+        if self.stream == Some(stream) {
+            return self.take_streamed(line.read().expect("a terminal's stream"));
+        }
+        match line.read::<ThreadUpdate, ()>() {
+            Ok(Streamed::Item(ThreadUpdate::Event { event: ThreadEvent::Terminal { number, running } }))
+                if number == self.number =>
             {
                 self.running = Some(running);
             }
-            DaemonMessage::Event { thread, .. } if thread == self.thread => {}
-            other => panic!("expected the terminal of thread {:?}, got {other:?}", self.thread),
+            Ok(_) => {}
+            Err(failure) => panic!("expected the terminal of thread {:?}, got {failure:?}", self.thread),
         }
     }
 
@@ -245,10 +260,9 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
     let folder = folder(&path);
     run.block_on(async {
         let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        let mut shown = TerminalScreen::new(thread.id);
-
         let never = TerminalId(7);
-        client.send(request::FollowTerminal { thread: thread.id, number: ONE, terminal: never, size: SIZE }).await;
+        let asked = request::FollowTerminal { thread: thread.id, number: ONE, terminal: never, size: SIZE };
+        let mut shown = TerminalScreen::new(thread.id).on(client.send(asked).await);
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following started a terminal");
 
@@ -259,8 +273,8 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
         shown.until(&mut client, |shown| shown.ended && shown.running == Some(false)).await;
 
         let ended = shown.terminal.unwrap();
-        client.send(request::FollowTerminal { thread: thread.id, number: ONE, terminal: ended, size: SIZE }).await;
-        let mut shown = TerminalScreen::new(thread.id);
+        let asked = request::FollowTerminal { thread: thread.id, number: ONE, terminal: ended, size: SIZE };
+        let mut shown = TerminalScreen::new(thread.id).on(client.send(asked).await);
         shown.until(&mut client, |shown| shown.ended).await;
         assert_eq!((shown.screens, shown.running), (0, None), "following a terminal that ended started another");
     });
@@ -291,7 +305,7 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
         let mut gone = false;
         while !(gone && shown.ended) {
             match follower.heard().await {
-                Some(DaemonLine::Told(DaemonMessage::Gone { thread: id })) if id == thread.id => gone = true,
+                Some(DaemonLine::Stream { line: StreamLine::End(End::Deleted), .. }) => gone = true,
                 Some(line) => shown.take(line),
                 None => panic!("the daemon closed the connection"),
             }
@@ -325,8 +339,8 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let again = run.block_on(async {
         let mut back = Client::join(&path.0).await;
         back.open(thread).await;
-        back.send(request::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE }).await;
-        let mut again = TerminalScreen::new(thread);
+        let asked = request::FollowTerminal { thread, number: ONE, terminal: followed, size: SIZE };
+        let mut again = TerminalScreen::new(thread).on(back.send(asked).await);
         again.until(&mut back, |shown| shown.ended || shown.screens > 0).await;
         again
     });
@@ -589,10 +603,14 @@ impl Connection {
         loop {
             match self.line() {
                 Some(DaemonLine::Reply(replied)) if replied.request == id => {
-                    let opened = replied.read::<Thread>();
-                    return opened
-                        .unwrap_or_else(|failure| panic!("the thread was not opened: {}", failure.message))
-                        .id;
+                    let opened = replied.read::<()>();
+                    opened.unwrap_or_else(|failure| panic!("the thread was not started: {}", failure.message));
+                }
+                Some(DaemonLine::Stream { stream, line }) if stream == id => {
+                    match line.read::<ThreadUpdate, ()>().expect("a thread's stream") {
+                        Streamed::Item(ThreadUpdate::Snapshot { thread }) => return thread.id,
+                        other => panic!("the thread's stream began with {other:?}"),
+                    }
                 }
                 Some(_) => {}
                 None => panic!("the daemon closed the connection"),
