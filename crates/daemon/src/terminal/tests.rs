@@ -44,12 +44,11 @@ struct Watching {
     screen: Screen,
     feed: Feed,
     screens: usize,
-    ended: bool,
 }
 
 impl Watching {
     async fn new(feed: Feed) -> Self {
-        let mut watching = Self { screen: Screen::new(SIZE), feed, screens: 0, ended: false };
+        let mut watching = Self { screen: Screen::new(SIZE), feed, screens: 0 };
         assert!(watching.step().await, "the terminal handed on nothing");
         watching
     }
@@ -64,8 +63,6 @@ impl Watching {
             }
             TerminalEvent::Output { bytes } => drop(self.screen.feed(&bytes.0)),
             TerminalEvent::Resized { size } => self.screen.resize(size),
-            TerminalEvent::Ended => self.ended = true,
-            TerminalEvent::Failed { reason } => panic!("the terminal failed: {reason}"),
         }
         true
     }
@@ -82,7 +79,6 @@ impl Watching {
 
     async fn ended(&mut self) {
         tokio::time::timeout(HUNG, async { while self.step().await {} }).await.expect("the terminal never ended");
-        assert!(self.ended, "the feed stopped without saying the terminal ended");
     }
 }
 
@@ -159,8 +155,7 @@ async fn a_shell_that_exits_ends_its_terminal() {
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
     assert!(terminal.ended());
     let (_, mut after) = terminal.open(SIZE);
-    let ended = Some(TerminalEvent::Ended);
-    assert_eq!((after.next().await, after.next().await), (ended, None));
+    assert_eq!(after.next().await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -185,7 +180,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     while let Some(event) = behind.next().await {
         handed.push(event);
     }
-    let [TerminalEvent::Screen { screen, .. }, TerminalEvent::Ended] = &handed[..] else {
+    let [TerminalEvent::Screen { screen, .. }] = &handed[..] else {
         panic!("the follower behind was handed {} events, not its last screen and that it ended", handed.len())
     };
     let mut last = Screen::new(SIZE);

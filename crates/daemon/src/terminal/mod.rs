@@ -244,28 +244,24 @@ pub(crate) struct Feed {
 enum Now {
     Starting,
     Following(broadcast::Receiver<TerminalEvent>),
-    Ending,
-    Done,
+    Ended,
 }
 
 impl Feed {
+    /// `None` once the terminal has ended, its last screen given just before.
     pub(crate) async fn next(&mut self) -> Option<TerminalEvent> {
         loop {
             let received = match &mut self.now {
                 Now::Starting => None,
                 Now::Following(events) => Some(events.recv().await),
-                Now::Ending => {
-                    self.now = Now::Done;
-                    return Some(TerminalEvent::Ended);
-                }
-                Now::Done => return None,
+                Now::Ended => return None,
             };
             let mut state = self.shared.lock();
             let live = match &state.stage {
                 Stage::Running(live) | Stage::Closing(live) => live,
                 Stage::Ended => {
                     // What is left on its way is passed over, since the last screen shows all it did.
-                    self.now = Now::Ending;
+                    self.now = Now::Ended;
                     let last = state.followers.iter_mut().find(|follower| follower.id == self.id);
                     match last.and_then(|follower| follower.last.take()) {
                         Some(last) => {
@@ -279,7 +275,7 @@ impl Feed {
             match received {
                 Some(Ok(event)) => return Some(event),
                 // Nothing more is sent only once the terminal has ended, which the stage says above.
-                Some(Err(broadcast::error::RecvError::Closed)) => self.now = Now::Ending,
+                Some(Err(broadcast::error::RecvError::Closed)) => self.now = Now::Ended,
                 None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
                     let now = live.now(self.shared.id);
                     self.now = Now::Following(live.events.subscribe());

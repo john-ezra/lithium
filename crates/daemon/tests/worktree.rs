@@ -331,14 +331,9 @@ async fn a_switch_git_refuses_keeps_the_folders_changes_and_says_why() {
     let mut client = Client::join(&path.0).await;
 
     let folder = text(&project).to_owned();
-    client.send(request::Switch { folder, branch: "other".to_owned(), create: false }).await;
-    let refused = loop {
-        if let DaemonMessage::Switched { refused, .. } = client.message().await.expect("the daemon answers") {
-            break refused;
-        }
-    };
+    let switched = client.call(request::Switch { folder, branch: "other".to_owned(), create: false }).await;
 
-    let refused = refused.expect("the switch went ahead");
+    let refused = switched.expect_err("the switch went ahead").message;
     assert!(refused.contains("README.md"), "the refusal does not say what is in the way: {refused}");
     assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "Unsaved work\n");
     assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main");

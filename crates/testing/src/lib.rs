@@ -1,6 +1,6 @@
 //! Taken only as a dev-dependency, so none of it is part of what the crates build for anyone else.
 
-use lithium_protocol::{DaemonLine, Failure, Replied, RequestId, temporary_path_for_sockets};
+use lithium_protocol::{DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, temporary_path_for_sockets};
 use serde::Serialize;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -16,8 +16,28 @@ const SETTLING: Duration = Duration::from_secs(5);
 /// type the request names; a test names it by the value it gives, which the reader then reads as its own type. A line
 /// the daemon pushes unasked is [`DaemonLine::told`].
 pub fn reply<T: Serialize>(request: RequestId, result: Result<T, Failure>) -> DaemonLine {
-    let result = result.map(|value| serde_json::value::to_raw_value(&value).expect("protocol values always encode"));
-    DaemonLine::Reply(Replied { request, result })
+    DaemonLine::Reply(Replied { request, result: result.map(|value| raw(&value)) })
+}
+
+/// The item numbered `number` of the stream the request sent under `stream` opened, as it comes over the socket, the
+/// first numbered 1. As with [`reply`], a test names it by the value it gives.
+pub fn item<T: Serialize>(stream: RequestId, number: u64, item: &T) -> DaemonLine {
+    DaemonLine::Stream { stream, line: StreamLine::Item { number, value: raw(item) } }
+}
+
+/// The end of the stream the request sent under `stream` opened.
+pub fn end<O: Serialize>(stream: RequestId, end: Ended<O>) -> DaemonLine {
+    let end = match end {
+        Ended::Left => End::Left,
+        Ended::Deleted => End::Deleted,
+        Ended::Completed(outcome) => End::Completed(raw(&outcome)),
+        Ended::Failed(failure) => End::Failed(failure),
+    };
+    DaemonLine::Stream { stream, line: StreamLine::End(end) }
+}
+
+fn raw(value: &impl Serialize) -> Box<serde_json::value::RawValue> {
+    serde_json::value::to_raw_value(value).expect("protocol values always encode")
 }
 
 /// Named with every link resolved, as the system and Git name it, so that paths compare where the temporary directory

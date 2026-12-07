@@ -3,16 +3,17 @@ use lithium_protocol::{
     AcceptedAnswers, Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile,
     CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
     DaemonLine, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage, Discussion,
-    Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage, FoundThread, GitAct,
-    GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId,
-    ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan, MergeMethod, Model, ModelList,
-    ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction, Project, ProjectAction, ProjectId,
-    PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, RememberedChoice,
-    RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings,
-    SignIn, Since, Skill, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
-    ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, TurnEnd, UncommittedCounts,
-    UsedPercent, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    Ended, Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage, FoundThread,
+    GitAct, GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item,
+    ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan, MergeMethod, Model,
+    ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction, Project, ProjectAction,
+    ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail,
+    PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark,
+    RememberedChoice, RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId,
+    Setting, Settings, SignIn, Since, Skill, StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus,
+    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState,
+    ThreadSummary, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict, WaitingMessage, WatchWake,
+    Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,6 +26,33 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(message: &T) 
     let text = std::str::from_utf8(&line).expect("a line is UTF-8");
     assert_eq!(text.find('\n'), Some(text.len() - 1), "one line, ending in its only newline: {text:?}");
     assert_eq!(&decode::<T>(text).expect("decodes"), message);
+}
+
+/// A stream's items and its end survive their lines, numbered from 1, and read back as the stream's own types.
+fn stream_round_trip<S: Subscription>(asked: &S, items: Vec<S::Item>, end: Ended<S::Outcome>)
+where
+    S::Item: Clone + PartialEq + Debug,
+    S::Outcome: Clone + PartialEq + Debug,
+{
+    let mut streamer = asked.streamer(RequestId(7));
+    let mut lines: Vec<DaemonLine> = items.iter().map(|item| streamer.item(item)).collect();
+    lines.push(streamer.end(end.clone()));
+    let (mut numbers, mut read) = (Vec::new(), Vec::new());
+    for line in lines {
+        round_trip(&line);
+        let Ok(DaemonLine::Stream { stream: RequestId(7), line }) =
+            decode(std::str::from_utf8(&encode(&line)).unwrap())
+        else {
+            panic!("not a line of the stream")
+        };
+        if let StreamLine::Item { number, .. } = line {
+            numbers.push(number);
+        }
+        read.push(line.read::<S::Item, S::Outcome>().expect("reads as the stream's types"));
+    }
+    assert_eq!(numbers, (1..=items.len() as u64).collect::<Vec<_>>());
+    let said: Vec<_> = items.into_iter().map(Streamed::Item).chain([Streamed::End(end)]).collect();
+    assert_eq!(read, said);
 }
 
 /// A reply's value survives the line inside it, and reads back as its own type.
@@ -543,10 +571,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
         pull_request: Some(PullRequestState::Merged),
     };
-    round_trip(&ClientMessage::GitStatus(request::GitStatus { thread }));
-    round_trip(&DaemonMessage::GitStatus { thread, status });
-    round_trip(&DaemonMessage::GitStatus { thread, status: GitStatus::default() });
-    round_trip(&DaemonMessage::NoGitStatus { thread, reason: text.clone() });
+    let reading = request::GitStatus { thread };
+    round_trip(&ClientMessage::GitStatus(reading.clone()));
+    stream_round_trip(&reading, vec![status, GitStatus::default()], Ended::Completed(()));
+    stream_round_trip(&reading, Vec::new(), Ended::Failed(Failure::failed(text.clone())));
     for action in
         [GitAction::Commit, GitAction::Push, GitAction::CreatePr, GitAction::CommitPush, GitAction::CommitPushPr]
     {
@@ -556,17 +584,17 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         let act = GitAct::Run { action, message: None, feature_branch: false, files: None };
         round_trip(&ClientMessage::GitAct(request::GitAct { thread, act }));
     }
-    round_trip(&ClientMessage::GitAct(request::GitAct { thread, act: GitAct::Pull }));
-    round_trip(&DaemonMessage::GitProgress { thread, step: text.clone() });
+    let pulling = request::GitAct { thread, act: GitAct::Pull };
+    round_trip(&ClientMessage::GitAct(pulling.clone()));
     let done = GitDone {
         title: text.clone(),
         description: Some(text.clone()),
         branch: Some(text.clone()),
         pull_request: Some(text.clone()),
     };
-    round_trip(&DaemonMessage::GitActed { thread, done });
-    round_trip(&DaemonMessage::GitActed { thread, done: GitDone::default() });
-    round_trip(&DaemonMessage::GitFailed { thread, title: text.clone(), reason: text.clone() });
+    stream_round_trip(&pulling, vec![text.clone(), String::new()], Ended::Completed(done));
+    stream_round_trip(&pulling, Vec::new(), Ended::Completed(GitDone::default()));
+    stream_round_trip(&pulling, vec![text.clone()], Ended::Failed(Failure::failed(text.clone())));
     let sha256 = ContentHash([0xcd; 32]);
     round_trip(&ClientMessage::Content(request::Content { sha256 }));
     reply_round_trip(text.clone());
@@ -575,14 +603,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
     let number = TerminalNumber(2);
-    round_trip(&ClientMessage::OpenTerminal(request::OpenTerminal { thread, number, size }));
+    let opening = request::OpenTerminal { thread, number, size };
+    round_trip(&ClientMessage::OpenTerminal(opening.clone()));
     round_trip(&ClientMessage::FollowTerminal(request::FollowTerminal {
         thread,
         number,
         terminal: TerminalId(u64::MAX),
         size,
     }));
-    round_trip(&ClientMessage::LeaveTerminal(request::LeaveTerminal { thread, number }));
+    round_trip(&ClientMessage::LeaveStream(request::LeaveStream { stream: RequestId(u64::MAX) }));
     round_trip(&ClientMessage::CloseTerminal(request::CloseTerminal { thread, number }));
     round_trip(&ClientMessage::TerminalInput(request::TerminalInput {
         thread,
@@ -597,15 +626,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         reply: true,
     }));
     round_trip(&ClientMessage::ResizeTerminal(request::ResizeTerminal { thread, number, size }));
-    for event in [
+    let events = vec![
         TerminalEvent::Screen { terminal: TerminalId(9), size, screen: bytes.clone() },
         TerminalEvent::Output { bytes },
         TerminalEvent::Output { bytes: Bytes::default() },
         TerminalEvent::Resized { size },
-        TerminalEvent::Ended,
-        TerminalEvent::Failed { reason: text.clone() },
-    ] {
-        round_trip(&DaemonMessage::Terminal { thread, event });
+    ];
+    for end in [Ended::Completed(()), Ended::Left, Ended::Deleted, Ended::Failed(Failure::refused(text.clone()))] {
+        stream_round_trip(&opening, events.clone(), end);
     }
     reply_round_trip(snapshot.clone());
     for kind in [FailureKind::NotFound, FailureKind::Refused, FailureKind::Failed, FailureKind::Overtaken] {

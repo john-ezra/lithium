@@ -6,7 +6,7 @@ use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION,
-    Project, Replied, RequestId, SendId, Thread, ThreadId, ThreadSummary, decode, encode, request,
+    Project, Replied, RequestId, SendId, StreamLine, Thread, ThreadId, ThreadSummary, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -58,6 +58,29 @@ pub struct Link {
     listed: bool,
     /// Each message sent and not yet replied to, by the request that sent it.
     sending: HashMap<RequestId, (ThreadId, SendId)>,
+    numbering: Numbering,
+}
+
+/// Of each stream the connection carries, the number of its last item. An item that does not follow it means a line
+/// was lost, which would leave what the stream keeps up to date silently wrong, so the connection is given up and the
+/// next one opens each stream afresh.
+#[derive(Default)]
+struct Numbering(HashMap<RequestId, u64>);
+
+impl Numbering {
+    fn check(&mut self, line: &DaemonLine) -> Result<(), String> {
+        match line {
+            DaemonLine::Stream { stream, line: StreamLine::Item { number, .. } } => {
+                let last = self.0.insert(*stream, *number).unwrap_or(0);
+                if *number != last + 1 {
+                    return Err(format!("the daemon skipped part of a stream: its item {number} came after {last}"));
+                }
+            }
+            DaemonLine::Stream { stream, line: StreamLine::End(_) } => _ = self.0.remove(stream),
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// `reason` is in words for the user.
@@ -414,7 +437,8 @@ impl Link {
             return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
         }
         let lines = reader.lines();
-        Ok(Self { lines, received: 1, writer, on: None, held: Vec::new(), listed: false, sending: HashMap::new() })
+        let (held, sending, numbering) = (Vec::new(), HashMap::new(), Numbering::default());
+        Ok(Self { lines, received: 1, writer, on: None, held, listed: false, sending, numbering })
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
@@ -470,6 +494,7 @@ impl Link {
             let line = if self.held.is_empty() { self.read().await? } else { self.held.remove(0) };
             let message = match line {
                 DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => message,
+                DaemonLine::Stream { .. } => continue,
                 DaemonLine::Reply(Replied { request, result }) => {
                     let Some((of, send_id)) = self.sending.remove(&request) else { continue };
                     match result {
@@ -513,7 +538,9 @@ impl Link {
     async fn read(&mut self) -> io::Result<DaemonLine> {
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
-        decode(&line).map_err(|error| unreadable(self.received, error))
+        let line = decode(&line).map_err(|error| unreadable(self.received, error))?;
+        self.numbering.check(&line).map_err(|skipped| io::Error::new(io::ErrorKind::InvalidData, skipped))?;
+        Ok(line)
     }
 
     /// No timer runs while the link is up.
@@ -543,7 +570,7 @@ impl Link {
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
     async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientLine>, told: &Told) -> Option<String> {
-        let Self { mut lines, received, mut writer, .. } = self;
+        let Self { mut lines, received, mut writer, numbering, .. } = self;
         let transmit = async {
             while let Some(line) = queue.recv().await {
                 if let Err(error) = writer.write_all(&encode(&line)).await {
@@ -554,7 +581,7 @@ impl Link {
             std::future::pending().await
         };
         tokio::select! {
-            reason = receive(&mut lines, received, told) => reason,
+            reason = receive(&mut lines, received, numbering, told) => reason,
             reason = transmit => Some(reason),
         }
     }
@@ -664,15 +691,24 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64, told: &Told) -> Option<String> {
+async fn receive(
+    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    mut received: u64,
+    mut numbering: Numbering,
+    told: &Told,
+) -> Option<String> {
     loop {
         let said = match lines.next_line().await {
             Ok(Some(line)) => {
                 received += 1;
-                match decode::<DaemonLine>(&line) {
+                let said = match decode::<DaemonLine>(&line) {
                     Ok(said) => said,
                     Err(error) => return Some(unreadable(received, error).to_string()),
+                };
+                if let Err(skipped) = numbering.check(&said) {
+                    return Some(skipped);
                 }
+                said
             }
             Ok(None) => return Some("the daemon closed the connection".to_owned()),
             Err(error) => return Some(format!("the connection to the daemon failed: {error}")),

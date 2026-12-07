@@ -33,6 +33,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
+use streams::Following;
+
+mod streams;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -47,6 +50,8 @@ pub struct Daemons {
     /// Of each machine's current connection, which alone replies to them, by the id each reply carries. Borrowed only
     /// while asking, so that a view reading the session can ask through it.
     asked: RefCell<HashMap<Machine, HashMap<RequestId, Asked>>>,
+    /// Of each machine's current connection, which alone carries them, by the request that opened each.
+    streams: RefCell<HashMap<Machine, HashMap<RequestId, Following>>>,
     unsent: Unsent,
     grouping: Grouping,
     list: ListCopy,
@@ -197,7 +202,7 @@ impl Ticket {
     }
 }
 
-/// A request still to be replied to, or answered as it goes.
+/// A request still to be replied to.
 struct Asked {
     awaited: Awaited,
     /// Whether what it comes to is told under its ticket, and its ticket among those unanswered if the connection ends
@@ -212,9 +217,7 @@ type Reader = Box<dyn FnOnce(&mut Daemons, Ticket, Replied) -> Option<Response>>
 enum Awaited {
     /// The reply to a call, which the reader reads.
     Call(Reader),
-    /// The answers to a request answered as it goes, each told as a [`Response`] until the last.
-    Answers,
-    /// A switch, answered by the folder's head and then by its end, with the name the branch shows by until then.
+    /// A switch, answered by where the folder then stands, with the name the branch shows by until then.
     Switch {
         folder: String,
         shown: String,
@@ -416,6 +419,7 @@ impl Daemons {
             commands: HashMap::new(),
             machines,
             asked: RefCell::default(),
+            streams: RefCell::default(),
             unsent: Unsent::new(drafts),
             list: ListCopy::default(),
             schedules: Schedules::default(),
@@ -521,30 +525,26 @@ impl Daemons {
         request.map(|request| Ticket::of(machine, request)).ok_or(NotSent::Down)
     }
 
-    /// Of a request answered as it goes, the ticket each of its answers is told under as a [`Notice::Response`].
-    pub(crate) fn ask_answers(&self, machine: Machine, asked: impl Into<ClientMessage>) -> Result<Ticket, NotSent> {
-        let request = self.awaiting(machine, asked.into(), Asked { awaited: Awaited::Answers, told: true });
-        request.map(|request| Ticket::of(machine, request)).ok_or(NotSent::Down)
-    }
-
-    /// Applied, and told as a [`Response`] where it replies to or answers a request whose ticket is read. Anything else
-    /// is told only as what it changed of the copy, as [`Notice::Changed`], or not at all.
+    /// Applied, and told as a [`Response`] where it replies to a request or carries a stream whose ticket is read.
+    /// Anything else is told only as what it changed of the copy, as [`Notice::Changed`], or not at all.
     fn said(&mut self, machine: Machine, line: DaemonLine) -> Option<Notice> {
         let (request, response) = match line {
-            DaemonLine::Told(message) => {
+            DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => {
                 self.receive(machine, &message);
                 return None;
             }
             // The library awaits the reply of each request whose reply says anything, and no other.
             DaemonLine::Reply(replied) => {
                 let request = replied.request;
-                let Asked { awaited, told } = self.answered(machine, request)?;
-                (request, self.replied(Ticket::of(machine, request), awaited, replied).filter(|_| told))
+                let response = match self.answered(machine, request) {
+                    Some(Asked { awaited, told }) => {
+                        self.replied(Ticket::of(machine, request), awaited, replied).filter(|_| told)
+                    }
+                    None => self.stream_replied(machine, replied),
+                };
+                (request, response)
             }
-            DaemonLine::Answer { request, message } => {
-                self.receive(machine, &message);
-                (request, self.answer(machine, request, message))
-            }
+            DaemonLine::Stream { stream, line } => (stream, self.streamed(machine, stream, &line)),
         };
         Some(Notice::Response { ticket: Ticket::of(machine, request), response: response? })
     }
@@ -588,35 +588,25 @@ impl Daemons {
                 self.unlist_project(machine, project);
                 Response::Project(response::project::ProjectResponse::Removed)
             })),
-            // Neither is replied to but in refusal of what no one asks.
-            Awaited::Answers | Awaited::Switch { .. } => None,
-        }
-    }
-
-    /// Of a request answered as it goes, what is told of the answer, which the library has folded.
-    fn answer(&mut self, machine: Machine, request: RequestId, message: DaemonMessage) -> Option<Response> {
-        let asked = self.asked.get_mut().get_mut(&machine)?;
-        let Asked { awaited, told } = asked.get(&request)?;
-        let told = *told;
-        if let Awaited::Switch { folder, .. } = awaited {
-            // A switch is answered by the folder's head, folded already, and then by its end.
-            if !matches!(message, DaemonMessage::Switched { .. }) {
-                return None;
+            // The folder no longer shows as switching, and where it stands is its head, as a refused switch moves
+            // nothing.
+            Awaited::Switch { folder, .. } => {
+                let switched = replied.read::<GitStanding>().map(|standing| {
+                    self.daemon(machine).heads.insert(folder.clone(), standing);
+                });
+                self.changed.push_back(Change::Head(FolderAt { machine, folder }));
+                let switched = switched.map_err(|refused| refused.message);
+                Some(Response::Git(response::git::GitResponse::Switched(switched)))
             }
-            let folder = folder.clone();
-            asked.remove(&request);
-            self.changed.push_back(Change::Head(FolderAt { machine, folder }));
         }
-        let response = Response::answer(message)?;
-        if response.last() {
-            self.answered(machine, request);
-        }
-        told.then_some(response)
     }
 
-    /// Of a ticket whose replies or answers are read, that they no longer are, as nothing waits on them. Any still to
-    /// come is told only as what it changes, as one to a command whose replies are not read is.
+    /// Of a ticket whose reply or stream is read, that it no longer is, as nothing waits on it. A stream ends; a reply
+    /// still to come is told only as what it changes, as one to a command whose reply is not read is.
     pub fn stop_reading(&mut self, ticket: Ticket) {
+        if self.leave_stream(ticket) {
+            return;
+        }
         let Some(machine) = ticket.link() else { return };
         let asked = self.asked.get_mut().get_mut(&machine).and_then(|asked| asked.get_mut(&RequestId(ticket.request)));
         if let Some(asked) = asked {
@@ -712,12 +702,6 @@ impl Daemons {
             }
             DaemonMessage::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder: folder.clone() }, agent.clone(), commands.clone());
-            }
-            DaemonMessage::Head { folder, standing } => {
-                let heads = &mut self.daemon(machine).heads;
-                if heads.insert(folder.clone(), standing.clone()).as_ref() != Some(standing) {
-                    self.changed.push_back(Change::Head(FolderAt { machine, folder: folder.clone() }));
-                }
             }
             DaemonMessage::Event { thread, event } => {
                 let Some(daemon) = self.each.get_mut(&machine) else { return };
@@ -910,6 +894,7 @@ impl Daemons {
     fn disconnected(&mut self, machine: Machine, disconnected: Disconnected) -> DroppedConnection {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
+        let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
         self.list.change(|list| list.dropped(machine));
         let daemon = self.daemon(machine);
         let retrying = disconnected.retrying;
@@ -922,6 +907,8 @@ impl Daemons {
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
         let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
+        let read = streams.into_iter().filter(|(_, following)| following.told);
+        unanswered.extend(read.map(|(stream, _)| Ticket::of(machine, stream)));
         for (id, Asked { awaited, told }) in asked {
             if told {
                 unanswered.push(Ticket::of(machine, id));
@@ -932,7 +919,6 @@ impl Daemons {
                 Awaited::Models(agent) => models.unask(machine, &agent),
                 // A start is asked again of the next connection, or given back below.
                 Awaited::Call(_)
-                | Awaited::Answers
                 | Awaited::Opening(_)
                 | Awaited::Fork
                 | Awaited::Again(_)

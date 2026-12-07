@@ -214,15 +214,12 @@ impl TerminalPage {
         self.area.add(&self.said);
     }
 
-    /// It goes on in the daemon, which is told the interface no longer follows it.
-    fn leave(&mut self, on: Machine, cx: &mut dyn Context) {
+    /// It goes on in the daemon, which sends the interface nothing more of it once it is no longer heard.
+    fn leave(&mut self, cx: &mut dyn Context) {
         self.area.clear();
         let Some(shown) = self.shown.take() else { return };
         if let Some(following) = shown.following {
             cx.stop_hearing(following);
-        }
-        if cx.model().up(on) {
-            let _ = cx.daemons().leave_terminal(TerminalAt::new(ThreadAt::new(on, shown.thread), self.number));
         }
     }
 
@@ -310,10 +307,10 @@ impl TerminalPage {
     }
 
     /// Only what its following is answered.
-    pub fn take(&mut self, app: &App, event: TerminalEvent) {
+    pub fn take(&mut self, app: &App, said: TerminalResponse) {
         let Some(shown) = self.shown.as_mut() else { return };
-        match event {
-            TerminalEvent::Screen { terminal, size, screen } => {
+        match said {
+            TerminalResponse::Event(TerminalEvent::Screen { terminal, size, screen }) => {
                 shown.terminal = Some(terminal);
                 let emulator = match &shown.emulator {
                     Some(emulator) => {
@@ -342,17 +339,17 @@ impl TerminalPage {
                     }
                 }
             }
-            TerminalEvent::Output { bytes } => {
+            TerminalResponse::Event(TerminalEvent::Output { bytes }) => {
                 if let Some(emulator) = &shown.emulator {
                     emulator.write(&bytes.0);
                 }
             }
-            TerminalEvent::Resized { size } => {
+            TerminalResponse::Event(TerminalEvent::Resized { size }) => {
                 if let Some(emulator) = &shown.emulator {
                     fit(emulator, size);
                 }
             }
-            TerminalEvent::Ended => {
+            TerminalResponse::Ended => {
                 let unseen = matches!(shown.stage, Stage::Following);
                 shown.stage = Stage::Ended { unseen };
                 shown.closing = None;
@@ -361,7 +358,7 @@ impl TerminalPage {
                     emulator.focusable(false);
                 }
             }
-            TerminalEvent::Failed { reason } => {
+            TerminalResponse::Failed(reason) => {
                 shown.stage = Stage::Failed(reason);
                 shown.closing = None;
                 shown.emulator = None;
@@ -615,8 +612,7 @@ impl CompanionPane for TerminalPage {
     }
 
     fn released(&mut self, around: &mut PaneSurroundings) {
-        let on = around.model().on();
-        self.leave(on, around);
+        self.leave(around);
     }
 
     fn feature(&self) -> Option<&dyn Feature> {
@@ -662,13 +658,11 @@ impl Feature for TerminalPage {
     /// Of its following, every message the daemon sends of the terminal, until the terminal ends or fails.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         match answer {
-            Answer::Response(Response::Terminal(TerminalResponse::Event(event)))
-                if self.following() == Some(ticket) =>
-            {
-                if !matches!(event, TerminalEvent::Ended | TerminalEvent::Failed { .. }) {
+            Answer::Response(Response::Terminal(said)) if self.following() == Some(ticket) => {
+                if let TerminalResponse::Event(_) = said {
                     cx.keep_hearing(ticket, machine);
                 }
-                self.take(app, event);
+                self.take(app, said);
                 // The terminal can take the keys only once the daemon has sent it something.
                 if cx.model().has_keys() {
                     TerminalPage::focus(self);
@@ -685,8 +679,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::request;
     use lithium_protocol::{
-        Bytes, ClientMessage, DaemonLine, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
-        ThreadEvent,
+        Bytes, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure, TerminalEvent, TerminalId, TerminalNumber,
+        TerminalSize, ThreadEvent,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -694,9 +688,11 @@ mod tests {
 
     /// `nth` counts from 1, one for each terminal the interface asks for.
     fn terminal(app: &TestApp, nth: usize, event: TerminalEvent) {
-        app.proxy()
-            .send(DaemonLine::answer(following(nth), DaemonMessage::Terminal { thread: THREAD, event }))
-            .unwrap();
+        app.proxy().send(streamed(following(nth), &event)).unwrap();
+    }
+
+    fn ended(nth: usize) -> DaemonLine {
+        lithium_testing::end(following(nth), Ended::Completed(()))
     }
 
     fn output(app: &TestApp, bytes: &[u8]) {
@@ -708,8 +704,6 @@ mod tests {
     fn screen(size: TerminalSize, screen: &[u8]) -> TerminalEvent {
         TerminalEvent::Screen { terminal: ID, size, screen: Bytes::from(screen) }
     }
-
-    const ENDED: TerminalEvent = TerminalEvent::Ended;
 
     const LISTED: &[u8] = b"$ ls\r\nnotes.txt  src\r\n$ ";
 
@@ -869,7 +863,7 @@ mod tests {
 
         back_with(&app, thread_given(earlier()));
         settled(&app);
-        terminal(&app, 2, ENDED);
+        app.proxy().send(ended(2)).unwrap();
         let ended = settled(&app);
         app.type_text("ls");
         for key in ["enter", "tab", "shift+tab"] {
@@ -919,8 +913,7 @@ mod tests {
         for gone_first in [true, false] {
             let (app, sent) = opened(30);
             let gone = DaemonLine::told(DaemonMessage::Gone { thread: THREAD });
-            let ended = DaemonLine::answer(following(1), DaemonMessage::Terminal { thread: THREAD, event: ENDED });
-            let told = if gone_first { [gone, ended] } else { [ended, gone] };
+            let told = if gone_first { [gone, ended(1)] } else { [ended(1), gone] };
 
             for message in told {
                 app.proxy().send(message).unwrap();
@@ -930,10 +923,9 @@ mod tests {
             assert!(!rows(&shown)[0].starts_with("terminal"), "the terminal stayed:\n{shown}");
             let said = "The daemon no longer has this thread: this conversation was deleted.";
             assert!(rows(&shown)[1].starts_with(said), "{shown}");
-            assert_eq!(
-                *sent.borrow(),
-                [ClientMessage::LeaveTerminal(request::LeaveTerminal { thread: THREAD, number: TerminalNumber(1) })]
-            );
+            // A stream that has ended is not left.
+            let left = gone_first.then(|| ClientMessage::LeaveStream(request::LeaveStream { stream: following(1) }));
+            assert_eq!(*sent.borrow(), Vec::from_iter(left));
         }
     }
 
@@ -965,7 +957,7 @@ mod tests {
     fn keys_pressed_while_a_terminal_that_does_not_open_opens_are_dropped_and_the_view_says_why() {
         fn failed(app: &TestApp) {
             let reason = "cannot start a shell in /home/someone/project: gone".to_owned();
-            terminal(app, 1, TerminalEvent::Failed { reason });
+            app.proxy().send(lithium_testing::end::<()>(following(1), Ended::Failed(Failure::failed(reason)))).unwrap();
         }
         fn link_drops(app: &TestApp) {
             back_with(app, thread_given(earlier()));
@@ -1107,9 +1099,7 @@ mod tests {
         });
         let half = TerminalSize { cols: 45, rows: 29 };
         assert_eq!(opened.collect::<Vec<_>>(), [(TerminalNumber(1), half), (TerminalNumber(2), half)]);
-        let leave = |number| {
-            ClientMessage::LeaveTerminal(request::LeaveTerminal { thread: THREAD, number: TerminalNumber(number) })
-        };
+        let leave = |nth| ClientMessage::LeaveStream(request::LeaveStream { stream: following(nth) });
         assert_eq!(sent.borrow()[shown.len()..], [leave(1), leave(2)], "{:?}", sent.borrow());
     }
 

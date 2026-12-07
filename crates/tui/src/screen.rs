@@ -5892,9 +5892,14 @@ mod tests {
         assert_eq!(above_box(&none), "", "{none}");
     }
 
+    /// Once the page has asked where the folder stands, as it does every so often.
+    fn head_read(app: &TestApp, standing: GitStanding) {
+        app.advance(HEADS_EVERY);
+        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Head(_)), Ok(standing))).unwrap();
+    }
+
     fn in_repository(app: &TestApp) {
-        let head = GitStanding::At(Head::Branch("main".to_owned()));
-        app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: head }).unwrap();
+        head_read(app, GitStanding::At(Head::Branch("main".to_owned())));
         let main = lithium_protocol::Branch { name: "main".to_owned(), remote: None, current: true, default: true };
         let listed = BranchList::Listed { branches: vec![main] };
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Branches(_)), Ok(listed))).unwrap();
@@ -6121,7 +6126,7 @@ mod tests {
             app.press("alt+w");
             app.press("tab");
             app.type_text("Hello");
-            app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: standing.clone() }).unwrap();
+            head_read(&app, standing.clone());
             settled(&app);
             app.press("enter");
 

@@ -1,8 +1,10 @@
 //! A client's connection to the daemon. Each request a threads client sends carries an id that its reply carries back,
 //! so replies come as each is ready; `dispatch` says, for each kind of request, how it is carried out and replied to.
+//! A request that opens a stream is replied to like any other, and its stream's lines follow under the same id.
 
 mod dispatch;
 mod follows;
+mod streams;
 mod threads;
 
 use crate::daemon::Daemon;
@@ -79,6 +81,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                 connection.stopped_following(ended).await?;
             }
             Some(_) = connection.reading.join_next(), if !connection.reading.is_empty() => {}
+            Some(ended) = connection.streaming.join_next(), if !connection.streaming.is_empty() => {
+                if let Ok(stream) = ended {
+                    connection.leave_stream(stream);
+                }
+            }
         }
     }
 }
@@ -104,7 +111,12 @@ struct Connection<'d, W> {
     returned: mpsc::UnboundedReceiver<(Replier<lithium_protocol::Thread>, Start)>,
     followed: JoinSet<Option<ThreadId>>,
     following: HashMap<ThreadId, Follower>,
-    terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, AbortHandle)>,
+    /// Of each stream open, by the request that opened it: dropping it ends the stream as left.
+    streams: HashMap<RequestId, oneshot::Sender<std::convert::Infallible>>,
+    /// Each returns the stream it carried once that has ended.
+    streaming: JoinSet<RequestId>,
+    /// Each terminal followed, by the stream that follows it.
+    terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, RequestId)>,
     listing: bool,
     scheduling: bool,
     /// Dropping one ends every `git` still reading for it.
@@ -130,7 +142,7 @@ enum Replying {
     Run(Coming),
     /// Carried out on its own, and replied to by the thread's follower or once it comes back.
     Start(Replier<lithium_protocol::Thread>, Start),
-    /// One of the requests answered as they go, which answer themselves.
+    /// The one request answered as it goes, which answers itself.
     Answering,
 }
 
@@ -174,6 +186,8 @@ impl<'d, W> Connection<'d, W> {
             returned,
             followed: JoinSet::new(),
             following: HashMap::new(),
+            streams: HashMap::new(),
+            streaming: JoinSet::new(),
             terminals: HashMap::new(),
             listing: false,
             scheduling: false,
@@ -224,7 +238,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         Ok(())
     }
 
-    /// One of the answers to a request answered as it goes.
+    /// One of the answers to the request answered as it goes.
     async fn answer(&mut self, id: RequestId, answer: DaemonMessage) -> io::Result<()> {
         self.writer.send(&DaemonLine::answer(id, answer)).await
     }

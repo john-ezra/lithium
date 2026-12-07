@@ -2,7 +2,9 @@
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::ThreadAt;
-use lithium_protocol::{Bytes, TerminalId, TerminalNumber, TerminalSize, request};
+use crate::response::Response;
+use crate::response::terminal::TerminalResponse;
+use lithium_protocol::{Bytes, Ended, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, request};
 
 /// One of a thread's terminals, by its number in the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,25 +20,20 @@ impl TerminalAt {
 }
 
 impl Daemons {
-    /// Follows the terminal while it runs, or starts one at `size`. Answered with its screen and then each change, or
-    /// with its failure, all under the ticket, which tells them from what an earlier following sent that is still on
-    /// its way. Ends this client's earlier following of the same terminal.
+    /// Follows the terminal while it runs, or starts one at `size`. Answered with its screen and then each change, and at
+    /// last with its end or its failure, all under the ticket, which tells them from an earlier following's. Ends this
+    /// client's earlier following of the same terminal. It goes on in the daemon once nothing reads the ticket, which
+    /// sends this client nothing more of it.
     pub fn open_terminal(&self, at: TerminalAt, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
-        self.ask_answers(thread.machine, request::OpenTerminal { thread: thread.id, number, size })
+        self.subscribe(thread.machine, request::OpenTerminal { thread: thread.id, number, size }, followed)
     }
 
     /// As [`Self::open_terminal`], but starts none: answered that the terminal ended if `terminal` no longer runs,
     /// whatever runs in its place. `size` takes effect only while no other client follows.
     pub fn follow_terminal(&self, at: TerminalAt, terminal: TerminalId, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
-        self.ask_answers(thread.machine, request::FollowTerminal { thread: thread.id, number, terminal, size })
-    }
-
-    /// It goes on in the daemon, which sends this client nothing more of it.
-    pub fn leave_terminal(&self, at: TerminalAt) -> Result<(), NotSent> {
-        let TerminalAt { thread, number } = at;
-        self.tell(thread.machine, request::LeaveTerminal { thread: thread.id, number })
+        self.subscribe(thread.machine, request::FollowTerminal { thread: thread.id, number, terminal, size }, followed)
     }
 
     /// Every process in its shell is asked to end, then killed, and its history goes with it. Each follower is sent
@@ -67,4 +64,14 @@ impl Daemons {
         let TerminalAt { thread, number } = at;
         self.tell(thread.machine, request::TerminalInput { thread: thread.id, number, bytes: Bytes(bytes), reply })
     }
+}
+
+fn followed(_: &mut Daemons, _: Ticket, read: Streamed<TerminalEvent, ()>) -> Option<Response> {
+    let read = match read {
+        Streamed::Item(event) => TerminalResponse::Event(event),
+        Streamed::End(Ended::Completed(())) => TerminalResponse::Ended,
+        Streamed::End(Ended::Failed(failure)) => TerminalResponse::Failed(failure.message),
+        Streamed::End(Ended::Left | Ended::Deleted) => return None,
+    };
+    Some(Response::Terminal(read))
 }

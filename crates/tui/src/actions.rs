@@ -950,7 +950,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{ChangedFile, ClientMessage, DaemonLine, DaemonMessage};
+    use lithium_protocol::{ChangedFile, ClientMessage};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -988,7 +988,7 @@ mod tests {
     fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
         app.press("alt+g");
-        let ClientMessage::GitStatus(request::GitStatus { thread }) = last(&sent) else {
+        let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
         let request = request_of(|asked| matches!(asked, ClientMessage::GitStatus(request::GitStatus { .. })));
@@ -1005,7 +1005,7 @@ mod tests {
             files,
             ..GitStatus::default()
         };
-        app.proxy().send(DaemonLine::answer(request, DaemonMessage::GitStatus { thread, status })).unwrap();
+        app.proxy().send(streamed(request, &status)).unwrap();
         settled(&app);
         (app, sent)
     }
@@ -1014,14 +1014,14 @@ mod tests {
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
         let (app, sent) = showing(100, 24, earlier());
         app.press("alt+g");
-        let ClientMessage::GitStatus(request::GitStatus { thread }) = last(&sent) else {
+        let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
         let request = request_of(|asked| matches!(asked, ClientMessage::GitStatus(request::GitStatus { .. })));
         let path = |at: usize| format!("src/file_{at:02}.rs");
         let files = (0..16).map(|at| ChangedFile { path: path(at), insertions: 1, deletions: 0 }).collect();
         let status = GitStatus { files, ..status() };
-        app.proxy().send(DaemonLine::answer(request, DaemonMessage::GitStatus { thread, status })).unwrap();
+        app.proxy().send(streamed(request, &status)).unwrap();
         settled(&app);
         app.press("c");
         app.press("tab");
@@ -1069,13 +1069,13 @@ mod tests {
     fn a_reading_answered_again_after_a_fetch_is_the_one_acted_on() {
         let (app, sent) = showing(100, 24, earlier());
         app.press("alt+g");
-        let ClientMessage::GitStatus(request::GitStatus { thread }) = last(&sent) else {
+        let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
         let read = request_of(|asked| matches!(asked, ClientMessage::GitStatus(request::GitStatus { .. })));
         let tracked = |ahead| GitStatus { upstream: Some("origin/work".to_owned()), ahead, ..status() };
         for status in [tracked(0), tracked(2)] {
-            app.proxy().send(DaemonLine::answer(read, DaemonMessage::GitStatus { thread, status })).unwrap();
+            app.proxy().send(streamed(read, &status)).unwrap();
         }
         settled(&app);
         app.press("p");

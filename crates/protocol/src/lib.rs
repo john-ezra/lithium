@@ -5,8 +5,9 @@
 //! protocol, as its first line says.
 //!
 //! Every request a threads client sends carries an id. The daemon answers each [`Call`] exactly once, with the value
-//! its type names or a [`Failure`]; the few [answered as they go](ClientMessage::answered_as_it_goes) are answered by
-//! several. Anything else the daemon sends tells of what the connection follows, and answers nothing.
+//! its type names or a [`Failure`]; a [`Subscription`]'s reply is followed by the stream it opens, named by its id;
+//! the one [answered as it goes](ClientMessage::answered_as_it_goes) is answered by several. Anything else the daemon
+//! sends tells of what the connection follows, and answers nothing.
 //!
 //! Applying a thread's events in order with [`Thread::apply`] keeps a copy equal to the daemon's. A client names each
 //! message and start by a [`SendId`] of its own making, so that it may send it again when unsure the daemon took it:
@@ -42,6 +43,7 @@ pub mod runs;
 mod schedule;
 mod search;
 mod send_id;
+mod stream;
 mod terminal;
 pub mod tools;
 
@@ -75,6 +77,7 @@ pub use schedule::{
 };
 pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
+pub use stream::{End, Ended, StreamLine, Streamed, Streamer, Subscription};
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
 use serde::{Deserialize, Serialize};
@@ -84,7 +87,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 91;
+pub const PROTOCOL_VERSION: u32 = 92;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,12 +119,14 @@ pub struct ClientLine {
 }
 
 /// Each line a daemon sends a threads client after its hello. A reply or an answer may come after those to later
-/// requests.
+/// requests, and a stream's lines interleave with every other's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonLine {
     /// The one reply to a [`Call`].
     Reply(Replied),
+    /// Of the stream the [`Subscription`] sent under `stream` opened, after its reply.
+    Stream { stream: RequestId, line: StreamLine },
     /// One of the answers to a request [answered as it goes](ClientMessage::answered_as_it_goes).
     Answer { request: RequestId, message: DaemonMessage },
     /// Of what the connection follows, such as a thread's events or a change to the list.
@@ -141,14 +146,36 @@ impl DaemonLine {
 /// Declares [`ClientMessage`], a variant for each type of [`request`], and what each request the daemon answers once
 /// is answered with.
 macro_rules! requests {
-    (replied { $($replied:ident => $reply:ty,)* } answering { $($answering:ident,)* }) => {
+    (
+        replied { $($replied:ident => $reply:ty,)* }
+        streamed { $($streamed:ident => ($item:ty, $outcome:ty),)* }
+        answering { $($answering:ident,)* }
+    ) => {
         /// What a threads client asks, each kind of request its own type in [`request`].
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         pub enum ClientMessage {
             $($replied(request::$replied),)*
+            $($streamed(request::$streamed),)*
             $($answering(request::$answering),)*
         }
+
+        $(
+            impl Call for request::$streamed {
+                type Reply = ();
+            }
+
+            impl Subscription for request::$streamed {
+                type Item = $item;
+                type Outcome = $outcome;
+            }
+
+            impl From<request::$streamed> for ClientMessage {
+                fn from(asked: request::$streamed) -> Self {
+                    Self::$streamed(asked)
+                }
+            }
+        )*
 
         $(
             impl Call for request::$replied {
@@ -171,8 +198,7 @@ macro_rules! requests {
         )*
 
         impl ClientMessage {
-            /// Whether it is one of the few requests answered as they go, by several [`DaemonLine::Answer`]s, rather
-            /// than once.
+            /// Whether it is the one request answered as it goes, by several [`DaemonLine::Answer`]s, rather than once.
             pub fn answered_as_it_goes(&self) -> bool {
                 matches!(self, $(Self::$answering(_))|*)
             }
@@ -213,7 +239,6 @@ requests! {
         PullRequestAct => PullRequestActOutcome,
         Content => String,
         File => String,
-        LeaveTerminal => (),
         CloseTerminal => (),
         TerminalInput => (),
         ResizeTerminal => (),
@@ -236,15 +261,19 @@ requests! {
         Schedules => ScheduleList,
         Schedule => (),
         Repositories => Vec<ProjectRepository>,
+        Switch => GitStanding,
+        LeaveStream => (),
     }
-    // The one exception to answering once, each answered as it goes, by [`DaemonLine::Answer`]s.
+    // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
+    streamed {
+        OpenTerminal => (TerminalEvent, ()),
+        FollowTerminal => (TerminalEvent, ()),
+        GitStatus => (GitStatus, ()),
+        GitAct => (String, GitDone),
+    }
+    // The one exception to answering once, answered as it goes, by [`DaemonLine::Answer`]s.
     answering {
         List,
-        Switch,
-        GitStatus,
-        GitAct,
-        OpenTerminal,
-        FollowTerminal,
     }
 }
 
@@ -351,7 +380,7 @@ pub struct AcceptedAnswers {
     pub words: bool,
 }
 
-/// What the daemon tells of what a connection follows, and the answers to a request answered as it goes.
+/// What the daemon tells of what a connection follows, and the answers to the request answered as it goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonMessage {
@@ -433,53 +462,13 @@ pub enum DaemonMessage {
         folder: String,
         commands: CommandList,
     },
-    /// Of a switch, where the folder stands once it has moved or not.
-    Head {
-        folder: String,
-        standing: GitStanding,
-    },
-    /// `refused` says why not, in words for the user; absent when the switch was done.
-    Switched {
-        folder: String,
-        branch: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        refused: Option<String>,
-    },
-    /// A second answer to the same request replaces it.
-    GitStatus {
-        thread: ThreadId,
-        status: GitStatus,
-    },
-    NoGitStatus {
-        thread: ThreadId,
-        reason: String,
-    },
-    GitProgress {
-        thread: ThreadId,
-        step: String,
-    },
-    GitActed {
-        thread: ThreadId,
-        done: GitDone,
-    },
-    /// Steps done before the failure, such as a commit before a failed push, stay done.
-    GitFailed {
-        thread: ThreadId,
-        title: String,
-        reason: String,
-    },
-    /// Answers the open or follow that asked for the terminal.
-    Terminal {
-        thread: ThreadId,
-        event: TerminalEvent,
-    },
     /// A client that falls too far behind the list is sent a whole [`DaemonMessage::List`] in place of the changes it
     /// missed, deletions among them, so a list must be kept from both, never from this alone.
     Unlisted {
         thread: ThreadId,
     },
-    /// Sent after the thread's last event. Nothing more of it comes but its terminal's own end, if followed, and the
-    /// replies to what was asked of it before.
+    /// Sent after the thread's last event. Nothing more of it comes but the replies to what was asked of it before, and
+    /// the lines of the streams of it already open, such as its terminals' ends.
     Gone {
         thread: ThreadId,
     },

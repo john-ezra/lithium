@@ -3,7 +3,8 @@
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Failure, Hello, Home, ItemId, Replied, RequestId,
-    RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode, request,
+    RuntimeMode, Selection, SendId, StreamLine, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -182,12 +183,15 @@ pub struct Client {
     asked: u64,
     replies: HashMap<RequestId, Replied>,
     held: VecDeque<DaemonLine>,
+    /// Of each stream open, the number of its last item.
+    numbered: HashMap<RequestId, u64>,
 }
 
 impl Client {
     pub async fn connect(path: &Path) -> Self {
         let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
-        Self { lines: BufReader::new(reader).lines(), writer, asked: 0, replies: HashMap::new(), held: VecDeque::new() }
+        let lines = BufReader::new(reader).lines();
+        Self { lines, writer, asked: 0, replies: HashMap::new(), held: VecDeque::new(), numbered: HashMap::new() }
     }
 
     pub async fn join(path: &Path) -> Self {
@@ -322,7 +326,7 @@ impl Client {
             return replied;
         }
         loop {
-            match decode(&self.line().await.expect("the daemon ended before it replied")).expect("decode") {
+            match self.decoded().await.expect("the daemon ended before it replied") {
                 DaemonLine::Reply(replied) if replied.request == id => return replied,
                 DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
                 other => self.held.push_back(other),
@@ -355,12 +359,68 @@ impl Client {
             .expect("read")
     }
 
-    /// The next told or answered, any reply before it kept.
+    /// The next told or answered, any reply or stream's line before it kept.
     pub async fn message(&mut self) -> Option<DaemonMessage> {
+        if let Some(at) =
+            self.held.iter().position(|line| matches!(line, DaemonLine::Answer { .. } | DaemonLine::Told(_)))
+        {
+            let (DaemonLine::Answer { message, .. } | DaemonLine::Told(message)) = self.held.remove(at)? else {
+                unreachable!()
+            };
+            return Some(message);
+        }
+        loop {
+            match self.decoded().await? {
+                DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
+                DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => return Some(message),
+                line @ DaemonLine::Stream { .. } => self.held.push_back(line),
+            }
+        }
+    }
+
+    /// Asks, and waits for the reply: the stream it opened, named by the request, or why not.
+    pub async fn subscribe<S: Subscription>(&mut self, asked: S) -> Result<RequestId, Failure> {
+        let id = self.send(asked).await;
+        self.reply(id).await.read::<()>().map(|()| id)
+    }
+
+    /// The next line of the stream the request sent under `stream` opened, anything else before it kept.
+    pub async fn streamed<S: Subscription>(&mut self, stream: RequestId) -> Streamed<S::Item, S::Outcome> {
+        let of = |line: &DaemonLine| matches!(line, DaemonLine::Stream { stream: of, .. } if *of == stream);
+        let line = match self.held.iter().position(of) {
+            Some(at) => self.held.remove(at).unwrap(),
+            None => loop {
+                match self.decoded().await.expect("the daemon ended before the stream did") {
+                    line if of(&line) => break line,
+                    DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
+                    other => self.held.push_back(other),
+                }
+            },
+        };
+        let DaemonLine::Stream { line, .. } = line else { unreachable!() };
+        line.read().expect("the stream's item is of its type")
+    }
+
+    /// The next line read, every stream's numbers checked to rise by one, so that no test passes over a lost item.
+    async fn decoded(&mut self) -> Option<DaemonLine> {
+        let line: DaemonLine = decode(&self.line().await?).expect("decode");
+        match &line {
+            DaemonLine::Stream { stream, line: StreamLine::Item { number, .. } } => {
+                let last = self.numbered.insert(*stream, *number).unwrap_or(0);
+                assert_eq!(*number, last + 1, "the stream of request {} skipped", stream.0);
+            }
+            DaemonLine::Stream { stream, line: StreamLine::End(_) } => _ = self.numbered.remove(stream),
+            _ => {}
+        }
+        Some(line)
+    }
+
+    /// The next line but a reply, any reply before it kept.
+    pub async fn heard(&mut self) -> Option<DaemonLine> {
         loop {
             match self.said().await? {
                 DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
-                DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => return Some(message),
+                line => return Some(line),
             }
         }
     }
@@ -370,7 +430,7 @@ impl Client {
         if let Some(held) = self.held.pop_front() {
             return Some(held);
         }
-        Some(decode(&self.line().await?).expect("decode"))
+        self.decoded().await
     }
 
     pub async fn settle(&mut self, thread: &mut Thread) {

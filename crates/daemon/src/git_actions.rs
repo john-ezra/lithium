@@ -8,11 +8,13 @@ use crate::sync::SyncQueue;
 use crate::thread::Thread;
 use crate::writer::{WriteRequest, Writer};
 use lithium_protocol::{
-    GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState, Thread as Snapshot,
+    Ended, Failure, GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState,
+    Streamed, Thread as Snapshot,
 };
 use prompts::{CommitAsked, PrAsked, Style};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 pub(crate) struct ActionContext {
     pub(crate) git: Git,
@@ -21,25 +23,21 @@ pub(crate) struct ActionContext {
     pub(crate) writer: Writer,
 }
 
-pub(crate) struct ActionFailure {
-    pub(crate) title: &'static str,
-    pub(crate) reason: String,
-}
-
 const SHOWN: usize = 72;
 
 /// In bytes; the latest part is the one kept.
 const THREAD_GIVEN: usize = 16_000;
 
-pub(crate) async fn act(acting: ActionContext, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, ActionFailure> {
+/// Fails with why, in words for the user.
+pub(crate) async fn act(acting: ActionContext, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, String> {
     let ActionContext { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
     let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
     let done = match act {
-        GitAct::Pull => action.pull().await.map_err(|reason| ActionFailure { title: "Pull failed", reason }),
+        GitAct::Pull => action.pull().await,
         GitAct::Run { action: run, message, feature_branch, files } => {
             let asked = Run { action: run, message: message.as_deref(), feature_branch, files: files.as_deref() };
-            action.run(asked, &progress).await.map_err(|reason| ActionFailure { title: "Action failed", reason })
+            action.run(asked, &progress).await
         }
     };
     heads.read();
@@ -47,23 +45,32 @@ pub(crate) async fn act(acting: ActionContext, act: GitAct, progress: impl Fn(&s
 }
 
 /// Tells at once from what the repository holds, and again if the upstream's fetch ends soon and changes that, so that
-/// no read waits on a remote or fails for one.
-pub(crate) async fn tell_status<F: Future<Output = ()>>(
+/// no read waits on a remote or fails for one. A reading that fails ends what is told.
+pub(crate) async fn tell_status(
     git: &Git,
     folder: &Path,
     syncing: &SyncQueue,
-    tell: impl Fn(Result<GitStatus, String>) -> F,
+    tell: mpsc::UnboundedSender<Streamed<GitStatus, ()>>,
 ) {
+    // Fails only once the stream has been left, when no one waits for the rest.
+    let told = |said| drop(tell.send(said));
+    let failed = |reason| Streamed::End(Ended::Failed(Failure::failed(reason)));
     let refreshing = git.refresh_upstream(folder).await;
-    let first = status(git, folder, syncing).await;
-    tell(first.clone()).await;
-    let Some(refreshing) = refreshing else { return };
-    if refreshing.landed().await {
-        let after = status(git, folder, syncing).await;
-        if after != first {
-            tell(after).await;
+    let first = match status(git, folder, syncing).await {
+        Ok(first) => first,
+        Err(reason) => return told(failed(reason)),
+    };
+    told(Streamed::Item(first.clone()));
+    if let Some(refreshing) = refreshing
+        && refreshing.landed().await
+    {
+        match status(git, folder, syncing).await {
+            Ok(after) if after != first => told(Streamed::Item(after)),
+            Ok(_) => {}
+            Err(reason) => return told(failed(reason)),
         }
     }
+    told(Streamed::End(Ended::Completed(())));
 }
 
 /// A branch whose commit is the head of a pull request merged into the default branch counts nothing ahead of it, since
@@ -679,7 +686,7 @@ mod tests {
             feature_branch: false,
             files: Some(vec!["a.txt".to_owned()]),
         };
-        let done = act(acting, run, |_| {}).await.map_err(|failed| failed.reason).unwrap();
+        let done = act(acting, run, |_| {}).await.unwrap();
 
         assert_eq!(done.title, "Created PR #7");
         assert_eq!(done.pull_request.as_deref(), Some("https://github.com/o/r/pull/7"));
