@@ -27,6 +27,8 @@ pub struct TerminalSize {
     pub rows: u16,
 }
 
+/// An item of a terminal's stream, the first of them its screen. The stream completes once the terminal has ended,
+/// its last screen sent just before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TerminalEvent {
@@ -44,13 +46,6 @@ pub enum TerminalEvent {
     /// The output after it is drawn at that size.
     Resized {
         size: TerminalSize,
-    },
-    /// Also the answer to a connection that asks to follow a terminal already ended. A connection that followed it as
-    /// it ended was sent its screen just before.
-    Ended,
-    /// `reason` is in words for the user.
-    Failed {
-        reason: String,
     },
 }
 

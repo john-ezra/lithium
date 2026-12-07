@@ -1,15 +1,16 @@
 //! Each request a threads client may send, one type to a request, which [`crate::ClientMessage`] carries. A request
 //! the daemon answers once says by [`crate::Call::Reply`] what it is answered with, and is answered with that or
-//! with a [`crate::Failure`], whichever it is, exactly once. The rest, each said to be answered as it goes, are
-//! answered by [`crate::DaemonLine::Answer`]s.
+//! with a [`crate::Failure`], whichever it is, exactly once; one that opens a stream says by
+//! [`crate::Subscription`] what the stream carries. The one said to be answered as it goes is answered by
+//! [`crate::DaemonLine::Answer`]s.
 
 use crate::{
     AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
-    ProjectId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, Upload,
-    Writer,
+    ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
+    ThreadId, Upload, Writer,
 };
 #[cfg(doc)]
-use crate::{ClientMessage, DaemonMessage, ItemKind, Retitled, TerminalEvent, Thread, ThreadEvent, ThreadNotLoaded};
+use crate::{ClientMessage, DaemonMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded};
 use serde::{Deserialize, Serialize};
 
 /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
@@ -237,8 +238,8 @@ pub struct Branches {
 
 /// `folder` is absolute on the daemon's machine. A remote branch such as `origin/feature` is checked out as a local
 /// branch tracking it; with `create`, a new branch is made at the folder's commit. Git keeps uncommitted work or
-/// refuses, and the daemon refuses while a thread works in the folder's checkout. Answered as it goes: with a
-/// [`DaemonMessage::Head`] of where it moved, then [`DaemonMessage::Switched`].
+/// refuses, and the daemon refuses while a thread works in the folder's checkout. Answered with where the folder then
+/// stands; a refused switch moves nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Switch {
     pub folder: String,
@@ -298,16 +299,16 @@ pub struct PullRequestAct {
     pub act: crate::PullRequestAct,
 }
 
-/// Answered as it goes: with [`DaemonMessage::GitStatus`] or [`DaemonMessage::NoGitStatus`], and with a second one if
-/// a fetch of the upstream, started or found under way by the asking, ends within seconds and changes where the folder
-/// stands.
+/// Opens a stream of where the thread's folder stands: as read now, then again if a fetch of the upstream, started or
+/// found under way by the asking, ends within seconds and changes it. It completes after its last reading, or fails
+/// where the folder cannot be read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
     pub thread: ThreadId,
 }
 
-/// Answered as it goes: each step as it begins with [`DaemonMessage::GitProgress`], and the end with
-/// [`DaemonMessage::GitActed`] or [`DaemonMessage::GitFailed`]. Runs on if the connection drops.
+/// Opens a stream of each step's name as it begins, which completes with what was done, or fails. Steps done before a
+/// failure, such as a commit before a failed push, stay done. Runs on if the connection drops or leaves the stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitAct {
     pub thread: ThreadId,
@@ -329,11 +330,10 @@ pub struct File {
     pub path: String,
 }
 
-/// Follows the thread's terminal of that number while it runs, or starts one at `size`. Answered as it goes: with
-/// [`TerminalEvent::Screen`] and then each change, or [`TerminalEvent::Failed`], each in a
-/// [`DaemonMessage::Terminal`]. Every one of them answers this request, so its id tells this following from an earlier
-/// one's messages still in flight, and tells a client which of its terminals a message is for. Opening or following
-/// ends this connection's earlier following of the same terminal.
+/// Follows the thread's terminal of that number while it runs, or starts one at `size`, failing where no shell
+/// starts. Opens a stream of its screen and then each change, which completes once the terminal ends. Opening or
+/// following ends this connection's earlier following of the same terminal as left, and while the connection follows
+/// it, it alone takes this connection's input and size.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTerminal {
     pub thread: ThreadId,
@@ -341,8 +341,8 @@ pub struct OpenTerminal {
     pub size: TerminalSize,
 }
 
-/// Starts no terminal. `size` takes effect only while no other connection follows. Answered as [`OpenTerminal`] is, or
-/// with [`TerminalEvent::Ended`] if that terminal no longer runs, whatever runs in its place.
+/// Starts no terminal. `size` takes effect only while no other connection follows. As [`OpenTerminal`], but where that
+/// terminal no longer runs, whatever runs in its place, the stream completes at once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowTerminal {
     pub thread: ThreadId,
@@ -351,15 +351,15 @@ pub struct FollowTerminal {
     pub size: TerminalSize,
 }
 
-/// The connection follows the terminal no longer. Does nothing where it does not follow it.
+/// The stream that the request sent under `stream` opened ends, as left, after anything of it already on its way.
+/// What it follows goes on. Does nothing where that stream has ended or was never opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeaveTerminal {
-    pub thread: ThreadId,
-    pub number: TerminalNumber,
+pub struct LeaveStream {
+    pub stream: RequestId,
 }
 
-/// Every process in the shell's session is asked to end, then killed. Each follower gets the last screen and
-/// [`TerminalEvent::Ended`]. Does nothing where no terminal of that number runs.
+/// Every process in the shell's session is asked to end, then killed. Each follower gets the last screen, and its
+/// stream completes. Does nothing where no terminal of that number runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseTerminal {
     pub thread: ThreadId,

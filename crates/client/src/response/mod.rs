@@ -13,7 +13,7 @@ pub mod search;
 pub mod terminal;
 pub mod thread;
 
-use lithium_protocol::{DaemonMessage, Failure};
+use lithium_protocol::Failure;
 
 /// What a daemon replied to a command, under the ticket the command gave out.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,25 +31,6 @@ pub enum Response {
     Search(search::SearchResponse),
     Terminal(terminal::TerminalResponse),
     Thread(thread::ThreadResponse),
-}
-
-impl Response {
-    /// Of a request answered as it goes, each of its answers but those the library only folds.
-    pub(crate) fn answer(message: DaemonMessage) -> Option<Self> {
-        match message {
-            DaemonMessage::Terminal { event, .. } => Some(Self::Terminal(terminal::TerminalResponse::Event(event))),
-            message => git::answer(message),
-        }
-    }
-
-    /// Of a request answered as it goes, whether nothing more answers it.
-    pub(crate) fn last(&self) -> bool {
-        match self {
-            Self::Git(git) => git.last(),
-            Self::Terminal(terminal) => terminal.last(),
-            _ => true,
-        }
-    }
 }
 
 /// The reply as `read` reads it, or the daemon's refusal.

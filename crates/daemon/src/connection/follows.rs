@@ -1,11 +1,12 @@
-use super::Connection;
+use super::streams::Source;
+use super::{Connection, Replying};
 use crate::daemon::{Daemon, no_such_thread};
 use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
 use crate::thread::ListChange;
 use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{
-    DaemonLine, DaemonMessage, Failure, Project, Replied, RequestId, ScheduleList, TerminalEvent, TerminalNumber,
-    ThreadId, ThreadSummary,
+    DaemonLine, DaemonMessage, Ended, Failure, Project, Replied, RequestId, ScheduleList, Streamed, Subscription,
+    TerminalEvent, TerminalNumber, ThreadId, ThreadSummary,
 };
 use std::io;
 use std::sync::Arc;
@@ -46,53 +47,47 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         }
         Ok(())
     }
-
-    pub(super) async fn take_terminal(
-        &mut self,
-        (thread, number): (ThreadId, TerminalNumber),
-        following: RequestId,
-        opened: Option<TerminalOpening>,
-    ) -> io::Result<()> {
-        let event = match opened {
-            Some(TerminalOpening::Terminal(terminal, feed)) => {
-                let task = self.follow(follow_terminal(thread, following, feed, self.outbox.clone()));
-                self.terminals.insert((thread, number), (terminal, task));
-                return Ok(());
-            }
-            Some(TerminalOpening::Ended) => TerminalEvent::Ended,
-            Some(TerminalOpening::Failed(reason)) => TerminalEvent::Failed { reason },
-            None => TerminalEvent::Failed { reason: no_such_thread(thread) },
-        };
-        self.answer(following, DaemonMessage::Terminal { thread, event }).await
-    }
 }
 
 impl<W> Connection<'_, W> {
+    /// Ends this connection's earlier following of the terminal as left.
+    pub(super) fn follow_terminal<S: Subscription<Item = TerminalEvent, Outcome = ()>>(
+        &mut self,
+        request: RequestId,
+        asked: &S,
+        at: (ThreadId, TerminalNumber),
+        opened: Option<TerminalOpening>,
+    ) -> Replying {
+        if let Some(&(_, earlier)) = self.terminals.get(&at) {
+            self.leave_stream(earlier);
+        }
+        let source = match opened {
+            Some(TerminalOpening::Terminal(terminal, feed)) => {
+                self.terminals.insert(at, (terminal, request));
+                Ok(Some(feed))
+            }
+            Some(TerminalOpening::Ended) => Ok(None),
+            Some(TerminalOpening::Failed(reason)) => Err(Failure::failed(reason)),
+            None => Err(Failure::not_found(no_such_thread(at.0))),
+        };
+        self.open_stream(request, asked, source)
+    }
+
     pub(super) fn followed_terminal(&self, at: (ThreadId, TerminalNumber)) -> Result<&TerminalFollower, Failure> {
         let unfollowed = || Failure::not_found("this connection does not follow that terminal");
         self.terminals.get(&at).map(|(terminal, _)| terminal).ok_or_else(unfollowed)
     }
-
-    pub(super) fn leave_terminal(&mut self, at: (ThreadId, TerminalNumber)) {
-        if let Some((_, task)) = self.terminals.remove(&at) {
-            task.abort();
-        }
-    }
 }
 
-/// Every message of the terminal answers the request that followed it, which tells it from an earlier following's.
-async fn follow_terminal(
-    thread: ThreadId,
-    following: RequestId,
-    mut feed: Feed,
-    outbox: mpsc::Sender<DaemonLine>,
-) -> Option<ThreadId> {
-    while let Some(event) = feed.next().await {
-        if outbox.send(DaemonLine::answer(following, DaemonMessage::Terminal { thread, event })).await.is_err() {
-            break;
-        }
+/// A terminal followed, or `None` for one that had already ended, whose stream completes at once.
+impl Source<TerminalEvent, ()> for Option<Feed> {
+    async fn next(&mut self) -> Streamed<TerminalEvent, ()> {
+        let event = match self {
+            Some(feed) => feed.next().await,
+            None => None,
+        };
+        event.map_or(Streamed::End(Ended::Completed(())), Streamed::Item)
     }
-    None
 }
 
 async fn follow_list(

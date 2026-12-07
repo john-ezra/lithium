@@ -2,9 +2,9 @@ mod client;
 
 use client::{Client, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, Defaults, ItemId, LinearAsk, MergeMethod,
-    OrganizeAction, ProjectId, PullRequestAct, Reply, RuntimeMode, ScheduleAct, ScheduleId, SendId, TerminalNumber,
-    TerminalSize, ThreadId, Writer, request,
+    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, Defaults, GitAct, ItemId, LinearAsk,
+    MergeMethod, OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId,
+    SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
@@ -46,7 +46,7 @@ fn kind(asked: &ClientMessage) -> Option<usize> {
         M::PullRequestAct(_) => 28,
         M::Content(_) => 29,
         M::File(_) => 30,
-        M::LeaveTerminal(_) => 31,
+        M::LeaveStream(_) => 31,
         M::CloseTerminal(_) => 32,
         M::TerminalInput(_) => 33,
         M::ResizeTerminal(_) => 34,
@@ -69,14 +69,17 @@ fn kind(asked: &ClientMessage) -> Option<usize> {
         M::Schedules(_) => 51,
         M::Schedule(_) => 52,
         M::Repositories(_) => 53,
-        // Answered as they go, by as many answers as what they follow comes to.
-        M::List(_) | M::Switch(_) | M::GitStatus(_) | M::GitAct(_) | M::OpenTerminal(_) | M::FollowTerminal(_) => {
-            return None;
-        }
+        M::Switch(_) => 54,
+        M::GitStatus(_) => 55,
+        M::GitAct(_) => 56,
+        M::OpenTerminal(_) => 57,
+        M::FollowTerminal(_) => 58,
+        // Answered as it goes, by as many answers as what it follows comes to.
+        M::List(_) => return None,
     })
 }
 
-const KINDS: usize = 54;
+const KINDS: usize = 59;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -147,7 +150,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         request::Content { sha256: ContentHash([0; 32]) }.into(),
         request::File { thread, path: "README.md".to_owned() }.into(),
-        request::LeaveTerminal { thread, number }.into(),
+        request::LeaveStream { stream: RequestId(4242) }.into(),
         request::CloseTerminal { thread, number }.into(),
         request::TerminalInput { thread, number, bytes: Bytes(b"x".to_vec()), reply: false }.into(),
         request::ResizeTerminal { thread, number, size }.into(),
@@ -171,11 +174,16 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Schedules {}.into(),
         request::Schedule { act: ScheduleAct::RunNow { task: ScheduleId(4242) } }.into(),
         request::Repositories {}.into(),
+        request::Switch { folder: folder(), branch: "elsewhere".to_owned(), create: false }.into(),
+        request::GitStatus { thread }.into(),
+        request::GitAct { thread, act: GitAct::Pull }.into(),
+        request::OpenTerminal { thread, number, size }.into(),
+        request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
     ]
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_request_but_those_answered_as_they_go_is_replied_to_exactly_once() {
+async fn every_request_but_the_one_answered_as_it_goes_is_replied_to_exactly_once() {
     let path = SocketPath::new();
     start_daemon(&path, Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
     let mut client = Client::join(&path.0).await;
@@ -209,7 +217,7 @@ async fn every_request_but_those_answered_as_they_go_is_replied_to_exactly_once(
                 *replied.entry(reply.request).or_default() += 1;
             }
             DaemonLine::Answer { request, message } => panic!("{request:?} was answered as it goes: {message:?}"),
-            DaemonLine::Told(_) => {}
+            DaemonLine::Stream { .. } | DaemonLine::Told(_) => {}
         }
     }
 

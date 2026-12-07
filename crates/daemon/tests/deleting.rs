@@ -85,6 +85,7 @@ async fn delete(client: &mut Client, thread: ThreadId) -> (Vec<DaemonMessage>, R
             }
             DaemonLine::Reply(_) => {}
             DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => read.push(message),
+            DaemonLine::Stream { .. } => {}
         }
     }
 }

@@ -3,19 +3,37 @@
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::ThreadAt;
 use crate::response::Response;
-use crate::response::git::GitResponse;
-use lithium_protocol::{FailureKind, GitAct, ItemId, request};
+use crate::response::git::{GitFailure, GitResponse};
+use lithium_protocol::{Ended, FailureKind, GitAct, ItemId, Streamed, request};
 
 impl Daemons {
     /// Where the thread's folder stands. A second answer follows if a fetch of the upstream, started or found under way
-    /// by the asking, ends within seconds and changes where the folder stands.
+    /// by the asking, ends within seconds and changes where the folder stands; a reading that fails is the last.
     pub fn git_status(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
-        self.ask_answers(at.machine, request::GitStatus { thread: at.id })
+        self.subscribe(at.machine, request::GitStatus { thread: at.id }, |_, _, read| match read {
+            Streamed::Item(status) => Some(Response::Git(GitResponse::Status(Ok(status)))),
+            Streamed::End(Ended::Failed(failure)) => Some(Response::Git(GitResponse::Status(Err(failure.message)))),
+            Streamed::End(Ended::Completed(()) | Ended::Left | Ended::Deleted) => None,
+        })
     }
 
     /// Each step is answered as it begins, and then how the act ended. It runs on if the link drops.
     pub fn act_on_git(&self, at: ThreadAt, act: GitAct) -> Result<Ticket, NotSent> {
-        self.ask_answers(at.machine, request::GitAct { thread: at.id, act })
+        let title = match act {
+            GitAct::Pull => "Pull failed",
+            GitAct::Run { .. } => "Action failed",
+        };
+        self.subscribe(at.machine, request::GitAct { thread: at.id, act }, move |_, _, read| {
+            let read = match read {
+                Streamed::Item(step) => GitResponse::Progress(step),
+                Streamed::End(Ended::Completed(done)) => GitResponse::Acted(Ok(done)),
+                Streamed::End(Ended::Failed(failure)) => {
+                    GitResponse::Acted(Err(GitFailure { title: title.to_owned(), reason: failure.message }))
+                }
+                Streamed::End(Ended::Left | Ended::Deleted) => return None,
+            };
+            Some(Response::Git(read))
+        })
     }
 
     /// Against the commit the folder was at when the thread started, or its current one for a thread with no record of

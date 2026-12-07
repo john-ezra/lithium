@@ -23,6 +23,7 @@ use opentui::prelude::App;
 use opentui::testing::TestApp;
 use serde::Serialize;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -205,6 +206,7 @@ fn built(
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
     FOLLOWINGS.with_borrow_mut(Vec::clear);
+    NUMBERED.with_borrow_mut(HashMap::clear);
     LINES.with_borrow_mut(Vec::clear);
     UNANSWERED.with_borrow_mut(Vec::clear);
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
@@ -311,15 +313,6 @@ fn replied(machine: Machine, Replying { to, mut replied }: Replying) -> DaemonLi
     DaemonLine::Reply(replied)
 }
 
-/// A test's bare message that ends a switch answers the oldest switch still unanswered; any other is told unasked.
-fn answering(machine: Machine, said: DaemonMessage) -> DaemonLine {
-    let DaemonMessage::Switched { .. } = said else { return DaemonLine::told(said) };
-    match oldest(machine, |asked| matches!(asked, ClientMessage::Switch(_))) {
-        Some(request) => DaemonLine::answer(request, said),
-        None => DaemonLine::told(said),
-    }
-}
-
 /// Of the requests still unanswered on the machine, the oldest that `is` says is the one, which is then answered.
 fn oldest(machine: Machine, is: impl Fn(&ClientMessage) -> bool) -> Option<RequestId> {
     UNANSWERED.with_borrow_mut(|unanswered| {
@@ -351,11 +344,11 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     };
     let said = hear(inbox);
     app.on_message(move |cx, message: &DaemonMessage| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(answering(Machine::HERE, message.clone()))));
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(DaemonLine::told(message.clone()))));
     });
     let said = hear(inbox);
     app.on_message(move |cx, FromMachine { machine, said: message }: &FromMachine<DaemonMessage>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(answering(*machine, message.clone()))));
+        said(cx.app(), *machine, Heard::Said(Box::new(DaemonLine::told(message.clone()))));
     });
     let said = hear(inbox);
     app.on_message(move |cx, reply: &Replying| {
@@ -436,6 +429,17 @@ pub(crate) fn machines_asked() -> Vec<(u64, MachinesRequest)> {
     ASKED.with_borrow_mut(std::mem::take)
 }
 
+/// The next item of the stream the request sent under `stream` opened, numbered one more than the last a test sent of
+/// it, as the daemon numbers them.
+pub(crate) fn streamed<T: Serialize>(stream: RequestId, item: &T) -> DaemonLine {
+    let number = NUMBERED.with_borrow_mut(|numbered| {
+        let number = numbered.entry(stream).or_default();
+        *number += 1;
+        *number
+    });
+    lithium_testing::item(stream, number, item)
+}
+
 /// The id the `nth` following of a terminal the app last built sent carries, counting from 1.
 pub(crate) fn following(nth: usize) -> RequestId {
     FOLLOWINGS.with_borrow(|all| all.get(nth - 1).copied()).unwrap_or_else(|| panic!("no terminal followed {nth}th"))
@@ -456,6 +460,8 @@ thread_local! {
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, RequestId)>> = const { RefCell::new(Vec::new()) };
     static FOLLOWINGS: RefCell<Vec<RequestId>> = const { RefCell::new(Vec::new()) };
+    /// Of each stream a test sent items of, the number of the last.
+    static NUMBERED: RefCell<HashMap<RequestId, u64>> = RefCell::new(HashMap::new());
     /// Every line the app last built sent, with the id its answers carry.
     static LINES: RefCell<Vec<(Machine, RequestId, ClientMessage)>> = const { RefCell::new(Vec::new()) };
     /// Of [`LINES`], those the stand-in daemon has yet to answer.

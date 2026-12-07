@@ -32,22 +32,22 @@ impl Git {
     }
 
     /// Refused while any of `at_work`, the titles and folders of the threads at work, works in the folder's checkout.
-    /// Returns where the folder stands afterwards, moved or not.
+    /// Returns where the folder then stands.
     pub(crate) async fn switch_unless_at_work(
         &self,
         folder: &Path,
         branch: &str,
         create: bool,
         at_work: Vec<(String, String)>,
-    ) -> (Result<(), String>, GitStanding) {
+    ) -> Result<GitStanding, String> {
         if !folder.is_absolute() {
-            return (Err(format!("{} is not an absolute path", folder.display())), GitStanding::Unsaid);
+            return Err(format!("{} is not an absolute path", folder.display()));
         }
-        let switched = match self.at_work_in(folder, at_work).await {
-            Some(busy) => Err(busy),
-            None => self.switch(folder, branch, create).await,
-        };
-        (switched, self.standing(folder).await)
+        if let Some(busy) = self.at_work_in(folder, at_work).await {
+            return Err(busy);
+        }
+        self.switch(folder, branch, create).await?;
+        Ok(self.standing(folder).await)
     }
 
     async fn at_work_in(&self, folder: &Path, at_work: Vec<(String, String)>) -> Option<String> {

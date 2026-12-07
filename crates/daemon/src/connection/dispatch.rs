@@ -6,16 +6,16 @@ use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    Call, ClientMessage, DaemonLine, DaemonMessage, Deleted, Failure, FileMatches, Found, RequestId, ScheduleList,
+    Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, RequestId, ScheduleList, Streamed,
 };
 use std::io;
 use std::path::Path;
 use tokio::io::AsyncWrite;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request but the
-    /// few answered as they go gets a [`Replying`] that holds its one reply, which [`Connection::take`] sends.
+    /// one answered as it goes gets a [`Replying`] that holds its one reply, which [`Connection::take`] sends.
     pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
         let daemon = self.daemon;
         Ok(match message {
@@ -109,20 +109,18 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::Answering
             }
             ClientMessage::Schedules(asked) => Replying::Now(asked.replier(request).reply(Ok(self.schedules()))),
-            ClientMessage::OpenTerminal(request::OpenTerminal { thread: id, number, size }) => {
-                self.leave_terminal((id, number));
+            ClientMessage::OpenTerminal(asked) => {
+                let request::OpenTerminal { thread: id, number, size } = asked;
                 let opened = daemon.thread(id).and_then(|thread| daemon.terminals().open(&thread, number, size));
-                self.take_terminal((id, number), request, opened).await?;
-                Replying::Answering
+                self.follow_terminal(request, &asked, (id, number), opened)
             }
-            ClientMessage::FollowTerminal(request::FollowTerminal { thread: id, number, terminal, size }) => {
-                self.leave_terminal((id, number));
+            ClientMessage::FollowTerminal(asked) => {
+                let request::FollowTerminal { thread: id, number, terminal, size } = asked;
                 let opened = daemon.thread(id).map(|_| daemon.terminals().follow(id, number, terminal, size));
-                self.take_terminal((id, number), request, opened).await?;
-                Replying::Answering
+                self.follow_terminal(request, &asked, (id, number), opened)
             }
-            ClientMessage::LeaveTerminal(asked) => {
-                self.leave_terminal((asked.thread, asked.number));
+            ClientMessage::LeaveStream(asked) => {
+                self.leave_stream(asked.stream);
                 Replying::Now(asked.replier(request).reply(Ok(())))
             }
             // A connection that follows the terminal goes on following it, so that it is told the terminal ended.
@@ -380,72 +378,46 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 })
             }
             // A commit or a push cut off part way would leave the repository as no one asked.
-            ClientMessage::GitAct(request::GitAct { thread: id, act }) => {
-                let answer = move |message| DaemonLine::answer(request, message);
-                match daemon.acting(id) {
-                    Some(acting) => {
-                        let telling = self.outbox.clone();
-                        tokio::spawn(async move {
-                            let progress = |step: &str| {
-                                let step = DaemonMessage::GitProgress { thread: id, step: step.to_owned() };
-                                let _ = telling.try_send(answer(step));
-                            };
-                            let end = match crate::git_actions::act(acting, act, progress).await {
-                                Ok(done) => DaemonMessage::GitActed { thread: id, done },
-                                Err(failed) => {
-                                    let title = failed.title.to_owned();
-                                    DaemonMessage::GitFailed { thread: id, title, reason: failed.reason }
-                                }
-                            };
-                            let _ = telling.send(answer(end)).await;
-                        });
-                    }
-                    None => {
-                        let (title, reason) = ("Action failed".to_owned(), no_such_thread(id));
-                        self.pass_on(answer(DaemonMessage::GitFailed { thread: id, title, reason })).await?;
-                    }
-                }
-                Replying::Answering
+            ClientMessage::GitAct(asked) => {
+                let acting =
+                    daemon.acting(asked.thread).ok_or_else(|| Failure::not_found(no_such_thread(asked.thread)));
+                let act = asked.act.clone();
+                let source = acting.map(|acting| {
+                    let (tell, told) = mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        // Fails only once the stream has been left, when no one waits for the rest.
+                        let progress = |step: &str| drop(tell.send(Streamed::Item(step.to_owned())));
+                        let acted = crate::git_actions::act(acting, act, progress).await;
+                        let end = acted.map_or_else(|reason| Ended::Failed(Failure::failed(reason)), Ended::Completed);
+                        let _ = tell.send(Streamed::End(end));
+                    });
+                    told
+                });
+                self.open_stream(request, &asked, source)
             }
-            ClientMessage::GitStatus(request::GitStatus { thread: id }) => {
-                let outbox = self.outbox.clone();
-                let tell = move |status| {
-                    let outbox = outbox.clone();
-                    async move {
-                        let answer = match status {
-                            Ok(status) => DaemonMessage::GitStatus { thread: id, status },
-                            Err(reason) => DaemonMessage::NoGitStatus { thread: id, reason },
-                        };
-                        let _ = outbox.send(DaemonLine::answer(request, answer)).await;
-                    }
-                };
-                match daemon.thread(id) {
-                    Some(thread) => {
-                        let (git, syncing, folder) = (daemon.git().clone(), daemon.syncing().clone(), thread.folder());
-                        self.reading.spawn(async move {
-                            crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await;
-                        });
-                    }
-                    None => {
-                        let reason = no_such_thread(id);
-                        let answer = DaemonLine::answer(request, DaemonMessage::NoGitStatus { thread: id, reason });
-                        self.pass_on(answer).await?;
-                    }
-                }
-                Replying::Answering
+            ClientMessage::GitStatus(asked) => {
+                let thread =
+                    daemon.thread(asked.thread).ok_or_else(|| Failure::not_found(no_such_thread(asked.thread)));
+                let source = thread.map(|thread| {
+                    let (tell, told) = mpsc::unbounded_channel();
+                    let (git, syncing, folder) = (daemon.git().clone(), daemon.syncing().clone(), thread.folder());
+                    self.reading.spawn(async move {
+                        crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await;
+                    });
+                    told
+                });
+                self.open_stream(request, &asked, source)
             }
             // A checkout cut off part way would leave the folder half moved.
-            ClientMessage::Switch(request::Switch { folder, branch, create }) => {
-                let (git, at_work, outbox) = (daemon.git().clone(), daemon.at_work(), self.outbox.clone());
-                tokio::spawn(async move {
-                    let (switched, standing) =
-                        git.switch_unless_at_work(Path::new(&folder), &branch, create, at_work).await;
-                    let head = DaemonMessage::Head { folder: folder.clone(), standing };
-                    let _ = outbox.send(DaemonLine::answer(request, head)).await;
-                    let end = DaemonMessage::Switched { folder, branch, refused: switched.err() };
-                    let _ = outbox.send(DaemonLine::answer(request, end)).await;
-                });
-                Replying::Answering
+            ClientMessage::Switch(asked) => {
+                let reply = asked.replier(request);
+                let request::Switch { folder, branch, create } = asked;
+                let (git, at_work) = (daemon.git().clone(), daemon.at_work());
+                Replying::run(reply, async move {
+                    git.switch_unless_at_work(Path::new(&folder), &branch, create, at_work)
+                        .await
+                        .map_err(Failure::refused)
+                })
             }
             // A change cut off part way would leave the key or the teams as no one asked.
             ClientMessage::Linear(asked) => {

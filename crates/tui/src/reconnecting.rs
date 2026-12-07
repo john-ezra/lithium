@@ -513,7 +513,7 @@ impl Client {
         loop {
             match self.line().await {
                 DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => return message,
-                DaemonLine::Reply(_) => {}
+                DaemonLine::Reply(_) | DaemonLine::Stream { .. } => {}
             }
         }
     }
