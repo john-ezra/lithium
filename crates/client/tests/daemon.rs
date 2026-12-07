@@ -8,8 +8,8 @@ use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, OrganizeAction, Project, SendId, Thread, ThreadId,
-    ThreadSummary,
+    ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, NewSchedule, OrganizeAction, Project, Schedule,
+    ScheduleAct, SendId, Thread, ThreadId, ThreadSummary,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
@@ -391,5 +391,44 @@ fn a_streamed_reply_drawn_only_where_each_change_names_it_shows_what_the_thread_
     }
 
     assert!(changes > lithiumd::REPLY.split_inclusive(' ').count(), "the reply did not come a piece at a time");
+    daemon.stop();
+}
+
+/// A daemon that comes back is followed again: else its tasks would show as the last connection left them.
+#[test]
+fn the_scheduled_tasks_followed_are_the_daemons_own_after_it_comes_back() {
+    let places = Places::new("schedules");
+    let daemon = Daemon::start(&places);
+    let mut client = Client::new(&places);
+    client.daemons.ask(Machine::HERE, ClientMessage::AddProject { folder: places.work("alpha") }).unwrap();
+    let project = client.until(|_, message, _| match message {
+        DaemonMessage::Project { project } => Some(project.id),
+        _ => None,
+    });
+    client.daemons.follow_schedules(Machine::HERE).unwrap();
+    while client.daemons.schedules(Machine::HERE).is_none() {
+        client.notice();
+    }
+
+    daemon.stop();
+    client.wait_down();
+    let daemon = Daemon::start(&places);
+    while !matches!(client.notice(), Notice::Reconnected(_)) {}
+    let task = NewSchedule {
+        title: None,
+        prompt: "Tidy up".to_owned(),
+        schedule: Schedule::Interval { every_ms: 86_400_000 },
+        project,
+        worktree: false,
+        agent: None,
+    };
+    client.daemons.act_on_schedule(Machine::HERE, ScheduleAct::Add { task }).unwrap();
+    while client.daemons.schedules(Machine::HERE).is_none_or(|held| held.tasks.is_empty()) {
+        client.notice();
+    }
+
+    let held = client.daemons.schedules(Machine::HERE).unwrap();
+    assert_eq!(held.tasks.iter().map(|task| task.prompt.as_str()).collect::<Vec<_>>(), ["Tidy up"]);
+    assert!(client.changes.contains(&Change::Schedules(Machine::HERE)));
     daemon.stop();
 }
