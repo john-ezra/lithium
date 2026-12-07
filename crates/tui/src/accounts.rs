@@ -10,10 +10,12 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
+use lithium_client::change::Change;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
-use lithium_protocol::{Account, AccountChange, DaemonMessage, SignIn};
+use lithium_client::response::Response;
+use lithium_protocol::{Account, AccountChange, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -529,16 +531,24 @@ impl Dialog for Accounts {
     }
 }
 
-/// It owns no command yet, but hears whether the daemon took a change it asked, and says why not where it still shows
-/// that machine's accounts.
+/// It hears what its machine's daemon offers, and whether the daemon took a change it asked, saying why not where it
+/// still shows that machine's accounts.
 impl Feature for Accounts {
+    fn changed(&mut self, app: &App, change: &Change, _: &mut dyn Context) -> bool {
+        if *change != Change::Offers(self.on) {
+            return false;
+        }
+        self.listed(app);
+        true
+    }
+
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, _: &mut dyn Context) {
         let Some(at) = self.changing.iter().position(|asked| *asked == ticket) else { return };
         self.changing.remove(at);
-        if let Answer::Said(DaemonMessage::Refused { reason }) = answer
+        if let Answer::Response(Response::Refused(reason)) = answer
             && machine == self.on
         {
-            self.tell(app, reason);
+            self.tell(app, &reason);
         }
     }
 }

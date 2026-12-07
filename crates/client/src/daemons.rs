@@ -22,9 +22,9 @@ use crate::unsent::{
 };
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
-    Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId, Project,
-    ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload,
-    Writer,
+    Account, BranchList, ClientLine, ClientMessage, CommandList, DaemonLine, DaemonMessage, Defaults, GitStanding,
+    ItemId, Project, ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent,
+    ThreadId, Upload, Writer,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -40,6 +40,8 @@ pub struct Daemons {
     each: HashMap<Machine, Daemon>,
     offers: Offers,
     models: Catalog,
+    /// As each daemon last listed them, by folder and agent.
+    commands: HashMap<(FolderAt, String), CommandList>,
     machines: Machines,
     /// Of each machine's current connection, which alone answers them, by the id each answer carries. Borrowed only
     /// while asking, so that a view reading the session can ask through it.
@@ -294,7 +296,7 @@ impl SubmittedMessage {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DaemonOffer {
     /// The first is the one a new thread starts on where nothing else says which.
     pub agent_names: Vec<String>,
@@ -443,6 +445,7 @@ impl Daemons {
             grouping: Grouping::new(offers.clone()),
             offers,
             models: Catalog::default(),
+            commands: HashMap::new(),
             machines,
             asked: RefCell::default(),
             unsent: Unsent::new(drafts),
@@ -628,7 +631,7 @@ impl Daemons {
                 self.daemon(machine);
                 self.list.change(|list| list.replace(machine, projects, threads));
                 self.changed.push_back(Change::List(machine));
-                self.offers.change(machine, |offered| {
+                self.offer(machine, |offered| {
                     offered.agent_names.clone_from(agents);
                     offered.choosing.clone_from(choosing);
                     offered.remembered.clone_from(remembered);
@@ -643,40 +646,49 @@ impl Daemons {
                 ReceiveOutcome::Nothing
             }
             DaemonMessage::Accounts { agents, choosing, accounts } => {
-                self.offered_mut(machine, |offered| {
+                self.offer(machine, |offered| {
                     offered.agent_names.clone_from(agents);
                     offered.choosing.clone_from(choosing);
                     offered.accounts.clone_from(accounts);
                 });
-                ReceiveOutcome::Facts
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Scratch { folder } => {
-                self.offered_mut(machine, |offered| offered.scratch.clone_from(folder));
-                ReceiveOutcome::Facts
+                if self.offered_mut(machine, |offered| std::mem::replace(&mut offered.scratch, folder.clone()))
+                    != *folder
+                {
+                    self.changed.push_back(Change::Scratch(machine));
+                }
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Writer { writer, writers } => {
-                self.offered_mut(machine, |offered| {
+                self.offer(machine, |offered| {
                     offered.writer = Some(WriterOffer { writer: writer.clone(), writers: writers.clone() })
                 });
-                ReceiveOutcome::Facts
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Remembered { agent, remembered } => {
-                self.offered_mut(machine, |offered| {
+                self.offer(machine, |offered| {
                     offered.remembered.insert(agent.clone(), remembered.clone());
                     offered.last_agent = Some(agent.clone());
                 });
-                ReceiveOutcome::Facts
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::NewThreads { mode, agent } => {
-                self.offered_mut(machine, |offered| {
-                    (offered.default_mode, offered.last_agent) = (*mode, agent.clone())
-                });
-                ReceiveOutcome::Facts
+                self.offer(machine, |offered| (offered.default_mode, offered.last_agent) = (*mode, agent.clone()));
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Models { agent, models } => {
                 self.answered(machine, request);
                 self.models.listed(machine, agent.clone(), models.clone());
-                ReceiveOutcome::Facts
+                self.changed.push_back(Change::Models { machine, agent: agent.clone() });
+                ReceiveOutcome::Nothing
+            }
+            DaemonMessage::Commands { agent, folder, commands } => {
+                let at = FolderAt { machine, folder: folder.clone() };
+                self.commands.insert((at.clone(), agent.clone()), commands.clone());
+                self.changed.push_back(Change::Commands { at, agent: agent.clone() });
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Head { folder, standing } => {
                 // A switch is answered by the folder's head and then by its end.
@@ -826,7 +838,7 @@ impl Daemons {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
-            DaemonMessage::Organized { .. } | DaemonMessage::AccountChanged { .. } => {
+            DaemonMessage::Organized { .. } => {
                 self.answered(machine, request);
                 ReceiveOutcome::Answered(request.map(|request| Ticket::of(machine, request)))
             }
@@ -1620,6 +1632,7 @@ impl Daemons {
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
+        self.commands.retain(|(at, _), _| at.machine != machine);
         self.schedules.forget(machine);
         self.machines.forget(machine);
     }
@@ -1642,9 +1655,26 @@ impl Daemons {
         self.offers.change(machine, change)
     }
 
+    /// Told as a change where it changed anything.
+    fn offer(&mut self, machine: Machine, change: impl FnOnce(&mut DaemonOffer)) {
+        let changed = self.offered_mut(machine, |offered| {
+            let before = offered.clone();
+            change(offered);
+            *offered != before
+        });
+        if changed {
+            self.changed.push_back(Change::Offers(machine));
+        }
+    }
+
     /// Shared with whatever reads what the daemons offer.
     pub fn offers(&self) -> Offers {
         self.offers.clone()
+    }
+
+    /// As the daemon last listed them, told by [`Change::Commands`].
+    pub fn agent_commands(&self, at: &FolderAt, agent: &str) -> Option<&CommandList> {
+        self.commands.get(&(at.clone(), agent.to_owned()))
     }
 
     /// Shared with whatever names a model.
@@ -1694,7 +1724,7 @@ impl Daemons {
     pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
         let told = self.up(machine) && self.send(machine, ClientMessage::SetDefaultMode { mode });
         if told {
-            self.offered_mut(machine, |offered| offered.default_mode = mode);
+            self.offer(machine, |offered| offered.default_mode = mode);
         }
         told
     }

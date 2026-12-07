@@ -30,7 +30,7 @@ impl ThreadAt {
 }
 
 /// A folder on one of the machines.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FolderAt {
     pub machine: Machine,
     pub folder: String,

@@ -2,11 +2,13 @@ use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Context, Feature};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::change::Change;
 use lithium_client::daemons::{Offers, WriterOffer};
 use lithium_client::machine::Machine;
 use lithium_client::models::Catalog;
@@ -108,20 +110,12 @@ impl WriterPage {
         self.draw(app);
     }
 
-    pub fn set_writer(&mut self, writer: Writer, writers: Vec<String>) {
-        (self.writer, self.writers) = (Some(writer), writers);
-    }
-
     fn name(&self, agent: &str) -> String {
         self.account(agent).map_or_else(|| agent.to_owned(), |account| account.name)
     }
 
     fn account(&self, agent: &str) -> Option<Account> {
         self.offers.accounts(self.on).into_iter().find(|account| account.id == agent)
-    }
-
-    pub fn listed(&mut self, agent: &str) {
-        self.heard.insert(agent.to_owned());
     }
 
     /// `None` until the agent's models are listed since the page showed.
@@ -295,6 +289,34 @@ impl Dialog for WriterPage {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         WriterPage::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+/// It hears its machine's writer and accounts as the daemon offers them, and each listing of models while it shows.
+impl Feature for WriterPage {
+    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        match change {
+            Change::Offers(machine) if *machine == self.on => {
+                let told = cx.model().offered(self.on).and_then(|offered| offered.writer);
+                if let Some(WriterOffer { writer, writers }) = told {
+                    (self.writer, self.writers) = (Some(writer), writers);
+                }
+                true
+            }
+            Change::Models { machine, agent } if *machine == self.on && cx.model().has_keys() => {
+                self.heard.insert(agent.clone());
+                true
+            }
+            _ => false,
+        }
     }
 }
 
