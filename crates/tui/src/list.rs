@@ -2901,7 +2901,7 @@ impl Feature for List {
             Change::Summary(id) => self.summary_changed(id),
             Change::Project(id) => self.project_changed(id),
             Change::Grouping(_) => self.regrouped(),
-            Change::NotLoaded(_) | Change::Thread { .. } => return false,
+            Change::NotLoaded(_) | Change::Thread { .. } | Change::Schedules(_) => return false,
         }
         self.see();
         true

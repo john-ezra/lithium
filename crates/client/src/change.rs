@@ -19,6 +19,8 @@ pub enum Change {
     NotLoaded(Machine),
     /// Which of the machine's projects are of one repository, as its daemon said.
     Grouping(Machine),
+    /// The machine's scheduled tasks or its time zone, as its daemon last told them.
+    Schedules(Machine),
 }
 
 /// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as
