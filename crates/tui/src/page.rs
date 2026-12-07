@@ -557,6 +557,11 @@ impl Page {
         }
     }
 
+    /// The branch the new thread's folder was switching to when the page was last drawn.
+    pub fn switching_drawn(&self) -> Option<&str> {
+        self.unmarked.switching.as_deref()
+    }
+
     /// Whether what features change without a word has changed since the page was last drawn.
     pub fn unmarked_changed(&self, model: &Model) -> bool {
         self.unmarked(model) != self.unmarked

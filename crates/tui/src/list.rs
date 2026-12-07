@@ -2925,7 +2925,9 @@ impl Feature for List {
             | Change::Gone(_)
             | Change::Reachability
             | Change::Went(_)
-            | Change::Group => return false,
+            | Change::Group
+            | Change::Head(_)
+            | Change::Branches(_) => return false,
         }
         self.see();
         true

@@ -43,8 +43,8 @@ use crate::visibility;
 use crate::waker::Wake;
 use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::{
-    DaemonOffer, Daemons, DroppedConnection, MachinesListed, NotChanged, NotReopened, Notice, Reachability,
-    ReceiveOutcome, ThreadCopy, Ticket, WriterOffer,
+    DaemonOffer, Daemons, DroppedConnection, MachinesListed, NotChanged, NotReopened, Notice, Reachability, ThreadCopy,
+    Ticket, WriterOffer,
 };
 use lithium_client::data::{
     Answer, BranchList, GitStanding, ItemId, Reply, Selection, SendId, Task, TerminalNumber, Thread, ThreadId,
@@ -53,12 +53,11 @@ use lithium_client::data::{
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Transport};
-use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::machine::{ChildLocator, FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
-use lithium_protocol::DaemonMessage;
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -683,16 +682,6 @@ impl Screen {
     fn hear(&mut self, app: &App) {
         while let Some(notice) = self.daemons.next(self.shown_id()) {
             match notice {
-                Notice::Said { machine, message, outcome } => {
-                    self.git_told(app, machine, &message, outcome);
-                    let follow = !matches!(
-                        *message,
-                        DaemonMessage::Terminal { .. }
-                            | DaemonMessage::Diff { .. }
-                            | DaemonMessage::PullRequestDiff { .. }
-                    );
-                    self.catch_up(app, follow);
-                }
                 Notice::Response { ticket, response } => self.respond(app, ticket, response),
                 Notice::Changed(change) => {
                     self.arrange(app, &change);
@@ -813,45 +802,6 @@ impl Screen {
         let Some(ticket) = self.daemons.open(id) else { return false };
         self.asked.insert(ticket, PendingRequest::Thread(id.id));
         true
-    }
-
-    /// Of a folder's Git standing, which the library has folded in.
-    fn git_told(&mut self, app: &App, machine: Machine, message: &DaemonMessage, outcome: ReceiveOutcome) {
-        match outcome {
-            ReceiveOutcome::Facts => self.marks.page(app),
-            ReceiveOutcome::Switched(branch) => {
-                self.page.notes.retain(|note| *note != still_switching(&branch));
-                self.marks.page(app);
-            }
-            _ => {}
-        }
-        match message {
-            DaemonMessage::Head { folder, standing } => {
-                let shown = machine == self.on && self.shown_folder().as_ref() == Some(folder);
-                if shown && matches!(standing, GitStanding::At(_)) && self.daemons.branches(machine, folder).is_none() {
-                    self.ask_branches();
-                }
-            }
-            DaemonMessage::Branches { folder, .. } => {
-                self.page.notes.retain(|note| note != BRANCHES_LOADING);
-                if machine == self.on
-                    && self.shown_folder().as_ref() == Some(folder)
-                    && self.stack().dialog() == Some(DialogKind::Branches)
-                {
-                    self.marks.over(app);
-                }
-            }
-            DaemonMessage::Switched { folder, refused, .. } => {
-                if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
-                    // The folder's own branch has changed, and with it what a new worktree may start from.
-                    self.ask_branches();
-                    if let Some(refused) = refused {
-                        self.note(shown_reason(app, refused));
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Offered down the stack of what has the keys, top first, each layer hearing it once after the table's commands
@@ -1799,8 +1749,8 @@ impl Screen {
     }
 
     /// What the screen draws itself of a change: a thread followed, on the page or in a child's pane, the page, which
-    /// shows what the daemons offer and the names of models, the list, which the scratch folder groups, and the cards
-    /// of a conversation's children, which name their models.
+    /// shows what the daemons offer, the names of models and the folder's Git standing, the list, which the scratch
+    /// folder groups, and the cards of a conversation's children, which name their models.
     fn redraw_for(&mut self, app: &App, change: &Change) {
         match *change {
             Change::Thread { at, change } => self.thread_changed(app, at, change),
@@ -1808,6 +1758,11 @@ impl Screen {
             Change::Scratch(_) => self.list_changed(app),
             Change::Models { .. } => {
                 self.name_models(app);
+                self.marks.page(app);
+            }
+            Change::Head(ref at) => self.head_changed(app, at),
+            Change::Branches(_) => {
+                self.page.notes.retain(|note| note != BRANCHES_LOADING);
                 self.marks.page(app);
             }
             _ => {}
@@ -2055,6 +2010,29 @@ impl Screen {
         self.daemons.ask_branches(self.on, folder);
     }
 
+    /// Of the folder the page shows, once Git has said it is in a repository.
+    fn ask_branches_unknown(&mut self) {
+        let Some(folder) = self.shown_folder() else { return };
+        let in_repository = matches!(self.daemons.head(self.on, &folder), Some(GitStanding::At(_)));
+        if in_repository && self.daemons.branches(self.on, &folder).is_none() {
+            self.ask_branches();
+        }
+    }
+
+    /// What the page and its waiting notes show of a folder's Git standing. The note that the folder is still
+    /// switching goes once the copy no longer says it switches to the branch the page last showed.
+    fn head_changed(&mut self, app: &App, at: &FolderAt) {
+        if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
+            let switching = self.daemons.switching(at.machine, &at.folder);
+            let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
+            if let Some(note) = ended.map(still_switching) {
+                self.page.notes.retain(|shown| *shown != note);
+            }
+            self.ask_branches_unknown();
+        }
+        self.marks.page(app);
+    }
+
     /// A thread waits while its folder moves to another branch, which would change under it, and in a new worktree
     /// until its base branch is known, without which it would start from the folder's commit. A folder outside any
     /// repository is the daemon's to refuse.
@@ -2087,6 +2065,8 @@ impl Screen {
             return;
         }
         self.daemons.ask_head(self.on, new.folder.clone());
+        // Asked again only while unknown, as where the link dropped before the branches came.
+        self.ask_branches_unknown();
     }
 
     fn look_at_head(&mut self) {
@@ -3962,7 +3942,9 @@ impl Screen {
             | Change::Gone(_)
             | Change::Reachability
             | Change::Went(_)
-            | Change::Group => return,
+            | Change::Group
+            | Change::Head(_)
+            | Change::Branches(_) => return,
             Change::NotLoaded(_) => self.marks.page(app),
             Change::Project(id) if !self.list.read().projects.contains_key(&id) => self.project_gone(app, id),
             Change::List(_) | Change::Summary(_) | Change::Project(_) | Change::Grouping(_) => {}
@@ -4718,10 +4700,10 @@ mod tests {
     use lithium_protocol::Bytes;
     use lithium_protocol::machines::Member;
     use lithium_protocol::{
-        AcceptedAnswers, Answer, ClientMessage, DaemonLine, FileEntry, ForkedFrom, Head, ItemId, ItemKind, Limit,
-        LimitReading, Limits, ModelList, Models, NewWorktree, Project, ProjectRepository, Question, RemoteChild, Reply,
-        RequestId, RuntimeMode, Setting, Settings, ThreadEvent, ThreadPlace, ThreadState, ThreadSummary, Upload,
-        UsedPercent, Window,
+        AcceptedAnswers, Answer, ClientMessage, DaemonLine, DaemonMessage, FileEntry, ForkedFrom, Head, ItemId,
+        ItemKind, Limit, LimitReading, Limits, ModelList, Models, NewWorktree, Project, ProjectRepository, Question,
+        RemoteChild, Reply, RequestId, RuntimeMode, Setting, Settings, ThreadEvent, ThreadPlace, ThreadState,
+        ThreadSummary, Upload, UsedPercent, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;

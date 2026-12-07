@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 jiff.workspace = true
 lithium-client.workspace = true
-lithium-protocol.workspace = true
 opentui.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
@@ -35,6 +34,8 @@ unicode-normalization.workspace = true
 inotify.workspace = true
 
 [dev-dependencies]
+# The tests play the daemon, in its own words; the interface itself reads the daemons only through the library.
+lithium-protocol.workspace = true
 lithium-testing.workspace = true
 # For the daemon itself, which the tests stop and start again under a running interface.
 lithiumd = { path = "../daemon" }
