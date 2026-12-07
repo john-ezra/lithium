@@ -1,10 +1,11 @@
 use super::Connection;
-use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, RequestId, Streamed, Streamer};
+use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, RequestId, Sourced, Streamed, Streamer};
 use serde::Serialize;
 use std::convert::Infallible;
 use tokio::sync::{mpsc, oneshot};
 
-/// What a stream's items come from, until it says how the stream ends.
+/// What a stream's items come from, until it says how the stream ends. A stream numbered by what it follows has each
+/// item said with its number, as `(number, item)`.
 pub(super) trait Source<I, O>: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Streamed<I, O>> + Send;
 }
@@ -26,13 +27,33 @@ impl<W> Connection<'_, W> {
         streamer: Streamer<I, O>,
         source: Result<impl Source<I, O>, Failure>,
     ) -> Replied {
+        self.open(reply, streamer, source, Streamer::item)
+    }
+
+    /// As [`Self::open_stream`], of a stream numbered by what it follows.
+    pub(super) fn open_numbered<I: Serialize + Sourced + Send + 'static, O: Serialize + Send + 'static>(
+        &mut self,
+        reply: Replier<()>,
+        streamer: Streamer<I, O>,
+        source: Result<impl Source<(u64, I), O>, Failure>,
+    ) -> Replied {
+        self.open(reply, streamer, source, |streamer, (number, item)| streamer.at(*number, item))
+    }
+
+    fn open<S: Send + 'static, I: Serialize + Send + 'static, O: Serialize + Send + 'static>(
+        &mut self,
+        reply: Replier<()>,
+        streamer: Streamer<I, O>,
+        source: Result<impl Source<S, O>, Failure>,
+        line: fn(&mut Streamer<I, O>, &S) -> DaemonLine,
+    ) -> Replied {
         let source = match source {
             Ok(source) => source,
             Err(failure) => return reply.reply(Err(failure)),
         };
         let (leaving, left) = oneshot::channel();
         self.streams.insert(streamer.stream(), leaving);
-        self.streaming.spawn(forward(streamer, source, left, self.outbox.clone()));
+        self.streaming.spawn(forward(streamer, source, line, left, self.outbox.clone()));
         reply.reply(Ok(()))
     }
 
@@ -43,10 +64,11 @@ impl<W> Connection<'_, W> {
     }
 }
 
-/// Hands on each item `source` says, numbered, then its end. Dropping the sender of `left` ends it as left.
-async fn forward<I: Serialize, O: Serialize>(
+/// Hands on each item `source` says, as `line` numbers it, then its end. Dropping the sender of `left` ends it as left.
+async fn forward<S, I: Serialize, O: Serialize>(
     mut streamer: Streamer<I, O>,
-    mut source: impl Source<I, O>,
+    mut source: impl Source<S, O>,
+    line: fn(&mut Streamer<I, O>, &S) -> DaemonLine,
     mut left: oneshot::Receiver<Infallible>,
     outbox: mpsc::Sender<DaemonLine>,
 ) -> RequestId {
@@ -59,7 +81,7 @@ async fn forward<I: Serialize, O: Serialize>(
         };
         match said {
             Streamed::Item(item) => {
-                if outbox.send(streamer.item(&item)).await.is_err() {
+                if outbox.send(line(&mut streamer, &item)).await.is_err() {
                     return stream;
                 }
             }

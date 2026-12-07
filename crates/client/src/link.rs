@@ -5,9 +5,9 @@
 use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION,
-    Project, Replied, RequestId, SendId, StreamLine, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, decode,
-    encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
+    Replied, RequestId, SendId, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate,
+    decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -53,32 +53,27 @@ pub struct Link {
     writer: OwnedWriteHalf,
     /// The name this machine knows the other by; `None` for this machine's own daemon.
     on: Option<String>,
-    /// Lines that came before the link was carried and answered nothing it asked, such as the list and its changes. The
-    /// app is handed them first, in order.
+    /// Lines that came before the link was carried and answered nothing it asked, such as a thread's events. The app is
+    /// handed them first, in order.
     held: Vec<DaemonLine>,
-    listed: bool,
     /// Each message sent and not yet replied to, by the request that sent it.
     sending: HashMap<RequestId, (ThreadId, SendId)>,
     numbering: Numbering,
 }
 
-/// Of each stream the connection carries, the number of its last item. An item that does not follow it means a line
-/// was lost, which would leave what the stream keeps up to date silently wrong, so the connection is given up and the
-/// next one opens each stream afresh.
+/// Of each stream the connection carries, the number of its last item. An item that cannot follow it means a line was
+/// lost, which would leave what the stream keeps up to date silently wrong, so the connection is given up and the next
+/// one opens each stream afresh.
 #[derive(Default)]
 struct Numbering(HashMap<RequestId, u64>);
 
 impl Numbering {
     fn check(&mut self, line: &DaemonLine) -> Result<(), String> {
-        match line {
-            DaemonLine::Stream { stream, line: StreamLine::Item { number, .. } } => {
-                let last = self.0.insert(*stream, *number).unwrap_or(0);
-                if *number != last + 1 {
-                    return Err(format!("the daemon skipped part of a stream: its item {number} came after {last}"));
-                }
-            }
-            DaemonLine::Stream { stream, line: StreamLine::End(_) } => _ = self.0.remove(stream),
-            _ => {}
+        let DaemonLine::Stream { stream, line } = line else { return Ok(()) };
+        line.follows(self.0.get(stream).copied().unwrap_or(0))?;
+        match line.number() {
+            Some(number) => _ = self.0.insert(*stream, number),
+            None => _ = self.0.remove(stream),
         }
         Ok(())
     }
@@ -106,6 +101,8 @@ pub struct MachinesReply {
 pub struct Opened {
     pub thread: Thread,
     pub stream: RequestId,
+    /// Of the stream's last item that `thread` folds in.
+    pub number: u64,
 }
 
 /// What [`Link::follow`] heard of a thread.
@@ -177,12 +174,8 @@ impl Links {
 
     /// Of a link made before the app began.
     pub fn carry(&mut self, machine: Machine, link: Link) {
-        let listed = link.listed();
         let _on = self.runtime.enter();
         let carried = link.carry(machine, self.path.clone(), self.listener.clone());
-        if !listed {
-            carried.outbox.send(asking(request::List {}));
-        }
         self.carried.insert(machine, carried);
     }
 }
@@ -446,7 +439,7 @@ impl Link {
         }
         let lines = reader.lines();
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), Numbering::default());
-        Ok(Self { lines, received: 1, writer, on: None, held, listed: false, sending, numbering })
+        Ok(Self { lines, received: 1, writer, on: None, held, sending, numbering })
     }
 
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
@@ -460,8 +453,11 @@ impl Link {
                     replied.read::<()>().map_err(|refused| refusal(&refused.message))?;
                 }
                 DaemonLine::Stream { stream, line } if stream == asked.id => {
+                    let number = line.number().unwrap_or(0);
                     return match line.read::<ThreadUpdate, ()>() {
-                        Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => Ok(Opened { thread: *thread, stream }),
+                        Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => {
+                            Ok(Opened { thread: *thread, stream, number })
+                        }
                         Ok(Streamed::End(Ended::Failed(refused))) | Err(refused) => Err(refusal(&refused.message)),
                         Ok(_) => Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -474,33 +470,29 @@ impl Link {
         }
     }
 
-    /// Lines that come before the daemon's list are held for the app, and so are the list and those after it, as the
-    /// app folds them in once the link is carried.
+    /// What the daemon lists, read whole from the workspace's stream, which is left at once: the app opens its own once
+    /// the link is carried. Every other line before it is held for the app.
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let asked = asking(request::List {});
+        let asked = asking(request::Workspace {});
         self.writer.write_all(&encode(&asked)).await?;
-        loop {
-            let line = self.read().await?;
-            match &line {
-                DaemonLine::Answer { request, message: DaemonMessage::List { projects, threads, .. } }
-                    if *request == asked.id =>
-                {
-                    let listed = (projects.clone(), threads.clone());
-                    self.held.push(line);
-                    self.listed = true;
-                    return Ok(listed);
+        let first = loop {
+            match self.read().await? {
+                DaemonLine::Reply(replied) if replied.request == asked.id => {
+                    replied.read::<()>().map_err(|refused| refusal(&refused.message))?;
                 }
-                DaemonLine::Reply(Replied { request, result: Err(refused) }) if *request == asked.id => {
-                    return Err(refusal(&refused.message));
-                }
-                _ => self.held.push(line),
+                DaemonLine::Stream { stream, line } if stream == asked.id => break line.read::<WorkspaceUpdate, ()>(),
+                line => self.held.push(line),
             }
+        };
+        self.writer.write_all(&encode(&asking(request::LeaveStream { stream: asked.id }))).await?;
+        match first {
+            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
+                let Workspace { projects, threads, .. } = *workspace;
+                Ok((projects, threads))
+            }
+            Ok(Streamed::End(Ended::Failed(refused))) | Err(refused) => Err(refusal(&refused.message)),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon's workspace did not begin whole")),
         }
-    }
-
-    /// The daemon lists once per connection.
-    pub fn listed(&self) -> bool {
-        self.listed
     }
 
     pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
@@ -519,18 +511,17 @@ impl Link {
     /// Only for a link never carried, and a thread it opened. Waits for the next word of the thread, folding it in.
     /// Held lines come first, in order.
     pub async fn follow(&mut self, opened: &mut Opened) -> io::Result<Followed> {
-        let Opened { thread, stream } = opened;
+        let Opened { thread, stream, number } = opened;
         loop {
             let line = if self.held.is_empty() { self.read().await? } else { self.held.remove(0) };
             match line {
-                DaemonLine::Told(_) | DaemonLine::Answer { .. } => {}
                 DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
-                    Ok(Streamed::Item(ThreadUpdate::Event { event })) => {
-                        thread.apply(&event);
-                        return Ok(Followed::Changed);
-                    }
-                    Ok(Streamed::Item(ThreadUpdate::Snapshot { thread: now })) => {
-                        *thread = *now;
+                    Ok(Streamed::Item(item)) => {
+                        *number = line.number().unwrap_or(*number);
+                        match item {
+                            ThreadUpdate::Event { event } => thread.apply(&event),
+                            ThreadUpdate::Snapshot { thread: now } => *thread = *now,
+                        }
                         return Ok(Followed::Changed);
                     }
                     Ok(Streamed::End(Ended::Deleted)) => return Ok(Followed::Gone),

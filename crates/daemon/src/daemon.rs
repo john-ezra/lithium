@@ -18,7 +18,7 @@ use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, SubagentEvent};
 use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
-use crate::thread::{ForkAt, HeldSummary, ListChange, ListSender, Remake, SentMessage, Thread};
+use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMessage, Thread};
 use crate::writer::Writer;
 use lithium_protocol::{
     DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction, ProjectId,
@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const LIST_BACKLOG: usize = 1024;
@@ -238,7 +238,7 @@ impl Daemon {
     /// is reported on stderr and to every list, and left as it is.
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
-        let (list, _) = broadcast::channel(LIST_BACKLOG);
+        let list = ListSender::new(LIST_BACKLOG);
         let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
         let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents, list.clone())?;
         agents.follow_commands(&list);
@@ -988,7 +988,7 @@ impl Daemon {
 
     /// The accounts' limits are asked for only while a client follows the list.
     pub(crate) fn followed(&self) -> bool {
-        self.list.receiver_count() > 0
+        self.list.followed()
     }
 
     pub(crate) fn agents(&self) -> &Agents {
@@ -1005,7 +1005,7 @@ impl Daemon {
 
     /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as it
     /// comes ends as every thread stands.
-    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>, Vec<Project>) {
+    pub(crate) fn list(&self) -> (Vec<ThreadSummary>, ListChanges, Vec<Project>) {
         let threads = self.lock();
         // The summaries and projects are held as the list is followed, so each change is either in what is read or
         // among the changes that follow, never both. A thread being deleted is left out.
@@ -1087,7 +1087,7 @@ mod tests {
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use crate::thread::SentMessage;
+    use crate::thread::{ListChange, SentMessage};
     use lithium_protocol::{AccountChange, CommandList};
     use lithium_protocol::{
         Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,

@@ -83,12 +83,16 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     let asked = client.sent.borrow().last().map(|line| line.id).unwrap();
     client.hear(Heard::Said(Box::new(lithium_testing::reply(asked, Ok(())))));
     let thread = Box::new(Thread::new(ThreadId(7), "test", PROJECT));
-    client.hear(Heard::Said(Box::new(lithium_testing::item(asked, 1, &ThreadUpdate::Snapshot { thread }))));
+    client.hear(Heard::Said(Box::new(lithium_testing::whole(asked, 1, &ThreadUpdate::Snapshot { thread }))));
 
     let sent: Vec<ClientMessage> = client.sent.borrow().iter().map(|line| line.message.clone()).collect();
+    // Each connection follows the workspace and the group first.
     let [
+        ClientMessage::Workspace(_),
+        ClientMessage::Group(_),
         start,
-        ClientMessage::List(request::List {}),
+        ClientMessage::Workspace(_),
+        ClientMessage::Group(_),
         again,
         ClientMessage::Send(request::Send { thread: ThreadId(7), text, .. }),
     ] = &sent[..]
@@ -111,7 +115,7 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     let comment = Comment::new("src/lib.rs", "Changes", Rows { first: 1, last: 1 }, &[line], "Call it once").unwrap();
     let opened = || {
         let mut client = Client::new(Drafts::in_state(&folder.0));
-        client.daemons.follow(id, Opened { thread: thread.clone(), stream: RequestId(1) });
+        client.daemons.follow(id, Opened { thread: thread.clone(), stream: RequestId(1), number: 1 });
         client
     };
 
@@ -127,7 +131,11 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
 
     assert_eq!((kept.text.as_str(), &kept.contexts[..]), ("Half a thought", &[MessageContext::Comment(comment)][..]));
     let sent: Vec<ClientMessage> = again.sent.borrow().iter().map(|line| line.message.clone()).collect();
-    let [ClientMessage::Send(request::Send { text, .. })] = &sent[..] else { panic!("{sent:?}") };
+    let [ClientMessage::Workspace(_), ClientMessage::Group(_), ClientMessage::Send(request::Send { text, .. })] =
+        &sent[..]
+    else {
+        panic!("{sent:?}")
+    };
     for told in ["Half a thought", "src/lib.rs", "Call it once", "+    run();"] {
         assert!(text.contains(told), "{told:?} is not in what the agent is sent:\n{text}");
     }

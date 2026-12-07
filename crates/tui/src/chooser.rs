@@ -820,10 +820,12 @@ pub(crate) fn draw_choices(
 mod tests {
     use super::*;
     use crate::screen::StartPage;
+    use crate::testing::WholeList;
     use crate::testing::*;
     use lithium_protocol::request;
     use lithium_protocol::{
-        Account, ClientMessage, DaemonMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
+        Account, ClientMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
+        WorkspaceUpdate,
     };
     use opentui::testing::TestApp;
 
@@ -878,7 +880,7 @@ mod tests {
         panic!("no line has {named}");
     }
 
-    fn list(agents: &[&str], folder: &str, defaults: Defaults) -> DaemonMessage {
+    fn list(agents: &[&str], folder: &str, defaults: Defaults) -> WholeList {
         let agents: Vec<String> = agents.iter().map(|agent| (*agent).to_owned()).collect();
         let account = |agent: &String| Account {
             id: agent.clone(),
@@ -891,7 +893,7 @@ mod tests {
         };
         let projects = vec![Project { defaults, ..project(folder) }];
         let (remembered, threads) = (BTreeMap::new(), Vec::new());
-        DaemonMessage::List {
+        WholeList {
             agents: agents.clone(),
             choosing: agents.clone(),
             accounts: agents.iter().map(account).collect(),
@@ -970,7 +972,7 @@ mod tests {
         let (app, sent) = starting(80, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
         let agents = vec!["test".to_owned()];
         app.proxy()
-            .send(DaemonMessage::List {
+            .send(WholeList {
                 projects: Vec::new(),
                 remembered: Default::default(),
                 agents: agents.clone(),
@@ -1001,7 +1003,7 @@ mod tests {
         let remembered = RememberedChoice { model: Some("first".to_owned()), options: BTreeMap::new() };
         let remembered = BTreeMap::from([("test".to_owned(), remembered)]);
         app.proxy()
-            .send(DaemonMessage::List {
+            .send(WholeList {
                 agents: agents.clone(),
                 choosing: agents,
                 accounts: Vec::new(),
@@ -1070,7 +1072,7 @@ mod tests {
         let defaults = Defaults { model: Some(own), mode: Some(RuntimeMode::ApprovalRequired) };
         app.proxy().send(list(&["test", "other"], PROJECT, defaults)).unwrap();
         let last = Some("test".to_owned());
-        app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
+        app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
         settled(&app);
 
         start_on(&app, "Go", "other");
@@ -1087,7 +1089,7 @@ mod tests {
             let (app, sent) = starting(100, 30, StartPage::New { agent: None, folder: PROJECT.to_owned() });
             app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
             let last = Some("other".to_owned());
-            app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
+            app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
             settled(&app);
             if chooses {
                 app.press("alt+m");

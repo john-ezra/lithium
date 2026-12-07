@@ -4695,16 +4695,17 @@ mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
     use crate::message_box::PLACEHOLDER;
+    use crate::testing::WholeList;
     use crate::testing::*;
     use crate::theme::{LEFT, RIGHT};
     use lithium_protocol::Bytes;
     use lithium_protocol::machines::Member;
     use lithium_protocol::request;
     use lithium_protocol::{
-        AcceptedAnswers, Answer, ClientMessage, DaemonMessage, Deleted, Failure, FileEntry, FileMatches, ForkedFrom,
-        Found, Head, ItemId, ItemKind, Limit, LimitReading, Limits, ModelList, Models, NewWorktree, Project,
+        AcceptedAnswers, Answer, ClientMessage, Deleted, Failure, FileEntry, FileMatches, ForkedFrom, Found,
+        GroupUpdate, Head, ItemId, ItemKind, Limit, LimitReading, Limits, ModelList, Models, NewWorktree, Project,
         ProjectRepository, Question, RemoteChild, Reply, RequestId, RuntimeMode, Setting, Settings, ThreadEvent,
-        ThreadPlace, ThreadState, ThreadSummary, Upload, UsedPercent, Window,
+        ThreadPlace, ThreadState, ThreadSummary, Upload, UsedPercent, Window, WorkspaceUpdate,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -4812,7 +4813,7 @@ mod tests {
         let list = || {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = vec![Project { title: "Lithium".to_owned(), ..project(PROJECT) }];
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: threads() }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: threads() }
         };
         let (app, _) = screen();
         let unlisted = settled(&app);
@@ -5009,7 +5010,7 @@ mod tests {
             ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None },
             ThreadEvent::TurnCompleted { at: None },
         ];
-        let list = DaemonMessage::List {
+        let list = WholeList {
             projects: projects_of(&threads()),
             remembered: Default::default(),
             agents: vec!["test".to_owned()],
@@ -5028,7 +5029,15 @@ mod tests {
 
         let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
         assert_eq!(sent_down, [open(4), open(1)]);
-        assert_eq!(sent_back, [ClientMessage::List(request::List {}), open(1), open(4)]);
+        assert_eq!(
+            sent_back,
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                open(1),
+                open(4)
+            ]
+        );
         let then = besides_leaving(&besides_visits(&sent.borrow()[before + sent_back.len()..]));
         assert_eq!(
             then,
@@ -5089,8 +5098,25 @@ mod tests {
         assert_eq!(panel(&armed)[3], "› In your own words · Neither", "{armed}");
         assert!(boxed(&caught_up).contains("Neither"), "the words typed left the box:\n{caught_up}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(sent_at_once, [reply.clone(), ClientMessage::List(request::List {}), open.clone()]);
-        assert_eq!(unnamed(&sent.borrow()), [reply.clone(), ClientMessage::List(request::List {}), open, reply]);
+        assert_eq!(
+            sent_at_once,
+            [
+                reply.clone(),
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                open.clone()
+            ]
+        );
+        assert_eq!(
+            unnamed(&sent.borrow()),
+            [
+                reply.clone(),
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                open,
+                reply
+            ]
+        );
     }
 
     #[test]
@@ -5113,7 +5139,7 @@ mod tests {
         assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
         assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? 2 of 2 · Which library?"]));
         assert_eq!(panel(&armed)[1], "› date-fns · Small and modular", "{armed}");
-        assert_eq!(sent_at_once, 2, "a key acted the moment the thread was caught up");
+        assert_eq!(sent_at_once, 3, "a key acted the moment the thread was caught up");
         let reply = ClientMessage::Reply(request::Reply {
             thread: THREAD,
             item: ItemId(3),
@@ -5158,14 +5184,18 @@ mod tests {
 
         assert_eq!(
             sent_catching_up,
-            [ClientMessage::List(request::List {}), ClientMessage::Open(request::Open { thread: THREAD })]
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                ClientMessage::Open(request::Open { thread: THREAD })
+            ]
         );
         assert_eq!(rows(&catching_up)[2], "Catching up with the daemon; nothing is sent until then.", "{catching_up}");
         assert!(boxed(&catching_up).contains("Too soon"), "{catching_up}");
-        assert_eq!(sent_at_once, 2, "an answer key acted the moment the thread was caught up");
+        assert_eq!(sent_at_once, 3, "an answer key acted the moment the thread was caught up");
         let allow = ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow });
         let send = message_into(THREAD, "Too soon", ItemId(2));
-        assert_eq!(unnamed(&sent.borrow())[2..], [allow, send]);
+        assert_eq!(unnamed(&sent.borrow())[3..], [allow, send]);
     }
 
     fn asked_in(id: u64, folder: &str, text: &str) -> Thread {
@@ -5216,14 +5246,7 @@ mod tests {
         }
         let (agents, remembered) = (vec!["test".to_owned()], Default::default());
         app.proxy()
-            .send(DaemonMessage::List {
-                agents,
-                remembered,
-                projects,
-                threads,
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            })
+            .send(WholeList { agents, remembered, projects, threads, choosing: Vec::new(), accounts: Vec::new() })
             .unwrap();
     }
 
@@ -5252,7 +5275,15 @@ mod tests {
         assert!(!boxed(&let_go).contains("Typed for the earlier thread"), "{let_go}");
         assert!(!let_go.contains("Earlier answer") && !let_go.contains("Another store's"), "{let_go}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(sent_then, [ClientMessage::List(request::List {}), open, start(Some("test"), PROJECT)]);
+        assert_eq!(
+            sent_then,
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                open,
+                start(Some("test"), PROJECT)
+            ]
+        );
 
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
@@ -5275,7 +5306,12 @@ mod tests {
             .collect();
         assert_eq!(
             asked,
-            [ClientMessage::List(request::List {}), open.clone(), open],
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                open.clone(),
+                open
+            ],
             "choosing the other only opens it"
         );
     }
@@ -5307,9 +5343,17 @@ mod tests {
         let open = ClientMessage::Open(request::Open { thread: THREAD });
         assert_eq!(
             besides_visits(&sent.borrow()[..before]),
-            [ClientMessage::List(request::List {}), open.clone(), open.clone()]
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                open.clone(),
+                open.clone()
+            ]
         );
-        assert_eq!(besides_visits(&sent.borrow()[before..]), [ClientMessage::List(request::List {}), open]);
+        assert_eq!(
+            besides_visits(&sent.borrow()[before..]),
+            [ClientMessage::Workspace(request::Workspace {}), ClientMessage::Group(request::Group {}), open]
+        );
     }
 
     #[test]
@@ -5331,7 +5375,11 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[before - 2..before], [start(Some("test"), PROJECT), first]);
         assert_eq!(
             unnamed(&sent.borrow())[before..],
-            [ClientMessage::List(request::List {}), ClientMessage::Open(request::Open { thread: THREAD })]
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                ClientMessage::Open(request::Open { thread: THREAD })
+            ]
         );
     }
 
@@ -5387,7 +5435,8 @@ mod tests {
         assert_eq!(
             unnamed(&sent.borrow()),
             [
-                ClientMessage::List(request::List {}),
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
                 ClientMessage::Open(request::Open { thread: THREAD }),
                 message(THREAD, "Not taken")
             ]
@@ -5417,7 +5466,7 @@ mod tests {
             };
             app.proxy().send(thread_given(changed(earlier(), &[waiting]))).unwrap();
             let frame = settled(&app);
-            let again = sent.borrow()[3..].to_vec();
+            let again = sent.borrow()[4..].to_vec();
             (frame, send_id, again)
         };
         let (taken, _, sent_again) = asked(&Some);
@@ -5467,7 +5516,11 @@ mod tests {
         assert!(rows(&told).join(" ").contains(said), "{told}");
         assert_eq!(
             unnamed(&sent.borrow()[1..]),
-            [ClientMessage::List(request::List {}), ClientMessage::Open(request::Open { thread: THREAD })]
+            [
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
+                ClientMessage::Open(request::Open { thread: THREAD })
+            ]
         );
         for frame in [&caught_up, &ended] {
             assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
@@ -5496,7 +5549,8 @@ mod tests {
         assert_eq!(
             sent[2..],
             [
-                ClientMessage::List(request::List {}),
+                ClientMessage::Workspace(request::Workspace {}),
+                ClientMessage::Group(request::Group {}),
                 ClientMessage::Open(request::Open { thread: ThreadId(7) }),
                 sent[1].clone()
             ]
@@ -5623,7 +5677,7 @@ mod tests {
     fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
         let (app, _) = new_thread(Some("test"), PROJECT);
         app.proxy()
-            .send(DaemonMessage::List {
+            .send(WholeList {
                 projects: projects_of(&threads()),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
@@ -5720,7 +5774,7 @@ mod tests {
         let mut threads = threads();
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
         app.proxy()
-            .send(DaemonMessage::List {
+            .send(WholeList {
                 projects: projects_of(&threads),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
@@ -5783,7 +5837,7 @@ mod tests {
     fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
         for back in ["escape", "alt+l", "enter"] {
             let (app, sent) = asked();
-            app.proxy().send(DaemonMessage::ProjectListed { project: project(PROJECT) }).unwrap();
+            app.proxy().send(WorkspaceUpdate::ProjectListed { project: project(PROJECT) }).unwrap();
             app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
             settled(&app);
             // Choosing the thread asks the daemon to look where it stands, which is not an answer.
@@ -6023,7 +6077,7 @@ mod tests {
         let no_agent = settled(&app);
         let agents = vec!["claude".to_owned(), "test".to_owned()];
         app.proxy()
-            .send(DaemonMessage::List {
+            .send(WholeList {
                 projects: projects_of(&threads()),
                 remembered: Default::default(),
                 agents,
@@ -6563,7 +6617,7 @@ mod tests {
         app.press("enter");
         app.type_text("Typed for it");
         app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
-        app.proxy().send(DaemonMessage::Unlisted { thread: THREAD }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Unlisted { thread: THREAD }).unwrap();
         let gone = settled(&app);
         app.press("alt+r");
         let taken = settled(&app);
@@ -6614,7 +6668,7 @@ mod tests {
         app.press("ctrl+y");
         app.press("down");
         app.press("enter");
-        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted::default()))).unwrap();
         app.proxy().send(refusing("this daemon has no thread 2")).unwrap();
         let refused = settled(&app);
@@ -6642,7 +6696,7 @@ mod tests {
         let sent_before = unnamed(&sent.borrow());
         let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
         app.proxy()
-            .send(DaemonMessage::List {
+            .send(WholeList {
                 projects: projects_of(&elsewhere),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
@@ -6670,7 +6724,7 @@ mod tests {
         );
     }
 
-    fn delegating() -> (Thread, Thread, DaemonMessage) {
+    fn delegating() -> (Thread, Thread, WholeList) {
         let mut parent = earlier();
         parent.tasks.push(lithium_protocol::Task {
             id: 1,
@@ -6700,7 +6754,7 @@ mod tests {
         (
             parent,
             child,
-            DaemonMessage::List {
+            WholeList {
                 projects: projects_of(&threads),
                 remembered: Default::default(),
                 agents: vec!["test".to_owned()],
@@ -6711,7 +6765,7 @@ mod tests {
         )
     }
 
-    fn delegating_twice() -> (Thread, Thread, Thread, DaemonMessage) {
+    fn delegating_twice() -> (Thread, Thread, Thread, WholeList) {
         let (mut parent, child, list) = delegating();
         let mut task = parent.tasks[0].clone();
         (task.id, task.child, task.title) = (2, ThreadId(6), "Review the notes".to_owned());
@@ -6719,11 +6773,11 @@ mod tests {
         let mut other = notes(6);
         let title = "Review the notes".to_owned();
         other.delegated_from = Some(lithium_protocol::DelegatedFrom { thread: THREAD, task: 2, title, native: true });
-        let DaemonMessage::List { mut threads, .. } = list else { unreachable!("delegating lists") };
+        let WholeList { mut threads, .. } = list;
         let mut listed = summary(6, PROJECT, "Review the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         threads.push(listed);
-        let list = DaemonMessage::List {
+        let list = WholeList {
             projects: projects_of(&threads),
             remembered: Default::default(),
             agents: vec!["test".to_owned()],
@@ -6985,7 +7039,7 @@ mod tests {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects =
                 folder.map(|folder| Project { active: Some(active), ..project(folder) }).into_iter().collect();
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
         };
         for last in [None, Some("mini")] {
             if let Some(machine) = last {
@@ -7020,7 +7074,7 @@ mod tests {
         let mini = machines.named("mini").unwrap();
         let list = |projects, threads| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
         app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
@@ -7061,7 +7115,7 @@ mod tests {
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = projects_of(&threads);
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
         let on_mini = |thread| vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(thread) }];
         let parent = summary(2, PROJECT, "Plan the release", ThreadState::Working);
@@ -7084,7 +7138,7 @@ mod tests {
         app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
         app.press("alt+l");
         let listed = settled(&app);
-        let unlisted = DaemonMessage::Unlisted { thread: ThreadId(2) };
+        let unlisted = WorkspaceUpdate::Unlisted { thread: ThreadId(2) };
         app.proxy().send(FromMachine { machine: studio, said: unlisted }).unwrap();
         let unlisted = settled(&app);
 
@@ -7100,7 +7154,7 @@ mod tests {
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = projects_of(&threads);
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
         let on_mini = vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(1) }];
         let parent = summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working);
@@ -7117,8 +7171,7 @@ mod tests {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
         let projects = vec![project(PROJECT)];
-        let listed =
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: vec![] };
+        let listed = WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: vec![] };
         app.proxy().send(listed).unwrap();
         settled(&app);
         app.press("alt+l");
@@ -7128,7 +7181,7 @@ mod tests {
         app.press("escape");
         let id = project_of(PROJECT);
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
-        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        app.proxy().send(WorkspaceUpdate::ProjectUnlisted { project: id }).unwrap();
         let shown = settled(&app);
         app.type_text("hello");
         app.press("enter");
@@ -7147,10 +7200,10 @@ mod tests {
         let id = project_of(PROJECT);
         // As the daemon tells it, all before the screen draws again.
         for thread in [1, 2, 4] {
-            app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(thread) }).unwrap();
+            app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }).unwrap();
         }
         app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
-        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        app.proxy().send(WorkspaceUpdate::ProjectUnlisted { project: id }).unwrap();
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
         let shown = settled(&app);
         app.type_text("hello");
@@ -7170,13 +7223,10 @@ mod tests {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let threads = vec![summary(1, SCRATCH, title, ThreadState::Idle)];
             let projects = vec![Project { title: "No project".to_owned(), ..project(SCRATCH) }];
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
-        let scratch = || DaemonMessage::Scratch { folder: Some(SCRATCH.to_owned()) };
-        app.proxy().send(list("Sort the photos")).unwrap();
-        app.proxy().send(scratch()).unwrap();
-        app.proxy().send(FromMachine { machine: mini, said: list("Read the paper") }).unwrap();
-        app.proxy().send(FromMachine { machine: mini, said: scratch() }).unwrap();
+        app.proxy().send(list("Sort the photos").with_scratch(SCRATCH)).unwrap();
+        app.proxy().send(FromMachine { machine: mini, said: list("Read the paper").with_scratch(SCRATCH) }).unwrap();
         app.press("alt+l");
         let grouped = settled(&app);
         choose(&app, "Read the paper");
@@ -7215,7 +7265,7 @@ mod tests {
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = projects_of(&threads);
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
         let here = vec![
             summary(1, "/home/someone/lithium", "Fix the list", ThreadState::Idle),
@@ -7269,20 +7319,13 @@ mod tests {
                 let (agents, remembered) = (vec![agent.to_owned()], Default::default());
                 let threads = vec![summary(1, folder, "Fix the list", ThreadState::Idle)];
                 let projects = projects_of(&threads);
-                DaemonMessage::List {
-                    choosing: agents.clone(),
-                    agents,
-                    accounts: Vec::new(),
-                    remembered,
-                    projects,
-                    threads,
-                }
+                WholeList { choosing: agents.clone(), agents, accounts: Vec::new(), remembered, projects, threads }
             };
             app.proxy()
                 .send(FromMachine { machine: Machine::HERE, said: list("test", "/home/someone/lithium") })
                 .unwrap();
             app.proxy().send(FromMachine { machine: mini, said: list("other", "/Users/someone/lithium") }).unwrap();
-            let new_threads = DaemonMessage::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None };
+            let new_threads = WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None };
             app.proxy().send(FromMachine { machine: mini, said: new_threads }).unwrap();
             settled(&app);
             for (machine, request) in repositories_asked() {
@@ -7360,14 +7403,7 @@ mod tests {
         let mini = machines.named("mini").unwrap();
         let list = |projects, threads| {
             let (agents, remembered) = (vec!["test".to_owned()], Default::default());
-            DaemonMessage::List {
-                choosing: agents.clone(),
-                agents,
-                accounts: Vec::new(),
-                remembered,
-                projects,
-                threads,
-            }
+            WholeList { choosing: agents.clone(), agents, accounts: Vec::new(), remembered, projects, threads }
         };
         let here = vec![summary(1, "/home/someone/lithium", "Fix the list", ThreadState::Idle)];
         app.proxy().send(FromMachine { machine: Machine::HERE, said: list(projects_of(&here), here) }).unwrap();
@@ -7406,7 +7442,7 @@ mod tests {
         let mini = machines.named("mini").unwrap();
         let list = |projects, threads| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
         app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
@@ -7471,7 +7507,7 @@ mod tests {
         let mini = machines.named("mini").unwrap();
         let (agents, remembered) = (vec!["test".to_owned()], Default::default());
         let projects = vec![project("/Users/someone/notes")];
-        let list = DaemonMessage::List {
+        let list = WholeList {
             choosing: agents.clone(),
             agents,
             accounts: Vec::new(),
@@ -7490,7 +7526,7 @@ mod tests {
             .iter()
             .any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start(request::Start { .. })));
         app.proxy()
-            .send(DaemonMessage::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
+            .send(GroupUpdate::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
             .unwrap();
         let gone = settled(&app);
         // Back in the box, or kept aside for alt+r to put back.
@@ -7514,7 +7550,7 @@ mod tests {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let threads = vec![summary(1, folder, title, ThreadState::Idle)];
             let projects = projects_of(&threads);
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
         };
         app.proxy().send(FromMachine { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
         app.proxy().send(FromMachine { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
@@ -7529,7 +7565,7 @@ mod tests {
                 connected: true,
                 last_connected: None,
             };
-            DaemonMessage::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
+            GroupUpdate::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
         };
         app.proxy().send(reached("192.0.2.8:7300")).unwrap();
         app.press("alt+l");

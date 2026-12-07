@@ -341,9 +341,8 @@ impl Accounts {
             self.asking.afresh(&id, || self.forget_limits(&id));
         }
         agents.follow_commands(&self.list);
-        // Fails only where no one follows the list. The agents that write are told again, as an account added or
-        // removed is one more or one fewer.
-        let _ = self.list.send(ListChange::Accounts);
+        // The agents that write are told again, as an account added or removed is one more or one fewer.
+        self.list.send(ListChange::Accounts);
         remembered.tell_writer();
         Ok(id)
     }

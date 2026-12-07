@@ -3,9 +3,9 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, Attachment, Choice, ClientMessage, DaemonMessage, Ended, Hello, Item, ItemId,
-    ItemKind, ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent,
-    ThreadId, ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
+    AcceptedAnswers, Action, Answer, Attachment, Choice, ClientMessage, Ended, Hello, Item, ItemId, ItemKind,
+    ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent, ThreadId,
+    ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{
     Agent, Agents, FromUser, LocalSocket, REPLY, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -625,12 +625,9 @@ async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first()
     start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
 
-    client.send(request::List {}).await;
+    let workspace = client.workspace().await;
 
-    match client.message().await {
-        Some(Heard::Told(DaemonMessage::List { agents, .. })) => assert_eq!(agents, ["panics", "asks", "fails"]),
-        other => panic!("the daemon did not list its threads: {other:?}"),
-    }
+    assert_eq!(workspace.agents, ["panics", "asks", "fails"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -877,19 +874,9 @@ fn a_list_says_which_stored_threads_the_daemon_did_not_load_and_why() {
 
     let second = Run::start(&path, agents(Duration::ZERO));
     let (listed, mut not_loaded) = second.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        client.send(request::List {}).await;
-        let mut listed = Vec::new();
-        loop {
-            match client.message().await {
-                Some(Heard::Told(DaemonMessage::List { threads, .. })) => {
-                    listed = threads.iter().map(|thread| thread.id).collect()
-                }
-                Some(Heard::Told(DaemonMessage::NotLoaded { threads })) => break (listed, threads),
-                Some(_) => {}
-                None => panic!("the daemon closed the connection"),
-            }
-        }
+        let workspace = Client::join(&path.0).await.workspace().await;
+        let listed: Vec<_> = workspace.threads.iter().map(|thread| thread.id).collect();
+        (listed, workspace.not_loaded)
     });
 
     assert_eq!(listed, [loaded]);
@@ -1146,8 +1133,6 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
 
     let mut watcher = Client::join(&path.0).await;
     let listed = watcher.list().await;
-    let listing_again = watcher.send(request::List {}).await;
-    let again = watcher.reply(listing_again).await;
     let mut fresh = client.start("test", &elsewhere).await;
     client.exchange(&mut fresh, "Another").await;
     let request = pending(&asking).unwrap();
@@ -1166,8 +1151,6 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
             summary(&asking, "Take notes", ThreadState::Asking),
         ]
     );
-    let Err(refused) = again.result else { panic!("the list was followed twice: {again:?}") };
-    assert!(refused.message.contains("already follows the list"), "{}", refused.message);
     assert_eq!(
         unclocked(changes),
         [

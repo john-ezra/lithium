@@ -5,17 +5,16 @@
 //! protocol, as its first line says.
 //!
 //! Every request a threads client sends carries an id. The daemon answers each [`Call`] exactly once, with the value
-//! its type names or a [`Failure`]; a [`Subscription`]'s reply is followed by the stream it opens, named by its id;
-//! the one [answered as it goes](ClientMessage::answered_as_it_goes) is answered by several. Anything else the daemon
-//! sends tells of what the connection follows, and answers nothing.
+//! its type names or a [`Failure`]; a [`Subscription`]'s reply is followed by the stream it opens, named by its id.
+//! Everything the daemon sends after its hello is one or the other.
 //!
 //! Applying a thread's events in order with [`Thread::apply`] keeps a copy equal to the daemon's. A client names each
 //! message and start by a [`SendId`] of its own making, so that it may send it again when unsure the daemon took it:
 //! the daemon acts once per identifier, across connections and its own restarts.
 //!
-//! The list tells of changes in the order they happened, across threads as within one, and of a change to a thread
-//! before the thread's streams do. How the list's messages and a thread's stream interleave on one connection is not
-//! promised.
+//! The workspace's stream tells of changes in the order they happened, across threads as within one, and of a change to
+//! a thread before the thread's streams do. How the workspace's stream and a thread's interleave on one connection is
+//! not promised.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
 //! never by what it held.
@@ -77,7 +76,7 @@ pub use schedule::{
 };
 pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
-pub use stream::{End, Ended, StreamLine, Streamed, Streamer, Subscription};
+pub use stream::{End, Ended, Sourced, StreamLine, Streamed, Streamer, Subscription};
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
 use serde::{Deserialize, Serialize};
@@ -87,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 93;
+pub const PROTOCOL_VERSION: u32 = 94;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,8 +104,8 @@ impl Hello {
     }
 }
 
-/// Names a request on its connection. The client picks it, and every answer to the request carries it back. Two
-/// requests on a connection that are both awaiting their answers must have different ids.
+/// Names a request on its connection. The client picks it, and its reply, and the lines of any stream it opens, carry it
+/// back. Two requests on a connection that are both awaiting their answers must have different ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RequestId(pub u64);
@@ -118,38 +117,22 @@ pub struct ClientLine {
     pub message: ClientMessage,
 }
 
-/// Each line a daemon sends a threads client after its hello. A reply or an answer may come after those to later
-/// requests, and a stream's lines interleave with every other's.
+/// Each line a daemon sends a threads client after its hello. A reply may come after those to later requests, and a
+/// stream's lines interleave with every other's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonLine {
-    /// The one reply to a [`Call`].
+    /// The one reply to a request.
     Reply(Replied),
     /// Of the stream the [`Subscription`] sent under `stream` opened, after its reply.
     Stream { stream: RequestId, line: StreamLine },
-    /// One of the answers to a request [answered as it goes](ClientMessage::answered_as_it_goes).
-    Answer { request: RequestId, message: DaemonMessage },
-    /// Of what the connection follows that no stream carries, such as a change to the list.
-    Told(DaemonMessage),
 }
 
-impl DaemonLine {
-    pub fn answer(request: RequestId, message: DaemonMessage) -> Self {
-        Self::Answer { request, message }
-    }
-
-    pub fn told(message: DaemonMessage) -> Self {
-        Self::Told(message)
-    }
-}
-
-/// Declares [`ClientMessage`], a variant for each type of [`request`], and what each request the daemon answers once
-/// is answered with.
+/// Declares [`ClientMessage`], a variant for each type of [`request`], and what each is answered with.
 macro_rules! requests {
     (
         replied { $($replied:ident => $reply:ty,)* }
         streamed { $($streamed:ident => ($item:ty, $outcome:ty),)* }
-        answering { $($answering:ident,)* }
     ) => {
         /// What a threads client asks, each kind of request its own type in [`request`].
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +140,6 @@ macro_rules! requests {
         pub enum ClientMessage {
             $($replied(request::$replied),)*
             $($streamed(request::$streamed),)*
-            $($answering(request::$answering),)*
         }
 
         $(
@@ -189,20 +171,6 @@ macro_rules! requests {
             }
         )*
 
-        $(
-            impl From<request::$answering> for ClientMessage {
-                fn from(asked: request::$answering) -> Self {
-                    Self::$answering(asked)
-                }
-            }
-        )*
-
-        impl ClientMessage {
-            /// Whether it is the one request answered as it goes, by several [`DaemonLine::Answer`]s, rather than once.
-            pub fn answered_as_it_goes(&self) -> bool {
-                matches!(self, $(Self::$answering(_))|*)
-            }
-        }
     };
 }
 
@@ -253,7 +221,6 @@ requests! {
         ChangeAccount => String,
         SetWriter => (),
         RegenerateTitle => Retitled,
-        Schedules => ScheduleList,
         Schedule => (),
         Repositories => Vec<ProjectRepository>,
         Switch => GitStanding,
@@ -269,10 +236,9 @@ requests! {
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),
         GitAct => (String, GitDone),
-    }
-    // The one exception to answering once, answered as it goes, by [`DaemonLine::Answer`]s.
-    answering {
-        List,
+        Workspace => (WorkspaceUpdate, ()),
+        Group => (GroupUpdate, ()),
+        Schedules => (ScheduleList, ()),
     }
 }
 
@@ -379,71 +345,118 @@ pub struct AcceptedAnswers {
     pub words: bool,
 }
 
-/// What the daemon tells of what a connection follows, and the answers to the request answered as it goes.
+/// What a daemon lists and offers, as it stands, which [`WorkspaceUpdate::Snapshot`] carries. Threads and projects come
+/// in increasing order of id. The first of `agents` is the one a start naming none uses; `choosing` names those that
+/// take the user's choice of what they run on; `remembered` holds, by agent name, the choices remembered for each it
+/// remembers anything of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choosing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Account>,
+    pub projects: Vec<Project>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remembered: BTreeMap<String, RememberedChoice>,
+    pub threads: Vec<ThreadSummary>,
+    /// What a new thread runs in unless the user says otherwise.
+    pub default_mode: RuntimeMode,
+    /// The agent the user last sent a message on, if the daemon remembers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<String>,
+    pub writer: Writer,
+    /// The agents that can write.
+    pub writers: Vec<String>,
+    /// A project with this folder holds the threads without a project, whatever its title, and a start in it starts
+    /// such a thread. Without a folder the daemon offers no such threads, and a client offers no way to start one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<String>,
+    /// The threads the daemon has on disk and does not list, which stay so while it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_loaded: Vec<ThreadNotLoaded>,
+}
+
+/// An item of the workspace's stream, numbered by the daemon's count of the workspace's changes. Each change names what
+/// changed and carries it as it now stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum DaemonMessage {
-    /// Threads and projects come in increasing order of id and replace the client's list. The first of `agents` is the
-    /// one a start naming none uses; `choosing` names those that take the user's choice of what they run on;
-    /// `remembered` holds, by agent name, the choices remembered for each it remembers anything of. May come again at
-    /// any time.
-    List {
-        agents: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        choosing: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        accounts: Vec<Account>,
-        projects: Vec<Project>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        remembered: BTreeMap<String, RememberedChoice>,
-        threads: Vec<ThreadSummary>,
+pub enum WorkspaceUpdate {
+    /// Replaces the client's copy; the changes after it apply to it. The stream's first item, and sent again in place
+    /// of the changes a connection fell too far behind to be sent, deletions among them, so a copy must be kept from
+    /// both, never from changes alone.
+    Snapshot {
+        workspace: Box<Workspace>,
     },
-    /// Sent to list followers after the [`DaemonMessage::List`] that answers them, and again whenever it changes.
-    Writer { writer: Writer, writers: Vec<String> },
-    /// Replaces what the client was told of them before. Sent to list followers whenever an account changes or its
-    /// provider tells of its limits.
-    Accounts { agents: Vec<String>, choosing: Vec<String>, accounts: Vec<Account> },
-    /// Replaces what the client was told of the agent. Sent to list followers; the agent is the one the user last sent
-    /// a message on.
-    Remembered { agent: String, remembered: RememberedChoice },
-    /// Sent to list followers after each [`DaemonMessage::List`] and whenever it changes. `agent` is the one the user
-    /// last sent a message on, if the daemon remembers one.
+    /// Replaces what the client holds of the agent's choices remembered; the agent is the one the user last sent a
+    /// message on.
+    Remembered {
+        agent: String,
+        remembered: RememberedChoice,
+    },
+    /// Replaces the agents, those choosing, and the accounts, whenever an account changes or its provider tells of its
+    /// limits.
+    Accounts {
+        agents: Vec<String>,
+        choosing: Vec<String>,
+        accounts: Vec<Account>,
+    },
+    /// As [`Workspace::default_mode`] and [`Workspace::last_agent`].
     NewThreads {
         mode: RuntimeMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
     },
-    /// Sent to list followers after the [`DaemonMessage::List`] that answers them: the threads the daemon has on disk
-    /// and does not list, which stay so while it runs.
-    NotLoaded { threads: Vec<ThreadNotLoaded> },
-    /// Sent to list followers after the [`DaemonMessage::List`] that answers them. A project with this folder holds the
-    /// threads without a project, whatever its title, and a start in it starts such a thread. Without a folder the
-    /// daemon offers no such threads, and a client offers no way to start one.
-    Scratch {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folder: Option<String>,
+    Writer {
+        writer: Writer,
+        writers: Vec<String>,
     },
     /// Replaces any summary of the thread the client's list holds.
-    Listed { thread: ThreadSummary },
+    Listed {
+        thread: ThreadSummary,
+    },
+    Unlisted {
+        thread: ThreadId,
+    },
     /// Replaces any project of the same id. A project is listed before any thread of it.
-    ProjectListed { project: Project },
+    ProjectListed {
+        project: Project,
+    },
     /// It leaves the client's list once each of its threads has.
-    ProjectUnlisted { project: ProjectId },
-    /// Sent to list followers once the provider says they changed.
-    Commands { agent: String, folder: String, commands: CommandList },
-    /// A client that falls too far behind the list is sent a whole [`DaemonMessage::List`] in place of the changes it
-    /// missed, deletions among them, so a list must be kept from both, never from this alone.
-    Unlisted { thread: ThreadId },
-    /// Newest first. `time_zone` is the IANA name of the machine's time zone, which a task's time of day is in.
-    /// Replaces what the client was told before.
-    Schedules { tasks: Vec<ScheduledTask>, time_zone: String },
-    /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever it
-    /// is set or the daemon listens at another address. Never sent over a link from another machine.
-    Reachability { by: machines::ReachableBy, listening: Vec<std::net::SocketAddr> },
-    /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever a
-    /// member comes, goes, or changes, a link with a member starts or ends, or a code is made, used, or revoked. A code
-    /// running out sends nothing: `codes` says when each does. Never sent over a link from another machine.
+    ProjectUnlisted {
+        project: ProjectId,
+    },
+    /// Once the provider says they changed. A snapshot holds none: a client asks for an agent's with
+    /// [`request::Commands`].
+    Commands {
+        agent: String,
+        folder: String,
+        commands: CommandList,
+    },
+}
+
+impl Sourced for WorkspaceUpdate {
+    fn whole(&self) -> bool {
+        matches!(self, Self::Snapshot { .. })
+    }
+}
+
+/// An item of the group's stream: each replaces what the client was told of the same before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GroupUpdate {
+    /// Whenever a member comes, goes, or changes, a link with a member starts or ends, or a code is made, used, or
+    /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
+    /// not sent, and the next change sends it.
     Machines { members: Vec<machines::Member>, dialed_at: Vec<std::net::SocketAddr>, codes: Vec<machines::UnusedCode> },
+    /// Whenever it is set or the daemon listens at another address.
+    Reachability { by: machines::ReachableBy, listening: Vec<std::net::SocketAddr> },
+}
+
+impl Sourced for ScheduleList {
+    fn whole(&self) -> bool {
+        true
+    }
 }
 
 /// `repository` is the primary remote as `host/path`, lowercase, without a scheme, a user, or a trailing `.git`, so two
@@ -676,7 +689,7 @@ pub enum ThreadState {
 /// In characters of the first message's opening line; a longer one is cut and ends in an ellipsis.
 pub const TITLE_LIMIT: usize = 200;
 
-/// An item of a thread's stream.
+/// An item of a thread's stream, numbered by the daemon's count of the thread's changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadUpdate {
@@ -688,6 +701,12 @@ pub enum ThreadUpdate {
     Event {
         event: ThreadEvent,
     },
+}
+
+impl Sourced for ThreadUpdate {
+    fn whole(&self) -> bool {
+        matches!(self, Self::Snapshot { .. })
+    }
 }
 
 /// A change that starts or ends a turn or an item, as [`Self::at_mut`] names them, holds `at`: milliseconds since the

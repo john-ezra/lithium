@@ -9,9 +9,9 @@ use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure, Hello, ModelList, Options,
-    OrganizeAction, Project, ProjectId, ProjectRepository, RequestId, Selection, SendId, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, Options, OrganizeAction, Project,
+    ProjectId, ProjectRepository, RequestId, Selection, SendId, Streamed, Subscription, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::io;
 use std::sync::Arc;
@@ -189,17 +189,25 @@ impl RemoteDaemon {
         Ok(self.subscribe(request::Open { thread }).await?.ok())
     }
 
+    /// The workspace as it stands, read from its stream, which is left at once.
     pub(crate) async fn list(&mut self) -> io::Result<(Vec<String>, Vec<String>, Vec<Project>)> {
-        let asked = self.send(request::List {}).await?;
-        self.until(None, |line| match line {
-            DaemonLine::Answer { request, message: DaemonMessage::List { agents, choosing, projects, .. } }
-                if request == asked =>
-            {
-                Some((agents, choosing, projects))
-            }
+        let stream = self.send(request::Workspace {}).await?;
+        let read = self.until(None, |line| match line {
+            DaemonLine::Stream { stream: of, line } if of == stream => Some(line.read::<WorkspaceUpdate, ()>()),
             _ => None,
-        })
-        .await
+        });
+        let first = read.await?;
+        self.send(request::LeaveStream { stream }).await?;
+        match first {
+            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
+                let Workspace { agents, choosing, projects, .. } = *workspace;
+                Ok((agents, choosing, projects))
+            }
+            Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, failure.message))
+            }
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the workspace's stream did not begin with it")),
+        }
     }
 
     pub(crate) async fn models(&mut self, agent: &str) -> io::Result<Option<ModelList>> {

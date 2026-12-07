@@ -72,7 +72,6 @@ impl TerminalScreen {
         let (stream, line) = match line {
             DaemonLine::Stream { stream, line } => (stream, line),
             DaemonLine::Reply(_) => return,
-            other => panic!("expected the terminal of thread {:?}, got {other:?}", self.thread),
         };
         // A thread's items are never a terminal's, so the first screen names the terminal's stream.
         if let Ok(Streamed::Item(TerminalEvent::Screen { .. })) = line.read::<TerminalEvent, ()>() {

@@ -325,13 +325,13 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, DaemonMessage};
+    use lithium_protocol::{ClientMessage, WorkspaceUpdate};
 
     #[test]
     fn choosing_another_provider_has_it_write_on_its_default_at_once() {
         let (app, sent) = showing(100, 24, earlier());
         let writers = vec!["antigravity".to_owned(), "claude".to_owned(), "codex".to_owned()];
-        app.proxy().send(DaemonMessage::Writer { writer: Writer::default(), writers }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Writer { writer: Writer::default(), writers }).unwrap();
         in_settings(&app, &["Providers", "Text generation model"]);
         let model =
             |id: &str, name: &str| Model { id: id.to_owned(), name: name.to_owned(), description: String::new() };

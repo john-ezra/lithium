@@ -56,16 +56,17 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
     let sent = Rc::new(RefCell::new(Vec::new()));
     let inbox = Inbox::new(Arc::new(Asleep));
     let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), Drafts::none());
+    sent.borrow_mut().clear();
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let thread = Thread::new(id.id, "test", "/work/project");
     let first = RequestId(1);
-    daemons.follow(id, Opened { thread: thread.clone(), stream: first });
+    daemons.follow(id, Opened { thread: thread.clone(), stream: first, number: 1 });
 
     daemons.leave(id);
     daemons.open(id).unwrap();
     let again = sent.borrow().last().unwrap().id;
     hear(&mut daemons, &inbox, lithium_testing::reply(again, Ok(())));
-    hear(&mut daemons, &inbox, lithium_testing::item(again, 1, &ThreadUpdate::Snapshot { thread: Box::new(thread) }));
+    hear(&mut daemons, &inbox, lithium_testing::whole(again, 1, &ThreadUpdate::Snapshot { thread: Box::new(thread) }));
     hear(&mut daemons, &inbox, lithium_testing::item(first, 2, &said(0, "Said before it was left")));
     hear(&mut daemons, &inbox, lithium_testing::item(again, 2, &said(1, "Said since")));
 

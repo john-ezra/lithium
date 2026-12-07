@@ -1763,9 +1763,9 @@ impl Dialog for MachinesPage {
 #[cfg(test)]
 mod tests {
     use crate::screen::StartPage;
-    use crate::testing::{in_settings, machines_asked, settled, starting};
+    use crate::testing::{Reconnected, in_settings, machines_asked, settled, starting};
     use lithium_client::link::{Disconnected, MachinesReply};
-    use lithium_protocol::DaemonMessage;
+    use lithium_protocol::GroupUpdate;
     use lithium_protocol::machines::{
         AgentLink, AgentLinksState, MachineAgentLinks, MachinesAnswer, MachinesRequest, Member, ReachableBy,
         UnknownLinksReason,
@@ -1825,8 +1825,8 @@ mod tests {
         }
     }
 
-    fn listed(members: Vec<Member>) -> DaemonMessage {
-        DaemonMessage::Machines { members, dialed_at: Vec::new(), codes: Vec::new() }
+    fn listed(members: Vec<Member>) -> GroupUpdate {
+        GroupUpdate::Machines { members, dialed_at: Vec::new(), codes: Vec::new() }
     }
 
     fn read(name: &str) -> MachinesRequest {
@@ -1978,7 +1978,7 @@ mod tests {
         let (app, _) = starting(100, 24, StartPage::Home { agent: None });
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
-        let said = |by| DaemonMessage::Reachability { by, listening: Vec::new() };
+        let said = |by| GroupUpdate::Reachability { by, listening: Vec::new() };
         app.proxy().send(said(ReachableBy::Nobody)).unwrap();
         let told = settled(&app);
         app.press("enter");
@@ -1987,6 +1987,7 @@ mod tests {
         let lost = settled(&app);
         app.press("enter");
         let pressed = settled(&app);
+        app.proxy().send(Reconnected).unwrap();
         app.proxy().send(said(ReachableBy::Code)).unwrap();
         let again = settled(&app);
 

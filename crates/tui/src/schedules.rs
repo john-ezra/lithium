@@ -878,13 +878,13 @@ impl Feature for Schedules {
 mod tests {
     use crate::testing::{EPOCH, PROJECT, in_settings, listing, project, project_of, settled, threads};
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
+    use lithium_protocol::{ClientMessage, Project, Schedule, ScheduleAct, ScheduleList, WorkspaceUpdate};
 
     #[test]
     fn a_time_typed_for_a_task_that_runs_once_is_read_in_the_daemons_time_zone() {
         let (app, sent) = listing(100, 20, threads());
         in_settings(&app, &["Scheduled tasks"]);
-        app.proxy().send(DaemonMessage::Schedules { tasks: Vec::new(), time_zone: "Asia/Tokyo".to_owned() }).unwrap();
+        app.proxy().send(ScheduleList { tasks: Vec::new(), time_zone: "Asia/Tokyo".to_owned() }).unwrap();
         settled(&app);
         app.press("n");
         app.type_text("Ship the release");
@@ -908,12 +908,12 @@ mod tests {
     fn a_task_is_saved_in_the_project_the_form_showed_though_the_projects_reorder_meanwhile() {
         let (app, sent) = listing(100, 20, threads());
         in_settings(&app, &["Scheduled tasks"]);
-        app.proxy().send(DaemonMessage::Schedules { tasks: Vec::new(), time_zone: "UTC".to_owned() }).unwrap();
+        app.proxy().send(ScheduleList { tasks: Vec::new(), time_zone: "UTC".to_owned() }).unwrap();
         settled(&app);
         app.press("n");
         app.type_text("Ship the release");
         let site = Project { active: Some(EPOCH * 1_000), ..project("/srv/site") };
-        app.proxy().send(DaemonMessage::ProjectListed { project: site }).unwrap();
+        app.proxy().send(WorkspaceUpdate::ProjectListed { project: site }).unwrap();
         settled(&app);
         app.press("enter");
 

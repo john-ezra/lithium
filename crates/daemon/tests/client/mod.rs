@@ -2,9 +2,9 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure, Hello, Home, ItemId, Replied,
-    RequestId, RuntimeMode, Selection, SendId, StreamLine, Streamed, Subscription, Thread, ThreadEvent, ThreadId,
-    ThreadSummary, ThreadUpdate, decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId, Replied, RequestId,
+    RuntimeMode, ScheduleList, ScheduledTask, Selection, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId,
+    ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -187,12 +187,24 @@ pub struct Client {
     numbered: HashMap<RequestId, u64>,
     /// Of each stream that follows a thread, the thread, once its first item has said which.
     threads: HashMap<RequestId, Option<ThreadId>>,
+    /// What each other stream [`Client::message`] reads follows.
+    follows: HashMap<RequestId, Follows>,
 }
 
-/// What [`Client::message`] reads: anything the daemon tells outside a stream, and what each thread's stream says.
+#[derive(Clone, Copy)]
+enum Follows {
+    Workspace,
+    Group,
+    Schedules,
+}
+
+/// What [`Client::message`] reads: what the streams of the workspace, the group, the scheduled tasks, and each thread
+/// say.
 #[derive(Debug, PartialEq)]
 pub enum Heard {
-    Told(DaemonMessage),
+    Workspace(WorkspaceUpdate),
+    Group(GroupUpdate),
+    Schedules(ScheduleList),
     Event {
         thread: ThreadId,
         event: ThreadEvent,
@@ -207,7 +219,7 @@ impl Client {
         let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
         let lines = BufReader::new(reader).lines();
         let (replies, held, numbered, threads) = (HashMap::new(), VecDeque::new(), HashMap::new(), HashMap::new());
-        Self { lines, writer, asked: 0, replies, held, numbered, threads }
+        Self { lines, writer, asked: 0, replies, held, numbered, threads, follows: HashMap::new() }
     }
 
     pub async fn join(path: &Path) -> Self {
@@ -285,39 +297,45 @@ impl Client {
         *of.expect("no stream of this connection follows the thread").0
     }
 
-    /// Also waits for the messages the daemon sends with the list, such as what new threads start on and which machines
-    /// it reaches, each an answer to the asking. What else comes meanwhile is passed over.
+    /// Follows the workspace, and waits for it whole. What else comes meanwhile is passed over.
+    pub async fn workspace(&mut self) -> Workspace {
+        let workspace = self.subscribe(request::Workspace {}).await.expect("the workspace's stream opens");
+        match self.streamed::<request::Workspace>(workspace).await {
+            Streamed::Item(WorkspaceUpdate::Snapshot { workspace }) => *workspace,
+            other => panic!("the workspace's stream did not begin whole: {other:?}"),
+        }
+    }
+
+    /// Follows the scheduled tasks, and waits for them as they stand. What else comes meanwhile is passed over.
+    pub async fn schedules(&mut self) -> Vec<ScheduledTask> {
+        let tasks = self.subscribe(request::Schedules {}).await.expect("the stream of the tasks opens");
+        match self.streamed::<request::Schedules>(tasks).await {
+            Streamed::Item(ScheduleList { tasks, .. }) => tasks,
+            other => panic!("the stream of the tasks did not begin with them: {other:?}"),
+        }
+    }
+
+    /// Follows the workspace and the group, and waits for the workspace whole and the group's first word of its machines
+    /// and of how its machine can be reached. What else comes meanwhile is passed over.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
-        let asked = self.send(request::List {}).await;
-        let mut answers = Vec::new();
-        while answers.len() < 7 {
-            match self.said().await.expect("the daemon closed the connection") {
-                DaemonLine::Answer { request, message } if request == asked => answers.push(message),
-                DaemonLine::Reply(replied) if replied.request == asked => panic!("the list was refused: {replied:?}"),
-                _ => {}
-            }
+        let workspace = self.workspace().await;
+        let group = self.subscribe(request::Group {}).await.expect("the group's stream opens");
+        let machines = self.streamed::<request::Group>(group).await;
+        let reachability = self.streamed::<request::Group>(group).await;
+        match (machines, reachability) {
+            (Streamed::Item(GroupUpdate::Machines { .. }), Streamed::Item(GroupUpdate::Reachability { .. })) => {}
+            other => panic!("the group's stream did not begin as it does: {other:?}"),
         }
-        match <[DaemonMessage; 7]>::try_from(answers).unwrap() {
-            [
-                DaemonMessage::List { threads, .. },
-                DaemonMessage::NewThreads { .. },
-                DaemonMessage::Writer { .. },
-                DaemonMessage::Scratch { .. },
-                DaemonMessage::NotLoaded { .. },
-                DaemonMessage::Machines { .. },
-                DaemonMessage::Reachability { .. },
-            ] => threads,
-            // The list, what new threads start on, who writes, where threads without a project are kept, which threads
-            // it did not load, which machines it reaches, and how its machine can be reached, in that order.
-            other => panic!("the daemon did not list as it does: {other:?}"),
-        }
+        workspace.threads
     }
 
     pub async fn listed(&mut self) -> ThreadSummary {
         loop {
             match self.message().await {
-                Some(Heard::Told(DaemonMessage::Listed { thread })) => return thread,
-                Some(Heard::Told(DaemonMessage::ProjectListed { .. } | DaemonMessage::ProjectUnlisted { .. })) => {}
+                Some(Heard::Workspace(WorkspaceUpdate::Listed { thread })) => return thread,
+                Some(Heard::Workspace(
+                    WorkspaceUpdate::ProjectListed { .. } | WorkspaceUpdate::ProjectUnlisted { .. },
+                )) => {}
                 other => panic!("expected a change to the list, got {other:?}"),
             }
         }
@@ -386,11 +404,14 @@ impl Client {
         let message = message.into();
         self.asked += 1;
         let id = RequestId(self.asked);
-        if matches!(
-            message,
-            ClientMessage::Start(_) | ClientMessage::Open(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_)
-        ) {
-            self.threads.insert(id, None);
+        match message {
+            ClientMessage::Start(_) | ClientMessage::Open(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_) => {
+                _ = self.threads.insert(id, None);
+            }
+            ClientMessage::Workspace(_) => _ = self.follows.insert(id, Follows::Workspace),
+            ClientMessage::Group(_) => _ = self.follows.insert(id, Follows::Group),
+            ClientMessage::Schedules(_) => _ = self.follows.insert(id, Follows::Schedules),
+            _ => {}
         }
         (id, encode(&ClientLine { id, message }))
     }
@@ -406,7 +427,8 @@ impl Client {
             .expect("read")
     }
 
-    /// The next told or answered, or said by a thread's stream, any reply or other stream's line before it kept.
+    /// The next item or deletion said by a stream it reads, as [`Self::hear`] says, any reply or other line before it
+    /// kept.
     pub async fn message(&mut self) -> Option<Heard> {
         if let Some(at) = self.held.iter().position(|line| self.hear(line).is_some()) {
             let line = self.held.remove(at)?;
@@ -426,7 +448,19 @@ impl Client {
     /// As [`Self::message`] reads it, where it reads it at all.
     pub fn hear(&self, line: &DaemonLine) -> Option<Heard> {
         match line {
-            DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => Some(Heard::Told(message.clone())),
+            DaemonLine::Stream { stream, line } if self.follows.contains_key(stream) => {
+                fn item<I>(read: Streamed<I, ()>) -> Option<I> {
+                    match read {
+                        Streamed::Item(item) => Some(item),
+                        Streamed::End(_) => None,
+                    }
+                }
+                Some(match self.follows[stream] {
+                    Follows::Workspace => Heard::Workspace(item(line.read().expect("of the workspace"))?),
+                    Follows::Group => Heard::Group(item(line.read().expect("of the group"))?),
+                    Follows::Schedules => Heard::Schedules(item(line.read().expect("of the tasks"))?),
+                })
+            }
             DaemonLine::Stream { stream, line } => {
                 let thread = (*self.threads.get(stream)?)?;
                 match line.read::<ThreadUpdate, ()>().expect("a thread's stream carries its updates") {
@@ -467,18 +501,20 @@ impl Client {
         Some(self.line_as_sent().await?.1)
     }
 
-    /// The next line read, as sent and decoded, every stream's numbers checked to rise by one, so that no test passes
-    /// over a lost item.
+    /// The next line read, as sent and decoded, every stream's numbers checked as the client library checks them, so
+    /// that no test passes over a lost item.
     pub async fn line_as_sent(&mut self) -> Option<(String, DaemonLine)> {
         let sent = self.line().await?;
         let line: DaemonLine = decode(&sent).expect("decode");
-        match &line {
-            DaemonLine::Stream { stream, line: StreamLine::Item { number, .. } } => {
-                let last = self.numbered.insert(*stream, *number).unwrap_or(0);
-                assert_eq!(*number, last + 1, "the stream of request {} skipped", stream.0);
+        if let DaemonLine::Stream { stream, line } = &line {
+            let last = self.numbered.get(stream).copied().unwrap_or(0);
+            if let Err(skipped) = line.follows(last) {
+                panic!("the stream of request {}: {skipped}", stream.0);
             }
-            DaemonLine::Stream { stream, line: StreamLine::End(_) } => _ = self.numbered.remove(stream),
-            _ => {}
+            match line.number() {
+                Some(number) => _ = self.numbered.insert(*stream, number),
+                None => _ = self.numbered.remove(stream),
+            }
         }
         if let DaemonLine::Stream { stream, line } = &line
             && let Some(None) = self.threads.get(stream)

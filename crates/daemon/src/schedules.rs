@@ -25,7 +25,9 @@ const INTERRUPTED: &str = "Run was interrupted by a daemon restart.";
 pub(crate) struct Schedules {
     path: PathBuf,
     held: Mutex<SchedulesFile>,
-    changed: watch::Sender<()>,
+    /// Of the changes made while the daemon runs, each counted under `held` as it is made, so that a stream of the tasks
+    /// numbers them alike on every connection.
+    changed: watch::Sender<u64>,
     running: Mutex<HashSet<ScheduleId>>,
 }
 
@@ -90,7 +92,7 @@ impl Schedules {
                 held
             }
         };
-        let schedules = Self { path, held: Mutex::new(held), changed: watch::channel(()).0, running: Mutex::default() };
+        let schedules = Self { path, held: Mutex::new(held), changed: watch::channel(0).0, running: Mutex::default() };
         let now = time::now();
         let interrupted = |kept: &StoredTask| kept.task.last_run_status == RunStatus::Running;
         if schedules.lock().tasks.iter().any(interrupted) {
@@ -113,12 +115,20 @@ impl Schedules {
     }
 
     pub(crate) fn list(&self) -> Vec<ScheduledTask> {
-        let mut tasks: Vec<ScheduledTask> = self.lock().tasks.iter().map(|kept| kept.task.clone()).collect();
-        tasks.sort_by_key(|task| std::cmp::Reverse((task.created_at, task.id)));
-        tasks
+        self.counted().1
     }
 
-    pub(crate) fn follow(&self) -> watch::Receiver<()> {
+    /// Every task, and the count of changes they stand at.
+    pub(crate) fn counted(&self) -> (u64, Vec<ScheduledTask>) {
+        let held = self.lock();
+        let mut tasks: Vec<ScheduledTask> = held.tasks.iter().map(|kept| kept.task.clone()).collect();
+        let count = *self.changed.borrow();
+        drop(held);
+        tasks.sort_by_key(|task| std::cmp::Reverse((task.created_at, task.id)));
+        (count, tasks)
+    }
+
+    pub(crate) fn follow(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
 
@@ -226,8 +236,8 @@ impl Schedules {
         let outcome = change(&mut changed)?;
         self.write(&changed).map_err(|error| format!("the daemon cannot keep the scheduled tasks: {error}"))?;
         *held = changed;
+        self.changed.send_modify(|count| *count += 1);
         drop(held);
-        self.changed.send_replace(());
         Ok(outcome)
     }
 

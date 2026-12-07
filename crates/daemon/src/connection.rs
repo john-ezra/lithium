@@ -14,8 +14,8 @@ use crate::terminal::TerminalFollower;
 use crate::thread::Thread;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Failure, Hello, Replied, Replier, RequestId,
-    TerminalNumber, ThreadId, decode, encode,
+    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replier, RequestId, TerminalNumber,
+    ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -27,8 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
-/// Beyond this a slow client falls behind in the thread's or the list's own feed, and is later sent a fresh snapshot or
-/// the whole list.
+/// Beyond this a slow client falls behind in what each of its streams follows, and is later sent it whole.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
@@ -76,7 +75,6 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
             }
             Some((starting, opened)) = connection.started.recv() => connection.opened(starting, opened).await?,
             Some(message) = connection.queue.recv() => connection.pass_on(message).await?,
-            Some(_) = connection.followed.join_next(), if !connection.followed.is_empty() => {}
             Some(_) = connection.reading.join_next(), if !connection.reading.is_empty() => {}
             Some(ended) = connection.streaming.join_next(), if !connection.streaming.is_empty() => {
                 if let Ok(stream) = ended {
@@ -99,16 +97,12 @@ struct Connection<'d, W> {
     /// Each start carried out on its own comes back here to open its thread's stream.
     starts: mpsc::UnboundedSender<Started>,
     started: mpsc::UnboundedReceiver<Started>,
-    /// The list and what comes with it, followed until the connection drops.
-    followed: JoinSet<()>,
     /// Of each stream open, by the request that opened it: dropping it ends the stream as left.
     streams: HashMap<RequestId, oneshot::Sender<std::convert::Infallible>>,
     /// Each returns the stream it carried once that has ended.
     streaming: JoinSet<RequestId>,
     /// Each terminal followed, by the stream that follows it.
     terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, RequestId)>,
-    listing: bool,
-    scheduling: bool,
     /// Dropping one ends every `git` still reading for it.
     reading: JoinSet<()>,
     /// Held by the diff last asked for; the next one asked drops it, which replies to the earlier as overtaken.
@@ -132,8 +126,6 @@ enum Replying {
     Run(Coming),
     /// Carried out on its own, and replied to once it comes back, when the stream of the thread it made opens.
     Start(Starting),
-    /// The one request answered as it goes, which answers itself.
-    Answering,
 }
 
 impl Replying {
@@ -170,12 +162,9 @@ impl<'d, W> Connection<'d, W> {
             queue,
             starts,
             started,
-            followed: JoinSet::new(),
             streams: HashMap::new(),
             streaming: JoinSet::new(),
             terminals: HashMap::new(),
-            listing: false,
-            scheduling: false,
             reading: JoinSet::new(),
             diffing: None,
         }
@@ -192,11 +181,6 @@ impl<'d, W> Connection<'d, W> {
             // Fails only once the connection has ended, when no one waits for the reply.
             let _ = starts.send((starting, opened));
         });
-    }
-
-    /// Followed until the connection drops, or what it follows ends.
-    fn follow(&mut self, following: impl Future<Output = Option<()>> + Send + 'static) {
-        self.followed.spawn(async move { _ = following.await });
     }
 }
 
@@ -218,14 +202,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 });
             }
             Replying::Start(starting) => self.start(starting),
-            Replying::Answering => {}
         }
         Ok(())
-    }
-
-    /// One of the answers to the request answered as it goes.
-    async fn answer(&mut self, id: RequestId, answer: DaemonMessage) -> io::Result<()> {
-        self.writer.send(&DaemonLine::answer(id, answer)).await
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.
@@ -238,7 +216,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             source => source.flatten(),
         };
         let Starting { reply, streamer, .. } = starting;
-        let replied = self.open_stream(reply, streamer, source);
+        let replied = self.open_numbered(reply, streamer, source);
         self.writer.send(&DaemonLine::Reply(replied)).await
     }
 

@@ -2,52 +2,15 @@ use super::streams::Source;
 use super::{Connection, Replying};
 use crate::daemon::{Daemon, no_such_thread};
 use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
-use crate::thread::ListChange;
+use crate::thread::{ListChange, ListChanges};
 use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{
-    DaemonLine, DaemonMessage, Ended, Failure, Project, Replied, RequestId, ScheduleList, Streamed, Subscription,
-    TerminalEvent, TerminalNumber, ThreadId, ThreadSummary,
+    Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent, TerminalNumber,
+    ThreadId, Workspace, WorkspaceUpdate,
 };
-use std::io;
 use std::sync::Arc;
-use tokio::io::AsyncWrite;
-use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{mpsc, watch};
-
-impl<W: AsyncWrite + Unpin> Connection<'_, W> {
-    /// Answered with the list and what comes with it; its changes after that are told.
-    pub(super) async fn list(&mut self, request: RequestId) -> io::Result<()> {
-        let daemon = self.daemon;
-        if self.listing {
-            let refused = Failure::refused("this connection already follows the list");
-            return self.writer.send(&DaemonLine::Reply(Replied { request, result: Err(refused) })).await;
-        }
-        self.listing = true;
-        let (threads, changes, projects) = daemon.list();
-        self.follow(follow_list(daemon.clone(), changes, self.outbox.clone()));
-        daemon.read_heads();
-        daemon.accounts().asking().look();
-        self.answer(request, whole_list(daemon, projects, threads)).await?;
-        self.answer(request, new_threads(daemon)).await?;
-        self.answer(request, writer(daemon, daemon.remembered().writer())).await?;
-        let scratch = daemon.scratch().folder(daemon.git()).await.ok();
-        self.answer(request, DaemonMessage::Scratch { folder: scratch }).await?;
-        self.answer(request, DaemonMessage::NotLoaded { threads: daemon.not_loaded() }).await?;
-        // Another machine's client has no say in this machine's group.
-        if !self.linked {
-            let changes = daemon.machines.follow();
-            if let Ok(told) = daemon.machines.told() {
-                self.answer(request, told).await?;
-            }
-            self.follow(follow_machines(daemon.clone(), changes, self.outbox.clone()));
-            let changes = daemon.machines.follow_reachability();
-            let (by, listening) = daemon.machines.reachability();
-            self.answer(request, DaemonMessage::Reachability { by, listening }).await?;
-            self.follow(follow_reachability(daemon.clone(), changes, self.outbox.clone()));
-        }
-        Ok(())
-    }
-}
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 
 impl<W> Connection<'_, W> {
     /// Ends this connection's earlier following of the terminal as left.
@@ -90,100 +53,146 @@ impl Source<TerminalEvent, ()> for Option<Feed> {
     }
 }
 
-async fn follow_list(
+/// What the workspace's stream says: the workspace as it stands, then each of its changes, numbered by the workspace's
+/// count. A connection that falls behind is sent it whole again.
+pub(super) struct WorkspaceFeed {
     daemon: Arc<Daemon>,
-    mut changes: broadcast::Receiver<ListChange>,
-    outbox: mpsc::Sender<DaemonLine>,
-) -> Option<()> {
-    loop {
-        let message = match changes.recv().await {
-            Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
-            Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
-            Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
-            Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
-            Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
-            Ok(ListChange::Accounts) => DaemonMessage::Accounts {
-                agents: daemon.agents().names(),
-                choosing: daemon.agents().choosing(),
-                accounts: daemon.accounts().listed(daemon.agents()),
-            },
-            Ok(ListChange::Commands(agent, folder, commands)) => DaemonMessage::Commands { agent, folder, commands },
-            Ok(ListChange::NewThreads(mode, agent)) => DaemonMessage::NewThreads { mode, agent },
-            Ok(ListChange::Writer(chosen)) => writer(&daemon, chosen),
-            Err(RecvError::Lagged(_)) => {
-                let (threads, projects);
-                (threads, changes, projects) = daemon.list();
-                let list = whole_list(&daemon, projects, threads);
-                let told = |message| outbox.send(DaemonLine::told(message));
-                if told(list).await.is_err() || told(new_threads(&daemon)).await.is_err() {
-                    return None;
-                }
-                writer(&daemon, daemon.remembered().writer())
+    /// `None` until the workspace is next read whole.
+    changes: Option<ListChanges>,
+}
+
+impl WorkspaceFeed {
+    pub(super) fn of(daemon: Arc<Daemon>) -> Self {
+        daemon.read_heads();
+        daemon.accounts().asking().look();
+        Self { daemon, changes: None }
+    }
+}
+
+impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
+    async fn next(&mut self) -> Streamed<(u64, WorkspaceUpdate), ()> {
+        loop {
+            let Some(changes) = &mut self.changes else {
+                let (at, workspace, changes) = whole(&self.daemon).await;
+                self.changes = Some(changes);
+                return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
+            };
+            match changes.numbered().await {
+                Ok((number, change)) => return Streamed::Item((number, update(&self.daemon, change))),
+                Err(RecvError::Lagged(_)) => self.changes = None,
+                Err(RecvError::Closed) => return Streamed::End(Ended::Failed(stopping())),
             }
-            Err(RecvError::Closed) => return None,
-        };
-        if outbox.send(DaemonLine::told(message)).await.is_err() {
-            return None;
         }
     }
 }
 
-/// A roster that cannot be read is not sent; the next change sends it.
-async fn follow_machines(
+/// The workspace as it stands at the count it is read at, and its changes after. What the list leaves out is read
+/// after it, and so is as new, or newer, as the changes that follow say again.
+async fn whole(daemon: &Daemon) -> (u64, Workspace, ListChanges) {
+    let (threads, changes, projects) = daemon.list();
+    let (agents, remembered) = (daemon.agents(), daemon.remembered());
+    let workspace = Workspace {
+        agents: agents.names(),
+        choosing: agents.choosing(),
+        accounts: daemon.accounts().listed(agents),
+        projects,
+        remembered: remembered.choices(),
+        threads,
+        default_mode: remembered.default_mode(),
+        last_agent: remembered.last_agent(),
+        writer: remembered.writer(),
+        writers: agents.writers(),
+        scratch: daemon.scratch().folder(daemon.git()).await.ok(),
+        not_loaded: daemon.not_loaded(),
+    };
+    (changes.count(), workspace, changes)
+}
+
+fn stopping() -> Failure {
+    Failure::failed("the daemon is stopping")
+}
+
+fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
+    match change {
+        ListChange::Listed(thread) => WorkspaceUpdate::Listed { thread },
+        ListChange::Unlisted(thread) => WorkspaceUpdate::Unlisted { thread },
+        ListChange::Project(project) => WorkspaceUpdate::ProjectListed { project },
+        ListChange::ProjectGone(project) => WorkspaceUpdate::ProjectUnlisted { project },
+        ListChange::Remembered(agent, remembered) => WorkspaceUpdate::Remembered { agent, remembered },
+        ListChange::Accounts => WorkspaceUpdate::Accounts {
+            agents: daemon.agents().names(),
+            choosing: daemon.agents().choosing(),
+            accounts: daemon.accounts().listed(daemon.agents()),
+        },
+        ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
+        ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
+        ListChange::Writer(writer) => WorkspaceUpdate::Writer { writer, writers: daemon.agents().writers() },
+    }
+}
+
+/// What the group's stream says: the machines, unless they cannot be read, and how the daemon may be reached, then each
+/// time either changes.
+pub(super) struct GroupFeed {
     daemon: Arc<Daemon>,
-    mut changes: watch::Receiver<()>,
-    outbox: mpsc::Sender<DaemonLine>,
-) -> Option<()> {
-    loop {
-        changes.changed().await.ok()?;
-        if let Ok(told) = daemon.machines.told()
-            && outbox.send(DaemonLine::told(told)).await.is_err()
-        {
-            return None;
+    machines: watch::Receiver<()>,
+    reachability: watch::Receiver<ReachableBy>,
+}
+
+impl GroupFeed {
+    pub(super) fn of(daemon: Arc<Daemon>) -> Self {
+        let mut machines = daemon.machines.follow();
+        let mut reachability = daemon.machines.follow_reachability();
+        machines.mark_changed();
+        reachability.mark_changed();
+        Self { daemon, machines, reachability }
+    }
+}
+
+impl Source<GroupUpdate, ()> for GroupFeed {
+    async fn next(&mut self) -> Streamed<GroupUpdate, ()> {
+        loop {
+            let machines = tokio::select! {
+                biased;
+                changed = self.machines.changed() => changed.map(|()| true),
+                changed = self.reachability.changed() => changed.map(|()| false),
+            };
+            match machines {
+                Err(_) => return Streamed::End(Ended::Failed(stopping())),
+                // A roster that cannot be read is not sent; the next change sends it.
+                Ok(true) => match self.daemon.machines.told() {
+                    Ok(told) => return Streamed::Item(told),
+                    Err(_) => continue,
+                },
+                Ok(false) => {
+                    let (by, listening) = self.daemon.machines.reachability();
+                    return Streamed::Item(GroupUpdate::Reachability { by, listening });
+                }
+            }
         }
     }
 }
 
-async fn follow_reachability(
+/// What the stream of the scheduled tasks says: every task as they stand, again each time any changes, numbered by
+/// their count of changes.
+pub(super) struct ScheduleFeed {
     daemon: Arc<Daemon>,
-    mut changes: watch::Receiver<ReachableBy>,
-    outbox: mpsc::Sender<DaemonLine>,
-) -> Option<()> {
-    loop {
-        changes.changed().await.ok()?;
-        let (by, listening) = daemon.machines.reachability();
-        outbox.send(DaemonLine::told(DaemonMessage::Reachability { by, listening })).await.ok()?;
+    changed: watch::Receiver<u64>,
+}
+
+impl ScheduleFeed {
+    pub(super) fn of(daemon: Arc<Daemon>) -> Self {
+        let mut changed = daemon.schedules().follow();
+        changed.mark_changed();
+        Self { daemon, changed }
     }
 }
 
-/// Each change after `changed` was last seen.
-pub(super) async fn follow_schedules(
-    daemon: Arc<Daemon>,
-    mut changed: watch::Receiver<()>,
-    outbox: mpsc::Sender<DaemonLine>,
-) -> Option<()> {
-    loop {
-        changed.changed().await.ok()?;
-        let ScheduleList { tasks, time_zone } = schedule_list(&daemon);
-        outbox.send(DaemonLine::told(DaemonMessage::Schedules { tasks, time_zone })).await.ok()?;
+impl Source<(u64, ScheduleList), ()> for ScheduleFeed {
+    async fn next(&mut self) -> Streamed<(u64, ScheduleList), ()> {
+        if self.changed.changed().await.is_err() {
+            return Streamed::End(Ended::Failed(stopping()));
+        }
+        let (count, tasks) = self.daemon.schedules().counted();
+        Streamed::Item((count, ScheduleList { tasks, time_zone: crate::schedules::time::zone_name() }))
     }
-}
-
-pub(super) fn schedule_list(daemon: &Daemon) -> ScheduleList {
-    ScheduleList { tasks: daemon.schedules().list(), time_zone: crate::schedules::time::zone_name() }
-}
-
-fn whole_list(daemon: &Daemon, projects: Vec<Project>, threads: Vec<ThreadSummary>) -> DaemonMessage {
-    let (agents, choosing) = (daemon.agents().names(), daemon.agents().choosing());
-    let (accounts, remembered) = (daemon.accounts().listed(daemon.agents()), daemon.remembered().choices());
-    DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads }
-}
-
-fn new_threads(daemon: &Daemon) -> DaemonMessage {
-    let remembered = daemon.remembered();
-    DaemonMessage::NewThreads { mode: remembered.default_mode(), agent: remembered.last_agent() }
-}
-
-fn writer(daemon: &Daemon, writer: lithium_protocol::Writer) -> DaemonMessage {
-    DaemonMessage::Writer { writer, writers: daemon.agents().writers() }
 }

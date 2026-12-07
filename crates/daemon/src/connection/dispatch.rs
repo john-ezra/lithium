@@ -1,3 +1,4 @@
+use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
 use super::threads::{Start, StartKind, Starting, ThreadFeed};
 use super::{Connection, Replying};
 use crate::daemon::no_such_thread;
@@ -6,7 +7,7 @@ use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, RequestId, ScheduleList, Streamed, Subscription,
+    Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, RequestId, Streamed, Subscription,
 };
 use std::io;
 use std::path::Path;
@@ -14,8 +15,8 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
-    /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request but the
-    /// one answered as it goes gets a [`Replying`] that holds its one reply, which [`Connection::take`] sends.
+    /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request gets a
+    /// [`Replying`] that holds its one reply, which [`Connection::take`] sends.
     pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
         let daemon = self.daemon;
         Ok(match message {
@@ -95,13 +96,24 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let id = asked.thread;
                 let opened = daemon.open_thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
                 let source = opened.and_then(ThreadFeed::of);
+                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+            }
+            ClientMessage::Workspace(asked) => {
+                let source = Ok(WorkspaceFeed::of(daemon.clone()));
+                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+            }
+            // Another machine's client has no say in this machine's group.
+            ClientMessage::Group(asked) => {
+                let source = match self.linked {
+                    true => Err(Failure::refused("a client of another machine does not follow this machine's group")),
+                    false => Ok(GroupFeed::of(daemon.clone())),
+                };
                 Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
             }
-            ClientMessage::List(_) => {
-                self.list(request).await?;
-                Replying::Answering
+            ClientMessage::Schedules(asked) => {
+                let source = Ok(ScheduleFeed::of(daemon.clone()));
+                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
-            ClientMessage::Schedules(asked) => Replying::Now(asked.replier(request).reply(Ok(self.schedules()))),
             ClientMessage::OpenTerminal(asked) => {
                 let request::OpenTerminal { thread: id, number, size } = asked;
                 let opened = daemon.thread(id).and_then(|thread| daemon.terminals().open(&thread, number, size));
@@ -443,16 +455,5 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     ) -> Result<T, Failure> {
         let thread = self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
         Ok(act(&thread))
-    }
-
-    /// The tasks as they stand, followed from then on, once on each connection.
-    fn schedules(&mut self) -> ScheduleList {
-        let changed = self.daemon.schedules().follow();
-        let listed = super::follows::schedule_list(self.daemon);
-        if !self.scheduling {
-            self.scheduling = true;
-            self.follow(super::follows::follow_schedules(self.daemon.clone(), changed, self.outbox.clone()));
-        }
-        listed
     }
 }

@@ -128,7 +128,7 @@ impl Daemons {
     }
 
     /// Of a thread the link opened before the app began, whose stream the app reads from here on.
-    pub fn follow(&mut self, id: ThreadAt, Opened { thread, stream }: Opened) -> ThreadCopy {
+    pub fn follow(&mut self, id: ThreadAt, Opened { thread, stream, number }: Opened) -> ThreadCopy {
         let daemon = self.daemon(id.machine);
         daemon.following.insert(id.id, stream);
         let started_by = thread.started_by;
@@ -136,7 +136,7 @@ impl Daemons {
         daemon.followed.insert(id.id, copy.clone());
         self.unsent.read(id, started_by);
         let read = reader(thread_reader(None, Some(id.id)));
-        self.read_stream(id.machine, stream, 1, Reading { told: false, held: true }, read);
+        self.read_stream(id.machine, stream, number, Reading { told: false, held: true }, read);
         copy
     }
 

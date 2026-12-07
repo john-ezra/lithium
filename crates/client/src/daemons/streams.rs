@@ -1,6 +1,6 @@
 //! The streams each machine's current connection carries, by the request that opened each: the one table of them,
-//! beside the table of calls. A stream's lines come in order, numbered without a gap, as the link sees to; each is
-//! folded as it comes, and its end, or the connection's, takes it from the table.
+//! beside the table of calls. A stream's lines come in order, none of them lost, as the link sees to; each is folded as
+//! it comes, and its end, or the connection's, takes it from the table.
 
 use super::{Daemons, NotSent, Ticket};
 use crate::machine::Machine;
@@ -31,7 +31,8 @@ pub(super) enum Read {
 
 /// A stream opened, until its end.
 pub(super) struct Following {
-    /// The number of the last item that came, folded unless the stream was left.
+    /// The number of the last item that came, folded unless the stream was left: of a stream numbered by what it
+    /// follows, where the copy stands in it.
     folded: u64,
     /// Whether what it says is told under its ticket, and its ticket among those unanswered if the connection ends
     /// first.
@@ -57,7 +58,7 @@ impl Daemons {
         self.subscribing(machine, asked, Reading { told: true, held: false }, read)
     }
 
-    pub(super) fn subscribing<S: Subscription + 'static>(
+    pub(crate) fn subscribing<S: Subscription + 'static>(
         &self,
         machine: Machine,
         asked: S,
@@ -92,13 +93,12 @@ impl Daemons {
     /// Folded, and told where the stream is read.
     pub(super) fn streamed(&mut self, machine: Machine, stream: RequestId, line: &StreamLine) -> Option<Response> {
         let mut following = self.streams.get_mut().get_mut(&machine)?.remove(&stream)?;
-        if let StreamLine::Item { number, .. } = line {
-            debug_assert_eq!(*number, following.folded + 1, "the link let a gap in the stream's numbers through");
-            following.folded = *number;
-        }
+        debug_assert!(line.follows(following.folded).is_ok(), "the link let a stream that skipped through");
+        let item = line.number();
+        following.folded = item.unwrap_or(following.folded);
         // What comes of a stream after it was left is read by nothing: a thread opened again since is on a new stream.
         if following.left {
-            if let StreamLine::Item { .. } = line {
+            if item.is_some() {
                 self.streams.get_mut().entry(machine).or_default().insert(stream, following);
             }
             return None;
@@ -110,7 +110,7 @@ impl Daemons {
                 response
             }
             Read::Ended(response) => {
-                if let StreamLine::Item { .. } = line {
+                if item.is_some() {
                     let _ = self.send(machine, request::LeaveStream { stream });
                 }
                 response
@@ -150,9 +150,9 @@ impl Daemons {
 
 /// How what a stream says is read.
 #[derive(Clone, Copy)]
-pub(super) struct Reading {
+pub(crate) struct Reading {
     /// Told under its ticket.
-    pub(super) told: bool,
+    pub(crate) told: bool,
     /// Into a copy the library holds.
-    pub(super) held: bool,
+    pub(crate) held: bool,
 }

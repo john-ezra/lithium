@@ -24,8 +24,7 @@ impl AccountState {
             shows(&self.limits);
         }
         if let Some(list) = &self.list {
-            // Fails only where no one follows the list.
-            let _ = list.send(ListChange::Accounts);
+            list.send(ListChange::Accounts);
         }
     }
 }

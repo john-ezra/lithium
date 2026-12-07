@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 const SETTLING: Duration = Duration::from_secs(5);
 
 /// The daemon's one reply to the request sent under `request`, as it comes over the socket. The daemon makes it of the
-/// type the request names; a test names it by the value it gives, which the reader then reads as its own type. A line
-/// the daemon pushes unasked is [`DaemonLine::told`].
+/// type the request names; a test names it by the value it gives, which the reader then reads as its own type.
 pub fn reply<T: Serialize>(request: RequestId, result: Result<T, Failure>) -> DaemonLine {
     DaemonLine::Reply(Replied { request, result: result.map(|value| raw(&value)) })
 }
@@ -23,6 +22,12 @@ pub fn reply<T: Serialize>(request: RequestId, result: Result<T, Failure>) -> Da
 /// first numbered 1. As with [`reply`], a test names it by the value it gives.
 pub fn item<T: Serialize>(stream: RequestId, number: u64, item: &T) -> DaemonLine {
     DaemonLine::Stream { stream, line: StreamLine::Item { number, value: raw(item) } }
+}
+
+/// The item of the stream the request sent under `stream` opened that restates the whole of what it follows, as it
+/// stands at `number`. As with [`reply`], a test names it by the value it gives.
+pub fn whole<T: Serialize>(stream: RequestId, number: u64, item: &T) -> DaemonLine {
+    DaemonLine::Stream { stream, line: StreamLine::Whole { number, value: raw(item) } }
 }
 
 /// The end of the stream the request sent under `stream` opened.
