@@ -715,7 +715,7 @@ impl Feature for Search {
                 self.asked = None;
                 self.said = Some(format!("Not searched, as {DROPPED}."));
             }
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => {}
+            Answer::Response(_) | Answer::Said(_) => {}
         }
     }
 }
