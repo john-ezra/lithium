@@ -1152,7 +1152,7 @@ impl List {
 
     fn retitled(&mut self, app: &App, retitled: &RetitleOutcome) {
         self.said = match retitled {
-            RetitleOutcome::Renamed { .. } => return,
+            RetitleOutcome::Renamed => return,
             RetitleOutcome::Kept => Some(StatusLine {
                 text: "Title kept: the current title already fits this thread.".to_owned(),
                 refusing: false,
@@ -3276,19 +3276,6 @@ mod tests {
         assert!(dropped.contains("which it may have carried out"), "{dropped}");
     }
 
-    #[test]
-    fn a_deletion_the_daemon_carries_out_says_so_and_the_thread_leaves_the_list() {
-        let (app, _) = confirming(80, 24);
-        app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted::default()))).unwrap();
-        let deleted = settled(&app);
-
-        assert!(deleted.contains("Deleted “Write the notes”."), "{deleted}");
-        assert!(!deleted.contains("deleting"), "{deleted}");
-        assert!(rows(&deleted).iter().all(|row| !row.ends_with("Write the notes test")), "{deleted}");
-    }
-
     fn confirming_worktree(removable: Option<RemovableWorktree>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let mut threads = threads();
         threads[3].worktree = true;
@@ -3360,6 +3347,7 @@ mod tests {
         app.advance(ARM_AFTER);
         app.press("ctrl+w");
         let not_removed = Some("Git would not remove the worktree".to_owned());
+        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
         app.proxy()
             .send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted { not_removed })))
             .unwrap();

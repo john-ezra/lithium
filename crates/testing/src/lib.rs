@@ -1,6 +1,8 @@
 //! Taken only as a dev-dependency, so none of it is part of what the crates build for anyone else.
 
-use lithium_protocol::{DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, temporary_path_for_sockets};
+use lithium_protocol::{
+    At, DaemonLine, End, Ended, Failure, Replied, RequestId, StreamLine, temporary_path_for_sockets,
+};
 use serde::Serialize;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -15,7 +17,12 @@ const SETTLING: Duration = Duration::from_secs(5);
 /// The daemon's one reply to the request sent under `request`, as it comes over the socket. The daemon makes it of the
 /// type the request names; a test names it by the value it gives, which the reader then reads as its own type.
 pub fn reply<T: Serialize>(request: RequestId, result: Result<T, Failure>) -> DaemonLine {
-    DaemonLine::Reply(Replied { request, result: result.map(|value| raw(&value)) })
+    reply_at(request, result, At::default())
+}
+
+/// As [`reply`], of a request whose change took effect `at`.
+pub fn reply_at<T: Serialize>(request: RequestId, result: Result<T, Failure>, at: At) -> DaemonLine {
+    DaemonLine::Reply(Replied { request, result: result.map(|value| raw(&value)), at })
 }
 
 /// The item numbered `number` of the stream the request sent under `stream` opened, as it comes over the socket, the

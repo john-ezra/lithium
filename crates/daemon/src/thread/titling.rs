@@ -5,7 +5,7 @@ use super::Thread;
 use super::log::{Log, Shown};
 use crate::naming::TitleOutcome;
 use crate::naming::{ConversationMessage, TitleRequest, TitledFrom};
-use lithium_protocol::{Attachment, ItemKind, ItemState, SendId, ThreadEvent};
+use lithium_protocol::{At, Attachment, ItemKind, ItemState, SendId, ThreadEvent};
 
 #[derive(Default)]
 pub(super) struct TitlingState {
@@ -100,8 +100,9 @@ impl Titling<'_> {
         self.0.record.peek().titling.request == Some(request)
     }
 
-    pub(crate) fn titled(&self, request: u64, came_to: &TitleOutcome) -> bool {
+    /// Where it took effect, unless the thread asked for another title since, or the user titled it.
+    pub(crate) fn titled(&self, request: u64, came_to: &TitleOutcome) -> Option<At> {
         let state = &mut *self.0.record.peek();
-        state.titling.titled(&mut state.log, request, came_to)
+        state.titling.titled(&mut state.log, request, came_to).then(|| state.log.at())
     }
 }

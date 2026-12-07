@@ -1,19 +1,19 @@
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile,
-    CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
-    DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage, Discussion, Ended, Failure,
-    FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage, FoundThread, GitAct, GitAction,
-    GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind,
-    ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan, MergeMethod, Model, ModelList, ModelOption,
-    Models, NewWorktree, OptionValue, Options, OrganizeAction, Project, ProjectAction, ProjectId, PullRequestAccess,
-    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestState, PullRequestWatch, Question, Questions, Remark, RememberedChoice, RemovableWorktree, Replied,
-    Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
-    StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber,
-    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo,
-    TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, Workspace,
-    WorkspaceUpdate, Writer, decode, encode,
+    AcceptedAnswers, Account, AccountChange, Action, Answer, At, Attachment, BackgroundCommand, Bytes, Change,
+    ChangedFile, CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
+    ContextUsage, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
+    Discussion, Ended, Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage,
+    FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink,
+    IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan,
+    MergeMethod, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction, Project,
+    ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck,
+    PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
+    Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection,
+    SendId, Setting, Settings, SignIn, Since, Skill, Source, StreamLine, Streamed, Subscription, Task, TaskEnd,
+    TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace,
+    ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict,
+    WaitingMessage, WatchWake, Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -58,7 +58,9 @@ where
 /// A reply's value survives the line inside it, and reads back as its own type.
 fn reply_round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: T) {
     let raw = serde_json::value::to_raw_value(&value).expect("encodes");
-    let line = DaemonLine::Reply(Replied { request: RequestId(1), result: Ok(raw) });
+    let at = At::of(Source::Thread(ThreadId(7)), 4).and(At::of(Source::Workspace, 9)).and(At::of(Source::Schedules, 2));
+    round_trip(&DaemonLine::Reply(Replied { request: RequestId(1), result: Ok(raw.clone()), at }));
+    let line = DaemonLine::Reply(Replied { request: RequestId(1), result: Ok(raw), at: At::default() });
     round_trip(&line);
     let Ok(DaemonLine::Reply(replied)) = decode(std::str::from_utf8(&encode(&line)).unwrap().trim_end()) else {
         panic!("not a reply")
@@ -636,8 +638,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }
     reply_round_trip(snapshot.clone());
     for kind in [FailureKind::NotFound, FailureKind::Refused, FailureKind::Failed, FailureKind::Overtaken] {
-        let line =
-            DaemonLine::Reply(Replied { request: RequestId(1), result: Err(Failure { kind, message: text.clone() }) });
+        let line = DaemonLine::Reply(Replied {
+            request: RequestId(1),
+            result: Err(Failure { kind, message: text.clone() }),
+            at: At::default(),
+        });
         round_trip(&line);
     }
     round_trip(&ClientMessage::Workspace(request::Workspace {}));

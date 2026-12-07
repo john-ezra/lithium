@@ -518,7 +518,7 @@ impl Link {
                     }
                 },
                 DaemonLine::Stream { .. } => {}
-                DaemonLine::Reply(Replied { request, result }) => {
+                DaemonLine::Reply(Replied { request, result, .. }) => {
                     let Some((of, send_id)) = self.sending.remove(&request) else { continue };
                     if let Err(refused) = result
                         && of == thread.id

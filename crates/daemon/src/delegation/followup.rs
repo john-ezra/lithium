@@ -4,41 +4,53 @@
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, Selection, Task, ThreadId};
+use lithium_protocol::{Action, At, Selection, Task, ThreadId};
 use std::sync::Arc;
 
-/// `None` where the thread held the message already, as one sent again; otherwise the task it is part of, if any.
+/// A message the thread took.
+pub(crate) struct Taken {
+    /// The task it is part of, if any.
+    pub(crate) task: Option<u32>,
+    /// Where it took effect, and where the task it began did.
+    pub(crate) at: At,
+}
+
+/// `None` where the thread held the message already, as one sent again.
 pub(crate) fn send(
     daemon: &Daemon,
     thread: &Arc<Thread>,
     sent: SentMessage,
     sender: Option<ThreadId>,
-) -> Result<Option<Option<u32>>, String> {
+) -> Result<Option<Taken>, String> {
     // One the thread holds already was taken, whatever it allows now, and is answered as before.
     let refused = thread.read(|held| held.refuses(Action::Send).filter(|_| !held.holds(sent.send_id))).flatten();
     if let Some(refused) = refused {
         return Err(refused.to_owned());
     }
     let selection = sent.selection.clone();
-    if !thread.send(sent)? {
+    let Some(at) = thread.send(sent)? else {
         return Ok(None);
-    }
-    Ok(Some(task_of(daemon, thread, selection, sender)))
+    };
+    Ok(Some(match task_of(daemon, thread, selection, sender) {
+        Some((task, begun)) => Taken { task: Some(task), at: at.and(begun) },
+        None => Taken { task: None, at },
+    }))
 }
 
+/// With where the parent took a task it began.
 fn task_of(
     daemon: &Daemon,
     thread: &Arc<Thread>,
     selection: Option<Selection>,
     sender: Option<ThreadId>,
-) -> Option<u32> {
+) -> Option<(u32, At)> {
     let from = thread.delegated_from()?;
     if sender.is_some_and(|sender| sender != from.thread) {
         return None;
     }
     let parent = daemon.thread(from.thread)?;
     if let Some(open) = parent.tasks().open_of(thread.id()) {
-        return Some(open);
+        return Some((open, At::default()));
     }
     let (agent, _) = thread.runs_on();
     let selection = thread.selection().map(|held| selection.unwrap_or(held));
@@ -65,6 +77,7 @@ fn task_of(
         }
     };
     let models = Box::pin(daemon.agents().models(task.agent.clone()));
+    let at = parent.at();
     tokio::spawn(follow(daemon.store().clone(), parent, thread.clone(), task.id, models));
-    Some(task.id)
+    Some((task.id, at))
 }

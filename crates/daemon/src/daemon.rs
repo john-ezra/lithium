@@ -21,8 +21,8 @@ use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMessage, Thread};
 use crate::writer::Writer;
 use lithium_protocol::{
-    DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction, ProjectId,
-    RemovableWorktree, Selection, SendId, Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary,
+    At, DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction,
+    ProjectId, RemovableWorktree, Selection, SendId, Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -812,7 +812,7 @@ impl Daemon {
         id: ThreadId,
         message: ItemId,
         files: bool,
-    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+    ) -> impl Future<Output = Result<At, String>> + Send + 'static {
         let thread = {
             let threads = self.lock();
             match threads.get(&id) {
@@ -872,10 +872,10 @@ impl Daemon {
 
     /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
     /// not one archived before it.
-    pub(crate) fn organize(&self, id: ThreadId, change: OrganizeAction) -> Result<(), String> {
+    pub(crate) fn organize(&self, id: ThreadId, change: OrganizeAction) -> Result<At, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         let archived = thread.glance(|thread| thread.place.archived).flatten();
-        self.organize_one(&thread, change.clone())?;
+        let mut at = self.organize_one(&thread, change.clone())?;
         for chat in self.side_chats_of(id) {
             let took = chat.glance(|chat| chat.place.archived).flatten();
             let follows = match &change {
@@ -883,23 +883,23 @@ impl Daemon {
                 OrganizeAction::Unarchive => took.zip(archived).is_some_and(|(took, archived)| took >= archived),
                 _ => false,
             };
-            if follows {
-                // One deleted meanwhile, or one whose turn runs, stays as it is.
-                let _ = self.organize_one(&chat, change.clone());
+            // One deleted meanwhile, or one whose turn runs, stays as it is.
+            if follows && let Ok(organized) = self.organize_one(&chat, change.clone()) {
+                at = at.and(organized);
             }
         }
-        Ok(())
+        Ok(at)
     }
 
     /// As T3 Code tears down an archived thread's terminals: each ends, and every history the thread kept goes.
-    fn organize_one(&self, thread: &Thread, change: OrganizeAction) -> Result<(), String> {
+    fn organize_one(&self, thread: &Thread, change: OrganizeAction) -> Result<At, String> {
         let archiving = change == OrganizeAction::Archive;
-        thread.organize(change)?;
+        let at = thread.organize(change)?;
         let id = thread.id();
         if archiving && self.lock().contains_key(&id) {
             self.terminals.forget_thread(id);
         }
-        Ok(())
+        Ok(at)
     }
 
     pub(crate) fn read_heads(&self) {
@@ -937,32 +937,37 @@ impl Daemon {
     /// Returns once the thread is gone from disk or, with `remove_worktree`, once its worktree is removed, which Git
     /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Those within it go
     /// with it, as T3 Code's do: a child deleted after its parent ends a task of a thread already gone, and wakes
-    /// nothing.
-    pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
+    /// nothing. Also returns where those deleted left the list.
+    pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<(Option<String>, At), String> {
         let (worktree, inside) = {
             let threads = self.lock();
             let served = threads.get(&id).ok_or_else(|| no_such_thread(id))?;
             (served.origin.worktree.clone().filter(|_| remove_worktree), within(&threads, id))
         };
-        let mut ending = vec![self.delete_one(id).await?];
+        let (ended, mut at) = self.delete_one(id).await?;
+        let mut ending = vec![ended];
         for inside in inside {
             match self.delete_one(inside).await {
-                Ok(ended) => ending.push(ended),
+                Ok((ended, unlisted)) => {
+                    ending.push(ended);
+                    at = at.and(unlisted);
+                }
                 Err(why) => eprintln!("lithiumd: thread {} of deleted thread {} not deleted: {why}", inside.0, id.0),
             }
         }
-        let Some(worktree) = worktree else { return Ok(None) };
+        let Some(worktree) = worktree else { return Ok((None, at)) };
         // Those within it may work in its folder: nothing any of them started still writes there.
         for ended in ending {
             let _ = ended.await;
         }
-        Ok(self.git.remove_worktree(&worktree).await.err())
+        Ok((self.git.remove_worktree(&worktree).await.err(), at))
     }
 
-    /// Returns once the thread is gone from disk. What it returns ends once nothing the thread started still runs.
-    async fn delete_one(&self, id: ThreadId) -> Result<JoinHandle<()>, String> {
+    /// Returns once the thread is gone from disk, with where it left the list. What it returns ends once nothing the
+    /// thread started still runs.
+    async fn delete_one(&self, id: ThreadId) -> Result<(JoinHandle<()>, At), String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
-        thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
+        let at = thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         self.schedules.forget_thread(id);
         let forgetting = served.as_ref().map(|served| {
@@ -973,13 +978,14 @@ impl Daemon {
         // Its terminals, if any run, begin to end, and write no more history.
         self.terminals.forget_thread(id);
         let (terminals, git) = (self.terminals.end_all_of(id), self.git.clone());
-        Ok(tokio::spawn(async move {
+        let ending = tokio::spawn(async move {
             tokio::join!(thread.stop(), terminals, git.end_all_of(id));
             if let Some((checkpoints, places)) = forgetting {
                 let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
                 checkpoints.forget_all(&places).await;
             }
-        }))
+        });
+        Ok((ending, at))
     }
 
     pub(crate) fn store(&self) -> &Store {

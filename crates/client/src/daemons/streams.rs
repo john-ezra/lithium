@@ -5,7 +5,7 @@
 use super::{Daemons, NotSent, Ticket};
 use crate::machine::Machine;
 use crate::response::Response;
-use lithium_protocol::{End, Ended, Replied, RequestId, StreamLine, Streamed, Subscription, request};
+use lithium_protocol::{At, End, Ended, Replied, RequestId, Source, StreamLine, Streamed, Subscription, request};
 use serde::de::DeserializeOwned;
 
 /// Folds a line of the stream into the copy, and says what to tell of it under the stream's ticket.
@@ -134,6 +134,21 @@ impl Daemons {
             self.leave_stream(machine, stream);
         }
         true
+    }
+
+    /// Whether the copy holds every change `at` names: each source's stream has folded it in, or none is followed.
+    pub(super) fn reached(&self, machine: Machine, at: &At) -> bool {
+        let (daemon, streams) = (self.each.get(&machine), self.streams.borrow());
+        let streams = streams.get(&machine);
+        at.points().iter().all(|point| {
+            let stream = daemon.and_then(|daemon| match point.source {
+                Source::Thread(id) => daemon.following.get(&id).or_else(|| daemon.opening.get(&id)),
+                Source::Workspace => daemon.workspace.as_ref(),
+                Source::Schedules => daemon.schedules.as_ref(),
+            });
+            let following = stream.and_then(|stream| streams?.get(stream));
+            following.is_none_or(|following| following.folded >= point.number)
+        })
     }
 
     /// That the stream ends; until its end comes, what it says is read by nothing.

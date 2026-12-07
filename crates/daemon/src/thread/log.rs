@@ -5,8 +5,8 @@
 use super::{ListChange, ListSender};
 use crate::store::{Activity, Journal, RecordFailure, Store, WholeLines};
 use lithium_protocol::{
-    BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, TerminalNumber, Thread as Snapshot, ThreadEvent,
-    ThreadId, ThreadSummary,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, Source, TerminalNumber, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::io;
 use tokio::sync::broadcast;
@@ -31,6 +31,9 @@ pub(super) struct Log {
     /// As last sent to `list`.
     summary: ThreadSummary,
     list: ListSender,
+    /// The workspace's number of the change `list` was last sent, so that what changed the thread is known to have
+    /// reached the list by then.
+    listed: u64,
     activity: Activity,
     /// What the thread's agent last kept, as its file holds it.
     kept: Option<String>,
@@ -114,10 +117,23 @@ impl Log {
         list: ListSender,
     ) -> Self {
         let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
-        list.send(ListChange::Listed(summary.clone()));
+        let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
         let (rests, count) = (0, 0);
-        Self { thread, resting: rested, rests, next_item, journal, followers, count, summary, list, activity, kept }
+        Self {
+            thread,
+            resting: rested,
+            rests,
+            next_item,
+            journal,
+            followers,
+            count,
+            summary,
+            list,
+            listed,
+            activity,
+            kept,
+        }
     }
 
     /// Its conversation may be set aside, as [`Snapshot::rest`] says, until [`Self::bring_back`] has it.
@@ -216,7 +232,7 @@ impl Log {
         {
             self.summary = ThreadSummary { active: self.activity.sent_or_made(), ..thread.summary() };
             // Before the thread's followers, any of whom may change another thread the moment they hear of this.
-            self.list.send(ListChange::Listed(self.summary.clone()));
+            self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
         }
         if let Some(followers) = &self.followers {
             followers.tell(event);
@@ -237,6 +253,11 @@ impl Log {
     /// Of the changes told so far, the last of which a follower that follows now has seen.
     pub(super) fn count(&self) -> u64 {
         self.count
+    }
+
+    /// Where every change made so far took effect, in the thread and in the list.
+    pub(super) fn at(&self) -> At {
+        At::of(Source::Thread(self.thread.id), self.count).and(At::of(Source::Workspace, self.listed))
     }
 
     /// `None` once the thread is deleted.
@@ -299,15 +320,16 @@ impl Log {
         Ok(())
     }
 
-    /// The list is told before the followers' events end, as it is told each change before they are.
-    pub(super) fn delete(&mut self, store: &Store) -> io::Result<()> {
+    /// The list is told before the followers' events end, as it is told each change before they are. Returns where the
+    /// thread left the list.
+    pub(super) fn delete(&mut self, store: &Store) -> io::Result<At> {
         if self.followers.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
         }
         store.delete(self.thread.id, &self.journal)?;
-        self.list.send(ListChange::Unlisted(self.thread.id));
+        self.listed = self.list.send(ListChange::Unlisted(self.thread.id));
         self.followers = None;
-        Ok(())
+        Ok(At::of(Source::Workspace, self.listed))
     }
 }
 

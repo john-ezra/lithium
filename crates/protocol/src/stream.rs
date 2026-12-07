@@ -11,7 +11,7 @@
 //! the whole may skip ahead, as one sent in place of changes a connection fell too far behind for does, so a change
 //! that goes missing is always noticed.
 
-use crate::{Call, DaemonLine, Failure, RequestId};
+use crate::{Call, DaemonLine, Failure, RequestId, ThreadId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 /// A request that opens a stream.
-pub trait Subscription: Call<Reply = ()> {
+pub trait Subscription: Call<Reply = (), Kind = crate::Reads> {
     /// [`Sourced`] where the stream is numbered by what it follows.
     type Item: Serialize + DeserializeOwned;
     /// What a stream that comes to its own end came to: `()` where it says nothing.
@@ -210,4 +210,52 @@ pub enum Ended<O> {
 pub enum Streamed<I, O> {
     Item(I),
     End(Ended<O>),
+}
+
+/// What the daemon counts the changes of, each counted on its own, and followed by a stream numbered by that count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "source", content = "id", rename_all = "snake_case")]
+pub enum Source {
+    Workspace,
+    Thread(ThreadId),
+    Schedules,
+}
+
+/// A change of a source, by its number there: a copy that has folded the item so numbered holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    #[serde(flatten)]
+    pub source: Source,
+    pub number: u64,
+}
+
+/// Where a request's change took effect: of each source it changed, the number of the last change it made there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct At(Vec<Point>);
+
+impl At {
+    pub fn of(source: Source, number: u64) -> Self {
+        Self(vec![Point { source, number }])
+    }
+
+    /// Both, the later where they name the same source.
+    #[must_use]
+    pub fn and(mut self, other: Self) -> Self {
+        for point in other.0 {
+            match self.0.iter_mut().find(|held| held.source == point.source) {
+                Some(held) => held.number = held.number.max(point.number),
+                None => self.0.push(point),
+            }
+        }
+        self
+    }
+
+    pub fn points(&self) -> &[Point] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }

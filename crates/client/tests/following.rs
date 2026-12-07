@@ -1,14 +1,16 @@
 //! The copy the library holds of a thread, as its streams are heard with no app around it.
 
-use lithium_client::daemons::Daemons;
+use lithium_client::daemons::{Daemons, Notice, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
-use lithium_client::link::{Heard, Listener, Opened, Transport};
+use lithium_client::link::{Disconnected, Heard, Listener, Opened, Transport};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, ItemId, ItemKind, RequestId, Thread, ThreadEvent, ThreadId, ThreadUpdate,
-    request,
+    At, ClientLine, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, RequestId, Source, Thread,
+    ThreadEvent, ThreadId, ThreadUpdate, request,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,6 +44,70 @@ impl Waker for Asleep {
 fn hear(daemons: &mut Daemons, inbox: &Inbox, line: DaemonLine) {
     _ = inbox.hear(Machine::HERE, Heard::Said(Box::new(line)));
     while daemons.next(None).is_some() {}
+}
+
+/// What the app is told of each, in order: the texts the copy holds as it hears an answer, and the tickets a drop
+/// leaves unanswered.
+#[derive(Debug, PartialEq)]
+enum Told {
+    Answered(Ticket, Vec<String>),
+    Dropped(Vec<Ticket>),
+}
+
+fn told(daemons: &mut Daemons, inbox: &Inbox, id: ThreadAt, heard: Heard) -> Vec<Told> {
+    _ = inbox.hear(Machine::HERE, heard);
+    let mut told = Vec::new();
+    while let Some(notice) = daemons.next(None) {
+        match notice {
+            Notice::Response { ticket, response: Response::Thread(ThreadResponse::Organized) } => {
+                let texts = daemons.thread(id).unwrap().items.iter().map(|item| item.text.clone()).collect();
+                told.push(Told::Answered(ticket, texts));
+            }
+            Notice::Dropped { dropped, .. } => told.push(Told::Dropped(dropped.unanswered)),
+            _ => {}
+        }
+    }
+    told
+}
+
+/// A thread followed on its stream, numbered 1 so far, with a pin asked of it.
+fn pinning() -> (Daemons, Inbox, ThreadAt, RequestId, Ticket, RequestId) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let inbox = Inbox::new(Arc::new(Asleep));
+    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), Drafts::none());
+    let id = ThreadAt::new(Machine::HERE, ThreadId(3));
+    let stream = RequestId(1);
+    daemons.follow(id, Opened { thread: Thread::new(id.id, "test", "/work/project"), stream, number: 1 });
+    let ticket = daemons.organize_thread(id, OrganizeAction::Pin).unwrap();
+    let asked = sent.borrow().last().unwrap().id;
+    (daemons, inbox, id, stream, ticket, asked)
+}
+
+/// The quiet fault is an answer told while the copy does not yet show what it answers.
+#[test]
+fn a_reply_is_told_only_once_the_copy_holds_the_change_it_names() {
+    let (mut daemons, inbox, id, stream, ticket, asked) = pinning();
+    let at = At::of(Source::Thread(id.id), 2);
+
+    let replied = told(&mut daemons, &inbox, id, Heard::Said(Box::new(lithium_testing::reply_at(asked, Ok(()), at))));
+    let folded = lithium_testing::item(stream, 2, &said(0, "Pinned"));
+    let caught_up = told(&mut daemons, &inbox, id, Heard::Said(Box::new(folded)));
+
+    assert_eq!(replied, []);
+    assert_eq!(caught_up, [Told::Answered(ticket, vec!["Pinned".to_owned()])]);
+}
+
+/// A reply held when the link drops is answered as the drop answers every other: never, and said so.
+#[test]
+fn a_reply_held_when_the_link_drops_goes_unanswered() {
+    let (mut daemons, inbox, id, _, ticket, asked) = pinning();
+    let at = At::of(Source::Thread(id.id), 2);
+
+    told(&mut daemons, &inbox, id, Heard::Said(Box::new(lithium_testing::reply_at(asked, Ok(()), at))));
+    let dropped = Disconnected { reason: "gone".to_owned(), retrying: true };
+    let after = told(&mut daemons, &inbox, id, Heard::Dropped(dropped));
+
+    assert_eq!(after, [Told::Dropped(vec![ticket])]);
 }
 
 fn said(item: u64, text: &str) -> ThreadUpdate {

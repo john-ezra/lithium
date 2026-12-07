@@ -219,7 +219,7 @@ impl Dialog for Rewind {
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Rewind::key(self, app, key, back) {
             Some(RewindChoice::Rewind { thread, message, files, prompt }) => {
-                around.rewind(app, ThreadAt::new(around.on(), thread), message, files, prompt);
+                around.rewind(ThreadAt::new(around.on(), thread), message, files, prompt);
                 around.close();
             }
             Some(RewindChoice::Back) => around.close(),
@@ -304,6 +304,7 @@ mod tests {
         app.press("ctrl+y");
         settled(&app);
         app.proxy().send(event(ThreadEvent::Rewound { message: ItemId(2) })).unwrap();
+        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Rewind(_)), Ok(()))).unwrap();
         let rewound = settled(&app);
 
         assert!(!early, "ctrl+y rewound before the question had shown for long enough");
@@ -322,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rewind_done_while_the_link_was_down_gives_its_text_back_once_the_thread_shows_it() {
+    fn a_rewind_the_link_dropped_before_it_was_answered_gives_its_text_back() {
         let (app, sent) = showing(100, 24, two_turns());
         app.press("alt+e");
         app.advance(ARM_AFTER);

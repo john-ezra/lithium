@@ -136,7 +136,7 @@ fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_
     });
 
     let asked = asked.lock().unwrap();
-    assert_eq!(retitled, Ok(Retitled::Renamed { title: "Release Checklist".to_owned() }));
+    assert_eq!(retitled, Ok(Retitled::Renamed));
     assert_eq!(listed[0].title, "Release Checklist");
     assert!(asked[0].contains("The previous title was \"Release\"."), "{}", asked[0]);
     assert!(asked[0].contains("Thread contents:\nUSER:\nPlan the release\n\nASSISTANT:\n"), "{}", asked[0]);

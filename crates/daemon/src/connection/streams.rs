@@ -1,5 +1,5 @@
 use super::Connection;
-use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, RequestId, Sourced, Streamed, Streamer};
+use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, Replies, RequestId, Sourced, Streamed, Streamer};
 use serde::Serialize;
 use std::convert::Infallible;
 use tokio::sync::{mpsc, oneshot};

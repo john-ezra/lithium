@@ -7,7 +7,7 @@ use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, RequestId, Streamed, Subscription,
+    At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, Replies, RequestId, Streamed, Subscription,
 };
 use std::io;
 use std::path::Path;
@@ -42,8 +42,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 let request::Delete { thread, remove_worktree } = asked;
                 Replying::run(reply, async move {
-                    let not_removed = daemon.delete(thread, remove_worktree).await.map_err(Failure::refused)?;
-                    Ok(Deleted { not_removed })
+                    let deleted = daemon.delete(thread, remove_worktree).await.map_err(Failure::refused);
+                    done(deleted.map(|(not_removed, at)| (Deleted { not_removed }, at)))
                 })
             }
             ClientMessage::AddProject(asked) => {
@@ -156,7 +156,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::Send { thread: id, text, send_id, selection, steer, attachments } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
                 };
                 // Kept before the message is sent, since the message refers to them.
                 let kept = crate::attachments::keep(daemon.store(), id, attachments).await;
@@ -164,68 +164,69 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     let (chosen, unattended) = (selection.clone(), false);
                     let message =
                         SentMessage { text, send_id, selection: chosen, steer, attachments: kept, unattended };
-                    let sent = crate::delegation::send(daemon, &thread, message, None);
-                    // A message sent again after a dropped link is answered as before and starts nothing.
-                    if let Ok(Some(_)) = &sent {
-                        if let Some(selection) = &selection {
-                            daemon.remembered().remember(&thread.runs_on().0, selection);
-                        }
-                        daemon.projects().touch(thread.project());
-                        crate::naming::title_first(daemon, &thread, send_id);
+                    let sent = crate::delegation::send(daemon, &thread, message, None)?;
+                    // A message sent again after a dropped link is answered as before, at the thread as it stands, and
+                    // starts nothing.
+                    let Some(taken) = sent else { return Ok(thread.at()) };
+                    if let Some(selection) = &selection {
+                        daemon.remembered().remember(&thread.runs_on().0, selection);
                     }
-                    sent
+                    daemon.projects().touch(thread.project());
+                    crate::naming::title_first(daemon, &thread, send_id);
+                    Ok(taken.at)
                 });
-                Replying::Now(reply.reply(sent.map(drop).map_err(Failure::failed)))
+                Replying::Now(reply.reply(done(sent.map_err(Failure::failed).map(|at| ((), at)))))
             }
             ClientMessage::SendNow(asked) => {
                 let reply = asked.replier(request);
                 let request::SendNow { thread, item, turn } = asked;
-                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.send_now(item, turn))))
+                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.send_now(item, turn)))))
             }
             ClientMessage::EditWaiting(asked) => {
                 let reply = asked.replier(request);
                 let request::EditWaiting { thread, item, text } = asked;
                 let edited = self.with_thread(thread, |thread| thread.edit_waiting(item, text));
-                Replying::Now(reply.reply(edited.and_then(|edited| edited.map_err(Failure::refused))))
+                Replying::Now(reply.reply(done_at(edited.and_then(|edited| edited.map_err(Failure::refused)))))
             }
             ClientMessage::RemoveWaiting(asked) => {
                 let reply = asked.replier(request);
                 let request::RemoveWaiting { thread, item } = asked;
                 let removed = self.with_thread(thread, |thread| thread.remove_waiting(item));
-                Replying::Now(reply.reply(removed.and_then(|removed| removed.map_err(Failure::refused))))
+                Replying::Now(reply.reply(done_at(removed.and_then(|removed| removed.map_err(Failure::refused)))))
             }
             ClientMessage::Interrupt(asked) => {
                 let reply = asked.replier(request);
                 let request::Interrupt { thread, turn } = asked;
-                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.interrupt_holding(turn))))
+                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.interrupt_holding(turn)))))
             }
             ClientMessage::Stop(asked) => {
                 let reply = asked.replier(request);
                 let stopped = self.with_thread(asked.thread, |thread| crate::delegation::stop(daemon, thread));
-                Replying::Now(reply.reply(stopped))
+                Replying::Now(reply.reply(done_at(stopped)))
             }
             ClientMessage::Resume(asked) => {
                 let reply = asked.replier(request);
-                Replying::Now(reply.reply(self.with_thread(asked.thread, |thread| thread.resume())))
+                Replying::Now(reply.reply(done_at(self.with_thread(asked.thread, |thread| thread.resume()))))
             }
             ClientMessage::Answer(asked) => {
                 let reply = asked.replier(request);
                 let request::Answer { thread, item, answer } = asked;
-                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.answer(item, answer))))
+                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.answer(item, answer)))))
             }
             ClientMessage::Reply(asked) => {
                 let reply = asked.replier(request);
                 let request::Reply { thread, item, question, reply: replied } = asked;
-                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.reply(item, question, replied))))
+                let replied = self.with_thread(thread, |thread| thread.reply(item, question, replied));
+                Replying::Now(reply.reply(done_at(replied)))
             }
             ClientMessage::Seen(asked) => {
                 let reply = asked.replier(request);
                 let request::Seen { thread, turn } = asked;
-                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.seen(turn))))
+                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.seen(turn)))))
             }
             ClientMessage::MarkUnread(asked) => {
                 let reply = asked.replier(request);
-                Replying::Now(reply.reply(self.with_thread(asked.thread, |thread| thread.mark_unread())))
+                Replying::Now(reply.reply(done_at(self.with_thread(asked.thread, |thread| thread.mark_unread()))))
             }
             ClientMessage::Look(asked) => {
                 let reply = asked.replier(request);
@@ -250,7 +251,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);
                 let request::Organize { thread, change } = asked;
-                Replying::Now(reply.reply(daemon.organize(thread, change).map_err(Failure::refused)))
+                Replying::Now(reply.reply(done_at(daemon.organize(thread, change).map_err(Failure::refused))))
             }
             ClientMessage::ChangeAccount(asked) => {
                 let reply = asked.replier(request);
@@ -267,7 +268,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::Rewind { thread, message, files } = asked;
                 let rewinding = daemon.rewind(thread, message, files);
-                Replying::read(reply, async move { rewinding.await.map_err(Failure::refused) })
+                Replying::read(reply, async move { done_at(rewinding.await.map_err(Failure::refused)) })
             }
             ClientMessage::Worktree(asked) => {
                 let (reply, removable) = (asked.replier(request), daemon.removable(asked.thread));
@@ -371,7 +372,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::RegenerateTitle(asked) => {
                 let reply = asked.replier(request);
                 let Some(thread) = daemon.thread(asked.thread) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(asked.thread))))));
+                    let unfound = Failure::not_found(no_such_thread(asked.thread));
+                    return Ok(Replying::Now(reply.reply(done(Err(unfound)))));
                 };
                 Replying::run(reply, crate::naming::title_again(daemon.clone(), thread))
             }
@@ -456,4 +458,17 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let thread = self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
         Ok(act(&thread))
     }
+}
+
+/// The outcome of a request that changed what it was asked to, or nothing.
+fn done<T>(outcome: Result<(T, At), Failure>) -> (Result<T, Failure>, At) {
+    match outcome {
+        Ok((value, at)) => (Ok(value), at),
+        Err(failure) => (Err(failure), At::default()),
+    }
+}
+
+/// Of one whose answer only says it was done.
+fn done_at(outcome: Result<At, Failure>) -> (Result<(), Failure>, At) {
+    done(outcome.map(|at| ((), at)))
 }

@@ -14,7 +14,7 @@ use crate::terminal::TerminalFollower;
 use crate::thread::Thread;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replier, RequestId, TerminalNumber,
+    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, TerminalNumber,
     ThreadId, decode, encode,
 };
 use serde::Serialize;
@@ -129,23 +129,11 @@ enum Replying {
 }
 
 impl Replying {
-    fn read<T: Serialize + 'static>(
-        reply: Replier<T>,
-        reading: impl Future<Output = Result<T, Failure>> + Send + 'static,
-    ) -> Self
-    where
-        Replier<T>: Send,
-    {
+    fn read<R: Replies + Send + 'static>(reply: R, reading: impl Future<Output = R::Outcome> + Send + 'static) -> Self {
         Self::Read(Box::pin(async move { reply.reply(reading.await) }))
     }
 
-    fn run<T: Serialize + 'static>(
-        reply: Replier<T>,
-        running: impl Future<Output = Result<T, Failure>> + Send + 'static,
-    ) -> Self
-    where
-        Replier<T>: Send,
-    {
+    fn run<R: Replies + Send + 'static>(reply: R, running: impl Future<Output = R::Outcome> + Send + 'static) -> Self {
         Self::Run(Box::pin(async move { reply.reply(running.await) }))
     }
 }

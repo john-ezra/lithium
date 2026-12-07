@@ -14,7 +14,7 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
-    Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    At, Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
@@ -138,9 +138,10 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
 }
 
 /// A subagent's child is left as it is, since its provider runs it.
-pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
+/// Returns where the stop took effect in the thread; what it ends elsewhere, and later, is not part of that.
+pub(crate) fn stop(daemon: &Daemon, thread: &Thread) -> At {
     if thread.delegated_from().is_some_and(|from| from.native) {
-        return;
+        return thread.at();
     }
     // Before the turn is interrupted, so that the next message is not given to its agent as the turn ends.
     thread.hold_waiting();
@@ -149,7 +150,7 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
     for task in thread.tasks().unended() {
         cancel(daemon, thread, &task);
     }
-    thread.interrupt_running();
+    thread.interrupt_running()
 }
 
 /// Its end wakes nothing. A subagent the provider runs is the provider's to stop, as the turn it runs in is
