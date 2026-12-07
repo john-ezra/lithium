@@ -44,8 +44,94 @@ use titling::{Titling, TitlingState};
 pub(crate) use turn::TurnRecord;
 use turn::TurnState;
 
-/// Each change goes here before the thread's own clients hear of it.
-pub(crate) type ListSender = broadcast::Sender<ListChange>;
+/// Where each change to the workspace goes, before the thread's own clients hear of it. It counts them, so that each
+/// has the same number on every connection's stream of the workspace, known as it is made. Its clones share it; a
+/// follower's changes end once the last is dropped.
+#[derive(Clone)]
+pub(crate) struct ListSender(Arc<Mutex<Counted>>);
+
+struct Counted {
+    /// Of the changes made so far.
+    count: u64,
+    sender: broadcast::Sender<ListChange>,
+}
+
+impl ListSender {
+    /// A follower further behind than `backlog` changes misses them.
+    pub(crate) fn new(backlog: usize) -> Self {
+        Self(Arc::new(Mutex::new(Counted { count: 0, sender: broadcast::channel(backlog).0 })))
+    }
+
+    /// The change's number. No one following is not a failure.
+    pub(crate) fn send(&self, change: ListChange) -> u64 {
+        let mut counted = self.0.lock().expect("the workspace's count is consistent");
+        counted.count += 1;
+        let _ = counted.sender.send(change);
+        counted.count
+    }
+
+    /// The changes from now on.
+    pub(crate) fn subscribe(&self) -> ListChanges {
+        let counted = self.0.lock().expect("the workspace's count is consistent");
+        ListChanges { changes: counted.sender.subscribe(), count: counted.count }
+    }
+
+    pub(crate) fn followed(&self) -> bool {
+        self.0.lock().expect("the workspace's count is consistent").sender.receiver_count() > 0
+    }
+
+    /// Which keeps nothing following: it reaches the list only while another holds it.
+    pub(crate) fn downgrade(&self) -> WeakListSender {
+        WeakListSender(Arc::downgrade(&self.0))
+    }
+}
+
+pub(crate) struct WeakListSender(Weak<Mutex<Counted>>);
+
+/// The workspace's changes from when it was followed.
+pub(crate) struct ListChanges {
+    changes: broadcast::Receiver<ListChange>,
+    /// The workspace's count of its changes as of the last received.
+    count: u64,
+}
+
+impl ListChanges {
+    /// The number of the last change received, and before any, the one a list read as they were followed stands at.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The next change, with its number in the workspace's count, as [`Changes::numbered`] says of a thread's.
+    pub(crate) async fn numbered(&mut self) -> Result<(u64, ListChange), broadcast::error::RecvError> {
+        let received = self.changes.recv().await;
+        self.count += match &received {
+            Ok(_) => 1,
+            Err(broadcast::error::RecvError::Lagged(missed)) => *missed,
+            Err(broadcast::error::RecvError::Closed) => 0,
+        };
+        received.map(|change| (self.count, change))
+    }
+}
+
+impl Deref for ListChanges {
+    type Target = broadcast::Receiver<ListChange>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.changes
+    }
+}
+
+impl DerefMut for ListChanges {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.changes
+    }
+}
+
+impl WeakListSender {
+    pub(crate) fn upgrade(&self) -> Option<ListSender> {
+        self.0.upgrade().map(ListSender)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListChange {
@@ -743,6 +829,27 @@ struct State {
 pub struct Changes {
     events: broadcast::Receiver<ThreadEvent>,
     thread: Weak<Mutex<State>>,
+    /// The thread's count of its changes as of the last received, as [`log::Log::count`] keeps it.
+    count: u64,
+}
+
+impl Changes {
+    /// The number of the last change received, and before any, the one the snapshot taken with them stands at.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The next change, with its number in the thread's count: each comes in the order told, so the count goes up by
+    /// one with each, and by as many as were missed when the follower falls behind.
+    pub(crate) async fn numbered(&mut self) -> Result<(u64, ThreadEvent), broadcast::error::RecvError> {
+        let received = self.events.recv().await;
+        self.count += match &received {
+            Ok(_) => 1,
+            Err(broadcast::error::RecvError::Lagged(missed)) => *missed,
+            Err(broadcast::error::RecvError::Closed) => 0,
+        };
+        received.map(|event| (self.count, event))
+    }
 }
 
 impl Deref for Changes {
@@ -956,10 +1063,12 @@ impl Record {
 
     /// `None` once the thread is deleted.
     fn follow(&self, state: &mut State) -> Option<Changes> {
-        Some(Changes { events: state.log.follow()?, thread: Arc::downgrade(&self.state) })
+        let count = state.log.count();
+        Some(Changes { events: state.log.follow()?, thread: Arc::downgrade(&self.state), count })
     }
 
-    /// What a follower is first shown, and the changes it is sent after, under one lock.
+    /// What a follower is first shown, and the changes it is sent after, under one lock. The snapshot stands at the
+    /// thread's count before the first of them.
     fn subscribe(&self) -> Option<(Snapshot, Changes)> {
         let inherited = fork::inherited(self);
         let mut state = self.lock();
@@ -999,7 +1108,7 @@ mod tests {
     };
 
     fn unlisted() -> ListSender {
-        broadcast::channel(1).0
+        ListSender::new(1)
     }
 
     /// Its first turn starts a tool call and never ends, heeding no interrupt; its later turns answer at once.
@@ -2024,7 +2133,8 @@ mod tests {
     async fn where_a_deleted_threads_folder_stands_reaches_no_one() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (list, mut listed) = broadcast::channel(16);
+        let list = ListSender::new(16);
+        let mut listed = list.subscribe();
         let thread = Thread::start(
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
@@ -2388,7 +2498,7 @@ mod tests {
     }
 
     struct Woken {
-        list: Mutex<broadcast::Receiver<ListChange>>,
+        list: Mutex<ListChanges>,
         told: Mutex<Option<Result<ListChange, broadcast::error::TryRecvError>>>,
     }
 
@@ -2409,7 +2519,7 @@ mod tests {
     /// thread is woken.
     fn listed_as_the_thread_is_heard(
         record: &Record,
-        listed: broadcast::Receiver<ListChange>,
+        listed: ListChanges,
         change: impl FnOnce(),
     ) -> Result<ListChange, broadcast::error::TryRecvError> {
         let (_, mut events) = record.subscribe().unwrap();
@@ -2427,7 +2537,8 @@ mod tests {
     fn the_list_is_told_of_a_change_before_the_threads_followers_hear_of_it() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (list, mut listed) = broadcast::channel(16);
+        let list = ListSender::new(16);
+        let mut listed = list.subscribe();
         let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 
@@ -2449,7 +2560,8 @@ mod tests {
     fn the_list_is_told_of_a_deletion_before_the_threads_followers_hear_of_it() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (list, mut listed) = broadcast::channel(16);
+        let list = ListSender::new(16);
+        let mut listed = list.subscribe();
         let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 

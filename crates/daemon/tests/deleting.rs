@@ -2,8 +2,8 @@ mod client;
 
 use client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    Attachment, Bytes, DaemonLine, DaemonMessage, Deleted, Failure, ItemKind, ReplyOf, SendId, Thread, ThreadEvent,
-    ThreadId, ThreadSummary, Upload, request,
+    Attachment, Bytes, DaemonLine, Deleted, Failure, ItemKind, ReplyOf, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadSummary, Upload, WorkspaceUpdate, request,
 };
 use lithiumd::{Agent, Agents, TestAgent, Turn, TurnFuture, TurnStart};
 use std::path::PathBuf;
@@ -138,7 +138,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let (mut deleter_read, deleted) = delete(&mut deleter, thread.id).await;
         assert_eq!(deleted, DELETED, "the client that asked was not answered");
         let gone = |message: &Heard| *message == Heard::Gone(running.id);
-        let unlisted = |message: &Heard| *message == Heard::Told(DaemonMessage::Unlisted { thread: running.id });
+        let unlisted = |message: &Heard| *message == Heard::Workspace(WorkspaceUpdate::Unlisted { thread: running.id });
         if !deleter_read.iter().any(gone) {
             deleter_read.extend(read_until(&mut deleter, &[&gone]).await);
         }
@@ -172,10 +172,10 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let events_after = read[gone..].iter().any(|message| matches!(message, Heard::Event { .. }));
         assert!(!events_after, "{who} was sent an event of the thread after it was gone: {read:?}");
     }
-    let unlisted = Heard::Told(DaemonMessage::Unlisted { thread: id });
+    let unlisted = Heard::Workspace(WorkspaceUpdate::Unlisted { thread: id });
     let unlisted = watcher.iter().position(|message| *message == unlisted).unwrap();
     let listed_after =
-        watcher[unlisted..].iter().any(|message| matches!(message, Heard::Told(DaemonMessage::Listed { .. })));
+        watcher[unlisted..].iter().any(|message| matches!(message, Heard::Workspace(WorkspaceUpdate::Listed { .. })));
     assert!(!listed_after, "the other client was sent the thread's summary after it was unlisted: {watcher:?}");
     let (opened, listed) = after;
     for opened in opened {

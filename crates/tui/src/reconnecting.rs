@@ -4,8 +4,9 @@ use lithium_client::link::Link;
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::request;
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Deleted, Failure, Hello, ItemKind, PROTOCOL_VERSION,
-    RequestId, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, decode, encode,
+    Call, ClientLine, ClientMessage, DaemonLine, Deleted, Failure, Hello, ItemKind, PROTOCOL_VERSION, RequestId,
+    SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode,
+    encode,
 };
 use lithiumd::{
     Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
@@ -514,12 +515,15 @@ impl Client {
         }
     }
 
-    /// The next message, past any reply.
-    async fn message(&mut self) -> DaemonMessage {
+    /// The workspace, read whole from its stream, past every line before it.
+    async fn workspace(&mut self) -> Workspace {
+        let stream = self.send(request::Workspace {}).await;
         loop {
-            match self.line().await {
-                DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => return message,
-                DaemonLine::Reply(_) | DaemonLine::Stream { .. } => {}
+            if let DaemonLine::Stream { stream: of, line } = self.line().await
+                && of == stream
+                && let Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) = line.read::<WorkspaceUpdate, ()>()
+            {
+                return *workspace;
             }
         }
     }
@@ -894,16 +898,12 @@ fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
         client.call(request::Delete { thread: ThreadId(1), remove_worktree: false }).await
     });
     let gone = interface.once("the thread let go", |frame| frame.contains("this conversation was deleted"));
-    let listed = daemon.runtime.block_on(async {
-        let mut client = Client::join(&places).await;
-        client.send(request::List {}).await;
-        client.message().await
-    });
+    let listed = daemon.runtime.block_on(async { Client::join(&places).await.workspace().await });
     drop(interface);
     daemon.stop();
 
     assert_eq!(deleted, Ok(Deleted::default()));
     assert!(!rows(&gone)[0].starts_with("terminal"), "the terminal stayed:\n{gone}");
     assert!(!rows(&gone)[0].contains("reconnecting"), "the interface lost its link:\n{gone}");
-    assert!(matches!(listed, DaemonMessage::List { threads, .. } if threads.is_empty()), "the thread is still listed");
+    assert!(listed.threads.is_empty(), "the thread is still listed");
 }

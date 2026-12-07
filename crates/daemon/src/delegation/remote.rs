@@ -9,9 +9,9 @@ use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure, Hello, ModelList, Options,
-    OrganizeAction, Project, ProjectId, ProjectRepository, RequestId, Selection, SendId, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, Options, OrganizeAction, Project,
+    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
+    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::io;
 use std::sync::Arc;
@@ -58,6 +58,7 @@ pub(crate) struct RemoteDaemon {
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
     asked: u64,
+    numbers: StreamNumbers,
 }
 
 /// `lasting` where trying again cannot help: the machine left the group, or its daemon speaks another protocol.
@@ -98,7 +99,12 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     // Ends once the connection is dropped, or the link fails, which ends the connection.
     tokio::spawn(async move { carry(channel, reader, writer).await });
     let (reader, writer) = tokio::io::split(far);
-    let mut far = RemoteDaemon { lines: Lines::new(reader), writer: Writer::new(writer), asked: 0 };
+    let mut far = RemoteDaemon {
+        lines: Lines::new(reader),
+        writer: Writer::new(writer),
+        asked: 0,
+        numbers: StreamNumbers::default(),
+    };
     let dropped = || ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
     let hello = far.lines.next_line().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
     if !decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible()) {
@@ -121,7 +127,9 @@ impl RemoteDaemon {
     async fn next(&mut self) -> io::Result<Option<DaemonLine>> {
         let Some(line) = self.lines.next_line().await? else { return Ok(None) };
         let unreadable = |error| io::Error::new(io::ErrorKind::InvalidData, format!("the far daemon sent {error}"));
-        decode(&line).map(Some).map_err(unreadable)
+        let line: DaemonLine = decode(&line).map_err(unreadable)?;
+        self.numbers.check(&line).map_err(|skipped| io::Error::new(io::ErrorKind::InvalidData, skipped))?;
+        Ok(Some(line))
     }
 
     /// Its reply, the thread followed kept as it stands meanwhile.
@@ -189,17 +197,25 @@ impl RemoteDaemon {
         Ok(self.subscribe(request::Open { thread }).await?.ok())
     }
 
+    /// The workspace as it stands, read from its stream, which is left at once.
     pub(crate) async fn list(&mut self) -> io::Result<(Vec<String>, Vec<String>, Vec<Project>)> {
-        let asked = self.send(request::List {}).await?;
-        self.until(None, |line| match line {
-            DaemonLine::Answer { request, message: DaemonMessage::List { agents, choosing, projects, .. } }
-                if request == asked =>
-            {
-                Some((agents, choosing, projects))
-            }
+        let stream = self.send(request::Workspace {}).await?;
+        let read = self.until(None, |line| match line {
+            DaemonLine::Stream { stream: of, line } if of == stream => Some(line.read::<WorkspaceUpdate, ()>()),
             _ => None,
-        })
-        .await
+        });
+        let first = read.await?;
+        self.send(request::LeaveStream { stream }).await?;
+        match first {
+            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
+                let Workspace { agents, choosing, projects, .. } = *workspace;
+                Ok((agents, choosing, projects))
+            }
+            Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, failure.message))
+            }
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the workspace's stream did not begin with it")),
+        }
     }
 
     pub(crate) async fn models(&mut self, agent: &str) -> io::Result<Option<ModelList>> {

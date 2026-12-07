@@ -7,9 +7,9 @@ use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Heard, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, Choice, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits,
-    OptionValue, Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, Todo,
-    TodoState,
+    AcceptedAnswers, Answer, Attachment, Choice, CommandList, ItemId, ItemKind, ItemState, Limits, OptionValue,
+    Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, Todo, TodoState,
+    WorkspaceUpdate,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -211,7 +211,9 @@ async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_i
 
     let (agent, folder, commands) = loop {
         match following.message().await {
-            Some(Heard::Told(DaemonMessage::Commands { agent, folder, commands })) => break (agent, folder, commands),
+            Some(Heard::Workspace(WorkspaceUpdate::Commands { agent, folder, commands })) => {
+                break (agent, folder, commands);
+            }
             Some(_) => {}
             None => panic!("the daemon closed the connection"),
         }

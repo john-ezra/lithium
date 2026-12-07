@@ -40,8 +40,7 @@ impl Remembered {
 
     pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
         if let Some(remembered) = self.choices.take(agent, selection) {
-            // Fails only where no one follows the list.
-            let _ = self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
+            self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
         }
     }
 
@@ -52,8 +51,7 @@ impl Remembered {
 
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
         if self.mode.set(mode) {
-            // Fails only where no one follows the list.
-            let _ = self.list.send(ListChange::NewThreads(mode, self.choices.last()));
+            self.list.send(ListChange::NewThreads(mode, self.choices.last()));
         }
     }
 
@@ -65,15 +63,13 @@ impl Remembered {
     /// One whose agent writes nothing is not taken.
     pub(crate) fn set_writer(&self, writer: Writer, agents: &Agents) {
         if agents.writes(&writer.agent) && self.writer.set(writer.clone()) {
-            // Fails only where no one follows the list.
-            let _ = self.list.send(ListChange::Writer(writer));
+            self.list.send(ListChange::Writer(writer));
         }
     }
 
     /// As the agents that write change.
     pub(crate) fn tell_writer(&self) {
-        // Fails only where no one follows the list.
-        let _ = self.list.send(ListChange::Writer(self.writer.get()));
+        self.list.send(ListChange::Writer(self.writer.get()));
     }
 }
 

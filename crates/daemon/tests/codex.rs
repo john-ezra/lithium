@@ -6,9 +6,9 @@ use ItemKind::{
 use client::{Client, Heard, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, Choice, DaemonMessage, ItemId, ItemKind, ItemState, Limit, LimitReading,
-    Limits, OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Task, TaskStatus, Thread,
-    ThreadId, Todo, TodoState, UsedPercent, Window,
+    AcceptedAnswers, Answer, Attachment, Choice, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, OptionValue,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Task, TaskStatus, Thread, ThreadId, Todo,
+    TodoState, UsedPercent, Window, WorkspaceUpdate,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -822,7 +822,7 @@ async fn commands_codex_leaves_running_show_until_codex_says_they_ended() {
 
 async fn counts(watcher: &mut Client, thread: ThreadId, running: u32) {
     loop {
-        if let Some(Heard::Told(DaemonMessage::Listed { thread: listed })) = watcher.message().await
+        if let Some(Heard::Workspace(WorkspaceUpdate::Listed { thread: listed })) = watcher.message().await
             && listed.id == thread
             && listed.commands_running == running
         {

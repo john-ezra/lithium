@@ -558,7 +558,7 @@ mod tests {
     use crate::screen::StartPage;
     use crate::testing::{in_settings, settled, starting};
     use lithium_protocol::request;
-    use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
+    use lithium_protocol::{Account, AccountChange, ClientMessage, Limits, SignIn, WorkspaceUpdate};
 
     fn account(id: &str, provider: &str, name: &str) -> Account {
         Account {
@@ -577,7 +577,7 @@ mod tests {
         let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
         let accounts = vec![account("claude", "claude", "Claude")];
         let agents = vec!["claude".to_owned()];
-        app.proxy().send(DaemonMessage::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();
         settled(&app);
 
         in_settings(&app, &["Providers", "Accounts"]);

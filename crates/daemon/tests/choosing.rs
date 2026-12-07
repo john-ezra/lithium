@@ -3,7 +3,7 @@ mod client;
 use client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
-    DaemonMessage, ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId, ThreadEvent,
+    ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId, ThreadEvent, WorkspaceUpdate,
 };
 use lithiumd::{Agents, TestAgent};
 use std::time::Duration;
@@ -103,7 +103,7 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
         client.exchange_on(&mut thread, "First", Some(chosen.clone())).await;
         loop {
             match lister.message().await {
-                Some(Heard::Told(DaemonMessage::Remembered { agent, remembered })) => {
+                Some(Heard::Workspace(WorkspaceUpdate::Remembered { agent, remembered })) => {
                     break (agent, remembered.selection());
                 }
                 Some(_) => continue,
@@ -114,14 +114,8 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
     run.stop();
     let reloaded = Run::start(&path, agents());
     let listed = reloaded.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        client.send(request::List {}).await;
-        match client.message().await {
-            Some(Heard::Told(DaemonMessage::List { remembered, .. })) => {
-                remembered.get("test").map(RememberedChoice::selection)
-            }
-            other => panic!("the daemon did not list its threads: {other:?}"),
-        }
+        let workspace = Client::join(&path.0).await.workspace().await;
+        workspace.remembered.get("test").map(RememberedChoice::selection)
     });
 
     let starts_on = Selection { mode: RuntimeMode::FullAccess, plan: false, ..chosen };

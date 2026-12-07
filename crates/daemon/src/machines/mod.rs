@@ -143,10 +143,10 @@ impl Machines {
         self.changed.subscribe()
     }
 
-    pub(crate) fn told(&self) -> Result<lithium_protocol::DaemonMessage, String> {
+    pub(crate) fn told(&self) -> Result<lithium_protocol::GroupUpdate, String> {
         match self.list()? {
             MachinesAnswer::Machines { members, dialed_at, codes } => {
-                Ok(lithium_protocol::DaemonMessage::Machines { members, dialed_at, codes })
+                Ok(lithium_protocol::GroupUpdate::Machines { members, dialed_at, codes })
             }
             _ => unreachable!("a list answers with the group"),
         }

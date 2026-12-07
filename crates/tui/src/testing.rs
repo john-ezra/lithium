@@ -14,9 +14,10 @@ use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure,
-    Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, Replied, RequestId, SendId, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate, decode,
+    AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
+    GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice, Replied,
+    RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate,
+    Workspace, WorkspaceUpdate, Writer, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -70,7 +71,7 @@ fn opens_a_thread(asked: &ClientMessage) -> bool {
 pub(crate) fn thread_page(thread: Thread) -> StartPage {
     let stream = RequestId(SHOWN_NEXT.get());
     SHOWN_NEXT.set(stream.0 - 1);
-    StartPage::Thread(Box::new(Opened { thread, stream }))
+    StartPage::Thread(Box::new(Opened { thread, stream, number: 1 }))
 }
 
 /// Of an app, the stream each thread was last opened on, as its snapshot came, which what a test says of the thread is
@@ -224,6 +225,7 @@ pub(crate) fn starting_with(
         let sent = sent.clone();
         move |_, message| sent.borrow_mut().push(message)
     });
+    sent.borrow_mut().retain(|message| !follows_the_workspace(message));
     (app, sent)
 }
 
@@ -242,7 +244,81 @@ pub(crate) fn among(
         let sent = sent.clone();
         move |machine, message| sent.borrow_mut().push((machine, message))
     });
+    sent.borrow_mut().retain(|(_, message)| !follows_the_workspace(message));
     (app, machines, sent)
+}
+
+/// Asked of each machine as the app is built, which a test that reads what the app sends leaves out.
+fn follows_the_workspace(message: &ClientMessage) -> bool {
+    matches!(message, ClientMessage::Workspace(_) | ClientMessage::Group(_))
+}
+
+/// What a daemon lists, as a test sends it, the workspace's stream carrying it whole with nothing else offered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct WholeList {
+    pub agents: Vec<String>,
+    pub choosing: Vec<String>,
+    pub accounts: Vec<Account>,
+    pub remembered: std::collections::BTreeMap<String, RememberedChoice>,
+    pub projects: Vec<Project>,
+    pub threads: Vec<ThreadSummary>,
+}
+
+impl WholeList {
+    /// With threads without a project kept in `folder`.
+    pub(crate) fn with_scratch(self, folder: &str) -> WorkspaceUpdate {
+        let mut whole = WorkspaceUpdate::from(self);
+        if let WorkspaceUpdate::Snapshot { workspace } = &mut whole {
+            workspace.scratch = Some(folder.to_owned());
+        }
+        whole
+    }
+}
+
+impl From<WholeList> for WorkspaceUpdate {
+    fn from(WholeList { agents, choosing, accounts, remembered, projects, threads }: WholeList) -> Self {
+        let workspace = Workspace {
+            agents,
+            choosing,
+            accounts,
+            projects,
+            remembered,
+            threads,
+            default_mode: Default::default(),
+            last_agent: None,
+            writer: Writer::default(),
+            writers: Vec::new(),
+            scratch: None,
+            not_loaded: Vec::new(),
+        };
+        WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }
+    }
+}
+
+/// On the machine's stream of `asked` that it last opened.
+fn on_stream<T: Serialize + Sourced>(machine: Machine, asked: impl Fn(&ClientMessage) -> bool, item: &T) -> DaemonLine {
+    let stream = LINES.with_borrow(|lines| {
+        lines.iter().rev().find(|(on, _, sent)| *on == machine && asked(sent)).map(|(_, id, _)| *id)
+    });
+    numbered(stream.expect("the app follows no such stream"), item)
+}
+
+fn of_workspace(machine: Machine, update: &WorkspaceUpdate) -> DaemonLine {
+    on_stream(machine, |asked| matches!(asked, ClientMessage::Workspace(_)), update)
+}
+
+fn of_schedules(machine: Machine, tasks: &ScheduleList) -> DaemonLine {
+    on_stream(machine, |asked| matches!(asked, ClientMessage::Schedules(_)), tasks)
+}
+
+fn of_group(update: &GroupUpdate) -> DaemonLine {
+    let stream = LINES.with_borrow(|lines| {
+        let group = |(on, _, sent): &&(Machine, RequestId, ClientMessage)| {
+            *on == Machine::HERE && matches!(sent, ClientMessage::Group(_))
+        };
+        lines.iter().rev().find(group).map(|(_, id, _)| *id)
+    });
+    streamed(stream.expect("the app does not follow the group"), update)
 }
 
 fn built(
@@ -369,7 +445,7 @@ fn replied(
     let mut lines = vec![DaemonLine::Reply(replied)];
     if let (Some(stream), Some(thread)) = (request, opens) {
         streams.opened_on(machine, thread.id, stream);
-        lines.push(streamed(stream, &ThreadUpdate::Snapshot { thread }));
+        lines.push(numbered(stream, &ThreadUpdate::Snapshot { thread }));
     }
     lines
 }
@@ -400,8 +476,8 @@ fn thread_line(machine: Machine, said: &ThreadSaid, streams: &ThreadStreams) -> 
     };
     let stream = streams.of(machine, thread)?;
     Some(match said {
-        ThreadSaid::Event { event, .. } => streamed(stream, &ThreadUpdate::Event { event: (**event).clone() }),
-        ThreadSaid::Snapshot(thread) => streamed(stream, &ThreadUpdate::Snapshot { thread: thread.clone() }),
+        ThreadSaid::Event { event, .. } => numbered(stream, &ThreadUpdate::Event { event: (**event).clone() }),
+        ThreadSaid::Snapshot(thread) => numbered(stream, &ThreadUpdate::Snapshot { thread: thread.clone() }),
         ThreadSaid::Gone(_) => {
             streams.gone(machine, thread);
             lithium_testing::end(stream, Ended::<()>::Deleted)
@@ -439,12 +515,34 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
         }
     };
     let said = hear(inbox);
-    app.on_message(move |cx, message: &DaemonMessage| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(DaemonLine::told(message.clone()))));
+    app.on_message(move |cx, list: &WholeList| {
+        let line = of_workspace(Machine::HERE, &list.clone().into());
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
     });
     let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: message }: &FromMachine<DaemonMessage>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(DaemonLine::told(message.clone()))));
+    app.on_message(move |cx, FromMachine { machine, said: list }: &FromMachine<WholeList>| {
+        let line = of_workspace(*machine, &list.clone().into());
+        said(cx.app(), *machine, Heard::Said(Box::new(line)));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, update: &WorkspaceUpdate| {
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_workspace(Machine::HERE, update))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, said: update }: &FromMachine<WorkspaceUpdate>| {
+        said(cx.app(), *machine, Heard::Said(Box::new(of_workspace(*machine, update))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, update: &GroupUpdate| {
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_group(update))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, tasks: &ScheduleList| {
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_schedules(Machine::HERE, tasks))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, said: tasks }: &FromMachine<ScheduleList>| {
+        said(cx.app(), *machine, Heard::Said(Box::new(of_schedules(*machine, tasks))));
     });
     let streams = ThreadStreams::default();
     LAST_BUILT.set(streams.clone());
@@ -554,6 +652,15 @@ pub(crate) fn streamed<T: Serialize>(stream: RequestId, item: &T) -> DaemonLine 
         *number
     });
     lithium_testing::item(stream, number, item)
+}
+
+/// As [`streamed`], of a stream numbered by what it follows: one that restates the whole stands where the last did.
+fn numbered<T: Serialize + Sourced>(stream: RequestId, item: &T) -> DaemonLine {
+    if !item.whole() {
+        return streamed(stream, item);
+    }
+    let number = NUMBERED.with_borrow(|numbered| numbered.get(&stream).copied().unwrap_or(0));
+    lithium_testing::whole(stream, number, item)
 }
 
 /// The id the `nth` following of a terminal the app last built sent carries, counting from 1.
@@ -911,15 +1018,13 @@ pub(crate) fn listing(
     let (app, sent) = showing(width, height, earlier());
     let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
     let projects = projects_of(&threads);
-    app.proxy()
-        .send(DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads })
-        .unwrap();
+    app.proxy().send(WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }).unwrap();
     settled(&app);
     (app, sent)
 }
 
-pub(crate) fn listed(thread: ThreadSummary) -> DaemonMessage {
-    DaemonMessage::Listed { thread }
+pub(crate) fn listed(thread: ThreadSummary) -> WorkspaceUpdate {
+    WorkspaceUpdate::Listed { thread }
 }
 
 /// The chosen row's mark at the list's left edge shows that the list has the keyboard.

@@ -68,13 +68,13 @@ mod tests {
     use lithium_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::sync::{Semaphore, broadcast};
+    use tokio::sync::Semaphore;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_ask_and_every_turns_end_during_a_read_are_answered_by_one_more_read() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let (list, _) = broadcast::channel(16);
+        let list = crate::thread::ListSender::new(16);
         let agent = Box::new(TestAgent::new(Duration::ZERO));
         let thread = Arc::new(Thread::start(
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),

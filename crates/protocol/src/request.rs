@@ -1,8 +1,7 @@
 //! Each request a threads client may send, one type to a request, which [`crate::ClientMessage`] carries. A request
 //! the daemon answers once says by [`crate::Call::Reply`] what it is answered with, and is answered with that or
 //! with a [`crate::Failure`], whichever it is, exactly once; one that opens a stream says by
-//! [`crate::Subscription`] what the stream carries. The one said to be answered as it goes is answered by
-//! [`crate::DaemonLine::Answer`]s.
+//! [`crate::Subscription`] what the stream carries.
 
 use crate::{
     AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
@@ -10,7 +9,7 @@ use crate::{
     ThreadId, Upload, Writer,
 };
 #[cfg(doc)]
-use crate::{ClientMessage, DaemonMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded};
+use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
 
 /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// has, or is starting, opens that thread's stream and starts nothing; one whose start was refused or whose thread was
 /// deleted starts afresh. A start that cannot make its `worktree` is refused and leaves nothing behind.
 ///
-/// In the folder [`DaemonMessage::Scratch`] names, the thread gets a new folder of its own there, named partly from
+/// In the folder [`crate::Workspace::scratch`] names, the thread gets a new folder of its own there, named partly from
 /// `first`, the text the client will send it first, and never a worktree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
@@ -59,12 +58,14 @@ pub struct SideChat {
     pub send_id: SendId,
 }
 
-/// Answered as it goes: with [`DaemonMessage::List`] and what comes with it, [`DaemonMessage::NewThreads`],
-/// [`DaemonMessage::Writer`], [`DaemonMessage::Scratch`] and [`DaemonMessage::NotLoaded`], then, on this machine's own
-/// connections, [`DaemonMessage::Machines`] and [`DaemonMessage::Reachability`]. Each change after them is told. A
-/// connection that already follows the list is answered once, with a failure.
+/// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct List {}
+pub struct Workspace {}
+
+/// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
+/// to either. Refused over a link from another machine, whose clients have no say in this machine's group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {}
 
 /// Answered once the thread's file holds the message. A `send_id` the thread already holds changes nothing, whatever
 /// the text, and is answered as taken. A message the daemon cannot keep in the thread's file is not taken, and fails.
@@ -413,7 +414,7 @@ pub struct RemoveProject {
     pub project: ProjectId,
 }
 
-/// The project of the folder [`DaemonMessage::Scratch`] names, made with the title `No project` the first time it is
+/// The project of the folder [`crate::Workspace::scratch`] names, made with the title `No project` the first time it is
 /// asked for. Refused where the daemon offers no threads without a project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoProject {}
@@ -448,8 +449,8 @@ pub struct SetProjectActions {
     pub actions: Vec<ProjectAction>,
 }
 
-/// Applies in projects whose own defaults name no mode. Told to every list follower with
-/// [`DaemonMessage::NewThreads`].
+/// Applies in projects whose own defaults name no mode. Told on the workspace's stream with
+/// [`WorkspaceUpdate::NewThreads`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetDefaultMode {
     pub mode: RuntimeMode,
@@ -477,13 +478,13 @@ pub struct Organize {
 }
 
 /// Answered with the account's id once the daemon's file of accounts holds the change, which
-/// [`DaemonMessage::Accounts`] tells; refused when nothing changes.
+/// [`WorkspaceUpdate::Accounts`] tells; refused when nothing changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeAccount {
     pub change: AccountChange,
 }
 
-/// Kept on the daemon's machine and told to every list follower with [`DaemonMessage::Writer`]. A writer whose agent
+/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`]. A writer whose agent
 /// cannot write is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetWriter {
@@ -497,8 +498,8 @@ pub struct RegenerateTitle {
     pub thread: ThreadId,
 }
 
-/// Answered with the tasks as they stand; each change after that is told with [`DaemonMessage::Schedules`]. Asking
-/// again on the same connection is answered the same way and follows nothing twice.
+/// Opens the stream of the scheduled tasks, numbered by the daemon's count of their changes: each item is every task as
+/// it then stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedules {}
 

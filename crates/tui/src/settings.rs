@@ -659,13 +659,13 @@ mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, DaemonMessage, RuntimeMode};
+    use lithium_protocol::{ClientMessage, RuntimeMode, WorkspaceUpdate};
 
     #[test]
     fn the_mode_for_new_threads_reaches_the_daemon_and_shows_as_the_daemon_holds_it() {
         let (app, sent) = listing(100, 30, threads());
         in_settings(&app, &["Threads", "Supervised"]);
-        app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
+        app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
         let told = settled(&app);
 
         let modes_sent: Vec<_> = sent
@@ -686,7 +686,7 @@ mod tests {
     fn a_project_with_no_threads_is_removed_from_settings_only_by_ctrl_y_once_its_question_has_shown() {
         let (app, sent) = listing(100, 40, threads());
         let empty = project("/srv/empty");
-        app.proxy().send(DaemonMessage::ProjectListed { project: empty.clone() }).unwrap();
+        app.proxy().send(WorkspaceUpdate::ProjectListed { project: empty.clone() }).unwrap();
         settled(&app);
         in_settings(&app, &["Projects", "Remove project"]);
         let asked = settled(&app);

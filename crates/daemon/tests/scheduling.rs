@@ -1,9 +1,7 @@
 mod client;
 
 use client::{Client, Heard, Run, SocketPath};
-use lithium_protocol::{
-    DaemonMessage, ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduledTask, request,
-};
+use lithium_protocol::{ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduleList, ScheduledTask, request};
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,7 +56,7 @@ async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Sc
 async fn schedules(client: &mut Client) -> Vec<ScheduledTask> {
     loop {
         match client.message().await {
-            Some(Heard::Told(DaemonMessage::Schedules { tasks, .. })) => return tasks,
+            Some(Heard::Schedules(ScheduleList { tasks, .. })) => return tasks,
             Some(_) => {}
             None => panic!("the daemon closed the connection"),
         }
@@ -71,7 +69,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     client::start_daemon(&path, noting(&given));
     let mut client = Client::join(&path.0).await;
     let project = project(&mut client, &path).await;
-    assert!(client.call(request::Schedules {}).await.unwrap().tasks.is_empty());
+    assert!(client.schedules().await.is_empty());
     let run_at = now() + 1_500;
 
     let added = add(&mut client, project, "Look at the build.", Schedule::Once { run_at }).await;
@@ -83,8 +81,7 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     assert_eq!(given.len(), 1, "{given:?}");
     assert_eq!(given[0].0, "Look at the build.");
     assert!(given[0].1 >= run_at, "it ran {} ms before its time", run_at - given[0].1);
-    client.send(request::List {}).await;
-    let Some(Heard::Told(DaemonMessage::List { threads, .. })) = client.message().await else { panic!("no list") };
+    let threads = client.workspace().await.threads;
     assert_eq!(threads.iter().map(|thread| thread.project).collect::<Vec<_>>(), [project]);
 }
 
@@ -95,7 +92,7 @@ fn a_task_is_kept_across_a_restart() {
     let added = run.block_on(async {
         let mut client = Client::join(&path.0).await;
         let project = project(&mut client, &path).await;
-        client.call(request::Schedules {}).await.unwrap();
+        client.schedules().await;
         let schedule = Schedule::FixedTime { time_of_day: "09:30".to_owned(), weekdays: vec![1, 2, 3, 4, 5] };
         add(&mut client, project, "Read the overnight logs.", schedule).await
     });
@@ -104,8 +101,7 @@ fn a_task_is_kept_across_a_restart() {
     let run = Run::start(&path, noting(&given));
     let kept = run.block_on(async {
         let mut client = Client::join(&path.0).await;
-        let listed = tokio::time::timeout(Duration::from_secs(120), client.call(request::Schedules {})).await;
-        listed.unwrap().unwrap().tasks
+        tokio::time::timeout(Duration::from_secs(120), client.schedules()).await.unwrap()
     });
     assert!(run.stop());
 

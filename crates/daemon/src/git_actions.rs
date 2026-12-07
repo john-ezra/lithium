@@ -596,7 +596,6 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
-    use tokio::sync::broadcast;
 
     #[test]
     fn a_feature_branch_takes_a_name_no_branch_has() {
@@ -664,7 +663,7 @@ mod tests {
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let git_runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
-        let (list, _) = broadcast::channel(16);
+        let list = crate::thread::ListSender::new(16);
         let stored = store.create("test", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();
         let agent = Box::new(TestAgent::new(Duration::ZERO));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list, Account::new(false)));

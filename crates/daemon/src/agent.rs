@@ -677,7 +677,6 @@ pub(crate) mod tests {
     use crate::store::tests::TestDirectory;
     use crate::thread::{Changes, SentMessage, Thread};
     use lithium_protocol::SendId;
-    use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
 
     pub(crate) async fn answered_within(
@@ -717,7 +716,7 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let account = Account::new(agent.hears_limits());
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let thread = Thread::start(stored, store, agent, broadcast::channel(1).0, account);
+        let thread = Thread::start(stored, store, agent, crate::thread::ListSender::new(1), account);
         let (_, events) = thread.subscribe().unwrap();
         TestThread { _directory: directory, thread, events }
     }

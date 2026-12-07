@@ -10,7 +10,7 @@ use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, next_request};
-use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
+use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
 use crate::response::{self, Response};
@@ -21,9 +21,9 @@ use crate::unsent::{
 };
 use lithium_protocol::machines::{MachinesRequest, Member, ReachableBy, UnusedCode};
 use lithium_protocol::{
-    Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, DaemonMessage, Defaults, Failure,
-    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId,
-    RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, GitStanding,
+    ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId, RuntimeMode,
+    ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -33,9 +33,11 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use streams::Following;
+pub(crate) use streams::Reading;
 
 mod streams;
 mod threads;
+mod workspace;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -397,16 +399,16 @@ pub enum Notice {
     Changed(Change),
     /// Whatever the connection was asked or sent and had yet to answer or take is in `dropped`.
     Dropped { machine: Machine, disconnected: Disconnected, dropped: DroppedConnection },
-    /// The new connection has been asked for the list, and for each thread followed.
+    /// The new connection has been asked for its workspace, and for each thread followed.
     Reconnected(Machine),
 }
 
 impl Daemons {
     /// `inbox` is the one `transport` tells what it hears.
-    /// `drafts` keeps each thread's draft past the app.
+    /// `drafts` keeps each thread's draft past the app. Each machine whose link is already up is followed from here.
     pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines, drafts: Drafts) -> Self {
         let offers = Offers::default();
-        Self {
+        let mut daemons = Self {
             transport: RefCell::new(transport),
             inbox,
             each: HashMap::new(),
@@ -425,7 +427,11 @@ impl Daemons {
             went: VecDeque::new(),
             reachability: None,
             machines_listed: None,
+        };
+        for machine in daemons.machines.all() {
+            daemons.follow_workspace(machine);
         }
+        daemons
     }
 
     /// Whether the message was handed to the link, which it is not while the link is down.
@@ -520,10 +526,6 @@ impl Daemons {
     /// Anything else is told only as what it changed of the copy, as [`Notice::Changed`], or not at all.
     fn said(&mut self, machine: Machine, line: DaemonLine) -> Option<Notice> {
         let (request, response) = match line {
-            DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => {
-                self.receive(machine, &message);
-                return None;
-            }
             // The library awaits the reply of each request whose reply says anything, and no other.
             DaemonLine::Reply(replied) => {
                 let request = replied.request;
@@ -645,100 +647,6 @@ impl Daemons {
         self.each.entry(machine).or_default()
     }
 
-    fn receive(&mut self, machine: Machine, message: &DaemonMessage) {
-        match message {
-            DaemonMessage::List { agents, choosing, accounts, remembered, projects, threads } => {
-                self.daemon(machine);
-                self.list.change(|list| list.replace(machine, projects, threads));
-                self.changed.push_back(Change::List(machine));
-                self.offer(machine, |offered| {
-                    offered.agent_names.clone_from(agents);
-                    offered.choosing.clone_from(choosing);
-                    offered.remembered.clone_from(remembered);
-                    offered.accounts.clone_from(accounts);
-                });
-                self.ask_repositories(machine);
-            }
-            DaemonMessage::Schedules { tasks, time_zone } => self.told_schedules(machine, tasks, time_zone),
-            DaemonMessage::Accounts { agents, choosing, accounts } => {
-                self.offer(machine, |offered| {
-                    offered.agent_names.clone_from(agents);
-                    offered.choosing.clone_from(choosing);
-                    offered.accounts.clone_from(accounts);
-                });
-            }
-            DaemonMessage::Scratch { folder } => {
-                if self.offered_mut(machine, |offered| std::mem::replace(&mut offered.scratch, folder.clone()))
-                    != *folder
-                {
-                    self.changed.push_back(Change::Scratch(machine));
-                }
-            }
-            DaemonMessage::Writer { writer, writers } => {
-                self.offer(machine, |offered| {
-                    offered.writer = Some(WriterOffer { writer: writer.clone(), writers: writers.clone() })
-                });
-            }
-            DaemonMessage::Remembered { agent, remembered } => {
-                self.offer(machine, |offered| {
-                    offered.remembered.insert(agent.clone(), remembered.clone());
-                    offered.last_agent = Some(agent.clone());
-                });
-            }
-            DaemonMessage::NewThreads { mode, agent } => {
-                self.offer(machine, |offered| (offered.default_mode, offered.last_agent) = (*mode, agent.clone()));
-            }
-            DaemonMessage::Commands { agent, folder, commands } => {
-                self.listed_commands(FolderAt { machine, folder: folder.clone() }, agent.clone(), commands.clone());
-            }
-            DaemonMessage::Listed { thread } => {
-                self.list.change(|list| list.list(machine, thread));
-                self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread.id)));
-            }
-            DaemonMessage::Unlisted { thread } => {
-                self.unlist(machine, *thread);
-            }
-            DaemonMessage::NotLoaded { threads } => {
-                self.list.change(|list| list.not_loaded(machine, threads));
-                self.changed.push_back(Change::NotLoaded(machine));
-            }
-            DaemonMessage::ProjectListed { project } => {
-                self.list_project(machine, project);
-                self.ask_repositories(machine);
-            }
-            DaemonMessage::ProjectUnlisted { project } => {
-                self.unlist_project(machine, *project);
-            }
-            // Of another machine's daemon's pairings, which this one has no say in.
-            DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
-                let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
-                let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
-                // A link that gave up is tried again each time the group is listed.
-                let refused = self.machines.all().into_iter().filter(|machine| {
-                    *machine != Machine::HERE
-                        && !gone.iter().any(|gone| gone.machine == *machine)
-                        && self.down(*machine).is_some_and(|down| !down.retrying)
-                });
-                let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
-                for (machine, name) in came.into_iter().chain(refused) {
-                    self.transport.get_mut().link(machine, &name);
-                }
-                self.changed.extend(gone.iter().map(|gone| Change::Went(gone.machine)));
-                self.went.extend(gone);
-                let DaemonMessage::Machines { members, dialed_at, codes } = message else { unreachable!() };
-                let listed =
-                    MachinesListed { members: members.clone(), dialed_at: dialed_at.clone(), codes: codes.clone() };
-                self.machines_listed = Some(listed);
-                self.changed.push_back(Change::Group);
-            }
-            DaemonMessage::Reachability { by, listening } if machine == Machine::HERE => {
-                self.reachability = Some(Reachability { by: *by, listening: listening.clone() });
-                self.changed.push_back(Change::Reachability);
-            }
-            _ => {}
-        }
-    }
-
     pub(crate) fn listed_models(&mut self, machine: Machine, agent: String, models: ModelList) {
         self.models.listed(machine, agent.clone(), models);
         self.changed.push_back(Change::Models { machine, agent });
@@ -770,7 +678,7 @@ impl Daemons {
         self.changed.push_back(Change::Project(ProjectAt::new(machine, project.id)));
     }
 
-    /// Told as a change whether or not it was listed, as every message the list is told is.
+    /// Told as a change whether or not it was listed, as every change the workspace's stream says is.
     pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
         self.list.change(|list| list.unlist(machine, thread));
         self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread)));
@@ -870,13 +778,13 @@ impl Daemons {
         self.ask_starting(machine, message);
     }
 
-    /// The new connection is asked for the list.
+    /// The new connection follows the workspace.
     fn reconnected(&mut self, machine: Machine) {
         self.transport.get_mut().reconnected(machine);
         if let Some(daemon) = self.each.get_mut(&machine) {
             daemon.down = None;
         }
-        self.send(machine, request::List {});
+        self.follow_workspace(machine);
     }
 
     /// As [`ThreadCopy::read`].
@@ -1552,7 +1460,7 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
-    /// Told as a change whether or not it was taken, as every one the list is told is.
+    /// Told as a change whether or not it was taken, as every change the workspace's stream says is.
     fn ask_repositories(&self, machine: Machine) {
         let listed = move |daemons: &mut Daemons, ticket, listed: Result<Vec<ProjectRepository>, Failure>| {
             daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default());

@@ -40,7 +40,7 @@ pub(super) struct Starting {
     pub(super) start: Start,
 }
 
-/// What a thread's stream says: the thread as it stands, then each of its events.
+/// What a thread's stream says: the thread as it stands, then each of its events, numbered by the thread's count.
 pub(super) struct ThreadFeed {
     thread: Arc<Thread>,
     first: Option<Snapshot>,
@@ -54,17 +54,17 @@ impl ThreadFeed {
     }
 }
 
-impl Source<ThreadUpdate, ()> for ThreadFeed {
-    async fn next(&mut self) -> Streamed<ThreadUpdate, ()> {
+impl Source<(u64, ThreadUpdate), ()> for ThreadFeed {
+    async fn next(&mut self) -> Streamed<(u64, ThreadUpdate), ()> {
         if let Some(thread) = self.first.take() {
-            return Streamed::Item(ThreadUpdate::Snapshot { thread: Box::new(thread) });
+            return Streamed::Item((self.events.count(), ThreadUpdate::Snapshot { thread: Box::new(thread) }));
         }
-        match self.events.recv().await {
-            Ok(event) => Streamed::Item(ThreadUpdate::Event { event }),
+        match self.events.numbered().await {
+            Ok((number, event)) => Streamed::Item((number, ThreadUpdate::Event { event })),
             Err(RecvError::Lagged(_)) => match self.thread.subscribe() {
                 Some((thread, events)) => {
                     self.events = events;
-                    Streamed::Item(ThreadUpdate::Snapshot { thread: Box::new(thread) })
+                    Streamed::Item((self.events.count(), ThreadUpdate::Snapshot { thread: Box::new(thread) }))
                 }
                 None => Streamed::End(Ended::Deleted),
             },

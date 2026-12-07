@@ -113,7 +113,7 @@ impl Projects {
             return Err(error);
         }
         for project in made {
-            let _ = self.list.send(ListChange::Project(project));
+            self.list.send(ListChange::Project(project));
         }
         Ok(found)
     }
@@ -146,7 +146,7 @@ impl Projects {
                 return Err(format!("the daemon cannot keep the new name: {error}"));
             }
             let project = held.projects[at].clone();
-            let _ = projects.list.send(ListChange::Project(project.clone()));
+            projects.list.send(ListChange::Project(project.clone()));
             Ok(project)
         })
         .await
@@ -164,7 +164,7 @@ impl Projects {
                 return Err(format!("the daemon cannot keep the project's defaults: {error}"));
             }
             let project = held.projects[at].clone();
-            let _ = projects.list.send(ListChange::Project(project.clone()));
+            projects.list.send(ListChange::Project(project.clone()));
             Ok(project)
         })
         .await
@@ -194,7 +194,7 @@ impl Projects {
                 return Err(format!("the daemon cannot keep the project's actions: {error}"));
             }
             let project = held.projects[at].clone();
-            let _ = projects.list.send(ListChange::Project(project.clone()));
+            projects.list.send(ListChange::Project(project.clone()));
             Ok(project)
         })
         .await
@@ -221,7 +221,7 @@ impl Projects {
         project.active = Some(now().max(project.active.unwrap_or(0)));
         let project = project.clone();
         let _ = self.write(&held);
-        let _ = self.list.send(ListChange::Project(project));
+        self.list.send(ListChange::Project(project));
     }
 
     pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<(), String> {
@@ -235,7 +235,7 @@ impl Projects {
                 held.projects.insert(at, project);
                 return Err(format!("the daemon cannot keep the project's removal: {error}"));
             }
-            let _ = projects.list.send(ListChange::ProjectGone(id));
+            projects.list.send(ListChange::ProjectGone(id));
             Ok(())
         })
         .await
@@ -329,7 +329,6 @@ pub(crate) fn home_of(folder: &str, worktree: Option<&Worktree>, git: &Git) -> S
 mod tests {
     use super::*;
     use crate::store::tests::TestDirectory;
-    use tokio::sync::broadcast;
 
     #[test]
     fn a_file_kept_before_projects_had_times_loads_and_keeps_their_activity_from_then() {
@@ -337,7 +336,7 @@ mod tests {
         let path = directory.beside("projects.json");
         let earlier = r#"{"version":1,"next":3,"projects":[{"id":2,"title":"site","folder":"/srv/site"}]}"#;
         std::fs::write(&path, earlier).unwrap();
-        let (list, _) = broadcast::channel(4);
+        let list = ListSender::new(4);
 
         let projects = Projects::open(path.clone(), list.clone()).unwrap();
         let loaded = projects.get(ProjectId(2)).unwrap();

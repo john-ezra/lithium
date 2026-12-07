@@ -10,11 +10,11 @@ use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Each kind of request the daemon replies to once, by its place in [`each_request`]. A kind added fails to compile
-/// here until it is placed, and the test fails until it is asked.
-fn kind(asked: &ClientMessage) -> Option<usize> {
+/// Each kind of request, by its place in [`each_request`]. A kind added fails to compile here until it is placed, and
+/// the test fails until it is asked.
+fn kind(asked: &ClientMessage) -> usize {
     use ClientMessage as M;
-    Some(match asked {
+    match asked {
         M::Start(_) => 0,
         M::Open(_) => 1,
         M::Fork(_) => 2,
@@ -73,12 +73,12 @@ fn kind(asked: &ClientMessage) -> Option<usize> {
         M::GitAct(_) => 55,
         M::OpenTerminal(_) => 56,
         M::FollowTerminal(_) => 57,
-        // Answered as it goes, by as many answers as what it follows comes to.
-        M::List(_) => return None,
-    })
+        M::Workspace(_) => 58,
+        M::Group(_) => 59,
+    }
 }
 
-const KINDS: usize = 58;
+const KINDS: usize = 60;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -177,16 +177,18 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::GitAct { thread, act: GitAct::Pull }.into(),
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
+        request::Workspace {}.into(),
+        request::Group {}.into(),
     ]
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_request_but_the_one_answered_as_it_goes_is_replied_to_exactly_once() {
+async fn every_request_is_replied_to_exactly_once() {
     let path = SocketPath::new();
     start_daemon(&path, Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO))));
     let mut client = Client::join(&path.0).await;
     let asked = each_request(&temp_folder());
-    let mut placed: Vec<usize> = asked.iter().map(|asked| kind(asked).expect("answered as it goes")).collect();
+    let mut placed: Vec<usize> = asked.iter().map(kind).collect();
     placed.sort_unstable();
     assert_eq!(placed, (0..KINDS).collect::<Vec<_>>(), "not each kind is asked, once");
 
@@ -214,8 +216,7 @@ async fn every_request_but_the_one_answered_as_it_goes_is_replied_to_exactly_onc
                 unreplied.remove(&reply.request);
                 *replied.entry(reply.request).or_default() += 1;
             }
-            DaemonLine::Answer { request, message } => panic!("{request:?} was answered as it goes: {message:?}"),
-            DaemonLine::Stream { .. } | DaemonLine::Told(_) => {}
+            DaemonLine::Stream { .. } => {}
         }
     }
 

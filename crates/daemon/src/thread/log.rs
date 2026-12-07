@@ -25,6 +25,9 @@ pub(super) struct Log {
     journal: Journal,
     /// `None` once the thread is deleted, which ends the events of each follower.
     followers: Option<Followers>,
+    /// Of the changes told while the daemon runs, so that each has the same number on every connection's stream of the
+    /// thread, known as it is made.
+    count: u64,
     /// As last sent to `list`.
     summary: ThreadSummary,
     list: ListSender,
@@ -111,10 +114,10 @@ impl Log {
         list: ListSender,
     ) -> Self {
         let summary = ThreadSummary { active: activity.sent_or_made(), ..thread.summary() };
-        // No one following the list is not a failure.
-        let _ = list.send(ListChange::Listed(summary.clone()));
+        list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
-        Self { thread, resting: rested, rests: 0, next_item, journal, followers, summary, list, activity, kept }
+        let (rests, count) = (0, 0);
+        Self { thread, resting: rested, rests, next_item, journal, followers, count, summary, list, activity, kept }
     }
 
     /// Its conversation may be set aside, as [`Snapshot::rest`] says, until [`Self::bring_back`] has it.
@@ -192,6 +195,7 @@ impl Log {
         if self.followers.is_none() {
             return;
         }
+        self.count += 1;
         self.thread.apply(&event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
@@ -212,7 +216,7 @@ impl Log {
         {
             self.summary = ThreadSummary { active: self.activity.sent_or_made(), ..thread.summary() };
             // Before the thread's followers, any of whom may change another thread the moment they hear of this.
-            let _ = self.list.send(ListChange::Listed(self.summary.clone()));
+            self.list.send(ListChange::Listed(self.summary.clone()));
         }
         if let Some(followers) = &self.followers {
             followers.tell(event);
@@ -228,6 +232,11 @@ impl Log {
     pub(super) fn keep(&mut self, kept: &str) {
         self.journal.keep(kept);
         self.kept = Some(kept.to_owned());
+    }
+
+    /// Of the changes told so far, the last of which a follower that follows now has seen.
+    pub(super) fn count(&self) -> u64 {
+        self.count
     }
 
     /// `None` once the thread is deleted.
@@ -296,7 +305,7 @@ impl Log {
             return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
         }
         store.delete(self.thread.id, &self.journal)?;
-        let _ = self.list.send(ListChange::Unlisted(self.thread.id));
+        self.list.send(ListChange::Unlisted(self.thread.id));
         self.followers = None;
         Ok(())
     }

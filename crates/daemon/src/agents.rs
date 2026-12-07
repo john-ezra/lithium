@@ -3,7 +3,7 @@
 
 use crate::accounts::{LaunchSetup, Provider, ProviderParts};
 use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
-use crate::thread::{ListChange, ListSender};
+use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
 use lithium_protocol::{CommandList, Model, ModelList};
@@ -307,7 +307,7 @@ async fn tell_commands(
     agent: String,
     commander: Commander,
     mut changed: broadcast::Receiver<PathBuf>,
-    list: broadcast::WeakSender<ListChange>,
+    list: WeakListSender,
 ) {
     loop {
         let folder = match changed.recv().await {
@@ -318,6 +318,6 @@ async fn tell_commands(
         let Some(named) = folder.to_str().map(str::to_owned) else { continue };
         let commands = commander(&folder).await;
         let Some(list) = list.upgrade() else { return };
-        let _ = list.send(ListChange::Commands(agent.clone(), named, commands));
+        list.send(ListChange::Commands(agent.clone(), named, commands));
     }
 }

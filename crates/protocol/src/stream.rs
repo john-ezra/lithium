@@ -1,17 +1,26 @@
 //! What keeps arriving after a request: a stream, named by the request that opened it. The request is a [`Call`] like
 //! any other, replied to once, with nothing on success; only then come the stream's items, the first of them what the
-//! stream opens on, each numbered one more than the last, and at last its end, after which nothing more comes of it.
-//! Only a [`Streamer`], which only the request itself gives, makes a stream's lines, so the items a stream carries are
-//! of the type its request names, and its end is made once.
+//! stream opens on, and at last its end, after which nothing more comes of it. Only a [`Streamer`], which only the
+//! request itself gives, makes a stream's lines, so the items a stream carries are of the type its request names, and
+//! its end is made once.
+//!
+//! A stream is numbered one of two ways. One that counts its own items numbers the first 1 and each after one more.
+//! One that follows something the daemon counts the changes of, such as a thread or the workspace, numbers each item as
+//! that count stands, the same on every connection, so that a number names a point in what it follows: it opens on the
+//! whole of it as it stands, at the count it was read at, and each change after is one more. Only an item that restates
+//! the whole may skip ahead, as one sent in place of changes a connection fell too far behind for does, so a change
+//! that goes missing is always noticed.
 
 use crate::{Call, DaemonLine, Failure, RequestId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 /// A request that opens a stream.
 pub trait Subscription: Call<Reply = ()> {
+    /// [`Sourced`] where the stream is numbered by what it follows.
     type Item: Serialize + DeserializeOwned;
     /// What a stream that comes to its own end came to: `()` where it says nothing.
     type Outcome: Serialize + DeserializeOwned;
@@ -20,6 +29,12 @@ pub trait Subscription: Call<Reply = ()> {
     fn streamer(&self, request: RequestId) -> Streamer<Self::Item, Self::Outcome> {
         Streamer { stream: request, number: 0, carries: PhantomData }
     }
+}
+
+/// An item of a stream numbered by what it follows.
+pub trait Sourced {
+    /// Whether it restates the whole of what the stream follows, in place of everything before it.
+    fn whole(&self) -> bool;
 }
 
 /// Numbers each item of one stream, and ends it.
@@ -31,9 +46,27 @@ pub struct Streamer<I, O> {
 }
 
 impl<I: Serialize, O: Serialize> Streamer<I, O> {
+    /// Of a stream that counts its own items.
     pub fn item(&mut self, item: &I) -> DaemonLine {
         self.number += 1;
         let line = StreamLine::Item { number: self.number, value: raw(item) };
+        DaemonLine::Stream { stream: self.stream, line }
+    }
+
+    /// Of a stream numbered by what it follows: `number` is where the item stands in it.
+    pub fn at(&mut self, number: u64, item: &I) -> DaemonLine
+    where
+        I: Sourced,
+    {
+        let value = raw(item);
+        let line = if item.whole() {
+            debug_assert!(number >= self.number, "a stream went back from {} to {number}", self.number);
+            StreamLine::Whole { number, value }
+        } else {
+            debug_assert_eq!(number, self.number + 1, "a stream skipped a change");
+            StreamLine::Item { number, value }
+        };
+        self.number = number;
         DaemonLine::Stream { stream: self.stream, line }
     }
 
@@ -60,20 +93,65 @@ fn raw(value: &impl Serialize) -> Box<RawValue> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamLine {
-    /// The first is numbered 1.
+    /// Numbered one more than the item before it, or 1 where none came before.
     Item {
+        number: u64,
+        value: Box<RawValue>,
+    },
+    /// The whole of what the stream follows, as it stands at `number`, which is never short of the item before it.
+    Whole {
         number: u64,
         value: Box<RawValue>,
     },
     End(End),
 }
 
+/// Of each stream a connection carries, the number of its last item. An item that cannot follow it means a line was
+/// lost, which would leave what the stream keeps up to date silently wrong, so the reader gives up the connection and
+/// the next one opens each stream afresh.
+#[derive(Default)]
+pub struct StreamNumbers(HashMap<RequestId, u64>);
+
+impl StreamNumbers {
+    /// Says why where the line cannot follow what came before it on its stream.
+    pub fn check(&mut self, line: &DaemonLine) -> Result<(), String> {
+        let DaemonLine::Stream { stream, line } = line else { return Ok(()) };
+        line.follows(self.0.get(stream).copied().unwrap_or(0))?;
+        match line.number() {
+            Some(number) => _ = self.0.insert(*stream, number),
+            None => _ = self.0.remove(stream),
+        }
+        Ok(())
+    }
+}
+
 impl StreamLine {
     /// An item that is not an `I` is a failure of the daemon's.
     pub fn read<I: DeserializeOwned, O: DeserializeOwned>(&self) -> Result<Streamed<I, O>, Failure> {
         match self {
-            Self::Item { value, .. } => read(value).map(Streamed::Item),
+            Self::Item { value, .. } | Self::Whole { value, .. } => read(value).map(Streamed::Item),
             Self::End(end) => Ok(Streamed::End(end.read())),
+        }
+    }
+
+    /// `None` of the end.
+    pub fn number(&self) -> Option<u64> {
+        match *self {
+            Self::Item { number, .. } | Self::Whole { number, .. } => Some(number),
+            Self::End(_) => None,
+        }
+    }
+
+    /// Whether it may come after the item numbered `last`, where `0` is none; one that may not says a line was lost.
+    pub fn follows(&self, last: u64) -> Result<(), String> {
+        match *self {
+            Self::Item { number, .. } if number != last + 1 => {
+                Err(format!("the daemon skipped part of a stream: its item {number} came after {last}"))
+            }
+            Self::Whole { number, .. } if number < last => {
+                Err(format!("the daemon went back in a stream: its item {number} came after {last}"))
+            }
+            _ => Ok(()),
         }
     }
 }

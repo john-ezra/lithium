@@ -2945,7 +2945,7 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::request;
     use lithium_protocol::{
-        ClientMessage, DaemonMessage, Deleted, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts,
+        ClientMessage, Deleted, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts, WorkspaceUpdate,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -3012,7 +3012,7 @@ mod tests {
         app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
         app.proxy().send(listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking))).unwrap();
         let site = Project { active: Some(1), ..project("/srv/site") };
-        app.proxy().send(DaemonMessage::ProjectListed { project: site }).unwrap();
+        app.proxy().send(WorkspaceUpdate::ProjectListed { project: site }).unwrap();
         let changed = settled(&app);
 
         let expected = [
@@ -3216,11 +3216,11 @@ mod tests {
     #[test]
     fn a_thread_deleted_leaves_the_list_and_a_confirmation_that_cannot_be_carried_out_says_why() {
         let (app, sent) = confirming(80, 24);
-        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(4) }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
         let unlisted = settled(&app);
         app.press("down");
         app.press("d");
-        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(1) }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(1) }).unwrap();
         let before = settled(&app);
         app.press("down");
         app.press("d");
@@ -3383,9 +3383,9 @@ mod tests {
         app.press("ctrl+y");
         let id = project_of(PROJECT);
         for thread in [4, 2, 1] {
-            app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(thread) }).unwrap();
+            app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }).unwrap();
         }
-        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        app.proxy().send(WorkspaceUpdate::ProjectUnlisted { project: id }).unwrap();
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
         let removed = settled(&app);
 
