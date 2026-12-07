@@ -57,7 +57,7 @@ use lithium_client::unsent::{DraftOf, EditTakenUp};
 use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, GitStanding, ItemId, Project, Reply, Selection,
-    SendId, Task, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState, ThreadSummary,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
@@ -924,39 +924,8 @@ impl Screen {
             | DaemonMessage::Linear { .. }
             | DaemonMessage::Found { .. }
             | DaemonMessage::ScheduleActed { .. }
-            | DaemonMessage::Schedules { .. } => {}
-            DaemonMessage::Event { thread, event }
-                if let Some(conversation) = self.conversation_of(ThreadAt::new(machine, *thread)) =>
-            {
-                conversation.borrow_mut().apply(app, event);
-                if let ThreadEvent::Rewound { message } = event {
-                    self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
-                }
-                self.follow_edit(app);
-                self.answer_taken(app, ThreadAt::new(machine, *thread), event);
-                self.marks.page(app);
-                let (took, _) = self.lend_panes(app, |companions, around| companions.event(app, event, around));
-                for companion in took {
-                    self.marks.pane(app, companion);
-                }
-                if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event
-                    && self.stack().dialog() == Some(DialogKind::Issues)
-                {
-                    self.marks.over(app);
-                }
-            }
-            DaemonMessage::Event { thread, event } => {
-                let id = ThreadAt::new(machine, *thread);
-                if let Some(conversation) = self.child(id) {
-                    conversation.borrow_mut().apply(app, event);
-                    self.answer_taken(app, id, event);
-                    self.show_typed(app);
-                    self.marks.pane(app, Companion::Child(id));
-                }
-                if let ThreadEvent::Rewound { message } = event {
-                    self.rewound(app, ThreadAt::new(machine, *thread), *message, None);
-                }
-            }
+            | DaemonMessage::Schedules { .. }
+            | DaemonMessage::Event { .. } => {}
             DaemonMessage::List { projects, threads, .. } => {
                 if machine == self.on {
                     self.ask_head();
@@ -2005,6 +1974,9 @@ impl Screen {
             .collect();
         for instance in every {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
+        }
+        if let &Change::Thread { at, change } = change {
+            self.thread_changed(app, at, change);
         }
         self.catch_up(app, true);
     }
@@ -4373,14 +4345,34 @@ impl Screen {
         self.follow_menu(app, false);
     }
 
+    /// What a thread's change does beyond what its views draw, which spans the boxes and the drafts: a rewind gives its
+    /// message back though nothing shows the thread, a waiting message being edited that went is let go, words taken as
+    /// an answer leave the box, and a child's change may ask on its parent's page with what is typed there.
+    fn thread_changed(&mut self, app: &App, at: ThreadAt, change: ThreadChange) {
+        if let ThreadChange::Rewound(message) = change {
+            self.rewound(app, at, message, None);
+        }
+        let (page, child) = (self.conversation_of(at).is_some(), self.child(at).is_some());
+        if page {
+            self.follow_edit(app);
+        }
+        if page || child {
+            self.answer_taken(app, at, change);
+        }
+        if child && !page {
+            self.show_typed(app);
+        }
+    }
+
     /// Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an answer refused
     /// loses nothing typed. What is attached waits for a message, which an answer is not.
-    fn answer_taken(&mut self, app: &App, id: ThreadAt, event: &ThreadEvent) {
-        let (ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
-        | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. }) = event
-        else {
-            return;
-        };
+    fn answer_taken(&mut self, app: &App, id: ThreadAt, change: ThreadChange) {
+        let ThreadChange::Answered(item) = change else { return };
+        let Some(thread) = self.daemons.thread(id) else { return };
+        let Some(item) = thread.items.iter().find(|held| held.id == item) else { return };
+        let answer = item.request.as_ref().and_then(|request| request.answer.as_ref());
+        let reply = item.questions.as_ref().and_then(|questions| questions.replies.last());
+        let ((Some(Answer::DenyWith(words)), _) | (_, Some(Reply::Wrote(words)))) = (answer, reply) else { return };
         let of = DraftOf::Thread(id);
         if self.box_on_screen(id) && self.daemons.unsent().draft(of).shown() == *words {
             self.daemons.type_into(of, String::new());

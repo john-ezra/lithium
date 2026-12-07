@@ -521,11 +521,15 @@ impl Daemons {
         Ok(Ticket::of(machine, request))
     }
 
-    /// Applied, and told as a [`Response`] where it answers a command whose answers are read.
-    /// `None` where it is told only as the changes it made.
+    /// Applied, and told as a [`Response`] where it answers a command whose answers are read. An event of a thread is
+    /// told only as what it changed of the copy of a thread followed, as [`Notice::Changed`], and so is any other
+    /// message [`told_as_changes`] that answers no ticket. `None` where it is told only as changes.
     fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Option<Notice> {
         let read = request.map(|request| (request, self.reads(machine, request)));
         let (told, outcome) = (self.changed.len(), self.receive(machine, request, &message));
+        if let DaemonMessage::Event { .. } = message {
+            return None;
+        }
         let message = Box::new(message);
         let Some((request, read)) = read.filter(|(_, read)| *read != Read::Not) else {
             if matches!(outcome, ReceiveOutcome::Nothing) && told_as_changes(&message) {
