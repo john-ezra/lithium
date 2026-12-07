@@ -49,48 +49,46 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::AddProject(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                Replying::run(reply, async move { projects.add(asked.folder).await.map_err(Failure::refused) })
+                Replying::run(reply, async move { listed(projects.add(asked.folder).await) })
             }
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {
-                    daemon.scratch().project(daemon.git(), daemon.projects()).await.map_err(Failure::refused)
+                    let made = daemon.scratch().project(daemon.git(), daemon.projects()).await;
+                    listed(made.map(|(project, at)| (project.id, at)))
                 })
             }
             ClientMessage::ProjectFromThread(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
-                Replying::run(
-                    reply,
-                    async move { daemon.project_from_thread(asked.thread).await.map_err(Failure::refused) },
-                )
+                Replying::run(reply, async move {
+                    done_at(daemon.project_from_thread(asked.thread).await.map_err(Failure::refused))
+                })
             }
             ClientMessage::RenameProject(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
                 let request::RenameProject { project, title } = asked;
-                Replying::run(reply, async move { projects.rename(project, title).await.map_err(Failure::refused) })
+                Replying::run(reply, async move { listed(projects.rename(project, title).await.map(|at| ((), at))) })
             }
             ClientMessage::SetProjectDefaults(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
                 let request::SetProjectDefaults { project, defaults } = asked;
-                Replying::run(
-                    reply,
-                    async move { projects.set_defaults(project, defaults).await.map_err(Failure::refused) },
-                )
+                Replying::run(reply, async move {
+                    listed(projects.set_defaults(project, defaults).await.map(|at| ((), at)))
+                })
             }
             ClientMessage::SetProjectActions(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
                 let request::SetProjectActions { project, actions } = asked;
                 Replying::run(
                     reply,
-                    async move { projects.set_actions(project, actions).await.map_err(Failure::refused) },
+                    async move { listed(projects.set_actions(project, actions).await.map(|at| ((), at))) },
                 )
             }
             ClientMessage::RemoveProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
-                Replying::run(
-                    reply,
-                    async move { daemon.remove_project(asked.project).await.map_err(Failure::refused) },
-                )
+                Replying::run(reply, async move {
+                    done_at(daemon.remove_project(asked.project).await.map_err(Failure::refused))
+                })
             }
 
             ClientMessage::Open(asked) => {
@@ -245,11 +243,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     .writes(&agent)
                     .then(|| daemon.remembered().set_writer(asked.writer, daemon.agents()));
                 let set = set.ok_or_else(|| Failure::refused(format!("{agent} does not write")));
-                Replying::Now(reply.reply(set.map(drop)))
+                Replying::Now(reply.reply(done(set.map(|set| ((), workspace(set))))))
             }
             ClientMessage::SetDefaultMode(asked) => {
-                daemon.remembered().set_default_mode(asked.mode);
-                Replying::Now(asked.replier(request).reply(Ok(())))
+                let set = daemon.remembered().set_default_mode(asked.mode);
+                Replying::Now(asked.replier(request).reply((Ok(()), workspace(set))))
             }
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);
@@ -259,7 +257,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::ChangeAccount(asked) => {
                 let reply = asked.replier(request);
                 let changed = daemon.accounts().change(daemon.agents(), daemon.remembered(), asked.change);
-                Replying::Now(reply.reply(changed.map_err(Failure::refused)))
+                Replying::Now(reply.reply(listed(changed.map(|(_, at)| ((), at)))))
             }
 
             ClientMessage::StopSubagent(asked) => {
@@ -384,7 +382,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Schedule(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {
-                    crate::schedules::act(&daemon, asked.act).await.map_err(Failure::refused)
+                    done_at(crate::schedules::act(&daemon, asked.act).await.map_err(Failure::refused))
                 })
             }
             // A commit or a push cut off part way would leave the repository as no one asked.
@@ -478,4 +476,14 @@ fn done<T>(outcome: Result<(T, At), Failure>) -> (Result<T, Failure>, At) {
 /// Of one whose answer only says it was done.
 fn done_at(outcome: Result<At, Failure>) -> (Result<(), Failure>, At) {
     done(outcome.map(|at| ((), at)))
+}
+
+/// Of one that changed the workspace alone, at the number given.
+fn listed<T>(outcome: Result<(T, u64), String>) -> (Result<T, Failure>, At) {
+    done(outcome.map(|(value, at)| (value, At::of(Source::Workspace, at))).map_err(Failure::refused))
+}
+
+/// The workspace at the number of its change, where there was one.
+fn workspace(changed: Option<u64>) -> At {
+    changed.map(|at| At::of(Source::Workspace, at)).unwrap_or_default()
 }

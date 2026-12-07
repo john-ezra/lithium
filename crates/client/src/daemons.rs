@@ -237,10 +237,10 @@ type Reader = Box<dyn FnOnce(&mut Daemons, Ticket, Replied) -> Option<Response>>
 enum Awaited {
     /// The reply to a call, which the reader reads.
     Call(Reader),
-    /// A switch, answered by where the folder then stands, with the name the branch shows by until then.
+    /// A switch of the folder to the branch, answered by where the folder then stands.
     Switch {
         folder: String,
-        shown: String,
+        branch: String,
     },
     /// The page asks again only once this is replied to.
     Head(String),
@@ -615,8 +615,7 @@ impl Daemons {
                 Ok(()) => response::thread::ThreadResponse::Rewound,
                 Err(refused) => response::thread::ThreadResponse::NotRewound(refused.message),
             })),
-            Awaited::Removing(project) => Some(response::read(replied.read::<()>(), |()| {
-                self.unlist_project(machine, project);
+            Awaited::Removing(_) => Some(response::read(replied.read::<()>(), |()| {
                 Response::Project(response::project::ProjectResponse::Removed)
             })),
             // The folder no longer shows as switching, and where it stands is its head, as a refused switch moves
@@ -1525,13 +1524,9 @@ impl Daemons {
         }
     }
 
-    /// Whether the daemon was told.
+    /// Whether the daemon was told. The offers hold the mode once it tells it.
     pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
-        let told = self.up(machine) && self.send(machine, request::SetDefaultMode { mode });
-        if told {
-            self.offer(machine, |offered| offered.default_mode = mode);
-        }
-        told
+        self.up(machine) && self.send(machine, request::SetDefaultMode { mode })
     }
 
     pub fn head(&self, machine: Machine, folder: &str) -> Option<GitStanding> {
@@ -1560,12 +1555,20 @@ impl Daemons {
         self.await_answer(machine, request::Branches { folder: folder.clone() }.into(), Awaited::Branches(folder));
     }
 
-    /// The branch the folder is moving to, by the name it shows by until the daemon answers.
+    /// The branch the folder is moving to, until the daemon answers: of a remote branch, the local one it takes.
     pub fn switching(&self, machine: Machine, folder: &str) -> Option<String> {
-        self.asked.borrow().get(&machine)?.values().find_map(|asked| match &asked.awaited {
-            Awaited::Switch { folder: switching, shown } if switching == folder => Some(shown.clone()),
+        let asked = self.asked.borrow();
+        let branch = asked.get(&machine)?.values().find_map(|asked| match &asked.awaited {
+            Awaited::Switch { folder: switching, branch } if switching == folder => Some(branch),
             _ => None,
-        })
+        })?;
+        let local = match self.branches(machine, folder) {
+            Some(BranchList::Listed { branches }) => {
+                branches.iter().find(|listed| listed.name == *branch).map(|listed| listed.local_name().to_owned())
+            }
+            _ => None,
+        };
+        Some(local.unwrap_or_else(|| branch.clone()))
     }
 
     /// The project shows as being removed until the daemon replies, which is told under the ticket.
@@ -1582,7 +1585,7 @@ impl Daemons {
     }
 
     /// Moves the folder's checkout to `branch`, or with `create` to a new branch of that name at its commit. The
-    /// folder shows as switching to `shown` until the daemon answers, which it does under the ticket once the switch is
+    /// folder shows as switching to it until the daemon answers, which it does under the ticket once the switch is
     /// done or refused, its head having changed with it. If the connection ends first, the folder no longer shows as
     /// switching and the ticket is among those [`DroppedConnection`] says go unanswered.
     pub fn switch(
@@ -1590,11 +1593,10 @@ impl Daemons {
         machine: Machine,
         folder: String,
         branch: String,
-        shown: String,
         create: bool,
     ) -> Result<Ticket, NotSent> {
-        let switch = request::Switch { folder: folder.clone(), branch, create }.into();
-        let request = self.await_told(machine, switch, Awaited::Switch { folder, shown }).ok_or(NotSent::Down)?;
+        let switch = request::Switch { folder: folder.clone(), branch: branch.clone(), create }.into();
+        let request = self.await_told(machine, switch, Awaited::Switch { folder, branch }).ok_or(NotSent::Down)?;
         Ok(Ticket::of(machine, request))
     }
 }

@@ -7535,8 +7535,7 @@ mod tests {
         app.type_text(" two");
         app.press("enter");
         let renamed = sent.borrow().last().cloned();
-        let web = Project { title: "web two".to_owned(), ..project("/Users/b/web") };
-        let said = replying(|asked| matches!(asked, ClientMessage::RenameProject(_)), Ok(web));
+        let said = replying(|asked| matches!(asked, ClientMessage::RenameProject(_)), Ok(()));
         app.proxy().send(FromMachine { machine: b, said }).unwrap();
         choose(&app, "Fix the site");
         app.press("enter");

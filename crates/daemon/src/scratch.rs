@@ -50,8 +50,9 @@ impl Scratch {
         resolved(&self.home.scratch()).into_os_string().into_string().map_err(|_| unavailable())
     }
 
-    /// The project of the threads without one, its folder made where it is not there.
-    pub(crate) async fn project(&self, git: &Git, projects: &Arc<Projects>) -> Result<Project, String> {
+    /// The project of the threads without one, its folder made where it is not there, with the list's number that
+    /// holds it.
+    pub(crate) async fn project(&self, git: &Git, projects: &Arc<Projects>) -> Result<(Project, u64), String> {
         let folder = self.folder(git).await?;
         let projects = projects.clone();
         let found = tokio::task::spawn_blocking(move || {

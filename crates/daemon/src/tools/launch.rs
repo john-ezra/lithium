@@ -83,7 +83,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             // The project's folder is the scratch folder, a start in which the daemon gives a folder of its own.
             true => {
                 let made = caller.daemon.scratch().project(caller.daemon.git(), caller.daemon.projects()).await;
-                made.map_err(|message| Failure { code: "orchestration_error", message })?.folder
+                made.map_err(|message| Failure { code: "orchestration_error", message })?.0.folder
             }
             false => {
                 let project = project.unwrap_or_else(|| parent.project());

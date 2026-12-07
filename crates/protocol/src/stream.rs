@@ -229,10 +229,11 @@ pub struct Point {
     pub number: u64,
 }
 
-/// Where a request's change took effect: each source it changed before its reply, at a number no earlier than its own
-/// last change there and no later than that source's count as the reply is made, so that a copy that has folded each
-/// number in holds everything the request changed. A thread's change that changes its summary changes the workspace's
-/// list too, so it names both. What the request sets going and changes after its reply is not named.
+/// Where a request's change took effect: each source it changed before its reply, or holding what its answer names,
+/// at a number no earlier than its own last change there, or the change that made what it names, and no later than
+/// that source's count as the reply is made, so that a copy that has folded each number in holds everything the
+/// request changed or named. A thread's change that changes its summary changes the workspace's list too, so it names
+/// both. What the request sets going and changes after its reply is not named.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct At(Vec<Point>);

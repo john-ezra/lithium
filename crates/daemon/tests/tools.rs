@@ -605,6 +605,7 @@ async fn paired_with(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
+    let project = Client::project(&far.0, project).await;
     (claude, there, project)
 }
 
@@ -642,7 +643,7 @@ async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_whi
     let (_client, _thread) = sent(&here.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&here).await);
     bridge.initialize().await;
-    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "test"});
+    let target = json!({"environmentId": "Mac mini", "projectId": project.0, "agent": "test"});
     let task = json!({"task": "Say hello.", "target": target});
     let call = json!({"name": "environment_links", "arguments": {}});
     let listed = |answer: Value| {
@@ -904,6 +905,7 @@ async fn a_thread_an_agent_launches_without_a_project_works_in_a_new_folder_of_i
     let alone = Client::join(&path.0).await.open(ThreadId(launched)).await;
     let mut asking = Client::join(&path.0).await;
     let project = asking.call(request::NoProject {}).await.expect("no project for such threads");
+    let project = Client::project(&path.0, project).await;
     interrupt(&mut client, &mut thread).await;
 
     let folder = Path::new(&alone.folder);

@@ -4,13 +4,13 @@ use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::response::project::ProjectResponse;
 use crate::response::{self, Response};
-use lithium_protocol::{Call, Defaults, Project, ProjectAction, request};
+use lithium_protocol::{Call, Defaults, ProjectAction, ProjectId, request};
 
 impl Daemons {
     /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with
     /// its parents. A folder a project has already adds nothing, and is answered with that project.
     pub fn add_project(&self, machine: Machine, folder: String) -> Result<Ticket, NotSent> {
-        self.project_call(machine, request::AddProject { folder })
+        self.project_made(machine, request::AddProject { folder })
     }
 
     /// `title` is trimmed and must not be empty.
@@ -21,7 +21,7 @@ impl Daemons {
     /// The project that holds the threads without a project, made the first time it is asked for. Refused where the
     /// daemon offers no threads without a project.
     pub fn open_scratch_project(&self, machine: Machine) -> Result<Ticket, NotSent> {
-        self.project_call(machine, request::NoProject {})
+        self.project_made(machine, request::NoProject {})
     }
 
     /// Of a thread without a project: the project of its folder, new or the one that has it, takes the thread and every
@@ -40,25 +40,32 @@ impl Daemons {
         })
     }
 
-    /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered once the project
-    /// holds them, as [`Daemons::project`] then reads it, or refused.
+    /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered once the list
+    /// holds them, or refused.
     pub fn set_project_defaults(&self, at: ProjectAt, defaults: Defaults) -> Result<Ticket, NotSent> {
         self.project_call(at.machine, request::SetProjectDefaults { project: at.id, defaults })
     }
 
-    /// In place of the project's actions. Answered once the project holds them, as [`Daemons::project`] then reads it,
-    /// or refused.
+    /// In place of the project's actions. Answered once the list holds them, or refused.
     pub fn set_project_actions(&self, at: ProjectAt, actions: Vec<ProjectAction>) -> Result<Ticket, NotSent> {
         self.project_call(at.machine, request::SetProjectActions { project: at.id, actions })
     }
 
-    /// Replied to with the project as it then stands, which the list holds from the reply on.
-    fn project_call<C: Call<Reply = Project> + 'static>(&self, machine: Machine, asked: C) -> Result<Ticket, NotSent> {
-        self.call(machine, asked, move |daemons, _, project| {
-            Some(response::read(project, |project| {
-                daemons.list_project(machine, &project);
-                Response::Project(ProjectResponse::Project(project))
-            }))
+    /// Replied to once the list holds the project.
+    fn project_made<C: Call<Reply = ProjectId> + 'static>(
+        &self,
+        machine: Machine,
+        asked: C,
+    ) -> Result<Ticket, NotSent> {
+        self.call(machine, asked, |_, _, made| {
+            Some(response::read(made, |project| Response::Project(ProjectResponse::Made(project))))
+        })
+    }
+
+    /// Replied to once the list holds the change.
+    fn project_call<C: Call<Reply = ()> + 'static>(&self, machine: Machine, asked: C) -> Result<Ticket, NotSent> {
+        self.call(machine, asked, |_, _, changed| {
+            Some(response::read(changed, |()| Response::Project(ProjectResponse::Changed)))
         })
     }
 }

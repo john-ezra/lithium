@@ -2861,15 +2861,15 @@ impl Feature for List {
                 self.tell(format!("Cannot remove it: {}", shown_reason(app, &reason)));
             }
             (Awaiting::RemoveProject(_), Answer::Dropped) => self.tell(REMOVE_DROPPED.to_owned()),
-            (Awaiting::TurnIntoProject(title), Answer::Response(Response::Project(ProjectResponse::Project(_)))) => {
+            (Awaiting::TurnIntoProject(title), Answer::Response(Response::Project(ProjectResponse::Changed))) => {
                 self.turned(app, &title);
             }
             (Awaiting::TurnIntoProject(_), Answer::Response(Response::Refused(reason))) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, &reason)));
             }
-            (Awaiting::AddProject(_), Answer::Response(Response::Project(ProjectResponse::Project(project)))) => {
+            (Awaiting::AddProject(_), Answer::Response(Response::Project(ProjectResponse::Made(project)))) => {
                 if cx.model().has_keys() {
-                    cx.queue(Ask::Enter(ProjectAt::new(machine, project.id)));
+                    cx.queue(Ask::Enter(ProjectAt::new(machine, project)));
                 }
             }
             (Awaiting::AddProject(folder), Answer::Response(Response::Refused(reason))) => {
@@ -2879,12 +2879,14 @@ impl Feature for List {
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
             }
-            (Awaiting::NoProject, Answer::Response(Response::Project(ProjectResponse::Project(project)))) => {
+            (Awaiting::NoProject, Answer::Response(Response::Project(ProjectResponse::Made(project)))) => {
+                let project = ProjectAt::new(machine, project);
+                let Some(folder) = cx.model().project(project).map(|project| project.folder) else { return };
                 // Where the page's new thread is starting, the page stays and so does the row chosen.
                 if !cx.model().starting() {
-                    self.choose_project(ProjectAt::new(machine, project.id));
+                    self.choose_project(project);
                 }
-                cx.queue(Ask::New { machine, folder: project.folder, text: None });
+                cx.queue(Ask::New { machine, folder, text: None });
             }
             (Awaiting::NoProject, Answer::Response(Response::Refused(reason))) => self.not_alone(app, &reason, cx),
             (Awaiting::NoProject, Answer::Dropped) => self.not_alone(app, DROPPED, cx),

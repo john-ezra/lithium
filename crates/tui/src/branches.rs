@@ -256,10 +256,9 @@ impl Dialog for BranchPicker {
             Some(BranchChoice::Back) => return DialogOutcome::Close,
             Some(BranchChoice::Branch(branch)) if self.base => start_from(around, branch.name),
             Some(BranchChoice::Branch(branch)) => {
-                let shown = branch.local_name().to_owned();
-                self.switching.extend(switch(around, branch.name, shown, false));
+                self.switching.extend(switch(around, branch.name, false));
             }
-            Some(BranchChoice::Create(name)) => self.switching.extend(switch(around, name.clone(), name, true)),
+            Some(BranchChoice::Create(name)) => self.switching.extend(switch(around, name, true)),
         }
         DialogOutcome::Took
     }
@@ -338,13 +337,13 @@ fn start_from(cx: &mut dyn Context, branch: String) {
     }
 }
 
-/// The strip names the branch as `shown` until the daemon has answered. The switch asked, by its ticket and folder.
-fn switch(cx: &mut dyn Context, branch: String, shown: String, create: bool) -> Option<(Ticket, String)> {
+/// The switch asked, by its ticket and folder.
+fn switch(cx: &mut dyn Context, branch: String, create: bool) -> Option<(Ticket, String)> {
     cx.close();
     let model = cx.model();
     let folder = folder(&model)?;
     let on = model.on();
-    let ticket = cx.daemons().switch(on, folder.clone(), branch, shown, create).ok()?;
+    let ticket = cx.daemons().switch(on, folder.clone(), branch, create).ok()?;
     cx.hear(ticket);
     Some((ticket, folder))
 }

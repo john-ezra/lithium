@@ -2,8 +2,8 @@ use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
 use lithium_protocol::{
-    DefaultModel, NewSchedule, ProjectId, RememberedChoice, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
-    ScheduledTask, Selection, ThreadId, ThreadMode,
+    At, DefaultModel, NewSchedule, ProjectId, RememberedChoice, RunStatus, RuntimeMode, Schedule, ScheduleAct,
+    ScheduleId, ScheduledTask, Selection, Source, ThreadId, ThreadMode,
 };
 use std::sync::Arc;
 
@@ -103,17 +103,20 @@ fn title_of(title: Option<&str>, prompt: &str) -> String {
     }
 }
 
-pub(crate) async fn act(daemon: &Arc<Daemon>, act: ScheduleAct) -> Result<(), String> {
+/// Where it took effect: the tasks as counted once it is done, and the thread a run sent to or started.
+pub(crate) async fn act(daemon: &Arc<Daemon>, act: ScheduleAct) -> Result<At, String> {
     let schedules = daemon.schedules();
-    match act {
-        ScheduleAct::Add { task } => add(daemon, user_task(daemon, task)?).await.map(drop),
+    let thread = match act {
+        ScheduleAct::Add { task } => add(daemon, user_task(daemon, task)?).await.map(|_| None),
         ScheduleAct::RunNow { task } => {
             let task = schedules.get(task).ok_or_else(|| no_such_task(task))?;
-            run(daemon, task, Trigger::Manual).await.map(drop)
+            run(daemon, task, Trigger::Manual).await.map(|run| run.thread)
         }
-        ScheduleAct::Enable { task, enabled } => enable(daemon, task, enabled).map(drop),
-        ScheduleAct::Delete { task } => schedules.delete(task),
-    }
+        ScheduleAct::Enable { task, enabled } => enable(daemon, task, enabled).map(|_| None),
+        ScheduleAct::Delete { task } => schedules.delete(task).map(|()| None),
+    }?;
+    let ran = thread.and_then(|thread| daemon.thread(thread)).map(|thread| thread.at()).unwrap_or_default();
+    Ok(At::of(Source::Schedules, schedules.count()).and(ran))
 }
 
 fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTask, String> {
