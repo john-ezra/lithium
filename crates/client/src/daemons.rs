@@ -14,13 +14,13 @@ use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_re
 use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
-use crate::response::Response;
+use crate::response::{self, Response};
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId, Project,
     ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload,
@@ -391,11 +391,6 @@ pub enum Notice {
     },
     /// The new connection has been asked for the list, and for each thread followed.
     Reconnected(Machine),
-    /// The answer to what [`Daemons::ask_machines`] asked under `ticket`.
-    Machines {
-        ticket: Ticket,
-        answer: Result<MachinesAnswer, String>,
-    },
 }
 
 impl Daemons {
@@ -456,9 +451,10 @@ impl Daemons {
                     self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
-                Heard::Machines(MachinesReply { request, answer }) => {
-                    Notice::Machines { ticket: Ticket::apart(RequestId(request)), answer }
-                }
+                Heard::Machines(MachinesReply { request, answer }) => Notice::Response {
+                    ticket: Ticket::apart(RequestId(request)),
+                    response: response::machines::read(answer),
+                },
             });
         }
     }

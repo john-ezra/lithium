@@ -709,11 +709,6 @@ impl Screen {
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
                 Notice::Reconnected(machine) => self.reconnect(app, machine),
-                Notice::Machines { ticket, answer } => {
-                    if let Some(PendingRequest::Heard { by, .. }) = self.asked.remove(&ticket) {
-                        self.heard_by(app, &by, ticket, Machine::HERE, feature::Answer::Machines(&answer));
-                    }
-                }
             }
         }
     }
