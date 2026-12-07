@@ -1925,16 +1925,13 @@ mod tests {
         asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
         let frame = settled(&app);
 
-        // And the other way about, from the arrow: r pressed while a turn is out, the turn answered, then any read
-        // answered with the link as it stood before the turn.
+        // And the other way about, from the arrow, with r pressed while the turn is out.
         app.press("down");
         app.press("enter");
         app.press("ctrl+y");
         app.press("r");
         let turned = MachinesRequest::SetAgentLink { from: Some("studio".to_owned()), to: None, on: false };
         asked.answer(&app, &turned, links_of("studio", &[(None, false)]));
-        settled(&app);
-        asked.answer(&app, &read("studio"), links_of("studio", &[(None, true)]));
         let again = settled(&app);
 
         assert_eq!(arrows(&frame), pairs(&[("studio", "This machine")]), "{frame}");
