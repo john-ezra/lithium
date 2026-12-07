@@ -818,7 +818,7 @@ impl Screen {
                 if told {
                     self.answer_to(app, machine, None, message);
                 }
-                let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message));
+                let reached = self.heard_by(app, &by, ticket, machine, feature::Answer::Said);
                 if reached == Reached::NotAFeature && !told {
                     self.answer_to(app, machine, None, message);
                 }
@@ -845,7 +845,7 @@ impl Screen {
             ReceiveOutcome::Requested(ticket) => {
                 let reached = match self.asked.remove(&ticket) {
                     Some(PendingRequest::Heard { by, .. }) => {
-                        self.heard_by(app, &by, ticket, machine, feature::Answer::Said(message))
+                        self.heard_by(app, &by, ticket, machine, feature::Answer::Said)
                     }
                     _ => Reached::NotAFeature,
                 };

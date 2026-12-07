@@ -675,7 +675,7 @@ impl Feature for TerminalPage {
                 }
             }
             Answer::Dropped if self.following() == Some(ticket) => self.disconnected(),
-            Answer::Dropped | Answer::Response(_) | Answer::Said(_) => {}
+            Answer::Dropped | Answer::Response(_) | Answer::Said => {}
         }
     }
 }
