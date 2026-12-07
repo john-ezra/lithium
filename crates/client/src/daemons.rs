@@ -84,6 +84,8 @@ struct Daemon {
     following: HashMap<ThreadId, RequestId>,
     /// The stream of each thread the app asked for that has yet to send it.
     opening: HashMap<ThreadId, RequestId>,
+    /// The stream of each thread held that the connection opens again, which has yet to send it.
+    reopening: HashMap<ThreadId, RequestId>,
     /// The current connection's stream of the workspace.
     workspace: Option<RequestId>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
@@ -237,10 +239,11 @@ type Reader = Box<dyn FnOnce(&mut Daemons, Ticket, Replied) -> Option<Response>>
 enum Awaited {
     /// The reply to a call, which the reader reads.
     Call(Reader),
-    /// A switch of the folder to the branch, answered by where the folder then stands.
+    /// A switch of the folder, answered by where the folder then stands.
     Switch {
         folder: String,
-        branch: String,
+        /// The branch it moves to: of a remote branch, the local one it takes, as the branch list held said when asked.
+        to: String,
     },
     /// The page asks again only once this is replied to.
     Head(String),
@@ -754,6 +757,7 @@ impl Daemons {
         daemon.down = Some(disconnected);
         daemon.following.clear();
         daemon.opening.clear();
+        daemon.reopening.clear();
         (daemon.workspace, daemon.schedules) = (None, None);
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
         daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
@@ -1557,18 +1561,10 @@ impl Daemons {
 
     /// The branch the folder is moving to, until the daemon answers: of a remote branch, the local one it takes.
     pub fn switching(&self, machine: Machine, folder: &str) -> Option<String> {
-        let asked = self.asked.borrow();
-        let branch = asked.get(&machine)?.values().find_map(|asked| match &asked.awaited {
-            Awaited::Switch { folder: switching, branch } if switching == folder => Some(branch),
+        self.asked.borrow().get(&machine)?.values().find_map(|asked| match &asked.awaited {
+            Awaited::Switch { folder: switching, to } if switching == folder => Some(to.clone()),
             _ => None,
-        })?;
-        let local = match self.branches(machine, folder) {
-            Some(BranchList::Listed { branches }) => {
-                branches.iter().find(|listed| listed.name == *branch).map(|listed| listed.local_name().to_owned())
-            }
-            _ => None,
-        };
-        Some(local.unwrap_or_else(|| branch.clone()))
+        })
     }
 
     /// The project shows as being removed until the daemon replies, which is told under the ticket.
@@ -1595,8 +1591,15 @@ impl Daemons {
         branch: String,
         create: bool,
     ) -> Result<Ticket, NotSent> {
-        let switch = request::Switch { folder: folder.clone(), branch: branch.clone(), create }.into();
-        let request = self.await_told(machine, switch, Awaited::Switch { folder, branch }).ok_or(NotSent::Down)?;
+        let to = match self.branches(machine, &folder) {
+            Some(BranchList::Listed { branches }) => {
+                branches.iter().find(|listed| listed.name == branch).map(|listed| listed.local_name().to_owned())
+            }
+            _ => None,
+        };
+        let to = to.unwrap_or_else(|| branch.clone());
+        let switch = request::Switch { folder: folder.clone(), branch, create }.into();
+        let request = self.await_told(machine, switch, Awaited::Switch { folder, to }).ok_or(NotSent::Down)?;
         Ok(Ticket::of(machine, request))
     }
 }

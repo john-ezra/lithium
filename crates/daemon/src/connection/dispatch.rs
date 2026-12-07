@@ -238,16 +238,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::SetWriter(asked) => {
                 let reply = asked.replier(request);
                 let agent = asked.writer.agent.clone();
-                let set = daemon
-                    .agents()
-                    .writes(&agent)
-                    .then(|| daemon.remembered().set_writer(asked.writer, daemon.agents()));
-                let set = set.ok_or_else(|| Failure::refused(format!("{agent} does not write")));
-                Replying::Now(reply.reply(done(set.map(|set| ((), workspace(set))))))
+                let set = daemon.remembered().set_writer(asked.writer, daemon.agents());
+                Replying::Now(
+                    reply.reply(listed(set.map(|at| ((), at)).ok_or_else(|| format!("{agent} does not write")))),
+                )
             }
             ClientMessage::SetDefaultMode(asked) => {
-                let set = daemon.remembered().set_default_mode(asked.mode);
-                Replying::Now(asked.replier(request).reply((Ok(()), workspace(set))))
+                let at = At::of(Source::Workspace, daemon.remembered().set_default_mode(asked.mode));
+                Replying::Now(asked.replier(request).reply((Ok(()), at)))
             }
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);
@@ -482,9 +480,4 @@ fn done_at(outcome: Result<At, Failure>) -> (Result<(), Failure>, At) {
 /// Of one that changed the workspace alone, at the number given.
 fn listed<T>(outcome: Result<(T, u64), String>) -> (Result<T, Failure>, At) {
     done(outcome.map(|(value, at)| (value, At::of(Source::Workspace, at))).map_err(Failure::refused))
-}
-
-/// The workspace at the number of its change, where there was one.
-fn workspace(changed: Option<u64>) -> At {
-    changed.map(|at| At::of(Source::Workspace, at)).unwrap_or_default()
 }

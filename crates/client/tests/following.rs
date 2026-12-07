@@ -4,13 +4,14 @@ use lithium_client::daemons::{Daemons, Notice, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Disconnected, Heard, Listener, Opened, Transport};
-use lithium_client::machine::{Machine, Machines, ThreadAt};
+use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
+use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
-    At, ClientLine, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, RequestId, Source, Thread,
-    ThreadEvent, ThreadId, ThreadUpdate, request,
+    At, ClientLine, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, Project, ProjectId, RequestId, Source,
+    Thread, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, Writer, request,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -143,4 +144,63 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
     );
     let texts: Vec<String> = daemons.thread(id).unwrap().items.iter().map(|item| item.text.clone()).collect();
     assert_eq!(texts, ["Said since"]);
+}
+
+/// The quiet fault is a project said to be added while the list does not hold it, so that nothing enters it: here a
+/// daemon just started replies at its workspace's count, 0, before the workspace's opening snapshot comes.
+#[test]
+fn a_reply_at_a_streams_first_count_waits_for_its_opening() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let inbox = Inbox::new(Arc::new(Asleep));
+    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), Drafts::none());
+    let workspace = sent.borrow().iter().find(|line| matches!(line.message, ClientMessage::Workspace(_))).unwrap().id;
+    let added = daemons.add_project(Machine::HERE, "/work/project".to_owned()).unwrap();
+    let asked = sent.borrow().last().unwrap().id;
+    let project = ProjectId(1);
+    let at = At::of(Source::Workspace, 0);
+    let told_made = |daemons: &mut Daemons, line: DaemonLine| {
+        _ = inbox.hear(Machine::HERE, Heard::Said(Box::new(line)));
+        let mut made = false;
+        while let Some(notice) = daemons.next(None) {
+            if let Notice::Response { ticket, response: Response::Project(ProjectResponse::Made(id)) } = notice {
+                assert_eq!((ticket, id), (added, project));
+                made = true;
+                let listed = daemons.project(ProjectAt::new(Machine::HERE, project));
+                assert!(listed.is_some(), "told the project was added before the list held it");
+            }
+        }
+        made
+    };
+
+    let replied = told_made(&mut daemons, lithium_testing::reply_at(asked, Ok(project), at));
+    let snapshot = WorkspaceUpdate::Snapshot { workspace: Box::new(holding(project)) };
+    let opened = told_made(&mut daemons, lithium_testing::whole(workspace, 0, &snapshot));
+
+    assert_eq!((replied, opened), (false, true));
+}
+
+fn holding(project: ProjectId) -> Workspace {
+    let project = Project {
+        id: project,
+        title: "project".to_owned(),
+        folder: "/work/project".to_owned(),
+        added: None,
+        active: None,
+        defaults: Default::default(),
+        actions: Vec::new(),
+    };
+    Workspace {
+        agents: Vec::new(),
+        choosing: Vec::new(),
+        accounts: Vec::new(),
+        projects: vec![project],
+        remembered: Default::default(),
+        threads: Vec::new(),
+        default_mode: Default::default(),
+        last_agent: None,
+        writer: Writer::default(),
+        writers: Vec::new(),
+        scratch: None,
+        not_loaded: Vec::new(),
+    }
 }

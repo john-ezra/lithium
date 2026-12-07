@@ -109,7 +109,15 @@ impl Daemons {
         let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
         self.daemon(machine);
         for id in first.into_iter().chain(others.collect::<Vec<_>>()) {
-            let _ = self.follow_thread(machine, request::Open { thread: id }, Opening::Again(id), false);
+            self.reopen(ThreadAt::new(machine, id));
+        }
+    }
+
+    /// Asked of the daemon again, as the copy held of it is followed no more.
+    fn reopen(&mut self, id: ThreadAt) {
+        let asked = request::Open { thread: id.id };
+        if let Ok(ticket) = self.follow_thread(id.machine, asked, Opening::Again(id.id), false) {
+            self.daemon(id.machine).reopening.insert(id.id, RequestId(ticket.request));
         }
     }
 
@@ -136,7 +144,7 @@ impl Daemons {
         daemon.followed.insert(id.id, copy.clone());
         self.unsent.read(id, started_by);
         let read = reader(thread_reader(None, Some(id.id)));
-        self.read_stream(id.machine, stream, number, Reading { told: false, held: true }, read);
+        self.read_stream(id.machine, stream, Some(number), Reading { told: false, held: true }, read);
         copy
     }
 
@@ -159,6 +167,7 @@ impl Daemons {
     fn unopened(&mut self, machine: Machine, stream: RequestId) -> Option<(ThreadId, Option<SubmittedMessage>)> {
         let daemon = self.daemon(machine);
         daemon.opening.retain(|_, opening| *opening != stream);
+        daemon.reopening.retain(|_, reopening| *reopening != stream);
         daemon.side_chats.remove(&stream)
     }
 
@@ -275,7 +284,7 @@ impl Daemons {
         if let Ended::Deleted = end {
             self.changed.push_back(Change::Gone(ThreadAt::new(machine, thread)));
         } else if daemon.followed.contains_key(&thread) {
-            let _ = self.follow_thread(machine, request::Open { thread }, Opening::Again(thread), false);
+            self.reopen(ThreadAt::new(machine, thread));
         }
     }
 }
