@@ -17,6 +17,7 @@ use lithium_client::response::git::GitResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use std::collections::HashMap;
 
 const ASKS: &str = "Search branches...";
 
@@ -48,8 +49,9 @@ pub struct BranchPicker {
     cursor: Option<Row>,
     window: Window<Row>,
     room: Room,
-    /// The switch it asked for and the folder it moves, heard after the picker is put away, as its answer comes then.
-    switching: Option<(Ticket, String)>,
+    /// Each switch asked for and not yet answered, by its ticket, with the folder it moves. Heard after the picker is put
+    /// away, as an answer comes then, and the page may since have moved to another folder and switched that too.
+    switching: HashMap<Ticket, String>,
 }
 
 impl BranchPicker {
@@ -63,7 +65,7 @@ impl BranchPicker {
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        let (base, cursor, room, switching) = (false, None, room.clone(), None);
+        let (base, cursor, room, switching) = (false, None, room.clone(), HashMap::new());
         Self { view, title, input, rows, keys, named, base, cursor, window, room, switching }
     }
 
@@ -255,9 +257,9 @@ impl Dialog for BranchPicker {
             Some(BranchChoice::Branch(branch)) if self.base => start_from(around, branch.name),
             Some(BranchChoice::Branch(branch)) => {
                 let shown = branch.local_name().to_owned();
-                self.switching = switch(around, branch.name, shown, false);
+                self.switching.extend(switch(around, branch.name, shown, false));
             }
-            Some(BranchChoice::Create(name)) => self.switching = switch(around, name.clone(), name, true),
+            Some(BranchChoice::Create(name)) => self.switching.extend(switch(around, name.clone(), name, true)),
         }
         DialogOutcome::Took
     }
@@ -304,7 +306,7 @@ impl Feature for BranchPicker {
     /// Where the page still shows the folder switched, its branches are listed again, as its own has changed and with
     /// it what a new worktree may start from, and a refusal is said on the page.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some((_, switched)) = self.switching.take_if(|(asked, _)| *asked == ticket) else { return };
+        let Some(switched) = self.switching.remove(&ticket) else { return };
         let Answer::Response(Response::Git(GitResponse::Switched(done))) = answer else { return };
         let model = cx.model();
         if machine != model.on() || folder(&model).as_ref() != Some(&switched) {
