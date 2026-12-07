@@ -5,7 +5,7 @@ use crate::companions::Opened;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogKind;
 use lithium_client::machine::Machine;
-use lithium_protocol::ThreadId;
+use lithium_protocol::{ItemId, ThreadId};
 use std::cell::RefCell;
 use std::rc::Weak;
 
@@ -18,6 +18,8 @@ pub enum PendingRequest {
         from: Option<Machine>,
     },
     Delete(ThreadId),
+    /// Of the thread to before the message: refused under its ticket, if at all, and otherwise shown done in the thread.
+    Rewind(ThreadId, ItemId),
 }
 
 /// One feature where it is on the screen, so that what it asked finds it again wherever the keys have gone.

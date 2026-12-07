@@ -1,6 +1,8 @@
 //! What changed of the copy the library holds, which an app reads again. A notice names what changed and carries none
 //! of it.
 
+#[cfg(doc)]
+use crate::daemons::Daemons;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_protocol::{ItemId, ThreadEvent};
 
@@ -19,6 +21,15 @@ pub enum Change {
     NotLoaded(Machine),
     /// Which of the machine's projects are of one repository, as its daemon said.
     Grouping(Machine),
+    /// The new thread last started was made, and is held and followed, with its first message handed to it.
+    Started(ThreadAt),
+    /// The daemon would not make the new thread last started, for [`Daemons::start_refused`], and its first message
+    /// is back in the new thread's box.
+    NotStarted,
+    /// A thread followed when the link dropped that the daemon did not open again, for [`Daemons::not_reopened`].
+    NotReopened(ThreadAt),
+    /// The daemon did not stop the thread's task, for [`Daemons::not_stopped`].
+    NotStopped { at: ThreadAt, task: u32 },
     /// The machine's scheduled tasks or its time zone, as its daemon last told them.
     Schedules(Machine),
 }
@@ -47,6 +58,12 @@ pub enum ThreadChange {
     /// The pull request found on the thread's branch, or that none is, as the daemon last read it. The same pull
     /// request may also be among those the thread links, whose copy is read apart from this one.
     BranchPullRequest,
+    /// Held and followed anew, as it was opened, forked, or begun as a side chat.
+    Held,
+    /// The daemon's whole copy replaced the one held.
+    Whole,
+    /// Followed again as the conversation it was, after the link dropped, its copy the daemon's.
+    Reopened,
     /// Anything else, which an app reads from the whole thread: items and tasks begun, its turn, the messages waiting,
     /// its title, place, and settings, the pull requests it links, and the rest.
     Other,
