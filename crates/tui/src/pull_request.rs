@@ -1368,7 +1368,7 @@ impl Feature for PullRequestPane {
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let response = match answer {
             Answer::Response(Response::PullRequest(response)) => response,
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) => return,
             Answer::Dropped => return self.dropped(app, ticket, cx),
         };
         match response {

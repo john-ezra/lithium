@@ -2,7 +2,7 @@
 //! machine's daemon runs through this machine's daemon. Only a daemon of this user's own account is used, since whoever
 //! serves the socket reads every message. Errors are in words for the user.
 
-use crate::machine::{self, Machine};
+use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project,
@@ -325,7 +325,7 @@ impl Link {
         Ok(link)
     }
 
-    pub async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+    pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
         self.writer.write_all(&encode(request)).await?;
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
@@ -438,15 +438,6 @@ impl Link {
     pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
         match self.ask_daemon(ClientMessage::AddProject { folder: folder.to_owned() }).await?.message {
             DaemonMessage::Project { project } => Ok(project),
-            _ => Err(answered_otherwise()),
-        }
-    }
-
-    /// Only for a link made with [`Self::connect_for_machines`]. The members this machine links to, in the order the
-    /// interface lists them.
-    pub async fn linked_machines(&mut self) -> io::Result<Vec<String>> {
-        match self.ask(&MachinesRequest::List).await? {
-            MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members)),
             _ => Err(answered_otherwise()),
         }
     }
@@ -649,7 +640,7 @@ async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<St
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection"))
 }
 
-fn answered_otherwise() -> io::Error {
+pub(crate) fn answered_otherwise() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "the daemon answered with what was not asked")
 }
 
