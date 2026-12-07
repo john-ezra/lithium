@@ -12,6 +12,7 @@ use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
+use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
@@ -20,6 +21,7 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::schedule::ScheduleResponse;
+use lithium_client::schedules::ScheduledTasks;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -110,8 +112,6 @@ pub struct Schedules {
     room: Room,
     /// Whose daemon's tasks show.
     on: Machine,
-    /// Followed once the view has first shown there; `None` until its daemon has told the tasks and its time zone.
-    machines: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,26 +234,7 @@ impl Schedules {
             asked: HashMap::new(),
             room: room.clone(),
             on: Machine::HERE,
-            machines: HashMap::new(),
         }
-    }
-
-    /// Of the daemon on `machine`, which the view follows once it has shown there.
-    pub fn receive_tasks(&mut self, machine: Machine, tasks: Vec<ScheduledTask>, zone: String) -> DialogOutcome {
-        self.machines.insert(machine, Some((tasks.clone(), zone.clone())));
-        if machine == self.on {
-            self.listed(tasks, &zone);
-        }
-        DialogOutcome::Took
-    }
-
-    /// Whether its daemon is asked for the tasks, as the view has shown there.
-    pub fn follows(&self, machine: Machine) -> bool {
-        self.machines.contains_key(&machine)
-    }
-
-    pub fn forget_machine(&mut self, machine: Machine) {
-        self.machines.remove(&machine);
     }
 
     pub fn forget(&mut self) {
@@ -780,16 +761,17 @@ impl Dialog for Schedules {
         ("Here, in the scheduled tasks", self.named.all())
     }
 
-    /// The tasks are asked for the first time the view shows on a machine, and followed from then on.
+    /// The tasks are followed from the first time the view shows on a machine.
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         let on = around.on();
-        if !self.machines.contains_key(&on) && around.reachable() && around.daemons().follow_schedules(on).is_ok() {
-            self.machines.insert(on, None);
+        if around.reachable() {
+            // Not sent stays unfollowed, and is asked again the next time the view shows.
+            let _ = around.daemons().follow_schedules(on);
         }
         if self.on != on {
             self.on = on;
-            match self.machines.get(&on).cloned().flatten() {
-                Some((tasks, zone)) => self.listed(tasks, &zone),
+            match around.daemons().schedules(on).cloned() {
+                Some(ScheduledTasks { tasks, time_zone }) => self.listed(tasks, &time_zone),
                 None => self.forget(),
             }
         }
@@ -870,8 +852,18 @@ impl Dialog for Schedules {
     }
 }
 
-/// It owns no command yet, but hears what came of each act it asked, a link dropped first among them.
+/// It hears what came of each act it asked, a link dropped first among them, and each change of the tasks it shows.
 impl Feature for Schedules {
+    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let Change::Schedules(machine) = *change else { return false };
+        if machine != self.on {
+            return false;
+        }
+        let Some(ScheduledTasks { tasks, time_zone }) = cx.daemons().schedules(machine).cloned() else { return false };
+        self.listed(tasks, &time_zone);
+        true
+    }
+
     fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
         let refused = match answer {
             Answer::Response(Response::Schedule(ScheduleResponse::Acted(acted))) => acted.err(),

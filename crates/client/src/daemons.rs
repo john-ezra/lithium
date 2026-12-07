@@ -15,6 +15,7 @@ use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectA
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
 use crate::response::Response;
+use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
@@ -46,6 +47,7 @@ pub struct Daemons {
     unsent: Unsent,
     grouping: Grouping,
     list: ListCopy,
+    pub(crate) schedules: Schedules,
     /// What changed of the copy as the messages taken were folded in, told before anything more is taken.
     changed: VecDeque<Change>,
 }
@@ -412,6 +414,7 @@ impl Daemons {
             asked: RefCell::default(),
             unsent: Unsent::new(drafts),
             list: ListCopy::default(),
+            schedules: Schedules::default(),
             changed: VecDeque::new(),
         }
     }
@@ -450,6 +453,7 @@ impl Daemons {
                     self.reconnected(machine);
                     self.follow_again(machine, shown.filter(|shown| shown.machine == machine).map(|shown| shown.id));
                     self.ask_start(machine);
+                    self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
@@ -576,6 +580,12 @@ impl Daemons {
                     offered.accounts.clone_from(accounts);
                 });
                 ReceiveOutcome::Facts
+            }
+            DaemonMessage::Schedules { tasks, time_zone } => {
+                if self.schedules.told(machine, tasks, time_zone) {
+                    self.changed.push_back(Change::Schedules(machine));
+                }
+                ReceiveOutcome::Nothing
             }
             DaemonMessage::Accounts { agents, choosing, accounts } => {
                 self.offered_mut(machine, |offered| {
@@ -1529,6 +1539,7 @@ impl Daemons {
         self.each.remove(&machine);
         self.offers.0.borrow_mut().remove(&machine);
         self.models.forget(machine);
+        self.schedules.forget(machine);
         self.machines.forget(machine);
     }
 
