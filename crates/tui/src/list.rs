@@ -2919,7 +2919,9 @@ impl Feature for List {
             | Change::Offers(_)
             | Change::Scratch(_)
             | Change::Models { .. }
-            | Change::Commands { .. } => return false,
+            | Change::Commands { .. }
+            | Change::Head(_)
+            | Change::Branches(_) => return false,
         }
         self.see();
         true

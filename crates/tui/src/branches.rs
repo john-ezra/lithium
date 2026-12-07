@@ -1,17 +1,23 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
-use crate::feature::{Context, Feature, Model};
-use crate::fit::{columns, cut_end, one_line};
+use crate::feature::{Answer, Context, Feature, Model};
+use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_protocol::{Branch, BranchList, GitStanding, Head};
+use lithium_client::change::Change;
+use lithium_client::daemons::Ticket;
+use lithium_client::data::{Branch, BranchList, GitStanding, Head};
+use lithium_client::machine::Machine;
+use lithium_client::response::Response;
+use lithium_client::response::git::GitResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use std::collections::HashMap;
 
 const ASKS: &str = "Search branches...";
 
@@ -43,6 +49,9 @@ pub struct BranchPicker {
     cursor: Option<Row>,
     window: Window<Row>,
     room: Room,
+    /// Each switch asked for and not yet answered, by its ticket, with the folder it moves. Heard after the picker is put
+    /// away, as an answer comes then, and the page may since have moved to another folder and switched that too.
+    switching: HashMap<Ticket, String>,
 }
 
 impl BranchPicker {
@@ -56,7 +65,8 @@ impl BranchPicker {
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        Self { view, title, input, rows, keys, named, base: false, cursor: None, window, room: room.clone() }
+        let (base, cursor, room, switching) = (false, None, room.clone(), HashMap::new());
+        Self { view, title, input, rows, keys, named, base, cursor, window, room, switching }
     }
 
     pub fn show(&mut self, base: bool, chosen: Option<String>) {
@@ -247,9 +257,9 @@ impl Dialog for BranchPicker {
             Some(BranchChoice::Branch(branch)) if self.base => start_from(around, branch.name),
             Some(BranchChoice::Branch(branch)) => {
                 let shown = branch.local_name().to_owned();
-                switch(around, branch.name, shown, false);
+                self.switching.extend(switch(around, branch.name, shown, false));
             }
-            Some(BranchChoice::Create(name)) => switch(around, name.clone(), name, true),
+            Some(BranchChoice::Create(name)) => self.switching.extend(switch(around, name.clone(), name, true)),
         }
         DialogOutcome::Took
     }
@@ -285,6 +295,30 @@ impl Feature for BranchPicker {
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         cx.cover(DialogKind::Branches);
     }
+
+    /// The branches listed of the folder it chooses in, drawn again while it shows.
+    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let Change::Branches(at) = change else { return false };
+        let model = cx.model();
+        at.machine == model.on() && folder(&model).as_ref() == Some(&at.folder)
+    }
+
+    /// Where the page still shows the folder switched, its branches are listed again, as its own has changed and with
+    /// it what a new worktree may start from, and a refusal is said on the page.
+    fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        let Some(switched) = self.switching.remove(&ticket) else { return };
+        let Answer::Response(Response::Git(GitResponse::Switched(done))) = answer else { return };
+        let model = cx.model();
+        if machine != model.on() || folder(&model).as_ref() != Some(&switched) {
+            return;
+        }
+        if !model.alone() {
+            cx.daemons().ask_branches(machine, switched);
+        }
+        if let Err(refused) = done {
+            cx.note(shown_reason(app, &refused));
+        }
+    }
 }
 
 /// The folder of the new thread the page shows, once it has one.
@@ -304,11 +338,13 @@ fn start_from(cx: &mut dyn Context, branch: String) {
     }
 }
 
-/// The strip names the branch as `shown` until the daemon has answered.
-fn switch(cx: &mut dyn Context, branch: String, shown: String, create: bool) {
+/// The strip names the branch as `shown` until the daemon has answered. The switch asked, by its ticket and folder.
+fn switch(cx: &mut dyn Context, branch: String, shown: String, create: bool) -> Option<(Ticket, String)> {
     cx.close();
     let model = cx.model();
-    let Some(folder) = folder(&model) else { return };
+    let folder = folder(&model)?;
     let on = model.on();
-    cx.daemons().switch(on, folder, branch, shown, create);
+    let ticket = cx.daemons().switch(on, folder.clone(), branch, shown, create).ok()?;
+    cx.hear(ticket);
+    Some((ticket, folder))
 }
