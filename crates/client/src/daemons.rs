@@ -871,11 +871,7 @@ impl Daemons {
                 Awaited::Models(agent) => models.unask(machine, &agent),
                 // Done, a rewind still shows in the thread, which the next connection is asked for. A start is asked
                 // again of it, or given back below.
-                Awaited::Rewind(..)
-                | Awaited::Again(_)
-                | Awaited::Head
-                | Awaited::Branches(_)
-                | Awaited::Start => {}
+                Awaited::Rewind(..) | Awaited::Again(_) | Awaited::Head | Awaited::Branches(_) | Awaited::Start => {}
             }
         }
         unanswered.sort();
