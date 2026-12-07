@@ -557,6 +557,7 @@ impl Feature for Accounts {
 mod tests {
     use crate::screen::StartPage;
     use crate::testing::{in_settings, settled, starting};
+    use lithium_protocol::request;
     use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
 
     fn account(id: &str, provider: &str, name: &str) -> Account {
@@ -594,6 +595,6 @@ mod tests {
             name: "ANTHROPIC_API_KEY".to_owned(),
             value: "sk-secret".to_owned(),
         };
-        assert_eq!(sent.borrow().last(), Some(&ClientMessage::ChangeAccount { change }));
+        assert_eq!(sent.borrow().last(), Some(&ClientMessage::ChangeAccount(request::ChangeAccount { change })));
     }
 }

@@ -2,11 +2,17 @@
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::Machine;
-use lithium_protocol::ClientMessage;
+use crate::response::search::SearchResponse;
+use crate::response::{self, Response};
+use lithium_protocol::{Found, request};
 
 impl Daemons {
     /// Matches titles, branches, projects, and message text, leaving out delegated threads.
     pub fn search(&self, machine: Machine, query: String) -> Result<Ticket, NotSent> {
-        self.command_read(machine, ClientMessage::Search { query })
+        self.call(machine, request::Search { query }, |_, _, found| {
+            Some(response::read(found, |Found { threads, messages }| {
+                Response::Search(SearchResponse::Found { threads, messages })
+            }))
+        })
     }
 }

@@ -6,8 +6,8 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId,
-    ThreadSummary, UncommittedCounts, Writer,
+    DaemonMessage, Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary,
+    UncommittedCounts, Writer, request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
@@ -35,39 +35,27 @@ fn worktrees(path: &SocketPath, name: &str) -> PathBuf {
     std::fs::canonicalize(path.home()).unwrap().join("worktrees").join(name)
 }
 
-async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> DaemonMessage {
+/// Why the daemon did not start it, if it did not.
+async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> Result<Thread, String> {
     let folder = text(folder).to_owned();
-    client
-        .send(ClientMessage::Start {
-            agent: Some("where".to_owned()),
-            folder,
-            worktree,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        })
-        .await;
-    loop {
-        match client.message().await.expect("the daemon answers") {
-            DaemonMessage::Event { .. } => {}
-            answer => return answer,
-        }
-    }
+    let asked = request::Start {
+        agent: Some("where".to_owned()),
+        folder,
+        worktree,
+        first: None,
+        send_id: SendId::new().unwrap(),
+    };
+    client.call(asked).await.map_err(|failure| failure.message)
 }
 
 async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&str>) -> Thread {
     let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
-    match start(client, folder, Some(worktree)).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    }
+    start(client, folder, Some(worktree)).await.expect("the daemon did not start the thread")
 }
 
 async fn refused(client: &mut Client, folder: &Path, branch: Option<&str>) -> String {
     let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
-    match start(client, folder, Some(worktree)).await {
-        DaemonMessage::Refused { reason } => reason,
-        other => panic!("the daemon started the thread: {other:?}"),
-    }
+    start(client, folder, Some(worktree)).await.expect_err("the daemon started the thread")
 }
 
 fn branch(name: &str) -> Option<Head> {
@@ -87,7 +75,7 @@ async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<
         match tokio::time::timeout(Duration::from_secs(1), client.message()).await {
             Ok(Some(DaemonMessage::Event { thread: id, event })) if id == thread.id => thread.apply(&event),
             Ok(other) => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
-            Err(_) => _ = client.send(ClientMessage::Look { thread: thread.id }).await,
+            Err(_) => _ = client.send(request::Look { thread: thread.id }).await,
         }
     }
 }
@@ -154,7 +142,7 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
     let writer = Writer { agent: "where".to_owned(), model: None, options: Default::default() };
-    client.send(ClientMessage::SetWriter { writer }).await;
+    client.send(request::SetWriter { writer }).await;
 
     let mut kept = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut kept, "Hi").await;
@@ -194,14 +182,8 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
     };
     let before = as_it_was();
 
-    client.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
-    loop {
-        match client.message().await.expect("the daemon answers the deletion") {
-            DaemonMessage::Deleted { .. } => break,
-            DaemonMessage::Refused { reason } => panic!("the deletion was refused: {reason}"),
-            _ => {}
-        }
-    }
+    let deleted = client.call(request::Delete { thread: thread.id, remove_worktree: false }).await;
+    deleted.unwrap_or_else(|failure| panic!("the deletion was refused: {}", failure.message));
 
     assert_eq!(kept(&path).0, Vec::<String>::new(), "the thread's file is still there");
     assert_eq!(as_it_was(), before, "deleting the thread changed its worktree");
@@ -213,25 +195,12 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
 }
 
 async fn removable(client: &mut Client, thread: ThreadId) -> Option<RemovableWorktree> {
-    client.send(ClientMessage::Worktree { thread }).await;
-    loop {
-        match client.message().await.expect("the daemon answers the question") {
-            DaemonMessage::Worktree { thread: asked, removable } if asked == thread => return removable,
-            DaemonMessage::Event { .. } => {}
-            other => panic!("expected the answer to the question, got {other:?}"),
-        }
-    }
+    client.call(request::Worktree { thread }).await.expect("the daemon answers the question")
 }
 
 async fn delete(client: &mut Client, thread: ThreadId, remove_worktree: bool) -> Option<String> {
-    client.send(ClientMessage::Delete { thread, remove_worktree }).await;
-    loop {
-        match client.message().await.expect("the daemon answers the deletion") {
-            DaemonMessage::Deleted { thread: deleted, not_removed, .. } if deleted == thread => return not_removed,
-            DaemonMessage::Refused { reason } => panic!("the deletion was refused: {reason}"),
-            _ => {}
-        }
-    }
+    let deleted = client.call(request::Delete { thread, remove_worktree }).await;
+    deleted.unwrap_or_else(|failure| panic!("the deletion was refused: {}", failure.message)).not_removed
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -240,10 +209,7 @@ async fn a_delete_could_remove_only_a_worktree_no_other_thread_works_in_and_says
     start_daemon(&path, agents());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let plain = match start(&mut client, &project, None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let plain = start(&mut client, &project, None).await.expect("the daemon did not start the thread");
     let made = start_in_worktree(&mut client, &project, None).await;
     let worktree = PathBuf::from(&made.folder);
 
@@ -255,10 +221,7 @@ async fn a_delete_could_remove_only_a_worktree_no_other_thread_works_in_and_says
     std::fs::write(worktree.join("drafts/one.md"), "One\n").unwrap();
     std::fs::write(worktree.join("drafts/two.md"), "Two\n").unwrap();
     let changed = removable(&mut client, made.id).await;
-    let beside = match start(&mut client, &worktree.join("crates"), None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let beside = start(&mut client, &worktree.join("crates"), None).await.expect("the daemon did not start the thread");
     let shared = removable(&mut client, made.id).await;
     let of_beside = removable(&mut client, beside.id).await;
     let unknown = removable(&mut client, ThreadId(99)).await;
@@ -348,10 +311,7 @@ async fn a_worktree_starts_from_the_branch_chosen_for_it() {
     let mut client = Client::join(&path.0).await;
 
     let worktree = NewWorktree { branch: Some("feat/login".to_owned()), base: Some("feature".to_owned()) };
-    let thread = match start(&mut client, &project, Some(worktree)).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let thread = start(&mut client, &project, Some(worktree)).await.expect("the daemon did not start the thread");
 
     assert_eq!(git(Path::new(&thread.folder), &["rev-parse", "HEAD"]), feature);
     assert_eq!(git(Path::new(&thread.folder), &["symbolic-ref", "--short", "HEAD"]), "feat/login");
@@ -371,7 +331,7 @@ async fn a_switch_git_refuses_keeps_the_folders_changes_and_says_why() {
     let mut client = Client::join(&path.0).await;
 
     let folder = text(&project).to_owned();
-    client.send(ClientMessage::Switch { folder, branch: "other".to_owned(), create: false }).await;
+    client.send(request::Switch { folder, branch: "other".to_owned(), create: false }).await;
     let refused = loop {
         if let DaemonMessage::Switched { refused, .. } = client.message().await.expect("the daemon answers") {
             break refused;
@@ -535,10 +495,7 @@ async fn a_thread_shows_the_branch_git_says_its_folder_is_on_as_each_turn_ends()
     start_daemon(&path, agents());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let mut thread = match start(&mut client, &project, None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let mut thread = start(&mut client, &project, None).await.expect("the daemon did not start the thread");
     until_on(&mut client, &mut thread, branch("main")).await;
     let mut lister = Client::join(&path.0).await;
     let listed = lister.list().await;
@@ -655,8 +612,8 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
 
     let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()), base: None });
     let folder = text(&project).to_owned();
-    client
-        .send(ClientMessage::Start {
+    let started = client
+        .send(request::Start {
             agent: Some("test".to_owned()),
             folder,
             worktree,
@@ -664,10 +621,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
             send_id: SendId::new().unwrap(),
         })
         .await;
-    let mut thread = match client.message().await {
-        Some(DaemonMessage::Opened { thread }) => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let mut thread: Thread = client.reply(started).await.read().expect("the daemon did not start the thread");
 
     assert_eq!(thread.folder, text(&worktrees(&path, "project").join("feat-here")));
     let repository = git(Path::new(&thread.folder), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -740,7 +694,7 @@ async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_i
     let asked = ran(&path).len();
     client.exchange(&mut top, "Hi").await;
     until_on(&mut client, &mut top, branch("feat/login")).await;
-    other.send(ClientMessage::Look { thread: below.id }).await;
+    other.send(request::Look { thread: below.id }).await;
     until_on(&mut other, &mut below, branch("lithium-1")).await;
 
     let worktree = worktrees(&path, "partial").join("feat-login");
@@ -807,10 +761,7 @@ async fn reading_where_a_folder_stands_runs_nothing_and_fetches_nothing() {
         hook(&path, &partial, name, "");
     }
     let mut client = Client::join(&path.0).await;
-    let mut thread = match start(&mut client, &partial, None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let mut thread = start(&mut client, &partial, None).await.expect("the daemon did not start the thread");
     until_on(&mut client, &mut thread, branch("main")).await;
     std::fs::write(partial.join(".git/HEAD"), format!("{commit}\n")).unwrap();
 
@@ -833,10 +784,7 @@ async fn a_folder_whose_settings_cannot_be_read_stands_nowhere_and_its_thread_is
     start_daemon(&path, agents());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let mut thread = match start(&mut client, &project, None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let mut thread = start(&mut client, &project, None).await.expect("the daemon did not start the thread");
     until_on(&mut client, &mut thread, branch("main")).await;
     let broken = path.0.parent().unwrap().join("broken.config");
     std::fs::write(&broken, "[this is not\n").unwrap();
@@ -884,13 +832,10 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     hook(&path, &slow, "post-checkout", &waits);
     let plain = folder_beside(&path, "plain");
     let mut client = Client::join(&path.0).await;
-    let followed = match start(&mut client, &plain, None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let followed = start(&mut client, &plain, None).await.expect("the daemon did not start the thread");
     let worktree = Some(NewWorktree::default());
-    client
-        .send(ClientMessage::Start {
+    let started = client
+        .send(request::Start {
             agent: Some("where".to_owned()),
             folder: text(&slow).to_owned(),
             worktree,
@@ -904,7 +849,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
 
     let mut other = Client::join(&path.0).await;
     other
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: followed.id,
             text: "Hi".to_owned(),
@@ -917,13 +862,8 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     client.events_until_turn_completes(followed.id).await;
 
     std::fs::write(&release, "").unwrap();
-    loop {
-        match client.message().await {
-            Some(DaemonMessage::Opened { thread }) => break assert!(thread.worktree),
-            Some(DaemonMessage::Event { thread, .. }) if thread == followed.id => {}
-            other => panic!("the start was not answered: {other:?}"),
-        }
-    }
+    let thread: Thread = client.reply(started).await.read().expect("the start was not answered");
+    assert!(thread.worktree);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -962,14 +902,11 @@ async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_n
     start_daemon(&path, agents());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let mut thread = match start(&mut client, &project, None).await {
-        DaemonMessage::Opened { thread } => thread,
-        other => panic!("the daemon did not start the thread: {other:?}"),
-    };
+    let mut thread = start(&mut client, &project, None).await.expect("the daemon did not start the thread");
     until_on(&mut client, &mut thread, branch("main")).await;
     git(&project, &["branch", "--move", "main", "renamed"]);
 
-    client.send(ClientMessage::Look { thread: thread.id }).await;
+    client.send(request::Look { thread: thread.id }).await;
 
     until_on(&mut client, &mut thread, branch("renamed")).await;
 }
@@ -1007,7 +944,7 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         let worktree = Some(NewWorktree::default());
         let folder = text(&project).to_owned();
         client
-            .send(ClientMessage::Start {
+            .send(request::Start {
                 agent: Some("where".to_owned()),
                 folder,
                 worktree,
@@ -1077,8 +1014,8 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
         }
         let mut client = Client::join(&path.0).await;
         let (folder, worktree) = (text(&project).to_owned(), Some(NewWorktree::default()));
-        client
-            .send(ClientMessage::Start {
+        let started = client
+            .send(request::Start {
                 agent: Some("test".to_owned()),
                 folder,
                 worktree,
@@ -1086,18 +1023,13 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
                 send_id: SendId::new().unwrap(),
             })
             .await;
-        loop {
-            match client.message().await.expect("the daemon answers") {
-                DaemonMessage::Event { .. } => {}
-                answer => break answer,
-            }
-        }
+        client.reply(started).await.read::<Thread>()
     });
 
     // SAFETY: kill takes integers, and the daemon is this test's child, unreaped.
     unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
     daemon.wait().unwrap();
-    assert!(matches!(answer, DaemonMessage::Opened { .. }), "the daemon did not start the thread: {answer:?}");
+    assert!(answer.is_ok(), "the daemon did not start the thread: {answer:?}");
     assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
 }
 
@@ -1133,15 +1065,11 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     Client::join(&path.0).await.list().await;
     let of_the_home = std::fs::read_to_string(&seen).unwrap().lines().count();
     let mut client = Client::join(&path.0).await;
-    let answer = |message: Option<DaemonMessage>| match message.expect("the daemon answers") {
-        DaemonMessage::Event { .. } => None,
-        answer => Some(answer),
-    };
 
     let worktree = Some(NewWorktree::default());
     let folder = text(&partial).to_owned();
-    client
-        .send(ClientMessage::Start {
+    let started = client
+        .send(request::Start {
             agent: Some("test".to_owned()),
             folder: folder.clone(),
             worktree,
@@ -1149,17 +1077,11 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             send_id: SendId::new().unwrap(),
         })
         .await;
-    let reason = loop {
-        match answer(client.message().await) {
-            Some(DaemonMessage::Refused { reason }) => break reason,
-            Some(other) => panic!("the daemon started the thread: {other:?}"),
-            None => {}
-        }
-    };
+    let reason = client.reply(started).await.read::<Thread>().expect_err("the daemon started the thread").message;
     // Every `git` of the refused start, which took away what it made before it was refused, ran by now.
     let of_the_making = std::fs::read_to_string(&seen).unwrap().lines().count();
-    client
-        .send(ClientMessage::Start {
+    let started = client
+        .send(request::Start {
             agent: Some("test".to_owned()),
             folder,
             worktree: None,
@@ -1167,13 +1089,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             send_id: SendId::new().unwrap(),
         })
         .await;
-    let mut thread = loop {
-        match answer(client.message().await) {
-            Some(DaemonMessage::Opened { thread }) => break thread,
-            Some(other) => panic!("the daemon did not start the thread: {other:?}"),
-            None => {}
-        }
-    };
+    let mut thread: Thread = client.reply(started).await.read().expect("the daemon did not start the thread");
     until_on_asking(&mut client, &mut thread, branch("main")).await;
 
     assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");

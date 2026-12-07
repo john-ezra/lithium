@@ -67,19 +67,3 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
     };
     Response::Machines(answered)
 }
-
-impl MachinesResponse {
-    pub(super) fn last(&self) -> bool {
-        match self {
-            Self::Code { .. }
-            | Self::Switched { .. }
-            | Self::Machines { .. }
-            | Self::Tailnet(_)
-            | Self::Paired { .. }
-            | Self::Reachability { .. }
-            | Self::AgentLinks(_)
-            | Self::Done
-            | Self::Unanswered(_) => true,
-        }
-    }
-}

@@ -171,23 +171,24 @@ impl Issues {
         }
     }
 
-    fn answered(&mut self, awaited: Awaited, answer: &LinearAnswer, cx: &mut dyn Context) {
+    fn answered(&mut self, awaited: Awaited, answer: Result<LinearAnswer, String>, cx: &mut dyn Context) {
         match answer {
-            LinearAnswer::Status { status } if awaited == Awaited::Status => {
-                self.said = Some(status.clone());
+            Ok(LinearAnswer::Status { status }) if awaited == Awaited::Status => {
+                let listing = status.account.is_some() && !status.bindings.is_empty();
+                self.said = Some(status);
                 self.failed = None;
-                if status.account.is_some() && !status.bindings.is_empty() {
+                if listing {
                     self.send(Awaited::Issues, LinearAsk::Issues { state: IssueListState::Open }, cx);
                     return;
                 }
                 self.listed = Some(Vec::new());
             }
-            LinearAnswer::Issues { teams } if awaited == Awaited::Issues => {
-                self.listed = Some(teams.clone());
+            Ok(LinearAnswer::Issues { teams }) if awaited == Awaited::Issues => {
+                self.listed = Some(teams);
                 self.cursor = self.cursor.min(self.rows_listed().len().saturating_sub(1));
             }
-            LinearAnswer::Failed { reason } => self.failed = Some(reason.clone()),
-            _ => {}
+            Err(reason) => self.failed = Some(reason),
+            Ok(_) => {}
         }
     }
 
@@ -686,7 +687,7 @@ impl Feature for Issues {
         let Some(awaited) = self.awaited(ticket) else { return };
         *self.latest(awaited) = None;
         match answer {
-            Answer::Response(Response::Linear(LinearResponse::Answered(answer))) => self.answered(awaited, &answer, cx),
+            Answer::Response(Response::Linear(LinearResponse::Answered(answer))) => self.answered(awaited, answer, cx),
             Answer::Response(_) => {}
             Answer::Dropped => self.failed = Some(DROPPED.to_owned()),
         }
@@ -697,22 +698,25 @@ impl Feature for Issues {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{Binding, ClientMessage, DaemonLine, DaemonMessage, Team};
+    use lithium_protocol::request;
+    use lithium_protocol::{Binding, ClientMessage, Team};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
 
     const KEY: &str = "lin_api_stand_in_0123456789";
 
     fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, answer: LinearAnswer) -> String {
-        let Some(ClientMessage::Linear { .. }) = sent.borrow().last().cloned() else { panic!("not asked") };
-        let request = request_of(|asked| matches!(asked, ClientMessage::Linear { .. }));
-        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Linear { answer })).unwrap();
+        let Some(ClientMessage::Linear(request::Linear { .. })) = sent.borrow().last().cloned() else {
+            panic!("not asked")
+        };
+        let request = request_of(|asked| matches!(asked, ClientMessage::Linear(request::Linear { .. })));
+        app.proxy().send(lithium_testing::reply(request, Ok(answer))).unwrap();
         settled(app)
     }
 
     fn asked(sent: &RefCell<Vec<ClientMessage>>) -> LinearAsk {
         match sent.borrow().last().cloned() {
-            Some(ClientMessage::Linear { ask, .. }) => ask,
+            Some(ClientMessage::Linear(request::Linear { ask, .. })) => ask,
             other => panic!("not asked of Linear: {other:?}"),
         }
     }

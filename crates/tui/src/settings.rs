@@ -658,6 +658,7 @@ impl Feature for Settings {
 mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{ClientMessage, DaemonMessage, RuntimeMode};
 
     #[test]
@@ -667,9 +668,16 @@ mod tests {
         app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
         let told = settled(&app);
 
-        let modes_sent: Vec<_> =
-            sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::SetDefaultMode { .. })).cloned().collect();
-        assert_eq!(modes_sent, [ClientMessage::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }]);
+        let modes_sent: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter(|sent| matches!(sent, ClientMessage::SetDefaultMode(request::SetDefaultMode { .. })))
+            .cloned()
+            .collect();
+        assert_eq!(
+            modes_sent,
+            [ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired })]
+        );
         let chosen: Vec<_> = told.lines().filter(|line| line.contains('●')).collect();
         assert!(matches!(&chosen[..], [line] if line.contains("Auto-accept edits")), "{told}");
     }
@@ -690,6 +698,6 @@ mod tests {
 
         assert!(asked.contains("Remove project “empty”?"), "{asked}");
         assert!(sent_early.is_empty(), "removed before the question had shown for half a second");
-        assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject { project: empty.id }]);
+        assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: empty.id })]);
     }
 }

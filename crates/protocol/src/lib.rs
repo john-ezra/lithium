@@ -4,6 +4,10 @@
 //! instead speaks the [`tools`] protocol for good, and one that pairs this machine with another speaks the [`machines`]
 //! protocol, as its first line says.
 //!
+//! Every request a threads client sends carries an id. The daemon answers each [`Call`] exactly once, with the value
+//! its type names or a [`Failure`]; the few [answered as they go](ClientMessage::answered_as_it_goes) are answered by
+//! several. Anything else the daemon sends tells of what the connection follows, and answers nothing.
+//!
 //! Applying a thread's events in order with [`Thread::apply`] keeps a copy equal to the daemon's. A client names each
 //! message and start by a [`SendId`] of its own making, so that it may send it again when unsure the daemon took it:
 //! the daemon acts once per identifier, across connections and its own restarts.
@@ -32,6 +36,8 @@ pub mod machines;
 pub mod matching;
 mod model_id;
 mod pull_request;
+mod reply;
+pub mod request;
 pub mod runs;
 mod schedule;
 mod search;
@@ -58,14 +64,16 @@ pub use local::{
 };
 pub use log::log_panics_by_place_only;
 pub use pull_request::{
-    CheckRerun, CheckStatus, ChecksStanding, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
+    CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
     checks_standing,
 };
+pub use reply::{Call, Failure, FailureKind, Replied, Replier, ReplyOf};
 pub use schedule::{
-    NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
+    NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduleList, ScheduledTask,
+    ThreadMode,
 };
-pub use search::{FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
+pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
@@ -76,7 +84,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 90;
+pub const PROTOCOL_VERSION: u32 = 91;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,437 +108,174 @@ impl Hello {
 #[serde(transparent)]
 pub struct RequestId(pub u64);
 
-/// Each line a threads client sends after its hello: every request carries an id, whether or not anything answers it.
+/// Each line a threads client sends after its hello.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientLine {
     pub id: RequestId,
     pub message: ClientMessage,
 }
 
-/// Each line a daemon sends a threads client after its hello. An answer names the request it answers, and may come
-/// after answers to later requests; a request may be answered by several, as a terminal followed is by each of its
-/// messages. What the daemon tells of what the connection follows, such as a thread's events or a change to the list,
-/// names none.
+/// Each line a daemon sends a threads client after its hello. A reply or an answer may come after those to later
+/// requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DaemonLine {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request: Option<RequestId>,
-    pub message: DaemonMessage,
+#[serde(rename_all = "snake_case")]
+pub enum DaemonLine {
+    /// The one reply to a [`Call`].
+    Reply(Replied),
+    /// One of the answers to a request [answered as it goes](ClientMessage::answered_as_it_goes).
+    Answer { request: RequestId, message: DaemonMessage },
+    /// Of what the connection follows, such as a thread's events or a change to the list.
+    Told(DaemonMessage),
 }
 
 impl DaemonLine {
     pub fn answer(request: RequestId, message: DaemonMessage) -> Self {
-        Self { request: Some(request), message }
+        Self::Answer { request, message }
     }
 
     pub fn told(message: DaemonMessage) -> Self {
-        Self { request: None, message }
+        Self::Told(message)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientMessage {
-    /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
-    /// Answered with [`DaemonMessage::Opened`] or [`DaemonMessage::Refused`]. On a connection already following the
-    /// thread, the answer replaces what it had, as a snapshot does. A `send_id` whose thread the daemon has, or is
-    /// starting, is answered with that thread and starts nothing; one whose start was refused or whose thread was
-    /// deleted starts afresh. A start that cannot make its `worktree` is refused and leaves nothing behind.
-    ///
-    /// In the folder [`DaemonMessage::Scratch`] names, the thread gets a new folder of its own there, named partly from
-    /// `first`, the text the client will send it first, and never a worktree.
-    Start {
-        agent: Option<String>,
-        folder: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree: Option<NewWorktree>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        first: Option<String>,
-        send_id: SendId,
-    },
-    /// Answered as a start is. Refused on a connection that already follows the thread.
-    Open {
-        thread: ThreadId,
-    },
-    /// The connection follows the thread no longer. No answer of its own. The thread's messages sent before the daemon
-    /// read this may still be on their way, and all of them come before the answer to anything asked after it, so a
-    /// client that opens the thread again begins from that answer. Does nothing for a thread the connection does not
-    /// follow.
-    Leave {
-        thread: ThreadId,
-    },
-    /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end
-    /// of the turn `reply` answered in, leaving `thread` as it was. `reply` is one of the agent's replies the thread
-    /// shows, its own or one it was forked with; the turn must have ended. Answered as a start is, `send_id` included.
-    Fork {
-        thread: ThreadId,
-        reply: ItemId,
-        send_id: SendId,
-    },
-    /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended
-    /// whole, or of nothing where none has, that shows none of its items and is told, with its first message, what
-    /// `thread` has done since. Answered as a start is, `send_id` included.
-    SideChat {
-        thread: ThreadId,
-        send_id: SendId,
-    },
-    /// Answered with [`DaemonMessage::List`], then a [`DaemonMessage::Listed`] for each start and each change of a
-    /// summary. Refused on a connection that already follows the list.
-    List,
-    /// A `send_id` the thread already holds changes nothing, whatever the text. A message the daemon cannot keep in the
-    /// thread's file is not taken, and [`DaemonMessage::NotKept`] says so. `steer` names the item that opened a running
-    /// turn, steered as by [`ClientMessage::SendNow`]. While messages are held, one sent during a turn is held too, and
-    /// one sent while none runs is not. A message releases nothing: a client a person types into follows it with
-    /// [`ClientMessage::Resume`].
-    Send {
-        thread: ThreadId,
-        text: String,
-        send_id: SendId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selection: Option<Selection>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<Upload>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        steer: Option<ItemId>,
-    },
-    /// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message joins it
-    /// as [`ThreadEvent::Steered`] once taken. An agent that cannot steer, a turn that ends first, and a command such
-    /// as `/compact` leave the message waiting.
-    SendNow {
-        thread: ThreadId,
-        item: ItemId,
-        turn: ItemId,
-    },
-    /// Only while the message waits and its agent has yet to be given it; otherwise answered with
-    /// [`DaemonMessage::NotChanged`].
-    EditWaiting {
-        thread: ThreadId,
-        item: ItemId,
-        text: String,
-    },
-    /// Only while the message waits and its agent has yet to be given it; otherwise answered with
-    /// [`DaemonMessage::NotChanged`]. A removed message leaves no trace in the conversation.
-    RemoveWaiting {
-        thread: ThreadId,
-        item: ItemId,
-    },
-    /// `turn` is the item that opened the turn: the user's message or the agent's [`ItemKind::Wake`]. Changes nothing,
-    /// then or later, unless that turn runs when the interrupt arrives, which includes while its message is still being
-    /// given to the agent. Open permission requests end unanswered, the turn ends with an [`ItemKind::Interruption`],
-    /// and waiting messages are held.
-    Interrupt {
-        thread: ThreadId,
-        turn: ItemId,
-    },
-    /// Holds waiting messages, ends pull request watches, stops every unfinished delegated task down the tree without
-    /// any waking the thread, and interrupts the running turn. A stopped child's waiting messages never reach its
-    /// agent: each one's turn opens and ends at once with an [`ItemKind::Interruption`]. An interrupt, unlike this,
-    /// stops only the turn.
-    Stop {
-        thread: ThreadId,
-    },
-    /// The task ends as the provider then says, in a [`ThreadEvent::TaskEnded`]. Otherwise
-    /// [`DaemonMessage::NotStopped`] says why: the session is no longer live, the provider cannot stop it, or the
-    /// provider did not say it ended within two seconds.
-    StopSubagent {
-        thread: ThreadId,
-        task: u32,
-    },
-    /// Told as [`ThreadEvent::Released`]; the released messages are then answered in order.
-    Resume {
-        thread: ThreadId,
-    },
-    /// Takes effect only while the request is open and the answer [fits](Answer::fits) it, told as
-    /// [`ThreadEvent::Answered`]; otherwise changes nothing.
-    Answer {
-        thread: ThreadId,
-        item: ItemId,
-        answer: Answer,
-    },
-    /// Stored content no other thread refers to goes too, or at the daemon's next start if it cannot go then. The
-    /// provider's own transcript is left alone. With `remove_worktree`, Git removes the worktree the daemon made for
-    /// the thread, whatever it holds, once nothing of the thread runs; its branch stays. A message naming a deleted
-    /// thread changes nothing.
-    Delete {
-        thread: ThreadId,
-        remove_worktree: bool,
-    },
-    /// Only where the thread [allows](Thread::allows) it and `message` is one of [`Thread::rewind_points`]; otherwise
-    /// [`DaemonMessage::NotRewound`] says why. Told as
-    /// [`ThreadEvent::Rewound`]. With `files`, the folder is restored from the checkpoint before that turn, which only
-    /// a thread alone in its worktree may ask; an idle side chat that has run no tool does not count against it.
-    Rewind {
-        thread: ThreadId,
-        message: ItemId,
-        files: bool,
-    },
-    Worktree {
-        thread: ThreadId,
-    },
-    /// `question` counts from 0 and must be the first without a reply, the item must be open, and the reply must
-    /// [fit](Reply::fits) it; otherwise nothing changes. Clients are told with [`ThreadEvent::Replied`], and the agent
-    /// once every question has a reply.
-    Reply {
-        thread: ThreadId,
-        item: ItemId,
-        question: u32,
-        reply: Reply,
-    },
-    /// Sent when a client shows again a thread it follows. Answered only with a [`ThreadEvent::HeadChanged`], and only
-    /// if Git says otherwise than before.
-    Look {
-        thread: ThreadId,
-    },
-    /// The provider is asked once; later asks are answered at once.
-    Models {
-        agent: String,
-    },
-    /// `folder` is absolute on the daemon's machine, where the provider lists them.
-    Commands {
-        agent: String,
-        folder: String,
-    },
-    /// `folder` is absolute on the daemon's machine. Matches come best first, without what Git ignores.
-    Files {
-        folder: String,
-        query: String,
-    },
-    /// `folder` is absolute on the daemon's machine. Asks no remote. Answered with [`DaemonMessage::Head`].
-    Head {
-        folder: String,
-    },
-    /// `folder` is absolute on the daemon's machine. Asks no remote. Answered with [`DaemonMessage::Branches`].
-    Branches {
-        folder: String,
-    },
-    /// `folder` is absolute on the daemon's machine. A remote branch such as `origin/feature` is checked out as a local
-    /// branch tracking it; with `create`, a new branch is made at the folder's commit. Git keeps uncommitted work or
-    /// refuses, and the daemon refuses while a thread works in the folder's checkout. Answered with a
-    /// [`DaemonMessage::Head`] of where it moved, then [`DaemonMessage::Switched`].
-    Switch {
-        folder: String,
-        branch: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        create: bool,
-    },
-    /// Matches titles, branches, projects, and message text, leaving out delegated threads.
-    Search {
-        query: String,
-    },
-    /// Against the commit the folder was at when the thread started, or its current one for a thread with no record of
-    /// that; with `turn`, what that turn changed between its checkpoints. A new `Diff` ends any unanswered earlier one
-    /// on the connection, which then gets no answer. An unknown thread gets a `NoDiff`.
-    Diff {
-        thread: ThreadId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<ItemId>,
-    },
-    /// Read through the user's own `gh` in the thread's folder, as he signed it in. An unknown thread, or a pull
-    /// request GitHub did not give, gets a [`DaemonMessage::NoPullRequest`].
-    PullRequest {
-        thread: ThreadId,
-        host: String,
-        repository: String,
-        number: u64,
-    },
-    /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it
-    /// needs no branch checked out. A pull request too large for GitHub to give whole comes as its files, a page of them to
-    /// an answer: with no `page` the answer holds the first, and with the `more` of an answer, those that follow it.
-    /// An unknown thread, or changes GitHub did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
-    PullRequestDiff {
-        thread: ThreadId,
-        host: String,
-        repository: String,
-        number: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<u32>,
-    },
-    /// Done through the user's own `gh` in the thread's folder, by the steps the agent's tool for it takes. Runs on if
-    /// the connection drops. Answered with [`DaemonMessage::PullRequestActed`] or
-    /// [`DaemonMessage::PullRequestNotActed`].
-    PullRequestAct {
-        thread: ThreadId,
-        host: String,
-        repository: String,
-        number: u64,
-        act: PullRequestAct,
-    },
-    /// A second answer follows if a fetch of the upstream, started or found under way by the asking, ends within
-    /// seconds and changes where the folder stands.
-    GitStatus {
-        thread: ThreadId,
-    },
-    /// Each step is told as it begins with [`DaemonMessage::GitProgress`], and the end with [`DaemonMessage::GitActed`]
-    /// or [`DaemonMessage::GitFailed`]. Runs on if the connection drops.
-    GitAct {
-        thread: ThreadId,
-        act: GitAct,
-    },
-    Content {
-        sha256: ContentHash,
-    },
-    /// A file for the user to look at, read whole as T3 Code's file viewer reads one: anywhere the user's account can
-    /// read but the daemon's own state, and only text. `path` is absolute on the daemon's machine, under `~/`, or from
-    /// the thread's folder. An unknown thread gets a [`DaemonMessage::NoFile`].
-    File {
-        thread: ThreadId,
-        path: String,
-    },
-    /// Follows the thread's terminal of that number while it runs, or starts one at `size`. Answered with
-    /// [`TerminalEvent::Screen`] and then each change, or [`TerminalEvent::Failed`], each in a
-    /// [`DaemonMessage::Terminal`]. Every one of them answers this request, so its id tells this following from an
-    /// earlier one's messages still in flight, and tells a client which of its terminals a message is for. Opening or
-    /// following ends this connection's earlier following of the same terminal.
-    OpenTerminal {
-        thread: ThreadId,
-        number: TerminalNumber,
-        size: TerminalSize,
-    },
-    /// Starts no terminal. `size` takes effect only while no other connection follows. Answered as
-    /// [`ClientMessage::OpenTerminal`] is, or with [`TerminalEvent::Ended`] if that terminal no longer runs, whatever
-    /// runs in its place.
-    FollowTerminal {
-        thread: ThreadId,
-        number: TerminalNumber,
-        terminal: TerminalId,
-        size: TerminalSize,
-    },
-    LeaveTerminal {
-        thread: ThreadId,
-        number: TerminalNumber,
-    },
-    /// Every process in the shell's session is asked to end, then killed. Each follower gets the last screen and
-    /// [`TerminalEvent::Ended`]. No answer of its own; does nothing where no terminal of that number runs.
-    CloseTerminal {
-        thread: ThreadId,
-        number: TerminalNumber,
-    },
-    /// Typing makes this connection the one whose size the terminal takes. With `reply`, `bytes` are this connection's
-    /// copy of the terminal answering a program's query, such as the cursor position: they reach the programs only from
-    /// the connection whose size the terminal takes, and do not make it that connection.
-    TerminalInput {
-        thread: ThreadId,
-        number: TerminalNumber,
-        bytes: Bytes,
-        reply: bool,
-    },
-    /// Applied when the terminal takes this connection's size, at once or later.
-    ResizeTerminal {
-        thread: ThreadId,
-        number: TerminalNumber,
-        size: TerminalSize,
-    },
-    /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with
-    /// its parents, and a path to anything but a folder is refused. A folder a project has already, links resolved,
-    /// adds nothing. Answered with [`DaemonMessage::Project`], the new project or the one that has the folder, or
-    /// [`DaemonMessage::Refused`].
-    AddProject {
-        folder: String,
-    },
-    /// `~` names the home directory on the daemon's machine, a path from `.` or `..` starts from `from`, and any other
-    /// is absolute. A path ending in `/`, or `~` alone, lists that folder; any other lists the names in its parent that
-    /// begin with its last part, ignoring case. Names beginning with a dot appear only where the path ends in `/` or
-    /// its last part begins with a dot.
-    Browse {
-        path: String,
-        from: Option<String>,
-    },
-    /// `title` is trimmed and must not be empty. Answered with [`DaemonMessage::Project`] or
-    /// [`DaemonMessage::Refused`].
-    RenameProject {
-        project: ProjectId,
-        title: String,
-    },
-    /// Deletes its threads newest first, each as [`ClientMessage::Delete`] without removing worktrees, then the
-    /// project; nothing on disk is touched. Answered with [`DaemonMessage::ProjectRemoved`], or
-    /// [`DaemonMessage::Refused`], after which the threads deleted so far stay deleted.
-    RemoveProject {
-        project: ProjectId,
-    },
-    /// The project of the folder [`DaemonMessage::Scratch`] names, made with the title `No project` the first time it
-    /// is asked for. Answered with [`DaemonMessage::Project`], or [`DaemonMessage::Refused`] where the daemon offers no
-    /// threads without a project.
-    NoProject,
-    /// Only for a thread without a project. The project, new or the one that has the thread's folder, takes the thread
-    /// and every other thread without a project in that folder, archived or not, each told as
-    /// [`ThreadEvent::ProjectChanged`]. Nothing on disk moves and Git is not set up. Refused while any of them runs a
-    /// turn or has a message waiting. Answered with [`DaemonMessage::Project`] or [`DaemonMessage::Refused`].
-    ProjectFromThread {
-        thread: ThreadId,
-    },
-    /// Only this and an agent's own issue tools may make the daemon reach Linear.
-    Linear {
-        ask: LinearAsk,
-    },
-    /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered with
-    /// [`DaemonMessage::Project`] or [`DaemonMessage::Refused`].
-    SetProjectDefaults {
-        project: ProjectId,
-        defaults: Defaults,
-    },
-    /// In place of the project's actions. Answered with [`DaemonMessage::Project`] or [`DaemonMessage::Refused`].
-    SetProjectActions {
-        project: ProjectId,
-        actions: Vec<ProjectAction>,
-    },
-    /// Applies in projects whose own defaults name no mode. Told to every list follower with
-    /// [`DaemonMessage::NewThreads`]; there is no other answer.
-    SetDefaultMode {
-        mode: RuntimeMode,
-    },
-    /// Sent once the client shows the thread to the user. Takes effect only if `turn` opened the thread's last
-    /// [ended](Thread::ended) turn, told as [`ThreadEvent::Seen`].
-    Seen {
-        thread: ThreadId,
-        turn: ItemId,
-    },
-    /// Only where the thread [allows](Thread::allows) it. Told as [`ThreadEvent::Seen`] with no turn.
-    MarkUnread {
-        thread: ThreadId,
-    },
-    /// Answered with [`DaemonMessage::Organized`] once the thread's file holds the change, or
-    /// [`DaemonMessage::Refused`] when nothing changes.
-    Organize {
-        thread: ThreadId,
-        change: OrganizeAction,
-    },
-    /// Answered with [`DaemonMessage::AccountChanged`] once the daemon's file of accounts holds the change, or
-    /// [`DaemonMessage::Refused`] when nothing changes.
-    ChangeAccount {
-        change: AccountChange,
-    },
-    /// Kept on the daemon's machine and told to every list follower with [`DaemonMessage::Writer`]. A writer whose
-    /// agent cannot write changes nothing.
-    SetWriter {
-        writer: Writer,
-    },
-    /// Replaces any title, the user's own included. Answered with [`DaemonMessage::Retitled`] when done, unless the
-    /// user titles the thread or asks again meanwhile.
-    RegenerateTitle {
-        thread: ThreadId,
-    },
-    /// Answered with [`DaemonMessage::Schedules`], sent again at each change. Asking again on the same connection
-    /// changes nothing.
-    Schedules,
-    Schedule {
-        act: ScheduleAct,
-    },
-    /// Asked by another machine's daemon to place a task it delegates, and by an interface to show one repository's
-    /// projects across machines as one. Asks no remote.
-    Repositories,
+/// Declares [`ClientMessage`], a variant for each type of [`request`], and what each request the daemon answers once
+/// is answered with.
+macro_rules! requests {
+    (replied { $($replied:ident => $reply:ty,)* } answering { $($answering:ident,)* }) => {
+        /// What a threads client asks, each kind of request its own type in [`request`].
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum ClientMessage {
+            $($replied(request::$replied),)*
+            $($answering(request::$answering),)*
+        }
+
+        $(
+            impl Call for request::$replied {
+                type Reply = $reply;
+            }
+
+            impl From<request::$replied> for ClientMessage {
+                fn from(asked: request::$replied) -> Self {
+                    Self::$replied(asked)
+                }
+            }
+        )*
+
+        $(
+            impl From<request::$answering> for ClientMessage {
+                fn from(asked: request::$answering) -> Self {
+                    Self::$answering(asked)
+                }
+            }
+        )*
+
+        impl ClientMessage {
+            /// Whether it is one of the few requests answered as they go, by several [`DaemonLine::Answer`]s, rather
+            /// than once.
+            pub fn answered_as_it_goes(&self) -> bool {
+                matches!(self, $(Self::$answering(_))|*)
+            }
+        }
+    };
 }
 
+requests! {
+    replied {
+        Start => Thread,
+        Open => Thread,
+        Leave => (),
+        Fork => Thread,
+        SideChat => Thread,
+        Send => (),
+        SendNow => (),
+        EditWaiting => (),
+        RemoveWaiting => (),
+        Interrupt => (),
+        Stop => (),
+        StopSubagent => (),
+        Resume => (),
+        Answer => (),
+        Delete => Deleted,
+        Rewind => (),
+        Worktree => Option<RemovableWorktree>,
+        Reply => (),
+        Look => (),
+        Models => ModelList,
+        Commands => CommandList,
+        Files => FileMatches,
+        Head => GitStanding,
+        Branches => BranchList,
+        Search => Found,
+        Diff => Diff,
+        PullRequest => PullRequestDetail,
+        PullRequestDiff => DiffPage,
+        PullRequestAct => PullRequestActOutcome,
+        Content => String,
+        File => String,
+        LeaveTerminal => (),
+        CloseTerminal => (),
+        TerminalInput => (),
+        ResizeTerminal => (),
+        AddProject => Project,
+        Browse => FolderListing,
+        RenameProject => Project,
+        RemoveProject => (),
+        NoProject => Project,
+        ProjectFromThread => Project,
+        Linear => LinearAnswer,
+        SetProjectDefaults => Project,
+        SetProjectActions => Project,
+        SetDefaultMode => (),
+        Seen => (),
+        MarkUnread => (),
+        Organize => (),
+        ChangeAccount => String,
+        SetWriter => (),
+        RegenerateTitle => Retitled,
+        Schedules => ScheduleList,
+        Schedule => (),
+        Repositories => Vec<ProjectRepository>,
+    }
+    // The one exception to answering once, each answered as it goes, by [`DaemonLine::Answer`]s.
+    answering {
+        List,
+        Switch,
+        GitStatus,
+        GitAct,
+        OpenTerminal,
+        FollowTerminal,
+    }
+}
+
+/// What came of regenerating a thread's title.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum RetitleOutcome {
+pub enum Retitled {
     Renamed {
         title: String,
     },
     /// The provider found no better title, so the thread keeps its own.
     Kept,
-    Failed {
-        reason: String,
-    },
+    /// The user titled the thread, or asked again, before the provider answered, so this title was not taken.
+    Overtaken,
+}
+
+/// What deleting a thread left behind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    /// Why the worktree was not removed, in words for the user; `None` where it was, or none was asked. The thread is
+    /// deleted either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_removed: Option<String>,
+}
+
+/// Files whose paths match, best first. `truncated` says more matched than these. A folder that cannot be read has
+/// none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMatches {
+    pub entries: Vec<FileEntry>,
+    pub truncated: bool,
 }
 
 /// Refused for an archived thread, but for a rename; a settle while a turn runs, asks, or a message waits; an archive
@@ -606,20 +351,13 @@ pub struct AcceptedAnswers {
     pub words: bool,
 }
 
+/// What the daemon tells of what a connection follows, and the answers to a request answered as it goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonMessage {
-    /// The thread's events follow it.
-    Opened {
-        thread: Thread,
-    },
-    /// Answers any request that says it may be refused so. `reason` is in words for the user.
-    Refused {
-        reason: String,
-    },
     /// Replaces the client's copy; the events after it apply to it. May come at any time.
     Snapshot {
-        thread: Thread,
+        thread: Box<Thread>,
     },
     Event {
         thread: ThreadId,
@@ -651,10 +389,6 @@ pub enum DaemonMessage {
         agents: Vec<String>,
         choosing: Vec<String>,
         accounts: Vec<Account>,
-    },
-    /// Sent once the daemon's file of accounts holds the change; [`DaemonMessage::Accounts`] tells the change itself.
-    AccountChanged {
-        account: String,
     },
     /// Replaces what the client was told of the agent. Sent to list followers; the agent is the one the user last sent
     /// a message on.
@@ -693,45 +427,16 @@ pub enum DaemonMessage {
     ProjectUnlisted {
         project: ProjectId,
     },
-    Browsed {
-        listed: FolderListing,
-    },
-    Project {
-        project: Project,
-    },
-    ProjectRemoved {
-        project: ProjectId,
-    },
-    /// Sent once the thread's file holds the change; its events and summary tell the change itself.
-    Organized {
-        thread: ThreadId,
-    },
-    Retitled {
-        thread: ThreadId,
-        retitled: RetitleOutcome,
-    },
-    Models {
-        agent: String,
-        models: ModelList,
-    },
-    /// Also sent unasked to list followers once the provider says they changed.
+    /// Sent to list followers once the provider says they changed.
     Commands {
         agent: String,
         folder: String,
         commands: CommandList,
     },
-    /// `truncated` says more matched than these. A folder that cannot be read has none.
-    Files {
-        entries: Vec<FileEntry>,
-        truncated: bool,
-    },
+    /// Of a switch, where the folder stands once it has moved or not.
     Head {
         folder: String,
         standing: GitStanding,
-    },
-    Branches {
-        folder: String,
-        listed: BranchList,
     },
     /// `refused` says why not, in words for the user; absent when the switch was done.
     Switched {
@@ -739,58 +444,6 @@ pub enum DaemonMessage {
         branch: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
-    },
-    /// `threads` matched by title, branch, or project, best first, at most 20; `messages` holds at most 10 others whose
-    /// messages matched, best first.
-    Found {
-        threads: Vec<FoundThread>,
-        messages: Vec<FoundMessage>,
-    },
-    Diff {
-        thread: ThreadId,
-        diff: Diff,
-    },
-    /// Nothing of the thread changed, nor its folder or the provider's conversation unless `reason` says so.
-    NotRewound {
-        thread: ThreadId,
-        message: ItemId,
-        reason: String,
-    },
-    NotStopped {
-        thread: ThreadId,
-        task: u32,
-        reason: String,
-    },
-    NoDiff {
-        thread: ThreadId,
-        reason: String,
-    },
-    PullRequest {
-        thread: ThreadId,
-        pull_request: Box<PullRequestDetail>,
-    },
-    NoPullRequest {
-        thread: ThreadId,
-        reason: String,
-    },
-    PullRequestDiff {
-        thread: ThreadId,
-        diff: Diff,
-        /// The page that holds the files after these; none when these are the last.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        more: Option<u32>,
-    },
-    NoPullRequestDiff {
-        thread: ThreadId,
-        reason: String,
-    },
-    PullRequestActed {
-        thread: ThreadId,
-        acted: PullRequestActOutcome,
-    },
-    PullRequestNotActed {
-        thread: ThreadId,
-        reason: String,
     },
     /// A second answer to the same request replaces it.
     GitStatus {
@@ -815,23 +468,6 @@ pub enum DaemonMessage {
         title: String,
         reason: String,
     },
-    /// Each run of bytes that is not UTF-8 is read as U+FFFD.
-    Content {
-        sha256: ContentHash,
-        text: String,
-    },
-    NoContent {
-        sha256: ContentHash,
-        reason: String,
-    },
-    File {
-        thread: ThreadId,
-        text: String,
-    },
-    NoFile {
-        thread: ThreadId,
-        reason: String,
-    },
     /// Answers the open or follow that asked for the terminal.
     Terminal {
         thread: ThreadId,
@@ -842,41 +478,10 @@ pub enum DaemonMessage {
     Unlisted {
         thread: ThreadId,
     },
-    /// Sent once the thread is gone from disk, while its agent and terminal are still being ended.
-    Deleted {
-        thread: ThreadId,
-        /// Why the worktree was not removed, in words for the user; `None` where it was, or none was asked. The thread
-        /// is deleted either way.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        not_removed: Option<String>,
-    },
-    /// `None` where deleting could remove no worktree: the daemon made none, another thread works in it, or the daemon
-    /// has no such thread.
-    Worktree {
-        thread: ThreadId,
-        removable: Option<RemovableWorktree>,
-    },
     /// Sent after the thread's last event. Nothing more of it comes but its terminal's own end, if followed, and the
-    /// answer to a diff asked before.
+    /// replies to what was asked of it before.
     Gone {
         thread: ThreadId,
-    },
-    /// The thread does not hold the message, so sending it again is taken as a first sending would be.
-    NotKept {
-        thread: ThreadId,
-        send_id: SendId,
-        reason: String,
-    },
-    Linear {
-        answer: LinearAnswer,
-    },
-    /// The message no longer waits to be given to the agent, or the thread's file could not take the change. `text` is
-    /// the edit's, `None` for a removal.
-    NotChanged {
-        thread: ThreadId,
-        item: ItemId,
-        text: Option<String>,
-        reason: String,
     },
     /// Newest first. `time_zone` is the IANA name of the machine's time zone, which a task's time of day is in.
     /// Replaces what the client was told before.
@@ -884,20 +489,11 @@ pub enum DaemonMessage {
         tasks: Vec<ScheduledTask>,
         time_zone: String,
     },
-    /// `refused` says why not, in words for the user; absent when done.
-    ScheduleActed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        refused: Option<String>,
-    },
     /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever it
     /// is set or the daemon listens at another address. Never sent over a link from another machine.
     Reachability {
         by: machines::ReachableBy,
         listening: Vec<std::net::SocketAddr>,
-    },
-    /// In increasing order of project id.
-    Repositories {
-        projects: Vec<ProjectRepository>,
     },
     /// Sent to this machine's own list followers after the [`DaemonMessage::List`] that answers them, and whenever a
     /// member comes, goes, or changes, a link with a member starts or ends, or a code is made, used, or revoked. A code

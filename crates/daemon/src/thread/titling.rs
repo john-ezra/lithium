@@ -3,8 +3,9 @@
 
 use super::Thread;
 use super::log::{Log, Shown};
+use crate::naming::TitleOutcome;
 use crate::naming::{ConversationMessage, TitleRequest, TitledFrom};
-use lithium_protocol::{Attachment, ItemKind, ItemState, RetitleOutcome, SendId, ThreadEvent};
+use lithium_protocol::{Attachment, ItemKind, ItemState, SendId, ThreadEvent};
 
 #[derive(Default)]
 pub(super) struct TitlingState {
@@ -65,11 +66,11 @@ impl TitlingState {
         }
     }
 
-    pub(super) fn titled(&mut self, log: &mut Log, request: u64, came_to: &RetitleOutcome) -> bool {
+    pub(super) fn titled(&mut self, log: &mut Log, request: u64, came_to: &TitleOutcome) -> bool {
         if self.request != Some(request) || log.live().is_none() {
             return false;
         }
-        if let RetitleOutcome::Renamed { title } = came_to {
+        if let TitleOutcome::Renamed { title } = came_to {
             log.publish(ThreadEvent::Titled { title: title.clone() });
         }
         self.stop(log);
@@ -99,7 +100,7 @@ impl Titling<'_> {
         self.0.record.peek().titling.request == Some(request)
     }
 
-    pub(crate) fn titled(&self, request: u64, came_to: &RetitleOutcome) -> bool {
+    pub(crate) fn titled(&self, request: u64, came_to: &TitleOutcome) -> bool {
         let state = &mut *self.0.record.peek();
         state.titling.titled(&mut state.log, request, came_to)
     }

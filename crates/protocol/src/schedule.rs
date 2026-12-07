@@ -43,6 +43,13 @@ pub enum RunStatus {
     Failed,
 }
 
+/// Newest first. `time_zone` is the IANA name of the machine's time zone, which a task's time of day is in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleList {
+    pub tasks: Vec<ScheduledTask>,
+    pub time_zone: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTask {
     pub id: ScheduleId,

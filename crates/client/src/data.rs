@@ -16,11 +16,11 @@ pub use lithium_protocol::{
     Model, ModelList, ModelOption, Models, NewSchedule, NotLoadedReason, OptionValue, Options, OrganizeAction, Project,
     ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress,
     PullRequestBadge, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding,
-    PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree, Reply, RetitleOutcome, Reviewer,
-    RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, SignIn, Since, Skill,
-    Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId,
-    ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload, Verdict,
-    Writer, checks_standing, folded,
+    PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode,
+    Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, SignIn, Since, Skill, Task, TaskStatus,
+    TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded,
+    ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload, Verdict, Writer,
+    checks_standing, folded,
 };
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the

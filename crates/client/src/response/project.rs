@@ -1,7 +1,6 @@
-//! Answers to [`crate::commands::project`].
+//! Replies to [`crate::commands::project`].
 
-use super::Response;
-use lithium_protocol::{DaemonMessage, FolderListing, Project};
+use lithium_protocol::{FolderListing, Project};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProjectResponse {
@@ -11,21 +10,4 @@ pub enum ProjectResponse {
     Project(Project),
     /// The project asked to be removed is gone, with its threads.
     Removed,
-}
-
-pub(super) fn read(message: Box<DaemonMessage>) -> Result<Response, Box<DaemonMessage>> {
-    match *message {
-        DaemonMessage::Browsed { listed } => Ok(Response::Project(ProjectResponse::Browsed(listed))),
-        DaemonMessage::Project { project } => Ok(Response::Project(ProjectResponse::Project(project))),
-        DaemonMessage::ProjectRemoved { .. } => Ok(Response::Project(ProjectResponse::Removed)),
-        _ => Err(message),
-    }
-}
-
-impl ProjectResponse {
-    pub(super) fn last(&self) -> bool {
-        match self {
-            Self::Browsed(_) | Self::Project(_) | Self::Removed => true,
-        }
-    }
 }

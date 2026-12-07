@@ -13,7 +13,8 @@
 //! and replace whatever identifies the user, the machine, or the account.
 
 use lithium_protocol::{
-    Answer, ClientMessage, DaemonMessage, Hello, Reply, RuntimeMode, Selection, SendId, ThreadEvent, decode, encode,
+    Answer, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, Reply, RequestId, RuntimeMode, Selection,
+    SendId, ThreadEvent, decode, encode, request,
 };
 use lithiumd::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
 use std::io::Write;
@@ -131,14 +132,19 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
     writer.write_all(&encode(&Hello::current())).await.map_err(failed)?;
-    let start = ClientMessage::Start {
+    let mut asked = 0;
+    let mut asking = |message: ClientMessage| {
+        asked += 1;
+        encode(&ClientLine { id: RequestId(asked), message })
+    };
+    let start = ClientMessage::Start(request::Start {
         agent: Some("claude".to_owned()),
         folder: folder.to_owned(),
         worktree: None,
         first: None,
         send_id: SendId::new().unwrap(),
-    };
-    writer.write_all(&encode(&start)).await.map_err(failed)?;
+    });
+    writer.write_all(&asking(start)).await.map_err(failed)?;
     let mut thread = None;
     let mut at = None;
     loop {
@@ -156,32 +162,34 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
                 let thread: &lithium_protocol::Thread = thread;
                 let Some(turn) = thread.running_turn else { continue };
                 eprintln!("record_claude: interrupting");
-                writer.write_all(&encode(&ClientMessage::Interrupt { thread: thread.id, turn })).await.map_err(failed)?;
+                let interrupt = ClientMessage::Interrupt(request::Interrupt { thread: thread.id, turn });
+                writer.write_all(&asking(interrupt)).await.map_err(failed)?;
                 continue;
             }
         };
-        let message: DaemonMessage = decode(&line).map_err(|error| error.to_string())?;
+        let message: DaemonLine = decode(&line).map_err(|error| error.to_string())?;
         match message {
-            DaemonMessage::Opened { thread: opened } => {
-                let send = ClientMessage::Send {
+            DaemonLine::Reply(replied) if replied.request == RequestId(1) => {
+                let opened: lithium_protocol::Thread =
+                    replied.read().map_err(|failure| format!("the daemon refused: {}", failure.message))?;
+                let send = ClientMessage::Send(request::Send {
                     steer: None,
                     thread: opened.id,
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),
                     selection: mode.map(|mode| Selection { mode, ..Selection::default() }),
                     attachments: Vec::new(),
-                };
-                writer.write_all(&encode(&send)).await.map_err(failed)?;
+                });
+                writer.write_all(&asking(send)).await.map_err(failed)?;
                 thread = Some(opened);
             }
-            DaemonMessage::Refused { reason } => return Err(format!("the daemon refused: {reason}")),
-            DaemonMessage::Event { event, .. } => {
+            DaemonLine::Told(DaemonMessage::Event { event, .. }) => {
                 let Some(thread) = thread.as_mut() else { continue };
                 thread.apply(&event);
                 let answer = match event {
                     ThreadEvent::Asked { item, .. } => {
                         eprintln!("record_claude: allowing a request");
-                        ClientMessage::Answer { thread: thread.id, item, answer: Answer::Allow }
+                        ClientMessage::Answer(request::Answer { thread: thread.id, item, answer: Answer::Allow })
                     }
                     ThreadEvent::Questioned { item, .. } | ThreadEvent::Replied { item, .. } => {
                         let asked = thread.items.iter().rev().find(|asked| asked.id == item);
@@ -190,7 +198,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
                         };
                         eprintln!("record_claude: replying to a question");
                         let reply = Reply::Chose(if next.several { vec![0, 1] } else { vec![0] });
-                        ClientMessage::Reply { thread: thread.id, item, question, reply }
+                        ClientMessage::Reply(request::Reply { thread: thread.id, item, question, reply })
                     }
                     ThreadEvent::TurnCompleted { .. } => {
                         turns -= 1;
@@ -201,7 +209,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
                     }
                     _ => continue,
                 };
-                writer.write_all(&encode(&answer)).await.map_err(failed)?;
+                writer.write_all(&asking(answer)).await.map_err(failed)?;
                 if let (Some(after), None) = (interrupt.take(), at) {
                     at = Some(tokio::time::Instant::now() + after);
                 }

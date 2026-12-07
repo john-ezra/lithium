@@ -1536,8 +1536,9 @@ impl PullRequestPane {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{
-        Change, ClientMessage, Contents, DaemonLine, DaemonMessage, Diff, Discussion, FileDiff, LinkSource,
+        Change, ClientMessage, Contents, DaemonLine, Diff, DiffPage, Discussion, Failure, FileDiff, LinkSource,
         MergeMethod, PullRequestAccess, PullRequestAct, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
         PullRequestState, Remark, RequestId, Since, Thread, ThreadEvent,
     };
@@ -1575,20 +1576,20 @@ mod tests {
     }
 
     fn changes(request: RequestId, path: &str) -> DaemonLine {
-        DaemonLine::answer(request, DaemonMessage::PullRequestDiff { thread: THREAD, diff: changed(path), more: None })
+        lithium_testing::reply(request, Ok(DiffPage { diff: changed(path), more: None }))
     }
 
     fn asked(changes: bool) -> Vec<RequestId> {
         let asked = requests().into_iter().filter_map(|(request, message)| match message {
-            ClientMessage::PullRequest { .. } if !changes => Some(request),
-            ClientMessage::PullRequestDiff { .. } if changes => Some(request),
+            ClientMessage::PullRequest(request::PullRequest { .. }) if !changes => Some(request),
+            ClientMessage::PullRequestDiff(request::PullRequestDiff { .. }) if changes => Some(request),
             _ => None,
         });
         asked.collect()
     }
 
     fn read(request: RequestId, pull_request: PullRequestDetail) -> DaemonLine {
-        DaemonLine::answer(request, DaemonMessage::PullRequest { thread: THREAD, pull_request: Box::new(pull_request) })
+        lithium_testing::reply(request, Ok(pull_request))
     }
 
     fn linked() -> Thread {
@@ -1656,15 +1657,14 @@ mod tests {
         settled(&app);
         let pages = || {
             let pages = requests().into_iter().filter_map(|(request, message)| match message {
-                ClientMessage::PullRequestDiff { page, .. } => Some((request, page)),
+                ClientMessage::PullRequestDiff(request::PullRequestDiff { page, .. }) => Some((request, page)),
                 _ => None,
             });
             pages.collect::<Vec<_>>()
         };
         let give = |request: RequestId, path: &str, more: Option<u32>| {
             let diff = changed(path);
-            let answer = DaemonMessage::PullRequestDiff { thread: THREAD, diff, more };
-            app.proxy().send(DaemonLine::answer(request, answer)).unwrap();
+            app.proxy().send(lithium_testing::reply(request, Ok(DiffPage { diff, more }))).unwrap();
             settled(&app)
         };
         let (first, _) = pages()[0];
@@ -1689,7 +1689,7 @@ mod tests {
 
     fn act() -> (RequestId, PullRequestAct) {
         let mut acts = requests().into_iter().filter_map(|(request, message)| match message {
-            ClientMessage::PullRequestAct { act, .. } => Some((request, act)),
+            ClientMessage::PullRequestAct(request::PullRequestAct { act, .. }) => Some((request, act)),
             _ => None,
         });
         acts.next_back().expect("an act was sent")
@@ -1748,9 +1748,7 @@ mod tests {
         settled(&app);
         let (request, reply) = act();
         let reason = "HTTP 403".to_owned();
-        app.proxy()
-            .send(DaemonLine::answer(request, DaemonMessage::PullRequestNotActed { thread: THREAD, reason }))
-            .unwrap();
+        app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::failed(reason)))).unwrap();
         app.press("alt+p");
         app.press("alt+p");
         let again = *asked(false).last().unwrap();

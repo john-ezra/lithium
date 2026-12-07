@@ -11,7 +11,11 @@ pub fn encode(message: &impl Serialize) -> Vec<u8> {
 
 /// With or without its newline.
 pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, DecodeError> {
-    serde_json::from_str(line).map_err(|error| DecodeError {
+    serde_json::from_str(line).map_err(|error| described(&error))
+}
+
+pub(crate) fn described(error: &serde_json::Error) -> DecodeError {
+    DecodeError {
         failure: match error.classify() {
             Category::Syntax => Failure::NotJson,
             Category::Data => Failure::WrongShape,
@@ -20,7 +24,7 @@ pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, DecodeError> {
         },
         // The parser gives no position for some failures, such as a wrong value inside a tagged message.
         column: Some(error.column()).filter(|column| *column > 0),
-    })
+    }
 }
 
 /// Never holds what the line held, which may be conversation. Its text completes a sentence about the line, as in "line

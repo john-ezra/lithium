@@ -1,7 +1,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
+use lithium_protocol::{DaemonLine, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, request};
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
 
@@ -54,25 +54,12 @@ fn noting(given: &Prompts) -> Agents {
     Agents::new().register("noting", move |_, _| Box::new(Noting { given: given.clone() }))
 }
 
-fn send(thread: ThreadId, text: &str, send_id: SendId) -> ClientMessage {
-    ClientMessage::Send {
-        steer: None,
-        attachments: Vec::new(),
-        thread,
-        text: text.to_owned(),
-        send_id,
-        selection: None,
-    }
+fn send(thread: ThreadId, text: &str, send_id: SendId) -> request::Send {
+    request::Send { steer: None, attachments: Vec::new(), thread, text: text.to_owned(), send_id, selection: None }
 }
 
-fn start(folder: &str, send_id: SendId) -> ClientMessage {
-    ClientMessage::Start {
-        agent: Some("noting".to_owned()),
-        folder: folder.to_owned(),
-        worktree: None,
-        first: None,
-        send_id,
-    }
+fn start(folder: &str, send_id: SendId) -> request::Start {
+    request::Start { agent: Some("noting".to_owned()), folder: folder.to_owned(), worktree: None, first: None, send_id }
 }
 
 fn messages(thread: &Thread) -> Vec<(&str, Option<SendId>)> {
@@ -211,12 +198,8 @@ fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does(
     assert_eq!(*given.lock().unwrap(), ["After"]);
 }
 
-async fn opened(client: &mut Client) -> Result<Thread, String> {
-    match client.message().await {
-        Some(DaemonMessage::Opened { thread }) => Ok(thread),
-        Some(DaemonMessage::Refused { reason }) => Err(reason),
-        other => panic!("the daemon did not answer the start: {other:?}"),
-    }
+async fn opened(client: &mut Client, start: request::Start) -> Result<Thread, String> {
+    client.call(start).await.map_err(|failure| failure.message)
 }
 
 /// A start sent again while the first is still being made is tested in the daemon's own tests, which can hold the first
@@ -230,21 +213,17 @@ fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_
     let daemon = Run::start(&path, noting(&given));
     let (first, again, another) = daemon.block_on(async {
         let mut client = Client::join(&path.0).await;
-        client.send(start(&folder, started)).await;
-        let first = opened(&mut client).await.unwrap();
+        let first = opened(&mut client, start(&folder, started)).await.unwrap();
         let mut repeating = Client::join(&path.0).await;
-        repeating.send(start(&folder, started)).await;
-        let again = opened(&mut repeating).await.unwrap();
-        repeating.send(start(&folder, other)).await;
-        let another = opened(&mut repeating).await.unwrap();
+        let again = opened(&mut repeating, start(&folder, started)).await.unwrap();
+        let another = opened(&mut repeating, start(&folder, other)).await.unwrap();
         (first, again.id, another.id)
     });
     daemon.stop();
     let daemon = Run::start(&path, noting(&given));
     let (after_restart, listed) = daemon.block_on(async {
         let mut client = Client::join(&path.0).await;
-        client.send(start(&folder, started)).await;
-        let after_restart = opened(&mut client).await.unwrap();
+        let after_restart = opened(&mut client, start(&folder, started)).await.unwrap();
         let mut lister = Client::join(&path.0).await;
         (after_restart, lister.list().await.iter().map(|thread| thread.id).collect::<Vec<_>>())
     });
@@ -267,16 +246,13 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     let send_id = SendId::new().unwrap();
     let mut client = Client::join(&path.0).await;
 
-    client.send(start(&later, send_id)).await;
-    let refused = opened(&mut client).await;
+    let refused = opened(&mut client, start(&later, send_id)).await;
     std::fs::create_dir(&later).unwrap();
-    client.send(start(&later, send_id)).await;
-    let started = opened(&mut client).await;
+    let started = opened(&mut client, start(&later, send_id)).await;
     let mut other = Client::join(&path.0).await;
-    other.send(ClientMessage::Delete { thread: started.as_ref().unwrap().id, remove_worktree: false }).await;
-    assert!(matches!(other.message().await, Some(DaemonMessage::Deleted { .. })));
-    other.send(start(&later, send_id)).await;
-    let after_deleting = opened(&mut other).await;
+    let deleted = other.call(request::Delete { thread: started.as_ref().unwrap().id, remove_worktree: false }).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    let after_deleting = opened(&mut other, start(&later, send_id)).await;
 
     assert!(refused.is_err(), "a start in a folder not there was carried out: {refused:?}");
     let (started, after_deleting) = (started.unwrap().id, after_deleting.unwrap().id);
@@ -292,7 +268,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
     client::start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
     let (started, last, folder) = (SendId::new().unwrap(), SendId::new().unwrap(), temp_folder());
-    let start = ClientMessage::Start {
+    let start = request::Start {
         agent: Some("streaming".to_owned()),
         folder: folder.clone(),
         worktree: None,
@@ -300,8 +276,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
         send_id: started,
     };
 
-    client.send(start.clone()).await;
-    let first = opened(&mut client).await.unwrap();
+    let first = opened(&mut client, start.clone()).await.unwrap();
     client.send(send(first.id, "Stream", SendId::new().unwrap())).await;
     let held = format!("{HELD_AFTER} ");
     let replied = |thread: &Thread| thread.items.last().map(|item| item.text.clone()).unwrap_or_default();
@@ -309,14 +284,14 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
     while !replied(&sofar).ends_with(&held) {
         match client.message().await {
             Some(DaemonMessage::Event { event, .. }) => sofar.apply(&event),
-            Some(DaemonMessage::Snapshot { thread }) => sofar = thread,
+            Some(DaemonMessage::Snapshot { thread }) => sofar = *thread,
             other => panic!("the reply never came as far as the agent holds it: {other:?}"),
         }
     }
-    client.send(start).await;
+    let again = client.send(start).await;
     // The agent holds its reply, so nothing of the thread comes before the answer.
-    let mut copy = match client.message().await {
-        Some(DaemonMessage::Opened { thread }) => thread,
+    let mut copy: Thread = match client.said().await {
+        Some(DaemonLine::Reply(replied)) if replied.request == again => replied.read().expect("the start was refused"),
         other => panic!("the start sent again was not answered as the first was: {other:?}"),
     };
     go_on.notify_one();
@@ -330,7 +305,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
                 waited += usize::from(waits);
                 copy.apply(&event);
             }
-            Some(DaemonMessage::Snapshot { thread }) => copy = thread,
+            Some(DaemonMessage::Snapshot { thread }) => copy = *thread,
             other => panic!("the daemon sent something other than the thread: {other:?}"),
         }
     }

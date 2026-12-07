@@ -4,6 +4,14 @@
 use crate::{ItemId, ThreadId};
 use serde::{Deserialize, Serialize};
 
+/// `threads` matched by title, branch, or project, best first, at most 20; `messages` holds at most 10 others whose
+/// messages matched, best first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    pub threads: Vec<FoundThread>,
+    pub messages: Vec<FoundMessage>,
+}
+
 /// Both ends fold alike, so that the interface finds in a thread what the daemon found in it. A curly apostrophe folds
 /// straight, as a keyboard that types curly ones has them typed. A character that folds to more than one stays as it
 /// is, so that a text and its fold have the same characters.

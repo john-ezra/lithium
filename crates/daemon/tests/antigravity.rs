@@ -5,10 +5,11 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
+use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, Choice, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind,
-    ItemState, Limits, OptionValue, Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
-    TaskStatus, Thread, Todo, TodoState,
+    AcceptedAnswers, Answer, Attachment, Choice, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits,
+    OptionValue, Options, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, Todo,
+    TodoState,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -357,7 +358,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: prompt,
@@ -367,7 +368,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "one\n")).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Next").await;
 
@@ -398,7 +399,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
 
     for (turn, (prompt, answer)) in prompts.into_iter().zip(answers).enumerate() {
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: prompt,
@@ -410,7 +411,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
         client.follow_until(&mut thread, |thread| requests(thread) == turn + 1).await;
         let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
-        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+        client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
         client.settle(&mut thread).await;
     }
 
@@ -501,7 +502,7 @@ async fn recorded_questions_asked_together_are_put_to_the_user_and_the_replies_r
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: prompts[0].clone(),
@@ -516,7 +517,7 @@ async fn recorded_questions_asked_together_are_put_to_the_user_and_the_replies_r
         [Reply::Chose(vec![0]), Reply::Wrote("Teal, none of those".to_owned())].into_iter().enumerate()
     {
         let question = question as u32;
-        client.send(ClientMessage::Reply { thread: thread.id, item: asked, question, reply }).await;
+        client.send(request::Reply { thread: thread.id, item: asked, question, reply }).await;
     }
     client.settle(&mut thread).await;
 
@@ -907,7 +908,7 @@ async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
@@ -917,7 +918,7 @@ async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
             })
             .await;
         client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
-        client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+        client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
         client.follow_until(&mut thread, |thread| thread.tasks[0].ended.is_some()).await;
 
         assert_eq!(thread.tasks[0].ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Interrupted));
@@ -948,7 +949,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -958,7 +959,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
     assert_eq!(
@@ -1099,7 +1100,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -1110,7 +1111,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
-    client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
+    client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
     client.settle(&mut thread).await;
 
     let sent = given.lock().unwrap()[0].sent.clone();
@@ -1166,7 +1167,7 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
         client::start_daemon(&path, agents(&antigravity));
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
         let id = thread.id;
-        let send = |text: &str, steer| ClientMessage::Send {
+        let send = |text: &str, steer| request::Send {
             attachments: Vec::new(),
             thread: id,
             text: text.to_owned(),
@@ -1343,7 +1344,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -1356,7 +1357,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
         client.follow_until(&mut thread, |thread| requests(thread) == count).await;
         let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
-        client.send(ClientMessage::Answer { thread: thread.id, item: asked, answer }).await;
+        client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
     }
     client.settle(&mut thread).await;
 
@@ -1534,7 +1535,7 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
         client
-            .send(ClientMessage::Send {
+            .send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
@@ -1563,7 +1564,7 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     client::start_daemon(&path, agents(&stand_in("hangs", &out)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "First".to_owned(),
@@ -1575,7 +1576,7 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started(&out);
 
-    client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+    client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     let (child_gone, agy_gone) = (gone(started.child).await, gone(started.group).await);
     client.exchange(&mut thread, "Second").await;
@@ -1602,7 +1603,7 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     client
-        .send(ClientMessage::Send {
+        .send(request::Send {
             steer: None,
             thread: thread.id,
             text: "Second".to_owned(),

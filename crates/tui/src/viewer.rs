@@ -811,7 +811,8 @@ impl FilePane {
 mod tests {
     use crate::screen::StartPage;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonLine, DaemonMessage};
+    use lithium_protocol::ClientMessage;
+    use lithium_protocol::request;
 
     /// The same path may name a file on each machine, and only the thread's own is the one it meant.
     #[test]
@@ -827,7 +828,7 @@ mod tests {
             .borrow()
             .iter()
             .filter_map(|(machine, message)| match message {
-                ClientMessage::File { path, .. } => Some((Some(*machine), path.clone())),
+                ClientMessage::File(request::File { path, .. }) => Some((Some(*machine), path.clone())),
                 _ => None,
             })
             .collect();
@@ -842,9 +843,9 @@ mod tests {
         let (app, _) = showing(160, 24, thread);
         app.press("alt+u");
         app.press("enter");
-        let request = request_of(|message| matches!(message, ClientMessage::File { .. }));
+        let request = request_of(|message| matches!(message, ClientMessage::File(request::File { .. })));
         let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
-        app.proxy().send(DaemonLine::answer(request, DaemonMessage::File { thread: THREAD, text })).unwrap();
+        app.proxy().send(lithium_testing::reply(request, Ok(text))).unwrap();
 
         let shown = app.render().text();
         assert!(shown.contains("10 line 10"), "not at its end:\n{shown}");

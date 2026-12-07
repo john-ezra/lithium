@@ -5,8 +5,8 @@
 use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    RequestId, SendId, Thread, ThreadId, ThreadSummary, decode, encode,
+    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION,
+    Project, Replied, RequestId, SendId, Thread, ThreadId, ThreadSummary, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -41,8 +41,8 @@ pub(crate) fn next_request() -> RequestId {
 }
 
 /// The line that asks, under an id of its own.
-pub(crate) fn asking(message: ClientMessage) -> ClientLine {
-    ClientLine { id: next_request(), message }
+pub(crate) fn asking(message: impl Into<ClientMessage>) -> ClientLine {
+    ClientLine { id: next_request(), message: message.into() }
 }
 
 pub struct Link {
@@ -56,6 +56,8 @@ pub struct Link {
     /// app is handed them first, in order.
     held: Vec<DaemonLine>,
     listed: bool,
+    /// Each message sent and not yet replied to, by the request that sent it.
+    sending: HashMap<RequestId, (ThreadId, SendId)>,
 }
 
 /// `reason` is in words for the user.
@@ -148,7 +150,7 @@ impl Links {
         let _on = self.runtime.enter();
         let carried = link.carry(machine, self.path.clone(), self.listener.clone());
         if !listed {
-            carried.outbox.send(asking(ClientMessage::List));
+            carried.outbox.send(asking(request::List {}));
         }
         self.carried.insert(machine, carried);
     }
@@ -411,23 +413,36 @@ impl Link {
         if !hello.is_compatible() {
             return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
         }
-        Ok(Self { lines: reader.lines(), received: 1, writer, on: None, held: Vec::new(), listed: false })
+        let lines = reader.lines();
+        Ok(Self { lines, received: 1, writer, on: None, held: Vec::new(), listed: false, sending: HashMap::new() })
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
-        match self.ask_daemon(ClientMessage::Open { thread }).await?.message {
-            DaemonMessage::Opened { thread } => Ok(thread),
-            _ => Err(answered_otherwise()),
-        }
+        self.call(request::Open { thread }).await
     }
 
+    /// Lines that come before the daemon's list are held for the app, and so are the list and those after it, as the
+    /// app folds them in once the link is carried.
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let listed = self.ask_daemon(ClientMessage::List).await?;
-        let DaemonMessage::List { projects, threads, .. } = &listed.message else { return Err(answered_otherwise()) };
-        let listed_now = (projects.clone(), threads.clone());
-        self.held.push(listed);
-        self.listed = true;
-        Ok(listed_now)
+        let asked = asking(request::List {});
+        self.writer.write_all(&encode(&asked)).await?;
+        loop {
+            let line = self.read().await?;
+            match &line {
+                DaemonLine::Answer { request, message: DaemonMessage::List { projects, threads, .. } }
+                    if *request == asked.id =>
+                {
+                    let listed = (projects.clone(), threads.clone());
+                    self.held.push(line);
+                    self.listed = true;
+                    return Ok(listed);
+                }
+                DaemonLine::Reply(Replied { request, result: Err(refused) }) if *request == asked.id => {
+                    return Err(refusal(&refused.message));
+                }
+                _ => self.held.push(line),
+            }
+        }
     }
 
     /// The daemon lists once per connection.
@@ -436,73 +451,69 @@ impl Link {
     }
 
     pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
-        match self.ask_daemon(ClientMessage::AddProject { folder: folder.to_owned() }).await?.message {
-            DaemonMessage::Project { project } => Ok(project),
-            _ => Err(answered_otherwise()),
-        }
+        self.call(request::AddProject { folder: folder.to_owned() }).await
     }
 
     /// Only for a link never carried, and to a thread it opened: what comes of it is read with [`Self::follow`].
     pub async fn send_message(&mut self, thread: ThreadId, text: String, send_id: SendId) -> io::Result<()> {
         let attachments = Vec::new();
-        self.tell(ClientMessage::Send { thread, text, send_id, selection: None, steer: None, attachments }).await
+        let asked = asking(request::Send { thread, text, send_id, selection: None, steer: None, attachments });
+        self.writer.write_all(&encode(&asked)).await?;
+        self.sending.insert(asked.id, (thread, send_id));
+        Ok(())
     }
 
     /// Only for a link never carried, and a thread it opened. Waits for the next word of the thread, folding it in.
+    /// Held lines come first, in order.
     pub async fn follow(&mut self, thread: &mut Thread) -> io::Result<Followed> {
         loop {
-            match self.next().await? {
+            let line = if self.held.is_empty() { self.read().await? } else { self.held.remove(0) };
+            let message = match line {
+                DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => message,
+                DaemonLine::Reply(Replied { request, result }) => {
+                    let Some((of, send_id)) = self.sending.remove(&request) else { continue };
+                    match result {
+                        Err(refused) if of == thread.id => {
+                            return Ok(Followed::NotKept { send_id, reason: refused.message });
+                        }
+                        _ => continue,
+                    }
+                }
+            };
+            match message {
                 DaemonMessage::Event { thread: of, event } if of == thread.id => {
                     thread.apply(&event);
                     return Ok(Followed::Changed);
                 }
                 DaemonMessage::Snapshot { thread: now } if now.id == thread.id => {
-                    *thread = now;
+                    *thread = *now;
                     return Ok(Followed::Changed);
                 }
                 DaemonMessage::Gone { thread: of } if of == thread.id => return Ok(Followed::Gone),
-                DaemonMessage::NotKept { thread: of, send_id, reason } if of == thread.id => {
-                    return Ok(Followed::NotKept { send_id, reason });
-                }
                 _ => {}
             }
         }
     }
 
-    /// Only for a link never carried; read what comes of it with [`Self::next`].
-    pub async fn tell(&mut self, message: ClientMessage) -> io::Result<()> {
-        self.writer.write_all(&encode(&asking(message))).await
-    }
-
-    /// Only for a link never carried. Held messages come first, in order.
-    pub async fn next(&mut self) -> io::Result<DaemonMessage> {
-        if !self.held.is_empty() {
-            return Ok(self.held.remove(0).message);
+    /// Only for a link never carried: what the daemon replies, which a refusal makes an error. Every line before the
+    /// reply is held for the app.
+    pub async fn call<C: Call>(&mut self, asked: C) -> io::Result<C::Reply> {
+        let asked = asking(asked);
+        self.writer.write_all(&encode(&asked)).await?;
+        loop {
+            match self.read().await? {
+                DaemonLine::Reply(replied) if replied.request == asked.id => {
+                    return replied.read::<C::Reply>().map_err(|refused| refusal(&refused.message));
+                }
+                line => self.held.push(line),
+            }
         }
-        Ok(self.read().await?.message)
     }
 
     async fn read(&mut self) -> io::Result<DaemonLine> {
         let line = next_line(&mut self.lines).await?;
         self.received += 1;
         decode(&line).map_err(|error| unreadable(self.received, error))
-    }
-
-    /// The first line answering the request, which holds for the app every line that comes before it.
-    async fn ask_daemon(&mut self, message: ClientMessage) -> io::Result<DaemonLine> {
-        let asked = asking(message);
-        self.writer.write_all(&encode(&asked)).await?;
-        loop {
-            let line = self.read().await?;
-            if line.request != Some(asked.id) {
-                self.held.push(line);
-                continue;
-            }
-            if let DaemonMessage::Refused { reason } = &line.message {
-                return Err(io::Error::other(format!("the daemon refused: {reason}")));
-            }
-            return Ok(line);
-        }
     }
 
     /// No timer runs while the link is up.
@@ -638,6 +649,10 @@ async fn next_line(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<St
         .next_line()
         .await?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection"))
+}
+
+fn refusal(reason: &str) -> io::Error {
+    io::Error::other(format!("the daemon refused: {reason}"))
 }
 
 pub(crate) fn answered_otherwise() -> io::Error {

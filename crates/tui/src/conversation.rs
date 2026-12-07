@@ -3411,7 +3411,8 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{AcceptedAnswers, ClientMessage, ContentHash, DaemonLine, DaemonMessage, ThreadEvent};
+    use lithium_protocol::request;
+    use lithium_protocol::{AcceptedAnswers, ClientMessage, ContentHash, DaemonMessage, ThreadEvent};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
@@ -3489,16 +3490,19 @@ mod tests {
         app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
         let gone = settled(&app);
 
-        let edited =
-            ClientMessage::EditWaiting { thread: THREAD, item: ItemId(4), text: "Queued one, changed".to_owned() };
+        let edited = ClientMessage::EditWaiting(request::EditWaiting {
+            thread: THREAD,
+            item: ItemId(4),
+            text: "Queued one, changed".to_owned(),
+        });
         assert_eq!(
             unnamed(&sent.borrow()),
             [
                 message_into(THREAD, "Also this", ItemId(2)),
                 message(THREAD, "Then that"),
                 edited,
-                ClientMessage::RemoveWaiting { thread: THREAD, item: ItemId(5) },
-                ClientMessage::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) },
+                ClientMessage::RemoveWaiting(request::RemoveWaiting { thread: THREAD, item: ItemId(5) }),
+                ClientMessage::SendNow(request::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) }),
             ]
         );
         assert!(in_order(&editing, &["Queued one", "editing", "Queued two", "waiting"]), "{editing}");
@@ -3564,7 +3568,7 @@ mod tests {
             thread.apply(&event);
         }
 
-        app.proxy().send(DaemonMessage::Snapshot { thread }).unwrap();
+        app.proxy().send(DaemonMessage::Snapshot { thread: Box::new(thread) }).unwrap();
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Running", "Next", "waiting"]), "{frame}");
@@ -3600,7 +3604,10 @@ mod tests {
 
         assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
-        assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+        assert_eq!(
+            unnamed(&sent.borrow()),
+            [ClientMessage::Interrupt(request::Interrupt { thread: THREAD, turn: ItemId(2) })]
+        );
     }
 
     #[test]
@@ -3702,7 +3709,7 @@ mod tests {
     }
 
     fn answer(item: u64, answer: Answer) -> ClientMessage {
-        ClientMessage::Answer { thread: THREAD, item: ItemId(item), answer }
+        ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(item), answer })
     }
 
     fn send(text: &str) -> ClientMessage {
@@ -3917,7 +3924,7 @@ mod tests {
     }
 
     fn reply(item: u64, question: u32, reply: Reply) -> ClientMessage {
-        ClientMessage::Reply { thread: THREAD, item: ItemId(item), question, reply }
+        ClientMessage::Reply(request::Reply { thread: THREAD, item: ItemId(item), question, reply })
     }
 
     fn replied(item: u64, reply: Reply) -> DaemonMessage {
@@ -4576,8 +4583,8 @@ mod tests {
         let asked = sent.borrow().last().cloned();
         let reading = app.render().text();
         let whole: String = (1..=10).map(|n| format!("row {n}\n")).collect();
-        let request = request_of(|asked| matches!(asked, ClientMessage::Content { .. }));
-        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Content { sha256, text: whole })).unwrap();
+        let request = request_of(|asked| matches!(asked, ClientMessage::Content(request::Content { .. })));
+        app.proxy().send(lithium_testing::reply(request, Ok(whole))).unwrap();
         let read = app.render().text();
         app.press("enter");
         app.press("escape");
@@ -4586,7 +4593,7 @@ mod tests {
         let shown = ["✓ Bash cargo test", "  cargo test", "    --locked", "  line 5", "  line 6", "✓ Read"];
         assert!(in_order(&opened, &shown) && !opened.contains("more lines"), "not opened whole:\n{opened}");
         let read_whole = ["✓ Read", "  offset 5", "  file_path /home/someone/project/long.txt", "  row 1", "  row 10"];
-        assert_eq!(asked, Some(ClientMessage::Content { sha256 }));
+        assert_eq!(asked, Some(ClientMessage::Content(request::Content { sha256 })));
         assert!(reading.contains("  Loading output…"), "not shown as read:\n{reading}");
         assert!(in_order(&read, &read_whole) && !read.contains("first"), "not read:\n{read}");
         assert!(!closed.contains("row 1") && !closed.contains("first"), "not closed:\n{closed}");
@@ -4754,7 +4761,7 @@ mod tests {
             thread.apply(&event);
         }
 
-        app.proxy().send(DaemonMessage::Snapshot { thread }).unwrap();
+        app.proxy().send(DaemonMessage::Snapshot { thread: Box::new(thread) }).unwrap();
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Look:", "image/png · 999 B"]), "the attachment is missing:\n{frame}");

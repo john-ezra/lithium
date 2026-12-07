@@ -12,14 +12,16 @@ pub(crate) use lithium_client::link::Reconnected;
 use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Transport};
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
+use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Item, ItemId,
-    ItemKind, ItemState, Project, ProjectId, Question, RequestId, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, decode,
+    AcceptedAnswers, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Failure, Item,
+    ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, Replied, RequestId, SendId, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
 use opentui::testing::TestApp;
+use serde::Serialize;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,11 +35,11 @@ pub(crate) fn unnamed_id() -> SendId {
 
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     let unnamed = |message: &ClientMessage| match message.clone() {
-        ClientMessage::Send { thread, text, selection, steer, attachments, .. } => {
-            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer, attachments }
+        ClientMessage::Send(request::Send { thread, text, selection, steer, attachments, .. }) => {
+            ClientMessage::Send(request::Send { thread, text, send_id: unnamed_id(), selection, steer, attachments })
         }
-        ClientMessage::Start { agent, folder, worktree, first, .. } => {
-            ClientMessage::Start { agent, folder, worktree, first, send_id: unnamed_id() }
+        ClientMessage::Start(request::Start { agent, folder, worktree, first, .. }) => {
+            ClientMessage::Start(request::Start { agent, folder, worktree, first, send_id: unnamed_id() })
         }
         other => other,
     };
@@ -45,27 +47,30 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
 }
 
 pub(crate) fn besides_visits(sent: &[ClientMessage]) -> Vec<ClientMessage> {
-    unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Seen { .. })).collect()
+    unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Seen(request::Seen { .. }))).collect()
 }
 
 pub(crate) fn besides_leaving(sent: &[ClientMessage]) -> Vec<ClientMessage> {
-    unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Leave { .. })).collect()
+    unnamed(sent)
+        .into_iter()
+        .filter(|message| !matches!(message, ClientMessage::Leave(request::Leave { .. })))
+        .collect()
 }
 
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
-    ClientMessage::Send {
+    ClientMessage::Send(request::Send {
         steer: None,
         thread,
         text: text.to_owned(),
         send_id: unnamed_id(),
         selection: None,
         attachments: Vec::new(),
-    }
+    })
 }
 
 pub(crate) fn message_into(thread: ThreadId, text: &str, turn: ItemId) -> ClientMessage {
     let (text, send_id, steer) = (text.to_owned(), unnamed_id(), Some(turn));
-    ClientMessage::Send { thread, text, send_id, selection: None, steer, attachments: Vec::new() }
+    ClientMessage::Send(request::Send { thread, text, send_id, selection: None, steer, attachments: Vec::new() })
 }
 
 pub(crate) fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
@@ -240,52 +245,87 @@ pub(crate) struct FromMachine<M> {
     pub said: M,
 }
 
-/// The stand-in daemon answers what it answers once in the order asked, as a daemon given time to answer each does: a
-/// test's bare message that answers a request goes under the id of the oldest still unanswered that it answers, and
-/// under none where there is none. A test answers any other request under its id, with a [`DaemonLine`].
-fn answering(machine: Machine, said: DaemonMessage) -> DaemonLine {
-    let request = UNANSWERED.with_borrow_mut(|unanswered| {
-        let at = unanswered.iter().position(|(to, _, asked)| *to == machine && answers(asked, &said))?;
-        Some(unanswered.remove(at).1)
-    });
-    DaemonLine { request, message: said }
+/// A reply the stand-in daemon gives the oldest request still unreplied that `to` says it replies to, as a daemon
+/// given time to reply to each does, or under no request where there is none. A test replies to a request it names
+/// with [`lithium_testing::reply`].
+#[derive(Clone)]
+pub(crate) struct Replying {
+    to: Arc<dyn Fn(&ClientMessage) -> bool + Send + Sync>,
+    replied: Replied,
 }
 
-fn answers(asked: &ClientMessage, said: &DaemonMessage) -> bool {
-    use ClientMessage as Asked;
-    use DaemonMessage as Said;
-    match said {
-        Said::Opened { .. }
-        | Said::Refused { .. }
-        | Said::Project { .. }
-        | Said::ProjectRemoved { .. }
-        | Said::Organized { .. }
-        | Said::Deleted { .. } => matches!(
+pub(crate) fn replying<T: Serialize>(
+    to: impl Fn(&ClientMessage) -> bool + Send + Sync + 'static,
+    result: Result<T, Failure>,
+) -> Replying {
+    let DaemonLine::Reply(replied) = lithium_testing::reply(RequestId(0), result) else { unreachable!() };
+    Replying { to: Arc::new(to), replied }
+}
+
+/// The models the agent offers.
+pub(crate) fn models_offered(agent: &str, listed: ModelList) -> Replying {
+    let agent = agent.to_owned();
+    replying(move |asked| matches!(asked, ClientMessage::Models(asked) if asked.agent == agent), Ok(listed))
+}
+
+/// The thread a start, an open, a fork, or a side chat asked for.
+pub(crate) fn thread_given(thread: Thread) -> Replying {
+    replying(
+        |asked| {
+            matches!(
+                asked,
+                ClientMessage::Open(_) | ClientMessage::Start(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_)
+            )
+        },
+        Ok(thread),
+    )
+}
+
+/// Of a thread or a project asked for or changed, or an account changed.
+pub(crate) fn refusing(reason: impl Into<String>) -> Replying {
+    let to = |asked: &ClientMessage| {
+        use ClientMessage as Asked;
+        matches!(
             asked,
-            Asked::Open { .. }
-                | Asked::Start { .. }
-                | Asked::Fork { .. }
-                | Asked::SideChat { .. }
-                | Asked::Delete { .. }
-                | Asked::AddProject { .. }
-                | Asked::NoProject
-                | Asked::RenameProject { .. }
-                | Asked::SetProjectDefaults { .. }
-                | Asked::SetProjectActions { .. }
-                | Asked::RemoveProject { .. }
-                | Asked::Organize { .. }
-                | Asked::ProjectFromThread { .. }
-                | Asked::ChangeAccount { .. }
-        ),
-        Said::AccountChanged { .. } => matches!(asked, Asked::ChangeAccount { .. }),
-        Said::Head { .. } => matches!(asked, Asked::Head { .. }),
-        Said::Branches { .. } => matches!(asked, Asked::Branches { .. }),
-        Said::Models { .. } => matches!(asked, Asked::Models { .. }),
-        Said::Switched { .. } => matches!(asked, Asked::Switch { .. }),
-        Said::NotRewound { .. } => matches!(asked, Asked::Rewind { .. }),
-        Said::Worktree { .. } => matches!(asked, Asked::Worktree { .. }),
-        _ => false,
+            Asked::Open(_)
+                | Asked::Start(_)
+                | Asked::Fork(_)
+                | Asked::SideChat(_)
+                | Asked::Delete(_)
+                | Asked::AddProject(_)
+                | Asked::NoProject(_)
+                | Asked::RenameProject(_)
+                | Asked::SetProjectDefaults(_)
+                | Asked::SetProjectActions(_)
+                | Asked::RemoveProject(_)
+                | Asked::Organize(_)
+                | Asked::ProjectFromThread(_)
+                | Asked::ChangeAccount(_)
+        )
+    };
+    replying::<()>(to, Err(Failure::refused(reason)))
+}
+
+fn replied(machine: Machine, Replying { to, mut replied }: Replying) -> DaemonLine {
+    replied.request = oldest(machine, &*to).unwrap_or(RequestId(0));
+    DaemonLine::Reply(replied)
+}
+
+/// A test's bare message that ends a switch answers the oldest switch still unanswered; any other is told unasked.
+fn answering(machine: Machine, said: DaemonMessage) -> DaemonLine {
+    let DaemonMessage::Switched { .. } = said else { return DaemonLine::told(said) };
+    match oldest(machine, |asked| matches!(asked, ClientMessage::Switch(_))) {
+        Some(request) => DaemonLine::answer(request, said),
+        None => DaemonLine::told(said),
     }
+}
+
+/// Of the requests still unanswered on the machine, the oldest that `is` says is the one, which is then answered.
+fn oldest(machine: Machine, is: impl Fn(&ClientMessage) -> bool) -> Option<RequestId> {
+    UNANSWERED.with_borrow_mut(|unanswered| {
+        let at = unanswered.iter().position(|(on, _, asked)| *on == machine && is(asked))?;
+        Some(unanswered.remove(at).1)
+    })
 }
 
 /// The id of the last request sent that `asked` says is the one.
@@ -316,6 +356,14 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     let said = hear(inbox);
     app.on_message(move |cx, FromMachine { machine, said: message }: &FromMachine<DaemonMessage>| {
         said(cx.app(), *machine, Heard::Said(Box::new(answering(*machine, message.clone()))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, reply: &Replying| {
+        said(cx.app(), Machine::HERE, Heard::Said(Box::new(replied(Machine::HERE, reply.clone()))));
+    });
+    let said = hear(inbox);
+    app.on_message(move |cx, FromMachine { machine, said: reply }: &FromMachine<Replying>| {
+        said(cx.app(), *machine, Heard::Said(Box::new(replied(*machine, reply.clone()))));
     });
     let said = hear(inbox);
     app.on_message(move |cx, line: &DaemonLine| said(cx.app(), Machine::HERE, Heard::Said(Box::new(line.clone()))));
@@ -359,12 +407,15 @@ impl Transport for Sent {
         LINES.with_borrow_mut(|lines| lines.push((machine, id, message.clone())));
         UNANSWERED.with_borrow_mut(|unanswered| unanswered.push((machine, id, message.clone())));
         match message {
-            ClientMessage::OpenTerminal { .. } | ClientMessage::FollowTerminal { .. } => {
+            ClientMessage::OpenTerminal(request::OpenTerminal { .. })
+            | ClientMessage::FollowTerminal(request::FollowTerminal { .. }) => {
                 FOLLOWINGS.with_borrow_mut(|all| all.push(id));
                 (self.0)(machine, message);
             }
-            ClientMessage::Repositories => REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, id))),
-            ClientMessage::Head { .. } | ClientMessage::Branches { .. } => {}
+            ClientMessage::Repositories(request::Repositories {}) => {
+                REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, id)))
+            }
+            ClientMessage::Head(request::Head { .. }) | ClientMessage::Branches(request::Branches { .. }) => {}
             message => (self.0)(machine, message),
         }
         true

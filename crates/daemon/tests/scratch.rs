@@ -1,22 +1,21 @@
 mod client;
 
 use client::{Client, SocketPath, start_daemon};
-use lithium_protocol::{ClientMessage, DaemonMessage, Project, SendId, Thread};
+use lithium_protocol::{Project, SendId, Thread, request};
 use lithiumd::{Agents, TestAgent};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 async fn start_alone(client: &mut Client, scratch: &str, first: &str) -> Thread {
-    let start = ClientMessage::Start {
+    let start = request::Start {
         agent: None,
         folder: scratch.to_owned(),
         worktree: None,
         first: Some(first.to_owned()),
         send_id: SendId::new().unwrap(),
     };
-    client.send(start).await;
-    let Some(DaemonMessage::Opened { mut thread }) = client.message().await else { panic!("the thread did not start") };
+    let mut thread = client.call(start).await.expect("the thread did not start");
     client.exchange(&mut thread, first).await;
     thread
 }
@@ -33,9 +32,7 @@ async fn each_thread_without_a_project_works_in_a_new_folder_of_its_own() {
     start_daemon(&path, agents);
     let mut client = Client::join(&path.0).await;
 
-    client.send(ClientMessage::NoProject).await;
-    let Some(DaemonMessage::Project { project: Project { id: project, folder: scratch, .. } }) = client.message().await
-    else {
+    let Ok(Project { id: project, folder: scratch, .. }) = client.call(request::NoProject {}).await else {
         panic!("the daemon offered no project for threads without one")
     };
     let before: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();

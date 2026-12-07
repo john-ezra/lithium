@@ -2,7 +2,7 @@
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::ThreadAt;
-use lithium_protocol::{Bytes, ClientMessage, TerminalId, TerminalNumber, TerminalSize};
+use lithium_protocol::{Bytes, TerminalId, TerminalNumber, TerminalSize, request};
 
 /// One of a thread's terminals, by its number in the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,28 +23,27 @@ impl Daemons {
     /// its way. Ends this client's earlier following of the same terminal.
     pub fn open_terminal(&self, at: TerminalAt, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
-        self.command_read(thread.machine, ClientMessage::OpenTerminal { thread: thread.id, number, size })
+        self.ask_answers(thread.machine, request::OpenTerminal { thread: thread.id, number, size })
     }
 
     /// As [`Self::open_terminal`], but starts none: answered that the terminal ended if `terminal` no longer runs,
     /// whatever runs in its place. `size` takes effect only while no other client follows.
     pub fn follow_terminal(&self, at: TerminalAt, terminal: TerminalId, size: TerminalSize) -> Result<Ticket, NotSent> {
         let TerminalAt { thread, number } = at;
-        let message = ClientMessage::FollowTerminal { thread: thread.id, number, terminal, size };
-        self.command_read(thread.machine, message)
+        self.ask_answers(thread.machine, request::FollowTerminal { thread: thread.id, number, terminal, size })
     }
 
     /// It goes on in the daemon, which sends this client nothing more of it.
     pub fn leave_terminal(&self, at: TerminalAt) -> Result<(), NotSent> {
         let TerminalAt { thread, number } = at;
-        self.tell(thread.machine, ClientMessage::LeaveTerminal { thread: thread.id, number })
+        self.tell(thread.machine, request::LeaveTerminal { thread: thread.id, number })
     }
 
     /// Every process in its shell is asked to end, then killed, and its history goes with it. Each follower is sent
     /// the last screen and told it ended. Does nothing where no terminal of that number runs.
     pub fn close_terminal(&self, at: TerminalAt) -> Result<(), NotSent> {
         let TerminalAt { thread, number } = at;
-        self.tell(thread.machine, ClientMessage::CloseTerminal { thread: thread.id, number })
+        self.tell(thread.machine, request::CloseTerminal { thread: thread.id, number })
     }
 
     /// The user's typing, which makes this client the one whose size the terminal takes.
@@ -61,14 +60,11 @@ impl Daemons {
     /// Applied when the terminal takes this client's size, at once or later.
     pub fn resize_terminal(&self, at: TerminalAt, size: TerminalSize) -> Result<(), NotSent> {
         let TerminalAt { thread, number } = at;
-        self.tell(thread.machine, ClientMessage::ResizeTerminal { thread: thread.id, number, size })
+        self.tell(thread.machine, request::ResizeTerminal { thread: thread.id, number, size })
     }
 
     fn input(&self, at: TerminalAt, bytes: Vec<u8>, reply: bool) -> Result<(), NotSent> {
         let TerminalAt { thread, number } = at;
-        self.tell(
-            thread.machine,
-            ClientMessage::TerminalInput { thread: thread.id, number, bytes: Bytes(bytes), reply },
-        )
+        self.tell(thread.machine, request::TerminalInput { thread: thread.id, number, bytes: Bytes(bytes), reply })
     }
 }

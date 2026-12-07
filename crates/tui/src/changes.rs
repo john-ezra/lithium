@@ -406,8 +406,9 @@ impl Changes {
 mod tests {
     use super::*;
     use crate::testing::*;
+    use lithium_protocol::request;
     use lithium_protocol::{
-        Change, ClientMessage, Contents, Cut, DaemonLine, DaemonMessage, Diff, FileDiff, Lines, RequestId, ThreadId,
+        Change, ClientMessage, Contents, Cut, DaemonLine, Diff, Failure, FileDiff, Lines, RequestId, ThreadId,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -444,7 +445,7 @@ mod tests {
     }
 
     fn asked() -> RequestId {
-        request_of(|message| matches!(message, ClientMessage::Diff { .. }))
+        request_of(|message| matches!(message, ClientMessage::Diff(request::Diff { .. })))
     }
 
     fn answer(app: &TestApp, said: Result<Diff, &str>) -> String {
@@ -452,11 +453,7 @@ mod tests {
     }
 
     fn answer_to(app: &TestApp, request: RequestId, said: Result<Diff, &str>) -> String {
-        let answer = match said {
-            Ok(diff) => DaemonMessage::Diff { thread: THREAD, diff },
-            Err(reason) => DaemonMessage::NoDiff { thread: THREAD, reason: reason.to_owned() },
-        };
-        app.proxy().send(DaemonLine::answer(request, answer)).unwrap();
+        app.proxy().send(lithium_testing::reply(request, said.map_err(Failure::failed))).unwrap();
         settled(app)
     }
 
@@ -477,7 +474,7 @@ mod tests {
             .borrow()
             .iter()
             .filter_map(|message| match message {
-                ClientMessage::Diff { thread, .. } => Some(*thread),
+                ClientMessage::Diff(request::Diff { thread, .. }) => Some(*thread),
                 _ => None,
             })
             .collect();
@@ -581,13 +578,13 @@ mod tests {
         app.press("r");
         let sent_while_down = sent.borrow().len();
         app.proxy().send(lithium_client::link::Reconnected).unwrap();
-        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        app.proxy().send(thread_given(earlier())).unwrap();
         settled(&app);
         app.press("r");
 
         assert!(lost.contains("dropped before it answered"), "{lost}");
         assert_eq!(sent_while_down, 1);
-        assert!(matches!(sent.borrow().last(), Some(ClientMessage::Diff { thread: THREAD, .. })));
+        assert!(matches!(sent.borrow().last(), Some(ClientMessage::Diff(request::Diff { thread: THREAD, .. }))));
     }
 
     fn five_thousand_lines(files: usize) -> Diff {
@@ -621,12 +618,18 @@ mod tests {
         }
     }
 
+    /// Decoded as the link decodes it, which is part of what is measured.
+    fn reply_to_asked(line: &str) -> DaemonLine {
+        let Ok(DaemonLine::Reply(mut replied)) = lithium_protocol::decode(line.trim_end()) else { unreachable!() };
+        replied.request = asked();
+        DaemonLine::Reply(replied)
+    }
+
     fn measure_changes(files: usize) {
         use std::time::{Duration, Instant};
         let (app, _) = showing(COVERED, 40, earlier());
         let diff = five_thousand_lines(files);
-        let line =
-            lithium_protocol::encode(&DaemonLine::answer(RequestId(0), DaemonMessage::Diff { thread: THREAD, diff }));
+        let line = lithium_protocol::encode(&lithium_testing::reply(RequestId(0), Ok(diff)));
         let line = String::from_utf8(line).unwrap();
         let timed = |act: &dyn Fn()| {
             let start = Instant::now();
@@ -644,17 +647,13 @@ mod tests {
         for _ in 0..20 {
             opening.push(timed(&|| {
                 app.press("alt+c");
-                let mut answer: DaemonLine = lithium_protocol::decode(line.trim_end()).unwrap();
-                answer.request = Some(asked());
-                app.proxy().send(answer).unwrap();
+                app.proxy().send(reply_to_asked(&line)).unwrap();
             }));
             app.press("escape");
             settled(&app);
         }
         app.press("alt+c");
-        let mut answer: DaemonLine = lithium_protocol::decode(line.trim_end()).unwrap();
-        answer.request = Some(asked());
-        app.proxy().send(answer).unwrap();
+        app.proxy().send(reply_to_asked(&line)).unwrap();
         settled(&app);
         let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
         println!("The interface, for 5,000 lines changed {across}, an answer of {} bytes:", line.len());

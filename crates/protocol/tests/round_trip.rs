@@ -1,16 +1,18 @@
+use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile,
     CheckRerun, CheckStatus, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,
-    DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, ForkedFrom,
-    FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink,
-    IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan,
-    MergeMethod, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction, Project,
-    ProjectAction, ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck,
-    PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
-    Remark, RememberedChoice, RemovableWorktree, Reply, Request, Reviewer, RuntimeMode, Selection, SendId, Setting,
-    Settings, SignIn, Since, Skill, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
-    Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, TurnEnd,
-    UncommittedCounts, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    DaemonLine, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage, Discussion,
+    Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage, FoundThread, GitAct,
+    GitAction, GitDone, GitStatus, Head, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId,
+    ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource, MarkedSpan, MergeMethod, Model, ModelList,
+    ModelOption, Models, NewWorktree, OptionValue, Options, OrganizeAction, Project, ProjectAction, ProjectId,
+    PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, RememberedChoice,
+    RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings,
+    SignIn, Since, Skill, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
+    ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, TurnEnd, UncommittedCounts,
+    UsedPercent, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,6 +25,17 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(message: &T) 
     let text = std::str::from_utf8(&line).expect("a line is UTF-8");
     assert_eq!(text.find('\n'), Some(text.len() - 1), "one line, ending in its only newline: {text:?}");
     assert_eq!(&decode::<T>(text).expect("decodes"), message);
+}
+
+/// A reply's value survives the line inside it, and reads back as its own type.
+fn reply_round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: T) {
+    let raw = serde_json::value::to_raw_value(&value).expect("encodes");
+    let line = DaemonLine::Reply(Replied { request: RequestId(1), result: Ok(raw) });
+    round_trip(&line);
+    let Ok(DaemonLine::Reply(replied)) = decode(std::str::from_utf8(&encode(&line)).unwrap().trim_end()) else {
+        panic!("not a reply")
+    };
+    assert_eq!(replied.read::<T>(), Ok(value));
 }
 
 #[test]
@@ -262,57 +275,75 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&Hello::current());
     let folder = snapshot.folder.clone();
     let agent = Some("test".to_owned());
-    round_trip(&ClientMessage::Start { agent, folder: folder.clone(), worktree: None, first: None, send_id });
-    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, first: None, send_id });
+    round_trip(&ClientMessage::Start(request::Start {
+        agent,
+        folder: folder.clone(),
+        worktree: None,
+        first: None,
+        send_id,
+    }));
+    round_trip(&ClientMessage::Start(request::Start {
+        agent: None,
+        folder: folder.clone(),
+        worktree: None,
+        first: None,
+        send_id,
+    }));
     let first = Some(text.clone());
-    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, first, send_id });
+    round_trip(&ClientMessage::Start(request::Start {
+        agent: None,
+        folder: folder.clone(),
+        worktree: None,
+        first,
+        send_id,
+    }));
     for branch in [None, Some("feat/login".to_owned())] {
-        round_trip(&ClientMessage::Start {
+        round_trip(&ClientMessage::Start(request::Start {
             agent: None,
             folder: folder.clone(),
             worktree: Some(NewWorktree { branch, base: None }),
             first: None,
             send_id,
-        });
+        }));
     }
-    round_trip(&ClientMessage::Send {
+    round_trip(&ClientMessage::Send(request::Send {
         thread,
         text: text.clone(),
         send_id,
         selection: None,
         steer: Some(item),
         attachments: Vec::new(),
-    });
+    }));
     for selection in &selections {
         let selection = Some(selection.clone());
-        round_trip(&ClientMessage::Send {
+        round_trip(&ClientMessage::Send(request::Send {
             thread,
             text: text.clone(),
             send_id,
             selection,
             steer: None,
             attachments: Vec::new(),
-        });
+        }));
     }
-    round_trip(&ClientMessage::SendNow { thread, item, turn: item });
-    round_trip(&ClientMessage::EditWaiting { thread, item, text: text.clone() });
-    round_trip(&ClientMessage::RemoveWaiting { thread, item });
-    round_trip(&ClientMessage::Open { thread });
-    round_trip(&ClientMessage::Leave { thread });
-    round_trip(&ClientMessage::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() });
-    round_trip(&ClientMessage::SideChat { thread, send_id: SendId::new().unwrap() });
-    round_trip(&ClientMessage::Interrupt { thread, turn: item });
-    round_trip(&ClientMessage::Stop { thread });
-    round_trip(&ClientMessage::StopSubagent { thread, task: 2 });
-    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
-    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
-    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::AllowForSession });
-    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::DenyWith(text.clone()) });
-    round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
-    round_trip(&ClientMessage::Look { thread });
-    round_trip(&ClientMessage::Diff { thread, turn: None });
-    round_trip(&ClientMessage::Diff { thread, turn: Some(item) });
-    round_trip(&ClientMessage::Models { agent: text.clone() });
+    round_trip(&ClientMessage::SendNow(request::SendNow { thread, item, turn: item }));
+    round_trip(&ClientMessage::EditWaiting(request::EditWaiting { thread, item, text: text.clone() }));
+    round_trip(&ClientMessage::RemoveWaiting(request::RemoveWaiting { thread, item }));
+    round_trip(&ClientMessage::Open(request::Open { thread }));
+    round_trip(&ClientMessage::Leave(request::Leave { thread }));
+    round_trip(&ClientMessage::Fork(request::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() }));
+    round_trip(&ClientMessage::SideChat(request::SideChat { thread, send_id: SendId::new().unwrap() }));
+    round_trip(&ClientMessage::Interrupt(request::Interrupt { thread, turn: item }));
+    round_trip(&ClientMessage::Stop(request::Stop { thread }));
+    round_trip(&ClientMessage::StopSubagent(request::StopSubagent { thread, task: 2 }));
+    round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::Allow }));
+    round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::Deny }));
+    round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::AllowForSession }));
+    round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::DenyWith(text.clone()) }));
+    round_trip(&ClientMessage::Reply(request::Reply { thread, item, question: 1, reply: replies[0].clone() }));
+    round_trip(&ClientMessage::Look(request::Look { thread }));
+    round_trip(&ClientMessage::Diff(request::Diff { thread, turn: None }));
+    round_trip(&ClientMessage::Diff(request::Diff { thread, turn: Some(item) }));
+    round_trip(&ClientMessage::Models(request::Models { agent: text.clone() }));
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
     let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
     let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
@@ -320,9 +351,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let default = Some(text.clone());
     let resolved = BTreeMap::from([(text.clone(), vec![text.clone()])]);
     let listed = ModelList::Listed { models, options, default, resolved };
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: listed });
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
-    round_trip(&ClientMessage::Commands { agent: text.clone(), folder: text.clone() });
+    reply_round_trip(listed);
+    reply_round_trip(ModelList::Unavailable { reason: text.clone() });
+    round_trip(&ClientMessage::Commands(request::Commands { agent: text.clone(), folder: text.clone() }));
     let (commands, skills) = (
         vec![Command { name: text.clone(), description: Some(text.clone()), hint: Some(text.clone()) }],
         vec![Skill { name: text.clone(), description: None }],
@@ -331,10 +362,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for commands in [listed, CommandList::Unavailable { reason: text.clone() }] {
         round_trip(&DaemonMessage::Commands { agent: text.clone(), folder: text.clone(), commands });
     }
-    round_trip(&ClientMessage::Files { folder: text.clone(), query: text.clone() });
+    round_trip(&ClientMessage::Files(request::Files { folder: text.clone(), query: text.clone() }));
     let entries = vec![FileEntry { path: text.clone(), folder: true }];
-    round_trip(&DaemonMessage::Files { entries, truncated: true });
-    round_trip(&ClientMessage::Search { query: text.clone() });
+    reply_round_trip(FileMatches { entries, truncated: true });
+    round_trip(&ClientMessage::Search(request::Search { query: text.clone() }));
     let marks = vec![MarkedSpan { start: 0, end: u32::MAX }];
     let threads = [HintField::Branch, HintField::Project]
         .map(|field| FoundThread { thread, hint: Some(Hint { field, text: text.clone(), marks: marks.clone() }) });
@@ -346,7 +377,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         marks: marks.clone(),
         find: text.clone(),
     }];
-    round_trip(&DaemonMessage::Found { threads: threads.to_vec(), messages });
+    reply_round_trip(Found { threads: threads.to_vec(), messages });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
@@ -388,29 +419,33 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let sinces = [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned()), Since::Turn(item)];
     for since in sinces.into_iter().chain([Since::PullRequest]) {
         let diff = Diff { since, files: Vec::new(), cut: cuts.clone() };
-        round_trip(&DaemonMessage::Diff { thread, diff });
+        reply_round_trip(diff);
     }
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
-    round_trip(&DaemonMessage::Diff { thread, diff: diff.clone() });
-    round_trip(&DaemonMessage::PullRequestDiff { thread, diff: diff.clone(), more: None });
-    round_trip(&DaemonMessage::PullRequestDiff { thread, diff, more: Some(2) });
-    round_trip(&DaemonMessage::NoPullRequestDiff { thread, reason: text.clone() });
-    round_trip(&DaemonMessage::NoDiff { thread, reason: text.clone() });
+    reply_round_trip(diff.clone());
+    reply_round_trip(DiffPage { diff: diff.clone(), more: None });
+    reply_round_trip(DiffPage { diff, more: Some(2) });
     let (host, repository) = (text.clone(), text.clone());
-    round_trip(&ClientMessage::PullRequest {
+    round_trip(&ClientMessage::PullRequest(request::PullRequest {
         thread,
         host: host.clone(),
         repository: repository.clone(),
         number: u64::MAX,
-    });
-    round_trip(&ClientMessage::PullRequestDiff {
+    }));
+    round_trip(&ClientMessage::PullRequestDiff(request::PullRequestDiff {
         thread,
         host: host.clone(),
         repository: repository.clone(),
         number: 1,
         page: None,
-    });
-    round_trip(&ClientMessage::PullRequestDiff { thread, host, repository, number: 1, page: Some(2) });
+    }));
+    round_trip(&ClientMessage::PullRequestDiff(request::PullRequestDiff {
+        thread,
+        host,
+        repository,
+        number: 1,
+        page: Some(2),
+    }));
     let remark = |review: Option<String>| Remark {
         author: Some(text.clone()),
         bot: true,
@@ -465,8 +500,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         discussions_cut: true,
     };
-    round_trip(&DaemonMessage::PullRequest { thread, pull_request: Box::new(pull_request) });
-    round_trip(&DaemonMessage::NoPullRequest { thread, reason: text.clone() });
+    reply_round_trip(pull_request);
     let (body, discussion) = (text.clone(), text.clone());
     for act in [
         PullRequestAct::Merge { method: MergeMethod::Squash, head: text.clone() },
@@ -479,7 +513,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         PullRequestAct::Watch { watching: true },
     ] {
         let (host, repository) = (text.clone(), text.clone());
-        round_trip(&ClientMessage::PullRequestAct { thread, host, repository, number: 1, act });
+        round_trip(&ClientMessage::PullRequestAct(request::PullRequestAct {
+            thread,
+            host,
+            repository,
+            number: 1,
+            act,
+        }));
     }
     let reran = vec![
         CheckRerun { name: text.clone(), refused: None },
@@ -490,9 +530,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         PullRequestActOutcome::Merged { state: PullRequestState::Merged },
         PullRequestActOutcome::Reran { checks: reran },
     ] {
-        round_trip(&DaemonMessage::PullRequestActed { thread, acted });
+        reply_round_trip(acted);
     }
-    round_trip(&DaemonMessage::PullRequestNotActed { thread, reason: text.clone() });
     let status = GitStatus {
         branch: Some(text.clone()),
         default_branch: true,
@@ -504,7 +543,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
         pull_request: Some(PullRequestState::Merged),
     };
-    round_trip(&ClientMessage::GitStatus { thread });
+    round_trip(&ClientMessage::GitStatus(request::GitStatus { thread }));
     round_trip(&DaemonMessage::GitStatus { thread, status });
     round_trip(&DaemonMessage::GitStatus { thread, status: GitStatus::default() });
     round_trip(&DaemonMessage::NoGitStatus { thread, reason: text.clone() });
@@ -513,11 +552,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     {
         let files = Some(vec![text.clone()]);
         let act = GitAct::Run { action, message: Some(text.clone()), feature_branch: true, files };
-        round_trip(&ClientMessage::GitAct { thread, act });
+        round_trip(&ClientMessage::GitAct(request::GitAct { thread, act }));
         let act = GitAct::Run { action, message: None, feature_branch: false, files: None };
-        round_trip(&ClientMessage::GitAct { thread, act });
+        round_trip(&ClientMessage::GitAct(request::GitAct { thread, act }));
     }
-    round_trip(&ClientMessage::GitAct { thread, act: GitAct::Pull });
+    round_trip(&ClientMessage::GitAct(request::GitAct { thread, act: GitAct::Pull }));
     round_trip(&DaemonMessage::GitProgress { thread, step: text.clone() });
     let done = GitDone {
         title: text.clone(),
@@ -529,23 +568,35 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::GitActed { thread, done: GitDone::default() });
     round_trip(&DaemonMessage::GitFailed { thread, title: text.clone(), reason: text.clone() });
     let sha256 = ContentHash([0xcd; 32]);
-    round_trip(&ClientMessage::Content { sha256 });
-    round_trip(&DaemonMessage::Content { sha256, text: text.clone() });
-    round_trip(&ClientMessage::File { thread, path: text.clone() });
-    round_trip(&DaemonMessage::File { thread, text: text.clone() });
-    round_trip(&DaemonMessage::NoFile { thread, reason: text.clone() });
-    round_trip(&DaemonMessage::NoContent { sha256, reason: text.clone() });
+    round_trip(&ClientMessage::Content(request::Content { sha256 }));
+    reply_round_trip(text.clone());
+    round_trip(&ClientMessage::File(request::File { thread, path: text.clone() }));
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
     let number = TerminalNumber(2);
-    round_trip(&ClientMessage::OpenTerminal { thread, number, size });
-    round_trip(&ClientMessage::FollowTerminal { thread, number, terminal: TerminalId(u64::MAX), size });
-    round_trip(&ClientMessage::LeaveTerminal { thread, number });
-    round_trip(&ClientMessage::CloseTerminal { thread, number });
-    round_trip(&ClientMessage::TerminalInput { thread, number, bytes: bytes.clone(), reply: false });
-    round_trip(&ClientMessage::TerminalInput { thread, number, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
-    round_trip(&ClientMessage::ResizeTerminal { thread, number, size });
+    round_trip(&ClientMessage::OpenTerminal(request::OpenTerminal { thread, number, size }));
+    round_trip(&ClientMessage::FollowTerminal(request::FollowTerminal {
+        thread,
+        number,
+        terminal: TerminalId(u64::MAX),
+        size,
+    }));
+    round_trip(&ClientMessage::LeaveTerminal(request::LeaveTerminal { thread, number }));
+    round_trip(&ClientMessage::CloseTerminal(request::CloseTerminal { thread, number }));
+    round_trip(&ClientMessage::TerminalInput(request::TerminalInput {
+        thread,
+        number,
+        bytes: bytes.clone(),
+        reply: false,
+    }));
+    round_trip(&ClientMessage::TerminalInput(request::TerminalInput {
+        thread,
+        number,
+        bytes: Bytes(b"\x1b[?62c".to_vec()),
+        reply: true,
+    }));
+    round_trip(&ClientMessage::ResizeTerminal(request::ResizeTerminal { thread, number, size }));
     for event in [
         TerminalEvent::Screen { terminal: TerminalId(9), size, screen: bytes.clone() },
         TerminalEvent::Output { bytes },
@@ -556,9 +607,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     ] {
         round_trip(&DaemonMessage::Terminal { thread, event });
     }
-    round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
-    round_trip(&DaemonMessage::Refused { reason: text.clone() });
-    round_trip(&ClientMessage::List);
+    reply_round_trip(snapshot.clone());
+    for kind in [FailureKind::NotFound, FailureKind::Refused, FailureKind::Failed, FailureKind::Overtaken] {
+        let line =
+            DaemonLine::Reply(Replied { request: RequestId(1), result: Err(Failure { kind, message: text.clone() }) });
+        round_trip(&line);
+    }
+    round_trip(&ClientMessage::List(request::List {}));
     let states =
         [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed, ThreadState::Waiting];
     let summaries = states.map(|state| ThreadSummary {
@@ -616,7 +671,6 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let (agents, choosing, projects, threads) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let accounts = Vec::new();
     round_trip(&DaemonMessage::List { agents, choosing, accounts, remembered: BTreeMap::new(), projects, threads });
-    round_trip(&DaemonMessage::AccountChanged { account: text.clone() });
     let (account, name) = ("codex".to_owned(), text.clone());
     for change in [
         AccountChange::Add { provider: account.clone(), name: name.clone() },
@@ -628,65 +682,63 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         AccountChange::SignInWithLogin { account: account.clone() },
         AccountChange::SignInWithApiKey { account: account.clone(), key: text.clone() },
     ] {
-        round_trip(&ClientMessage::ChangeAccount { change });
+        round_trip(&ClientMessage::ChangeAccount(request::ChangeAccount { change }));
     }
     let remembered =
         RememberedChoice { options: BTreeMap::from([(text.clone(), Options::new())]), ..RememberedChoice::default() };
     round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
-    round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
-    round_trip(&ClientMessage::NoProject);
-    round_trip(&ClientMessage::ProjectFromThread { thread: ThreadId(1) });
+    round_trip(&ClientMessage::AddProject(request::AddProject { folder: "~/work".to_owned() }));
+    round_trip(&ClientMessage::NoProject(request::NoProject {}));
+    round_trip(&ClientMessage::ProjectFromThread(request::ProjectFromThread { thread: ThreadId(1) }));
     round_trip(&DaemonMessage::Scratch { folder: Some("/home/someone/.lithium/scratch".to_owned()) });
     round_trip(&DaemonMessage::Scratch { folder: None });
-    round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
-    round_trip(&ClientMessage::RemoveProject { project: project.id });
-    round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: own });
-    round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: Defaults::default() });
-    round_trip(&ClientMessage::SetProjectActions { project: project.id, actions: vec![setup] });
-    round_trip(&ClientMessage::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits });
+    round_trip(&ClientMessage::RenameProject(request::RenameProject { project: project.id, title: text.clone() }));
+    round_trip(&ClientMessage::RemoveProject(request::RemoveProject { project: project.id }));
+    round_trip(&ClientMessage::SetProjectDefaults(request::SetProjectDefaults { project: project.id, defaults: own }));
+    round_trip(&ClientMessage::SetProjectDefaults(request::SetProjectDefaults {
+        project: project.id,
+        defaults: Defaults::default(),
+    }));
+    round_trip(&ClientMessage::SetProjectActions(request::SetProjectActions {
+        project: project.id,
+        actions: vec![setup],
+    }));
+    round_trip(&ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits }));
     round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
-    round_trip(&ClientMessage::Seen { thread, turn: item });
-    round_trip(&ClientMessage::MarkUnread { thread });
-    round_trip(&DaemonMessage::Project { project: project.clone() });
+    round_trip(&ClientMessage::Seen(request::Seen { thread, turn: item }));
+    round_trip(&ClientMessage::MarkUnread(request::MarkUnread { thread }));
+    reply_round_trip(project.clone());
     round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
     round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
-    round_trip(&DaemonMessage::ProjectRemoved { project: project.id });
     let organized =
         [OrganizeAction::Rename(text.clone()), OrganizeAction::Pin, OrganizeAction::Unpin, OrganizeAction::Settle];
     for change in
         organized.into_iter().chain([OrganizeAction::Unsettle, OrganizeAction::Archive, OrganizeAction::Unarchive])
     {
-        round_trip(&ClientMessage::Organize { thread, change });
+        round_trip(&ClientMessage::Organize(request::Organize { thread, change }));
     }
-    round_trip(&DaemonMessage::Organized { thread });
+    reply_round_trip(());
     let place = ThreadPlace { pinned: Some(1), settled: None, archived: Some(u64::MAX) };
     round_trip(&DaemonMessage::Listed { thread: ThreadSummary { place, ..summaries[0].clone() } });
-    round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
-    round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
-    round_trip(&ClientMessage::Rewind { thread, message: item, files: false });
-    round_trip(&ClientMessage::Rewind { thread, message: item, files: true });
-    round_trip(&DaemonMessage::NotRewound { thread, message: item, reason: text.clone() });
-    round_trip(&DaemonMessage::NotStopped { thread, task: 2, reason: text.clone() });
-    round_trip(&DaemonMessage::Deleted { thread, not_removed: None });
-    round_trip(&DaemonMessage::Deleted { thread, not_removed: Some(text.clone()) });
-    round_trip(&ClientMessage::Worktree { thread });
-    round_trip(&DaemonMessage::Worktree { thread, removable: None });
+    round_trip(&ClientMessage::Delete(request::Delete { thread, remove_worktree: false }));
+    round_trip(&ClientMessage::Delete(request::Delete { thread, remove_worktree: true }));
+    round_trip(&ClientMessage::Rewind(request::Rewind { thread, message: item, files: false }));
+    round_trip(&ClientMessage::Rewind(request::Rewind { thread, message: item, files: true }));
+    reply_round_trip(Deleted { not_removed: None });
+    reply_round_trip(Deleted { not_removed: Some(text.clone()) });
+    round_trip(&ClientMessage::Worktree(request::Worktree { thread }));
+    reply_round_trip(None::<RemovableWorktree>);
     for uncommitted in [None, Some(UncommittedCounts::default()), Some(UncommittedCounts { changed: 2, untracked: 1 })]
     {
-        round_trip(&DaemonMessage::Worktree {
-            thread,
-            removable: Some(RemovableWorktree { folder: text.clone(), uncommitted }),
-        });
+        reply_round_trip(Some(RemovableWorktree { folder: text.clone(), uncommitted }));
     }
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });
-    round_trip(&DaemonMessage::NotKept { thread, send_id, reason: text.clone() });
-    round_trip(&DaemonMessage::NotChanged { thread, item, text: Some(text.clone()), reason: text.clone() });
-    round_trip(&DaemonMessage::Snapshot { thread: Thread { started_by: None, ..snapshot.clone() } });
-    round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
-    round_trip(&DaemonMessage::Snapshot { thread: snapshot });
+    round_trip(&DaemonMessage::Snapshot { thread: Box::new(Thread { started_by: None, ..snapshot.clone() }) });
+    round_trip(&DaemonMessage::Snapshot { thread: Box::new(Thread { selection: None, ..snapshot.clone() }) });
+    round_trip(&DaemonMessage::Snapshot { thread: Box::new(snapshot) });
     for event in [
         ThreadEvent::MessageWaiting {
             item,

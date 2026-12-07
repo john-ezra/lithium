@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 # For where a test's folder goes, so that the sockets a test binds in it fit whatever the temporary directory is.
 lithium-protocol.workspace = true
+# For a reply a test makes, which carries its value as the daemon encodes it.
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }

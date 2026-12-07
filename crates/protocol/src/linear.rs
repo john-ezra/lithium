@@ -51,7 +51,6 @@ pub enum LinearAnswer {
     Status { status: LinearStatus },
     Issues { teams: Vec<TeamIssues> },
     Linked,
-    Failed { reason: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-//! Answers to [`crate::commands::git`].
+//! Replies and answers to [`crate::commands::git`].
 
 use super::Response;
 use lithium_protocol::{DaemonMessage, Diff, GitDone, GitStatus};
@@ -26,19 +26,18 @@ pub struct GitFailure {
     pub reason: String,
 }
 
-pub(super) fn read(message: Box<DaemonMessage>) -> Result<Response, Box<DaemonMessage>> {
-    let read = match *message {
+/// Of a status or an action, which are answered as they go.
+pub(super) fn answer(message: DaemonMessage) -> Option<Response> {
+    let read = match message {
         DaemonMessage::GitStatus { status, .. } => GitResponse::Status(Ok(status)),
         DaemonMessage::NoGitStatus { reason, .. } => GitResponse::Status(Err(reason)),
         DaemonMessage::GitProgress { step, .. } => GitResponse::Progress(step),
         DaemonMessage::GitActed { done, .. } => GitResponse::Acted(Ok(done)),
         DaemonMessage::GitFailed { title, reason, .. } => GitResponse::Acted(Err(GitFailure { title, reason })),
-        DaemonMessage::Diff { diff, .. } => GitResponse::Diff(Ok(diff)),
-        DaemonMessage::NoDiff { reason, .. } => GitResponse::Diff(Err(reason)),
         DaemonMessage::Switched { refused, .. } => GitResponse::Switched(refused.map_or(Ok(()), Err)),
-        _ => return Err(message),
+        _ => return None,
     };
-    Ok(Response::Git(read))
+    Some(Response::Git(read))
 }
 
 impl GitResponse {

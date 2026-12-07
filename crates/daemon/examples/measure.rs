@@ -5,7 +5,8 @@
 //! The directory must be on a disk: the kernel counts no writes for a file in memory, such as on tmpfs.
 
 use lithium_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Hello, Home, ItemKind, SendId, Thread, ThreadEvent, decode, encode,
+    Attachment, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, Home, ItemKind, RequestId, SendId, Thread,
+    ThreadEvent, decode, encode, request,
 };
 use lithiumd::{Agent, Agents, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFuture, TurnStart, serve};
 use std::collections::HashSet;
@@ -180,39 +181,48 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     writer.write_all(&encode(&Hello::current())).await?;
     let _: Hello = decode(&next().await?)?;
     let folder = folder.to_str().ok_or(std::io::Error::other("the home's path is not UTF-8"))?;
-    let start = ClientMessage::Start {
+    let mut asked = 0;
+    let mut asking = |message: ClientMessage| {
+        asked += 1;
+        encode(&ClientLine { id: RequestId(asked), message })
+    };
+    let start = request::Start {
         agent: Some(agent.to_owned()),
         folder: folder.to_owned(),
         worktree: None,
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    writer.write_all(&encode(&start)).await?;
-    let DaemonMessage::Opened { mut thread } = decode(&next().await?)? else {
+    writer.write_all(&asking(start.into())).await?;
+    let DaemonLine::Reply(started) = decode(&next().await?)? else {
         return Err(std::io::Error::other("the daemon did not start the thread"));
     };
+    let mut thread: Thread = started.read().map_err(|failure| std::io::Error::other(failure.message))?;
     let mut words = Words::new(7);
     for _ in 0..turns {
         let text = words.prose(40, 240);
         writer
-            .write_all(&encode(&ClientMessage::Send {
+            .write_all(&asking(ClientMessage::Send(request::Send {
                 steer: None,
                 thread: thread.id,
                 text,
                 send_id: SendId::new().unwrap(),
                 selection: None,
                 attachments: Vec::new(),
-            }))
+            })))
             .await?;
         loop {
             match decode(&next().await?)? {
-                DaemonMessage::Event { event, .. } => {
+                DaemonLine::Told(DaemonMessage::Event { event, .. }) => {
                     thread.apply(&event);
                     if matches!(event, ThreadEvent::TurnCompleted { .. }) {
                         break;
                     }
                 }
-                DaemonMessage::Snapshot { thread: snapshot } => thread = snapshot,
+                DaemonLine::Told(DaemonMessage::Snapshot { thread: snapshot }) => thread = *snapshot,
+                DaemonLine::Reply(sent) => {
+                    sent.read::<()>().map_err(|failure| std::io::Error::other(failure.message))?;
+                }
                 other => return Err(std::io::Error::other(format!("the daemon sent {other:?} mid-turn"))),
             }
         }
