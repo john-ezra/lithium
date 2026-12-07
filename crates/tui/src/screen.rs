@@ -599,7 +599,7 @@ struct Screen {
     onward: Option<Onward>,
     daemons: Daemons,
     list: List,
-    /// The project the new thread shown was in as last drawn or changed, which tells whether a project gone took it.
+    /// The project the new thread shown is in, which tells whether a project gone took it.
     new_in: Option<ProjectAt>,
     panes: Panes,
     laid: frame::PaneLayout,
@@ -1963,7 +1963,6 @@ impl Screen {
     /// Offered to every feature there is: the page's conversation, its message box, the list, each pane open, then each
     /// dialog. A side chat's or a child's conversation is reached through its pane.
     fn changed(&mut self, app: &App, change: &Change) {
-        self.page_changed(app, change);
         let page = self.page_conversation().map(|conversation| Instance::Conversation(Rc::downgrade(&conversation)));
         let panes = self.companions.every().into_iter().filter_map(|companion| self.companions.opened(companion));
         let every: Vec<Instance> = page
@@ -1975,6 +1974,8 @@ impl Screen {
         for instance in every {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
         }
+        // After the list, which places its cursor by what it last saw before the page moves.
+        self.page_changed(app, change);
         self.catch_up(app, true);
     }
 
@@ -2094,7 +2095,6 @@ impl Screen {
     }
 
     fn draw_page(&mut self, app: &App) {
-        self.new_in = self.new_project();
         self.show_typed(app);
         let detailed = self.say_details(app);
         self.detailed.set(detailed);
@@ -2278,6 +2278,7 @@ impl Screen {
         // The menu's commands are the old daemon's, offered in its folder.
         self.page.message_box.menu.forget();
         self.on = machine;
+        self.see_new();
         self.ask_models();
         self.ask_head();
         self.redraw(app);
@@ -3742,6 +3743,7 @@ impl Screen {
             self.page.message_box.menu.forget();
         }
         self.on = machine;
+        self.see_new();
         self.ask_models();
         self.page.find.close();
         self.visited = None;
@@ -4117,7 +4119,6 @@ impl Screen {
         }
     }
 
-    /// Of what changed of the library's copy of the thread list.
     /// What the page shows of the list: its note of threads not loaded, and a new thread, put away where its project
     /// went.
     fn page_changed(&mut self, app: &App, change: &Change) {
@@ -4127,6 +4128,11 @@ impl Screen {
             Change::Project(id) if !self.list.read().projects.contains_key(&id) => self.project_gone(app, id),
             Change::List(_) | Change::Summary(_) | Change::Project(_) | Change::Grouping(_) => {}
         }
+        self.see_new();
+    }
+
+    /// Saved while it can still be told, as a project gone from the list no longer says which folder was its.
+    fn see_new(&mut self) {
         self.new_in = self.new_project();
     }
 
@@ -7201,6 +7207,26 @@ mod tests {
         app.press("enter");
 
         assert!(sent.borrow().contains(&ClientMessage::RemoveProject { project: id }), "{shown}");
+        let starts_in =
+            |message: &ClientMessage| matches!(message, ClientMessage::Start { folder, .. } if folder == PROJECT);
+        assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
+    }
+
+    #[test]
+    fn a_project_removed_while_one_of_its_threads_shows_leaves_the_page_out_of_it() {
+        let (app, sent) = listing(80, 24, threads());
+        let id = project_of(PROJECT);
+        // As the daemon tells it, all before the screen draws again.
+        for thread in [1, 2, 4] {
+            app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(thread) }).unwrap();
+        }
+        app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
+        app.proxy().send(DaemonMessage::ProjectUnlisted { project: id }).unwrap();
+        app.proxy().send(DaemonMessage::ProjectRemoved { project: id }).unwrap();
+        let shown = settled(&app);
+        app.type_text("hello");
+        app.press("enter");
+
         let starts_in =
             |message: &ClientMessage| matches!(message, ClientMessage::Start { folder, .. } if folder == PROJECT);
         assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
