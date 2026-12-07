@@ -1,11 +1,14 @@
 use super::issues;
 use crate::daemon::{Daemon, no_such_thread};
-use lithium_protocol::{Failure, IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
+use crate::thread::Thread;
+use lithium_protocol::{At, Failure, IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
 use std::sync::Arc;
 
 const PAGE: u32 = 50;
 
-pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> Result<LinearAnswer, Failure> {
+/// With where a link or an unlink changed the thread; what else it asks is on no stream.
+pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<LinearAnswer, Failure>, At) {
+    let refused = |failure| (Err(failure), At::default());
     let linear = daemon.linear().clone();
     let status =
         |done: Result<lithium_protocol::LinearStatus, String>| done.map(|status| LinearAnswer::Status { status });
@@ -15,14 +18,14 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> Result<Linear
         LinearAsk::Disconnect => linear.run(move |linear| status(linear.disconnect())).await,
         LinearAsk::Bind { project, teams } => {
             if daemon.project(project).is_none() {
-                return Err(Failure::not_found(crate::projects::no_such_project(project)));
+                return refused(Failure::not_found(crate::projects::no_such_project(project)));
             }
             linear.run(move |linear| status(linear.bind(project, teams).map(|()| linear.status()))).await
         }
         LinearAsk::Issues { state } => {
             let bound = match linear.connected() {
                 Ok(connected) => connected,
-                Err(refusal) => return Err(Failure::failed(refusal.detail)),
+                Err(refusal) => return refused(Failure::failed(refusal.detail)),
             };
             let mut teams: Vec<(String, lithium_protocol::ProjectId)> = Vec::new();
             for binding in bound.bindings.iter().filter(|binding| daemon.project(binding.project).is_some()) {
@@ -59,7 +62,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> Result<Linear
         }
         LinearAsk::Link { thread, project, team, issue } => {
             let Some(held) = daemon.thread(thread) else {
-                return Err(Failure::not_found(no_such_thread(thread)));
+                return refused(Failure::not_found(no_such_thread(thread)));
             };
             let link = IssueLink {
                 project,
@@ -71,21 +74,21 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> Result<Linear
                 display_key: issue.key,
                 title: issue.title,
             };
-            return linked(held.issues().link(link).is_some());
+            return linked(&held, held.issues().link(link).is_some());
         }
         LinearAsk::Unlink { thread, team, key } => {
             let Some(held) = daemon.thread(thread) else {
-                return Err(Failure::not_found(no_such_thread(thread)));
+                return refused(Failure::not_found(no_such_thread(thread)));
             };
-            return linked(held.issues().unlink(&team, &key).is_some());
+            return linked(&held, held.issues().unlink(&team, &key).is_some());
         }
     };
-    answered.and_then(|answered| answered).map_err(Failure::failed)
+    (answered.and_then(|answered| answered).map_err(Failure::failed), At::default())
 }
 
-fn linked(written: bool) -> Result<LinearAnswer, Failure> {
+fn linked(thread: &Thread, written: bool) -> (Result<LinearAnswer, Failure>, At) {
     match written {
-        true => Ok(LinearAnswer::Linked),
-        false => Err(Failure::failed("Could not change the issue link.")),
+        true => (Ok(LinearAnswer::Linked), thread.at()),
+        false => (Err(Failure::failed("Could not change the issue link.")), At::default()),
     }
 }

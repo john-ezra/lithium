@@ -7,8 +7,8 @@ use crate::agent::{self, FromUser, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, Attachment, BackgroundCommand, ContextUsage, Item, ItemId, ItemKind, ItemState,
-    Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
+    AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Item, ItemId, ItemKind,
+    ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -558,8 +558,10 @@ impl TurnRecord {
         state.turn.rewindable(&state.log, message)
     }
 
-    pub(super) fn rewound(&self, message: ItemId) -> bool {
-        self.publish(ThreadEvent::Rewound { message })
+    /// Where it took effect, unless the store has closed.
+    pub(super) fn rewound(&self, message: ItemId) -> Option<At> {
+        let mut state = self.0.lock();
+        state.log.publish(ThreadEvent::Rewound { message }).then(|| state.log.at())
     }
 
     pub(super) fn reforked(&self) -> Option<Box<dyn agent::Agent>> {

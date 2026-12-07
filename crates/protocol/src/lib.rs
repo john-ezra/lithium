@@ -69,14 +69,14 @@ pub use pull_request::{
     PullRequestActOutcome, PullRequestAddress, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
     checks_standing,
 };
-pub use reply::{Call, Failure, FailureKind, Replied, Replier, ReplyOf};
+pub use reply::{Call, Commits, Failure, FailureKind, Reads, Replied, Replier, Replies, ReplyOf};
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduleList, ScheduledTask,
     ThreadMode,
 };
 pub use search::{Found, FoundMessage, FoundThread, Hint, HintField, MarkedSpan, folded};
 pub use send_id::SendId;
-pub use stream::{End, Ended, Sourced, StreamLine, StreamNumbers, Streamed, Streamer, Subscription};
+pub use stream::{At, End, Ended, Point, Source, Sourced, StreamLine, StreamNumbers, Streamed, Streamer, Subscription};
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
 use serde::{Deserialize, Serialize};
@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 94;
+pub const PROTOCOL_VERSION: u32 = 95;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +131,7 @@ pub enum DaemonLine {
 /// Declares [`ClientMessage`], a variant for each type of [`request`], and what each is answered with.
 macro_rules! requests {
     (
+        committed { $($committed:ident => $committed_reply:ty,)* }
         replied { $($replied:ident => $reply:ty,)* }
         streamed { $($streamed:ident => ($item:ty, $outcome:ty),)* }
     ) => {
@@ -138,6 +139,7 @@ macro_rules! requests {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         pub enum ClientMessage {
+            $($committed(request::$committed),)*
             $($replied(request::$replied),)*
             $($streamed(request::$streamed),)*
         }
@@ -145,6 +147,7 @@ macro_rules! requests {
         $(
             impl Call for request::$streamed {
                 type Reply = ();
+                type Kind = Reads;
             }
 
             impl Subscription for request::$streamed {
@@ -162,6 +165,7 @@ macro_rules! requests {
         $(
             impl Call for request::$replied {
                 type Reply = $reply;
+                type Kind = Reads;
             }
 
             impl From<request::$replied> for ClientMessage {
@@ -171,24 +175,47 @@ macro_rules! requests {
             }
         )*
 
+        $(
+            impl Call for request::$committed {
+                type Reply = $committed_reply;
+                type Kind = Commits;
+            }
+
+            impl From<request::$committed> for ClientMessage {
+                fn from(asked: request::$committed) -> Self {
+                    Self::$committed(asked)
+                }
+            }
+        )*
+
     };
 }
 
 requests! {
-    replied {
+    // Each changes what a stream carries, and its reply says where the change took effect.
+    committed {
         Send => (),
-        SendNow => (),
         EditWaiting => (),
         RemoveWaiting => (),
         Interrupt => (),
         Stop => (),
-        StopSubagent => (),
         Resume => (),
         Answer => (),
         Delete => Deleted,
         Rewind => (),
-        Worktree => Option<RemovableWorktree>,
         Reply => (),
+        Seen => (),
+        MarkUnread => (),
+        Organize => (),
+        RegenerateTitle => Retitled,
+        PullRequestAct => PullRequestActOutcome,
+        PullRequest => PullRequestDetail,
+        StopSubagent => (),
+        Linear => LinearAnswer,
+    }
+    replied {
+        SendNow => (),
+        Worktree => Option<RemovableWorktree>,
         Look => (),
         Models => ModelList,
         Commands => CommandList,
@@ -197,9 +224,7 @@ requests! {
         Branches => BranchList,
         Search => Found,
         Diff => Diff,
-        PullRequest => PullRequestDetail,
         PullRequestDiff => DiffPage,
-        PullRequestAct => PullRequestActOutcome,
         Content => String,
         File => String,
         CloseTerminal => (),
@@ -211,16 +236,11 @@ requests! {
         RemoveProject => (),
         NoProject => Project,
         ProjectFromThread => Project,
-        Linear => LinearAnswer,
         SetProjectDefaults => Project,
         SetProjectActions => Project,
         SetDefaultMode => (),
-        Seen => (),
-        MarkUnread => (),
-        Organize => (),
         ChangeAccount => String,
         SetWriter => (),
-        RegenerateTitle => Retitled,
         Schedule => (),
         Repositories => Vec<ProjectRepository>,
         Switch => GitStanding,
@@ -246,9 +266,8 @@ requests! {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Retitled {
-    Renamed {
-        title: String,
-    },
+    /// To the title the thread's stream carries.
+    Renamed,
     /// The provider found no better title, so the thread keeps its own.
     Kept,
     /// The user titled the thread, or asked again, before the provider answered, so this title was not taken.

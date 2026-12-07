@@ -5,7 +5,7 @@ use super::log::Log;
 use super::turn;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    Action, Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, PullRequestLink, PullRequestSnapshot,
+    Action, At, Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, PullRequestLink, PullRequestSnapshot,
     PullRequestWatch, ThreadEvent,
 };
 
@@ -42,14 +42,15 @@ impl PullRequests<'_> {
         }
     }
 
-    pub(crate) fn read(&self, host: &str, repository: &str, number: u64, snapshot: &PullRequestSnapshot) {
+    /// Where the thread took the snapshot, where it links the pull request and held another.
+    pub(crate) fn read(&self, host: &str, repository: &str, number: u64, snapshot: &PullRequestSnapshot) -> Option<At> {
         let mut state = self.0.record.peek();
         let link = state.log.thread().pull_requests.iter().find(|link| link.names(host, repository, number));
         if link.is_none_or(|link| link.snapshot.as_ref() == Some(snapshot)) {
-            return;
+            return None;
         }
         let (host, repository, snapshot) = (host.to_owned(), repository.to_owned(), snapshot.clone());
-        state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
+        state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot }).then(|| state.log.at())
     }
 
     pub(crate) fn find(&self, found: Option<PullRequestLink>) {

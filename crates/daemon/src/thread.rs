@@ -6,7 +6,7 @@ use crate::checkpoint::Checkpoints;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Limits,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
     SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage, Writer,
 };
@@ -163,7 +163,7 @@ const INTERRUPT_FIRST: &str = "Interrupt the current turn before reverting check
 /// Carried out between turns by the task that answers the thread's messages.
 struct RewindRequest {
     rewind: Rewind,
-    said: oneshot::Sender<Result<(), String>>,
+    said: oneshot::Sender<Result<At, String>>,
 }
 
 struct Rewind {
@@ -334,31 +334,48 @@ impl Thread {
     /// A message whose `send_id` the thread holds already is one sent again, and changes nothing, whatever its text.
     /// The message is taken only once the thread's file has it, before anyone is told it waits; on error, in words for
     /// the user, nothing of it is in the thread. A thread deleted, or whose daemon is stopping, takes nothing and says
-    /// nothing here, as its clients are told of that otherwise. Returns whether the message is new to the thread.
-    pub fn send(&self, sent: SentMessage) -> Result<bool, String> {
+    /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, where it took
+    /// effect.
+    pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
         let SentMessage { text, send_id, selection, steer, attachments, unattended } = sent;
-        let Some(added) = self.record.lock().wait(text, send_id, selection, attachments, unattended)? else {
-            return Ok(false);
+        let (added, at) = {
+            let mut state = self.record.lock();
+            let Some(added) = state.wait(text, send_id, selection, attachments, unattended)? else {
+                return Ok(None);
+            };
+            (added, state.log.at())
         };
         self.wake_answering();
         if let Some(turn) = steer {
             self.send_now(added, turn);
         }
-        Ok(true)
+        Ok(Some(at))
     }
 
-    pub fn resume(&self) {
-        if turn::release(&mut self.record.peek().log, |_| true) {
+    pub fn resume(&self) -> At {
+        let (released, at) = {
+            let mut state = self.record.peek();
+            (turn::release(&mut state.log, |_| true), state.log.at())
+        };
+        if released {
             self.wake_answering();
         }
+        at
     }
 
-    /// On error nothing was deleted, and the thread goes on as it was. [`Self::stop`] then ends its agent.
-    pub async fn delete(&self, store: Store) -> io::Result<()> {
+    /// Where every change made so far took effect.
+    pub(crate) fn at(&self) -> At {
+        self.record.peek().log.at()
+    }
+
+    /// On error nothing was deleted, and the thread goes on as it was. [`Self::stop`] then ends its agent. Returns where
+    /// the thread left the list.
+    pub async fn delete(&self, store: Store) -> io::Result<At> {
         let record = self.record.clone();
-        tokio::task::spawn_blocking(move || record.peek().delete(&store)).await.map_err(io::Error::other)??;
+        let deleting = tokio::task::spawn_blocking(move || record.peek().delete(&store));
+        let at = deleting.await.map_err(io::Error::other)??;
         self.limits.lock().expect("the thread's place is taken once").take();
-        Ok(())
+        Ok(at)
     }
 
     /// For a deleted thread. Returns once nothing the agent started still runs, with whether that is known.
@@ -373,7 +390,7 @@ impl Thread {
 
     /// On error, in words for the user, the thread, its folder, and the provider's conversation are as they were,
     /// unless the error says otherwise.
-    pub async fn rewind(&self, message: ItemId, files: bool) -> Result<(), String> {
+    pub async fn rewind(&self, message: ItemId, files: bool) -> Result<At, String> {
         if self.turn_running() {
             return Err(INTERRUPT_FIRST.to_owned());
         }
@@ -492,8 +509,10 @@ impl Thread {
         self.record.select(selection);
     }
 
-    pub fn organize(&self, change: OrganizeAction) -> Result<(), String> {
-        self.record.peek().organize(change, crate::projects::now())
+    pub fn organize(&self, change: OrganizeAction) -> Result<At, String> {
+        let mut state = self.record.peek();
+        state.organize(change, crate::projects::now())?;
+        Ok(state.log.at())
     }
 
     pub(crate) fn move_to(&self, project: ProjectId) -> Result<(), String> {
@@ -508,42 +527,46 @@ impl Thread {
     }
 
     /// An interrupt of a turn that has ended, or has yet to start, changes nothing, then or later.
-    pub fn interrupt(&self, turn: ItemId) {
-        self.interrupt_turn(Some(turn), false);
+    pub fn interrupt(&self, turn: ItemId) -> At {
+        self.interrupt_turn(Some(turn), false)
     }
 
-    pub fn interrupt_holding(&self, turn: ItemId) {
-        self.interrupt_turn(Some(turn), true);
+    pub fn interrupt_holding(&self, turn: ItemId) -> At {
+        self.interrupt_turn(Some(turn), true)
     }
 
-    pub fn interrupt_running(&self) {
-        self.interrupt_turn(None, false);
+    pub fn interrupt_running(&self) -> At {
+        self.interrupt_turn(None, false)
     }
 
-    fn interrupt_turn(&self, turn: Option<ItemId>, hold: bool) {
+    /// The turn's end, which the agent may come to later, is not part of what this returns.
+    fn interrupt_turn(&self, turn: Option<ItemId>, hold: bool) -> At {
         let state = &mut *self.record.lock();
         state.turn.interrupt(&mut state.log, turn, hold);
+        state.log.at()
     }
 
-    pub(crate) fn answer(&self, item: ItemId, answer: Answer) {
+    pub(crate) fn answer(&self, item: ItemId, answer: Answer) -> At {
         let state = &mut *self.record.lock();
         state.turn.answer(&mut state.log, item, answer);
+        state.log.at()
     }
 
-    pub(crate) fn reply(&self, item: ItemId, question: u32, reply: Reply) {
+    pub(crate) fn reply(&self, item: ItemId, question: u32, reply: Reply) -> At {
         let state = &mut *self.record.lock();
         state.turn.reply(&mut state.log, item, question, reply);
+        state.log.at()
     }
 
-    pub fn seen(&self, turn: ItemId) {
-        self.see(Some(turn));
+    pub fn seen(&self, turn: ItemId) -> At {
+        self.see(Some(turn))
     }
 
-    pub fn mark_unread(&self) {
-        self.see(None);
+    pub fn mark_unread(&self) -> At {
+        self.see(None)
     }
 
-    fn see(&self, turn: Option<ItemId>) {
+    fn see(&self, turn: Option<ItemId>) -> At {
         let mut state = self.record.peek();
         let thread = state.log.thread();
         let sees = match turn {
@@ -553,8 +576,10 @@ impl Thread {
         if sees {
             state.log.publish(ThreadEvent::Seen { turn });
         }
+        state.log.at()
     }
 
+    /// Changes nothing now: the agent's turn takes the message up later, if at all.
     pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) {
         let state = self.record.peek();
         state.turn.send_now(&state.log, message, turn);
@@ -570,17 +595,18 @@ impl Thread {
         state.turn.withdraw_waiting(&state.log);
     }
 
-    pub fn edit_waiting(&self, message: ItemId, text: String) -> Result<(), String> {
+    pub fn edit_waiting(&self, message: ItemId, text: String) -> Result<At, String> {
         self.change_waiting(message, ThreadEvent::WaitingEdited { item: message, text })
     }
 
-    pub fn remove_waiting(&self, message: ItemId) -> Result<(), String> {
+    pub fn remove_waiting(&self, message: ItemId) -> Result<At, String> {
         self.change_waiting(message, ThreadEvent::WaitingRemoved { item: message })
     }
 
-    fn change_waiting(&self, message: ItemId, change: ThreadEvent) -> Result<(), String> {
+    fn change_waiting(&self, message: ItemId, change: ThreadEvent) -> Result<At, String> {
         let state = &mut *self.record.peek();
-        state.turn.change_waiting(&mut state.log, message, change)
+        state.turn.change_waiting(&mut state.log, message, change)?;
+        Ok(state.log.at())
     }
 
     pub(crate) fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
@@ -681,7 +707,7 @@ async fn rewind(
     checkpoints: Option<&Checkpoints>,
     folder: &Path,
     Rewind { message, files }: Rewind,
-) -> Result<(), String> {
+) -> Result<At, String> {
     let (kept, turns) = record.rewindable(message)?;
     if !agent.rewinds() {
         return Err(CANNOT_REWIND.to_owned());
@@ -718,7 +744,7 @@ async fn rewind(
              rewound: {why}."
         ));
     }
-    if !record.rewound(message) {
+    let Some(at) = record.rewound(message) else {
         let undone = match restoring {
             Some(checkpoints) => checkpoints.undo_restore(folder).await,
             None => Ok(()),
@@ -728,11 +754,11 @@ async fn rewind(
             Ok(()) => format!("{unsaved}."),
             Err(why) => format!("{unsaved}, and {why}."),
         });
-    }
+    };
     if let Some(checkpoints) = checkpoints {
         checkpoints.rewound(folder, kept, turns, restoring.is_some()).await;
     }
-    Ok(())
+    Ok(at)
 }
 
 const NO_CHECKPOINT: &str =
@@ -1010,11 +1036,11 @@ impl State {
         Ok(())
     }
 
-    fn delete(&mut self, store: &Store) -> io::Result<()> {
-        self.log.delete(store)?;
+    fn delete(&mut self, store: &Store) -> io::Result<At> {
+        let at = self.log.delete(store)?;
         self.turn.delete();
         self.setup.delete();
-        Ok(())
+        Ok(at)
     }
 }
 
@@ -2565,7 +2591,7 @@ mod tests {
         let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
         while listed.try_recv().is_ok() {}
 
-        let told = listed_as_the_thread_is_heard(&record, listed, || record.peek().delete(&store).unwrap());
+        let told = listed_as_the_thread_is_heard(&record, listed, || drop(record.peek().delete(&store).unwrap()));
 
         assert_eq!(told, Ok(ListChange::Unlisted(ThreadId(1))));
     }

@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Each change is told to the list.
+/// Each change is told to the list under the lock it is made under, so that the list hears the changes in the order
+/// they were made, and the number each returns is the list's for that change.
 pub(crate) struct Remembered {
     choices: RememberedChoices,
     writer: RememberedWriter,
@@ -38,10 +39,10 @@ impl Remembered {
         self.choices.last()
     }
 
-    pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
-        if let Some(remembered) = self.choices.take(agent, selection) {
-            self.list.send(ListChange::Remembered(agent.to_owned(), remembered));
-        }
+    /// `None` where nothing changed.
+    pub(crate) fn remember(&self, agent: &str, selection: &Selection) -> Option<u64> {
+        self.choices
+            .take(agent, selection, |remembered| self.list.send(ListChange::Remembered(agent.to_owned(), remembered)))
     }
 
     /// For new threads.
@@ -49,10 +50,13 @@ impl Remembered {
         self.mode.get()
     }
 
-    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
-        if self.mode.set(mode) {
-            self.list.send(ListChange::NewThreads(mode, self.choices.last()));
-        }
+    /// `None` where nothing changed. The agent last used is told with it, read under its own lock, which a choice
+    /// remembered meanwhile holds as it is told.
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> Option<u64> {
+        self.mode.set(mode, || {
+            let choices = self.choices.lock();
+            self.list.send(ListChange::NewThreads(mode, choices.last.clone()))
+        })
     }
 
     /// Who writes text for the user.
@@ -60,16 +64,18 @@ impl Remembered {
         self.writer.get()
     }
 
-    /// One whose agent writes nothing is not taken.
-    pub(crate) fn set_writer(&self, writer: Writer, agents: &Agents) {
-        if agents.writes(&writer.agent) && self.writer.set(writer.clone()) {
-            self.list.send(ListChange::Writer(writer));
+    /// One whose agent writes nothing is not taken. `None` where nothing changed.
+    pub(crate) fn set_writer(&self, writer: Writer, agents: &Agents) -> Option<u64> {
+        if !agents.writes(&writer.agent) {
+            return None;
         }
+        self.writer.set(writer.clone(), || self.list.send(ListChange::Writer(writer)))
     }
 
     /// As the agents that write change.
-    pub(crate) fn tell_writer(&self) {
-        self.list.send(ListChange::Writer(self.writer.get()));
+    pub(crate) fn tell_writer(&self) -> u64 {
+        let writer = self.writer.lock();
+        self.list.send(ListChange::Writer(writer.clone()))
     }
 }
 
@@ -113,7 +119,8 @@ impl RememberedChoices {
         self.lock().last.clone()
     }
 
-    fn take(&self, agent: &str, selection: &Selection) -> Option<RememberedChoice> {
+    /// `tell` is told what is remembered of the agent now, under the lock.
+    fn take(&self, agent: &str, selection: &Selection, tell: impl FnOnce(RememberedChoice) -> u64) -> Option<u64> {
         let mut held = self.lock();
         let taken = held.agents.entry(agent.to_owned()).or_default().take(selection);
         if !taken && held.last.as_deref() == Some(agent) {
@@ -124,7 +131,7 @@ impl RememberedChoices {
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
             eprintln!("lithiumd: the choices remembered for new threads cannot be kept: {error}");
         }
-        held.agents.get(agent).cloned()
+        Some(tell(held.agents.get(agent).cloned()?))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RememberedFile> {
@@ -153,18 +160,18 @@ impl DefaultMode {
         *self.mode.lock().expect("the default mode is consistent")
     }
 
-    /// Where the file cannot keep it, the daemon holds it until it stops.
-    fn set(&self, mode: RuntimeMode) -> bool {
+    /// Where the file cannot keep it, the daemon holds it until it stops. `tell` is told under the lock.
+    fn set(&self, mode: RuntimeMode, tell: impl FnOnce() -> u64) -> Option<u64> {
         let mut held = self.mode.lock().expect("the default mode is consistent");
         if *held == mode {
-            return false;
+            return None;
         }
         *held = mode;
         let bytes = serde_json::to_vec(&ModeFile { mode }).expect("the default mode is JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
             eprintln!("lithiumd: the permission mode for new threads cannot be kept: {error}");
         }
-        true
+        Some(tell())
     }
 }
 
@@ -197,17 +204,18 @@ impl RememberedWriter {
         self.lock().clone()
     }
 
-    fn set(&self, writer: Writer) -> bool {
+    /// `tell` is told under the lock.
+    fn set(&self, writer: Writer, tell: impl FnOnce() -> u64) -> Option<u64> {
         let mut held = self.lock();
         if *held == writer {
-            return false;
+            return None;
         }
         let bytes = serde_json::to_vec(&writer).expect("who writes is JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
             eprintln!("lithiumd: who writes text for the user cannot be kept: {error}");
         }
         *held = writer;
-        true
+        Some(tell())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {

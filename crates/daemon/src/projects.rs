@@ -215,13 +215,14 @@ impl Projects {
     }
 
     /// A file that cannot keep it now keeps it with the next change that it can.
-    pub(crate) fn touch(&self, id: ProjectId) {
+    /// The list's number of the change, unless there is no such project.
+    pub(crate) fn touch(&self, id: ProjectId) -> Option<u64> {
         let mut held = self.lock();
-        let Some(project) = held.projects.iter_mut().find(|project| project.id == id) else { return };
+        let project = held.projects.iter_mut().find(|project| project.id == id)?;
         project.active = Some(now().max(project.active.unwrap_or(0)));
         let project = project.clone();
         let _ = self.write(&held);
-        self.list.send(ListChange::Project(project));
+        Some(self.list.send(ListChange::Project(project)))
     }
 
     pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<(), String> {

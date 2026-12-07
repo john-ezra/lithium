@@ -6,7 +6,7 @@ use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
 use crate::writer::{Kind, WriteRequest, Writer, limited};
-use lithium_protocol::{Attachment, Failure, Retitled, SendId};
+use lithium_protocol::{At, Attachment, Failure, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,14 +51,16 @@ pub(crate) struct ConversationMessage {
     pub(crate) attachments: Vec<Attachment>,
 }
 
-pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) {
+/// Returns where the thread showed it begun, if it was; the title comes later.
+pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) -> At {
     let writer = daemon.writer();
     if !writer.can_write() {
-        return;
+        return At::default();
     }
-    let Some(titling) = thread.titling().begin(send_id) else { return };
+    let Some((titling, at)) = thread.titling().begin(send_id) else { return At::default() };
     let (daemon, thread) = (Arc::clone(daemon), Arc::clone(thread));
     tokio::spawn(async move { title(&daemon, &thread, &writer, titling).await });
+    at
 }
 
 /// What the provider's title came to.
@@ -74,20 +76,23 @@ pub(crate) enum TitleOutcome {
     },
 }
 
-pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> Result<Retitled, Failure> {
+/// With where the title, or that none came, took effect; nothing where it was overtaken, and the change that overtook it
+/// says so.
+pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> (Result<Retitled, Failure>, At) {
     let writer = daemon.writer();
-    let gone = || Failure::not_found(crate::daemon::no_such_thread(thread.id()));
-    let titling = thread.titling().begin_again().ok_or_else(gone)?;
+    let Some(titling) = thread.titling().begin_again() else {
+        return (Err(Failure::not_found(crate::daemon::no_such_thread(thread.id()))), At::default());
+    };
     match title(&daemon, &thread, &writer, titling).await {
-        Some(TitleOutcome::Renamed { title }) => Ok(Retitled::Renamed { title }),
-        Some(TitleOutcome::Kept) => Ok(Retitled::Kept),
-        Some(TitleOutcome::Failed { reason }) => Err(Failure::failed(reason)),
-        None => Ok(Retitled::Overtaken),
+        Some((TitleOutcome::Renamed { .. }, at)) => (Ok(Retitled::Renamed), at),
+        Some((TitleOutcome::Kept, at)) => (Ok(Retitled::Kept), at),
+        Some((TitleOutcome::Failed { reason }, at)) => (Err(Failure::failed(reason)), at),
+        None => (Ok(Retitled::Overtaken), At::default()),
     }
 }
 
 /// `None` where the thread asked for another title since, or the user titled it.
-async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: TitleRequest) -> Option<TitleOutcome> {
+async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: TitleRequest) -> Option<(TitleOutcome, At)> {
     let retries = match titling.from {
         TitledFrom::First { .. } => TITLE_RETRIES,
         TitledFrom::Conversation(_) => 0,
@@ -106,7 +111,8 @@ async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Title
             Err(error) => break TitleOutcome::Failed { reason: failure(&error) },
         }
     };
-    thread.titling().titled(titling.request, &came_to).then_some(came_to)
+    let at = thread.titling().titled(titling.request, &came_to)?;
+    Some((came_to, at))
 }
 
 /// An error is worth trying again, and says, for the user, why the provider wrote no title.

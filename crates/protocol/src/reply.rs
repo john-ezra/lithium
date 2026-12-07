@@ -1,8 +1,10 @@
 //! How the daemon answers a request it answers once: with the value its [`Call::Reply`] names, or with a
 //! [`Failure`], under the request's id. Only a [`Replier`], which only the request itself gives, makes the reply, so
-//! the reply a request gets is the one its type says.
+//! the reply a request gets is the one its type says. A request that changes what a stream carries is one that
+//! [`Commits`], and its reply says, as an [`At`], where its change took effect, so that a client holds it until its copy
+//! has caught up.
 
-use crate::RequestId;
+use crate::{At, RequestId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -12,34 +14,63 @@ use std::marker::PhantomData;
 pub trait Call: Into<crate::ClientMessage> {
     /// `()` for one whose answer only says it was done.
     type Reply: Serialize + DeserializeOwned;
+    /// [`Reads`] or [`Commits`].
+    type Kind;
 
     /// What answers the request sent under `request`.
-    fn replier(&self, request: RequestId) -> Replier<Self::Reply> {
-        Replier { request, reply: PhantomData }
+    fn replier(&self, request: RequestId) -> Replier<Self::Reply, Self::Kind> {
+        Replier { request, carries: PhantomData }
     }
 }
+
+/// Of a request that changes nothing a stream carries.
+pub enum Reads {}
+
+/// Of a request that changes what a stream carries.
+pub enum Commits {}
 
 /// The value the call `C` is answered with.
 pub type ReplyOf<C> = <C as Call>::Reply;
 
 /// Makes the one reply to a request, of the type the request names.
 #[must_use = "every request is answered"]
-pub struct Replier<T> {
+pub struct Replier<T, K = Reads> {
     request: RequestId,
-    reply: PhantomData<fn(T)>,
+    carries: PhantomData<fn(T, K)>,
 }
 
-impl<T: Serialize> Replier<T> {
-    pub fn reply(self, result: Result<T, Failure>) -> Replied {
-        let result = result.map(|value| {
-            serde_json::value::to_raw_value(&value).expect("protocol messages have string keys and always encode")
-        });
-        Replied { request: self.request, result }
-    }
-
+impl<T, K> Replier<T, K> {
     pub fn request(&self) -> RequestId {
         self.request
     }
+}
+
+/// Makes the reply from what the request came to.
+pub trait Replies {
+    /// Of one that [`Commits`], with where what it changed took effect, which a request not done may also have changed.
+    type Outcome;
+
+    fn reply(self, outcome: Self::Outcome) -> Replied;
+}
+
+impl<T: Serialize> Replies for Replier<T, Reads> {
+    type Outcome = Result<T, Failure>;
+
+    fn reply(self, outcome: Self::Outcome) -> Replied {
+        Replied { request: self.request, result: outcome.map(|value| raw(&value)), at: At::default() }
+    }
+}
+
+impl<T: Serialize> Replies for Replier<T, Commits> {
+    type Outcome = (Result<T, Failure>, At);
+
+    fn reply(self, (outcome, at): Self::Outcome) -> Replied {
+        Replied { request: self.request, result: outcome.map(|value| raw(&value)), at }
+    }
+}
+
+fn raw(value: &impl Serialize) -> Box<RawValue> {
+    serde_json::value::to_raw_value(value).expect("protocol messages have string keys and always encode")
 }
 
 /// The reply to the request sent under `request`: the value its type names, still to be read as that type, or why it
@@ -49,6 +80,9 @@ pub struct Replied {
     pub request: RequestId,
     #[serde(rename = "outcome", with = "outcome")]
     pub result: Result<Box<RawValue>, Failure>,
+    /// Where what the request changed took effect; empty where it changed nothing a stream carries.
+    #[serde(default, skip_serializing_if = "At::is_empty")]
+    pub at: At,
 }
 
 impl Replied {
@@ -65,7 +99,7 @@ impl Replied {
 impl PartialEq for Replied {
     fn eq(&self, other: &Self) -> bool {
         let value = |replied: &Self| replied.result.as_ref().map(|value| value.get().to_owned()).map_err(Clone::clone);
-        self.request == other.request && value(self) == value(other)
+        self.request == other.request && value(self) == value(other) && self.at == other.at
     }
 }
 

@@ -204,7 +204,6 @@ pub fn build(
             refused,
             refused_text,
             dialogs: Rc::new(RefCell::new(dialogs)),
-            rewinding: HashMap::new(),
             find_after: None,
             home,
             machines,
@@ -358,10 +357,6 @@ pub fn build(
             let outcome = outcome.clone();
             screen.borrow_mut().box_acts(cx.app(), |message_box, cx| message_box.clipped(outcome, cx));
         }
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, RewindLate(id, message): &RewindLate| screen.borrow_mut().rewind_late(cx.app(), *id, *message)
     });
     app.on_message({
         let screen = screen.clone();
@@ -523,9 +518,6 @@ fn after_pause(
     }
 }
 
-/// Sent once [`REWIND_WITHIN`] has passed since a rewind of a thread to before a message was asked.
-struct RewindLate(ThreadAt, ItemId);
-
 /// Of a response that reached no feature, which a feature that waits on a command's answers hears and one that no
 /// longer does stops hearing.
 fn unheard(ticket: Ticket) {
@@ -569,9 +561,8 @@ const SIDE_CHAT_PLACEHOLDER: &str = "Ask a side question";
 
 const DELETED: &str = "this conversation was deleted";
 
-const REWIND_WITHIN: Duration = Duration::from_secs(120);
-
-const REWIND_LATE: &str = "Timed out waiting for the thread to rewind.";
+const REWIND_DROPPED: &str = "The link to the daemon dropped before it said whether the thread was rewound, so your \
+                              prompt is back in the box; look at the thread before sending it again.";
 
 const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon showed it took what is back in the box. \
                        The daemon may or may not have it, so look before sending it again.";
@@ -595,8 +586,6 @@ struct Screen {
     refused_text: Text,
     /// Lent out, with the screen around them, while one of them acts.
     dialogs: Rc<RefCell<Dialogs>>,
-    /// The timer of each rewind in flight, which gives up after [`REWIND_WITHIN`].
-    rewinding: HashMap<(ThreadAt, ItemId), TimerId>,
     find_after: Option<(ThreadAt, String, ItemId)>,
     home: Option<String>,
     machines: Machines,
@@ -696,8 +685,8 @@ impl Screen {
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
-    /// rewind, or deletion of a side chat. What the answer changed of the library's copy is told after it, as a change,
-    /// which the rest of the screen is caught up with.
+    /// rewind, or deletion of a side chat. What the answer changed of the library's copy was told before it, as a
+    /// change, which the rest of the screen was caught up with.
     fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
         let machine = ticket.machine();
         let by = match self.asked.remove(&ticket) {
@@ -710,11 +699,13 @@ impl Screen {
                 }
                 return;
             }
-            Some(PendingRequest::Rewind(id, message)) => {
-                if let Response::Thread(ThreadResponse::NotRewound(reason)) = response {
-                    self.rewound(app, ThreadAt::new(machine, id), message, Some(&reason));
-                }
-                return;
+            Some(PendingRequest::Rewind { thread, prompt }) => {
+                let refused = match response {
+                    Response::Thread(ThreadResponse::Rewound) => None,
+                    Response::Thread(ThreadResponse::NotRewound(reason)) => Some(shown_reason(app, &reason)),
+                    _ => return,
+                };
+                return self.rewound(app, ThreadAt::new(machine, thread), prompt, refused.as_deref());
             }
             Some(PendingRequest::Delete(id)) => {
                 return self.side_chat_deleted(app, ThreadAt::new(machine, id), response);
@@ -2680,13 +2671,6 @@ impl Screen {
         self.wanted.take_if(|id| id.machine == machine);
         self.page.message_box.forget_machine(machine);
         self.find_after.take_if(|(id, ..)| id.machine == machine);
-        self.rewinding.retain(|(id, _), timer| {
-            let kept = id.machine != machine;
-            if !kept {
-                app.cancel_timer(*timer);
-            }
-            kept
-        });
         let kept_through = self.history.iter().take(self.history_at + 1).filter(|id| id.machine != machine).count();
         self.history.retain(|id| id.machine != machine);
         (self.history_at, self.stepping) = (kept_through.saturating_sub(1), None);
@@ -2834,14 +2818,10 @@ impl Screen {
         }
     }
 
-    fn rewound(&mut self, app: &App, id: ThreadAt, message: ItemId, refused: Option<&str>) {
-        self.unask_rewind(id, message);
-        let Some(prompt) = self.daemons.rewound(id, message) else { return };
-        if let Some(late) = self.rewinding.remove(&(id, message)) {
-            app.cancel_timer(late);
-        }
+    /// The prompt goes back to the box, unless the thread was not rewound, when the reason is told.
+    fn rewound(&mut self, app: &App, id: ThreadAt, prompt: String, refused: Option<&str>) {
         match refused {
-            Some(reason) => self.tell(id, &format!("Not rewound: {}", shown_reason(app, reason))),
+            Some(reason) => self.tell(id, &format!("Not rewound: {reason}")),
             None => {
                 let of = DraftOf::Thread(id);
                 let draft = self.daemons.unsent().draft(of);
@@ -2852,24 +2832,6 @@ impl Screen {
             }
         }
         self.marks.page(app);
-    }
-
-    fn rewind_late(&mut self, app: &App, id: ThreadAt, message: ItemId) {
-        self.rewinding.remove(&(id, message));
-        self.unask_rewind(id, message);
-        if self.daemons.rewound(id, message).is_some() {
-            self.tell(id, REWIND_LATE);
-            self.marks.page(app);
-        }
-    }
-
-    /// Of a rewind no longer awaited, whose refusal, if one still comes, changes nothing.
-    fn unask_rewind(&mut self, id: ThreadAt, message: ItemId) {
-        let asked = |ticket: &Ticket, asked: &PendingRequest| {
-            ticket.machine() == id.machine
-                && matches!(asked, PendingRequest::Rewind(thread, at) if (*thread, *at) == (id.id, message))
-        };
-        self.asked.retain(|ticket, pending| !asked(ticket, pending));
     }
 
     fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> NewThread {
@@ -3881,10 +3843,9 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Once the held copy is the daemon's whole copy, which settles any rewind asked here that it shows done.
+    /// Once the held copy is the daemon's whole copy.
     fn install(&mut self, app: &App, id: ThreadAt) {
         let Some(thread) = self.daemons.copy(id) else { return };
-        let rewound = self.daemons.rewinds_done(id);
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
@@ -3892,9 +3853,6 @@ impl Screen {
                 self.marks.page(app);
             }
             None => self.show_child(app, id),
-        }
-        for message in rewound {
-            self.rewound(app, id, message, None);
         }
     }
 
@@ -4043,7 +4001,7 @@ impl Screen {
                 self.list.not_deleted(ThreadAt::new(machine, id));
                 self.list.tell(format!("Cannot delete it: {}", shown_reason(app, reason)));
             }
-            PendingRequest::Heard { .. } | PendingRequest::Rewind(..) => {}
+            PendingRequest::Heard { .. } | PendingRequest::Rewind { .. } => {}
         }
         self.list_changed(app);
     }
@@ -4165,13 +4123,10 @@ impl Screen {
         self.follow_menu(app, false);
     }
 
-    /// What a thread's change does beyond what its views draw, which spans the boxes and the drafts: a rewind gives its
-    /// message back though nothing shows the thread, a waiting message being edited that went is let go, words taken as
-    /// an answer leave the box, and a child's change may ask on its parent's page with what is typed there.
+    /// What a thread's change does beyond what its views draw, which spans the boxes and the drafts: a waiting message
+    /// being edited that went is let go, words taken as an answer leave the box, and a child's change may ask on its
+    /// parent's page with what is typed there.
     fn thread_changed(&mut self, app: &App, at: ThreadAt, change: ThreadChange) {
-        if let ThreadChange::Rewound(message) = change {
-            self.rewound(app, at, message, None);
-        }
         let (page, child) = (self.conversation_of(at).is_some(), self.child(at).is_some());
         if page {
             self.follow_edit(app);
@@ -4304,8 +4259,14 @@ impl Screen {
         let unanswered: Vec<PendingRequest> =
             unanswered.into_iter().filter_map(|ticket| self.asked.remove(&ticket)).collect();
         for asked in unanswered {
-            if let PendingRequest::Thread(_) = asked {
-                self.refused(app, machine, asked, DROPPED);
+            match asked {
+                PendingRequest::Thread(_) => self.refused(app, machine, asked, DROPPED),
+                // Whether or not it was done, the words are not lost.
+                PendingRequest::Rewind { thread, prompt } => {
+                    self.rewound(app, ThreadAt::new(machine, thread), prompt, None);
+                    self.tell(ThreadAt::new(machine, thread), REWIND_DROPPED);
+                }
+                PendingRequest::Heard { .. } | PendingRequest::Delete(_) => {}
             }
         }
         if self.on == machine
@@ -4676,16 +4637,12 @@ impl DialogSurroundings for Screen {
         self.machines.named(name).and_then(|machine| self.daemons.down(machine))
     }
 
-    fn rewind(&mut self, app: &App, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
+    fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
         if !Screen::reachable(self) {
             return;
         }
-        if let Some(ticket) = self.daemons.rewind(id, message, files, prompt) {
-            self.asked.insert(ticket, PendingRequest::Rewind(id.id, message));
-            let late = app.set_timeout(REWIND_WITHIN, move |cx| {
-                let _ = cx.app().proxy().send(RewindLate(id, message));
-            });
-            self.rewinding.insert((id, message), late);
+        if let Some(ticket) = self.daemons.rewind(id, message, files) {
+            self.asked.insert(ticket, PendingRequest::Rewind { thread: id.id, prompt });
         }
     }
 }

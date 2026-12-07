@@ -171,9 +171,8 @@ pub trait DialogSurroundings: Context {
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
     fn disconnected(&self, name: &str) -> Option<Disconnected>;
-    /// Rewinds the thread to before the message, giving up on hearing it was after a while; the message's words go back
-    /// in the box once it has.
-    fn rewind(&mut self, app: &App, thread: ThreadAt, message: ItemId, files: bool, prompt: String);
+    /// Rewinds the thread to before the message; the message's words go back in the box once it shows it rewound.
+    fn rewind(&mut self, thread: ThreadAt, message: ItemId, files: bool, prompt: String);
 }
 
 /// What the screen does once a dialog has taken a key or an answer.

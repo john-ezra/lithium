@@ -57,14 +57,10 @@ impl Daemons {
     }
 
     /// With `remove_worktree`, Git removes the worktree the daemon made for the thread, whatever it holds, once nothing
-    /// of the thread runs; its branch stays.
-    /// Gone from the list on the reply, as an app shows it gone, not only once the daemon tells the list.
+    /// of the thread runs; its branch stays. Answered once the list no longer shows it.
     pub fn delete_thread(&self, at: ThreadAt, remove_worktree: bool) -> Result<Ticket, NotSent> {
-        self.call(at.machine, request::Delete { thread: at.id, remove_worktree }, move |daemons, _, deleted| {
-            Some(response::read(deleted, |deleted| {
-                daemons.unlist(at.machine, at.id);
-                Response::Thread(ThreadResponse::Deleted(deleted.not_removed))
-            }))
+        self.call(at.machine, request::Delete { thread: at.id, remove_worktree }, |_, _, deleted| {
+            Some(response::read(deleted, |deleted| Response::Thread(ThreadResponse::Deleted(deleted.not_removed))))
         })
     }
 
@@ -85,19 +81,19 @@ impl Daemons {
         self.tell(at.machine, request::MarkUnread { thread: at.id })
     }
 
-    /// Answered once the thread's file holds the change, or refused when nothing changes.
+    /// Answered once the thread shows the change, or refused when nothing changes.
     pub fn organize_thread(&self, at: ThreadAt, change: OrganizeAction) -> Result<Ticket, NotSent> {
         self.call(at.machine, request::Organize { thread: at.id, change }, |_, _, organized| {
             Some(response::read(organized, |()| Response::Thread(ThreadResponse::Organized)))
         })
     }
 
-    /// Replaces any title, the user's own included. Answered with [`ThreadResponse::Retitled`] when done, unless the user
-    /// titles the thread or asks again meanwhile, when nothing is told.
+    /// Replaces any title, the user's own included. Answered with [`ThreadResponse::Retitled`] once the thread shows
+    /// it, unless the user titles the thread or asks again meanwhile, when nothing is told.
     pub fn regenerate_title(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
         self.call(at.machine, request::RegenerateTitle { thread: at.id }, |_, _, retitled| {
             let outcome = match retitled {
-                Ok(Retitled::Renamed { title }) => RetitleOutcome::Renamed { title },
+                Ok(Retitled::Renamed) => RetitleOutcome::Renamed,
                 Ok(Retitled::Kept) => RetitleOutcome::Kept,
                 Ok(Retitled::Overtaken) => return None,
                 Err(failure) => RetitleOutcome::Failed { reason: failure.message },

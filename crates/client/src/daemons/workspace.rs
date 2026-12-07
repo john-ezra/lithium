@@ -6,7 +6,7 @@ use super::streams::Reading;
 use super::{Daemons, Gone, MachinesListed, Reachability, WriterOffer};
 use crate::change::Change;
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
-use lithium_protocol::{GroupUpdate, Streamed, Workspace, WorkspaceUpdate, request};
+use lithium_protocol::{GroupUpdate, RequestId, Streamed, Workspace, WorkspaceUpdate, request};
 
 /// Folds into a copy the library holds, told under no ticket.
 const QUIET: Reading = Reading { told: false, held: true };
@@ -15,12 +15,13 @@ impl Daemons {
     /// Of a connection just up: its workspace's stream, and on this machine's own, the group's. Nothing where the link
     /// is down.
     pub(super) fn follow_workspace(&mut self, machine: Machine) {
-        let _ = self.subscribing(machine, request::Workspace {}, QUIET, move |daemons, _, said| {
+        let followed = self.subscribing(machine, request::Workspace {}, QUIET, move |daemons, _, said| {
             if let Streamed::Item(update) = said {
                 daemons.workspace_changed(machine, update);
             }
             None
         });
+        self.daemon(machine).workspace = followed.ok().map(|ticket| RequestId(ticket.request));
         // Another machine's daemon's group is that machine's own, which this one has no say in.
         if machine == Machine::HERE {
             let _ = self.subscribing(machine, request::Group {}, QUIET, |daemons, _, said| {

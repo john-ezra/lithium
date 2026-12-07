@@ -58,7 +58,9 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             attachments: Vec::new(),
             unattended: true,
         };
-        let task = delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?.flatten();
+        let task = delegation::send(&caller.daemon, &thread, sent, Some(caller.thread))
+            .map_err(not_kept)?
+            .and_then(|taken| taken.task);
         let mut said = json!({"threadId": id.0, "taskId": task});
         if task.is_some() {
             said["next"] = json!(NEXT);

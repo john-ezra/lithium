@@ -40,13 +40,15 @@ impl Daemons {
     }
 
     /// The tasks as they stand, and again at each change after, until the connection ends.
-    fn ask_schedules(&self, machine: Machine) -> Result<Ticket, NotSent> {
+    fn ask_schedules(&mut self, machine: Machine) -> Result<(), NotSent> {
         let quietly = Reading { told: false, held: true };
-        self.subscribing(machine, request::Schedules {}, quietly, move |daemons, _, said| {
+        let ticket = self.subscribing(machine, request::Schedules {}, quietly, move |daemons, _, said| {
             if let Streamed::Item(ScheduleList { tasks, time_zone }) = said {
                 daemons.told_schedules(machine, &tasks, &time_zone);
             }
             None
-        })
+        })?;
+        self.following_schedules(ticket);
+        Ok(())
     }
 }

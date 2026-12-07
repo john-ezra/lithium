@@ -14,7 +14,7 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
-    Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    At, Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
@@ -138,39 +138,43 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
 }
 
 /// A subagent's child is left as it is, since its provider runs it.
-pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
+/// Returns where the stop took effect in the thread and each child it stopped here; what it ends on other machines,
+/// and later, is not part of that.
+pub(crate) fn stop(daemon: &Daemon, thread: &Thread) -> At {
     if thread.delegated_from().is_some_and(|from| from.native) {
-        return;
+        return thread.at();
     }
     // Before the turn is interrupted, so that the next message is not given to its agent as the turn ends.
     thread.hold_waiting();
     thread.setup().stop();
     thread.pull_requests().end_watches();
+    let mut at = At::default();
     for task in thread.tasks().unended() {
-        cancel(daemon, thread, &task);
+        at = at.and(cancel(daemon, thread, &task));
     }
-    thread.interrupt_running();
+    at.and(thread.interrupt_running())
 }
 
 /// Its end wakes nothing. A subagent the provider runs is the provider's to stop, as the turn it runs in is
-/// interrupted.
-pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
+/// interrupted. Returns where it took effect in the child stopped here, if any; the parent's change is its caller's.
+pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) -> At {
     if task.is_native() {
-        return;
+        return At::default();
     }
     if task.machine.is_some() {
         if let Some(parent) = daemon.thread(parent.id()) {
             remote::cancel(daemon.machines.clone(), parent, task, None);
         }
-        return;
+        return At::default();
     }
     parent.tasks().dispose(task.id);
-    if task.ended.is_none()
-        && let Some(child) = daemon.thread(task.child)
-    {
-        // Before its turn is interrupted, so that the next message is not given to its agent as the turn ends.
-        child.withdraw_waiting();
-        stop(daemon, &child);
+    match daemon.thread(task.child).filter(|_| task.ended.is_none()) {
+        Some(child) => {
+            // Before its turn is interrupted, so that the next message is not given to its agent as the turn ends.
+            child.withdraw_waiting();
+            stop(daemon, &child)
+        }
+        None => At::default(),
     }
 }
 

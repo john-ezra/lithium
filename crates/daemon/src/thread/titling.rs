@@ -5,7 +5,7 @@ use super::Thread;
 use super::log::{Log, Shown};
 use crate::naming::TitleOutcome;
 use crate::naming::{ConversationMessage, TitleRequest, TitledFrom};
-use lithium_protocol::{Attachment, ItemKind, ItemState, SendId, ThreadEvent};
+use lithium_protocol::{At, Attachment, ItemKind, ItemState, SendId, ThreadEvent};
 
 #[derive(Default)]
 pub(super) struct TitlingState {
@@ -86,9 +86,11 @@ fn keeps_the_program(text: &str, attachments: &[Attachment]) -> bool {
 pub(crate) struct Titling<'a>(pub(super) &'a Thread);
 
 impl Titling<'_> {
-    pub(crate) fn begin(&self, send_id: SendId) -> Option<TitleRequest> {
+    /// With where it showed as begun.
+    pub(crate) fn begin(&self, send_id: SendId) -> Option<(TitleRequest, At)> {
         let state = &mut *self.0.record.lock();
-        state.titling.begin(&mut state.log, send_id)
+        let begun = state.titling.begin(&mut state.log, send_id)?;
+        Some((begun, state.log.at()))
     }
 
     pub(crate) fn begin_again(&self) -> Option<TitleRequest> {
@@ -100,8 +102,9 @@ impl Titling<'_> {
         self.0.record.peek().titling.request == Some(request)
     }
 
-    pub(crate) fn titled(&self, request: u64, came_to: &TitleOutcome) -> bool {
+    /// Where it took effect, unless the thread asked for another title since, or the user titled it.
+    pub(crate) fn titled(&self, request: u64, came_to: &TitleOutcome) -> Option<At> {
         let state = &mut *self.0.record.peek();
-        state.titling.titled(&mut state.log, request, came_to)
+        state.titling.titled(&mut state.log, request, came_to).then(|| state.log.at())
     }
 }

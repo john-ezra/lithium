@@ -2,7 +2,9 @@
 //! the models its agents list, the group's machines, the Git standing of the folders asked about, the one copy of each
 //! thread followed, what was asked and awaits its answer, and what was sent that the daemon has yet to show it took.
 //! Everything sent to a daemon goes through here. Whenever its [`crate::inbox::Waker`] wakes the app, the app takes
-//! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
+//! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed. A reply that
+//! says where its change took effect is held until the copy has folded that change in, so that what it answers is
+//! never told before the copy shows it.
 
 use crate::change::Change;
 use crate::comments::{self, Comment, MessageContext};
@@ -82,6 +84,10 @@ struct Daemon {
     following: HashMap<ThreadId, RequestId>,
     /// The stream of each thread the app asked for that has yet to send it.
     opening: HashMap<ThreadId, RequestId>,
+    /// The current connection's stream of the workspace.
+    workspace: Option<RequestId>,
+    /// The current connection's stream of the scheduled tasks, where they are followed.
+    schedules: Option<RequestId>,
     /// By the stream of each side chat that has yet to send its thread, its parent and the message it is sent first,
     /// which goes back to the parent's box if it is not made.
     side_chats: HashMap<RequestId, (ThreadId, Option<SubmittedMessage>)>,
@@ -89,8 +95,6 @@ struct Daemon {
     submitted: HashMap<ThreadId, Vec<SubmittedMessage>>,
     /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
     chosen: HashMap<ThreadId, Selection>,
-    /// The prompt of the message each was rewound to before, which goes back to the box once the thread is rewound.
-    rewinding: HashMap<(ThreadId, ItemId), String>,
     /// Of each thread followed when the link dropped that the daemon did not open again, until the app lets it go.
     not_reopened: HashMap<ThreadId, NotReopened>,
     /// The reason the daemon last gave for not stopping each task.
@@ -216,6 +220,14 @@ struct Asked {
     /// Whether what it comes to is told under its ticket, and its ticket among those unanswered if the connection ends
     /// first.
     told: bool,
+    /// Its reply, held until the copy has folded in every change it names.
+    held: Option<Replied>,
+}
+
+impl Asked {
+    fn new(awaited: Awaited, told: bool) -> Self {
+        Self { awaited, told, held: None }
+    }
 }
 
 /// Folds a call's reply into the copy, and says what to tell of it under the call's ticket.
@@ -234,8 +246,8 @@ enum Awaited {
     Head(String),
     Branches(String),
     Models(String),
-    /// Refused, it is told; done, the thread shows it.
-    Rewind(ThreadId, ItemId),
+    /// The thread shows as rewinding until this is replied to.
+    Rewind(ThreadId),
     /// The project shows as being removed until this is replied to.
     Removing(ProjectId),
 }
@@ -456,6 +468,9 @@ impl Daemons {
             if let Some(change) = self.changed.pop_front() {
                 return Some(Notice::Changed(change));
             }
+            if let Some(notice) = self.release() {
+                return Some(notice);
+            }
             let (machine, heard) = self.inbox.take()?;
             // Heard of a link that ended as its machine was forgotten.
             if !self.machines.has(machine) {
@@ -518,7 +533,7 @@ impl Daemons {
     ) -> Result<Ticket, NotSent> {
         let reader: Reader =
             Box::new(move |daemons, ticket, replied| read(daemons, ticket, replied.read::<C::Reply>()));
-        let request = self.awaiting(machine, asked.into(), Asked { awaited: Awaited::Call(reader), told });
+        let request = self.awaiting(machine, asked.into(), Asked::new(Awaited::Call(reader), told));
         request.map(|request| Ticket::of(machine, request)).ok_or(NotSent::Down)
     }
 
@@ -530,7 +545,12 @@ impl Daemons {
             DaemonLine::Reply(replied) => {
                 let request = replied.request;
                 let response = match self.answered(machine, request) {
-                    Some(Asked { awaited, told }) => {
+                    Some(mut asked) if !self.reached(machine, &replied.at) => {
+                        asked.held = Some(replied);
+                        self.asked.get_mut().entry(machine).or_default().insert(request, asked);
+                        return None;
+                    }
+                    Some(Asked { awaited, told, .. }) => {
                         self.replied(Ticket::of(machine, request), awaited, replied).filter(|_| told)
                     }
                     None => self.stream_replied(machine, replied),
@@ -540,6 +560,27 @@ impl Daemons {
             DaemonLine::Stream { stream, line } => (stream, self.streamed(machine, stream, &line)),
         };
         Some(Notice::Response { ticket: Ticket::of(machine, request), response: response? })
+    }
+
+    /// The first reply held, in the order asked, that the copy has caught up with, applied.
+    fn release(&mut self) -> Option<Notice> {
+        loop {
+            let reached = {
+                let asked = self.asked.borrow();
+                let held = asked.iter().flat_map(|(machine, asked)| {
+                    asked.iter().filter_map(|(request, asked)| Some((*machine, *request, &asked.held.as_ref()?.at)))
+                });
+                held.filter(|(machine, _, at)| self.reached(*machine, at))
+                    .map(|(machine, request, _)| (machine, request))
+                    .min_by_key(|(_, request)| *request)
+            };
+            let (machine, request) = reached?;
+            let Some(Asked { awaited, told, held: Some(replied) }) = self.answered(machine, request) else { continue };
+            let ticket = Ticket::of(machine, request);
+            if let Some(response) = self.replied(ticket, awaited, replied).filter(|_| told) {
+                return Some(Notice::Response { ticket, response });
+            }
+        }
     }
 
     /// What the reply folds into the copy, and what is told of it.
@@ -570,10 +611,10 @@ impl Daemons {
                 }
                 None
             }
-            Awaited::Rewind(..) => {
-                let refused = replied.read::<()>().err()?;
-                Some(Response::Thread(response::thread::ThreadResponse::NotRewound(refused.message)))
-            }
+            Awaited::Rewind(_) => Some(Response::Thread(match replied.read::<()>() {
+                Ok(()) => response::thread::ThreadResponse::Rewound,
+                Err(refused) => response::thread::ThreadResponse::NotRewound(refused.message),
+            })),
             Awaited::Removing(project) => Some(response::read(replied.read::<()>(), |()| {
                 self.unlist_project(machine, project);
                 Response::Project(response::project::ProjectResponse::Removed)
@@ -621,13 +662,13 @@ impl Daemons {
     /// Sent, and awaited until it is replied to or its last answer comes, or the connection ends.
     fn await_answer(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> Option<RequestId> {
         self.daemon(machine);
-        self.awaiting(machine, message, Asked { awaited, told: false })
+        self.awaiting(machine, message, Asked::new(awaited, false))
     }
 
     /// As [`Self::await_answer`], of a request whose ticket is told what it comes to.
     fn await_told(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> Option<RequestId> {
         self.daemon(machine);
-        self.awaiting(machine, message, Asked { awaited, told: true })
+        self.awaiting(machine, message, Asked::new(awaited, true))
     }
 
     fn awaiting(&self, machine: Machine, message: ClientMessage, asked: Asked) -> Option<RequestId> {
@@ -655,6 +696,11 @@ impl Daemons {
     pub(crate) fn listed_commands(&mut self, at: FolderAt, agent: String, commands: CommandList) {
         self.commands.insert((at.clone(), agent.clone()), commands);
         self.changed.push_back(Change::Commands { at, agent });
+    }
+
+    /// The scheduled tasks are followed on the stream opened under `ticket`.
+    pub(crate) fn following_schedules(&mut self, ticket: Ticket) {
+        self.daemon(ticket.machine).schedules = Some(RequestId(ticket.request));
     }
 
     pub(crate) fn told_schedules(&mut self, machine: Machine, tasks: &[ScheduledTask], time_zone: &str) {
@@ -709,6 +755,7 @@ impl Daemons {
         daemon.down = Some(disconnected);
         daemon.following.clear();
         daemon.opening.clear();
+        (daemon.workspace, daemon.schedules) = (None, None);
         let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
         daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
         let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match retrying {
@@ -719,7 +766,7 @@ impl Daemons {
         let mut unanswered = Vec::new();
         let read = streams.into_iter().filter(|(_, following)| following.told);
         unanswered.extend(read.map(|(stream, _)| Ticket::of(machine, stream)));
-        for (id, Asked { awaited, told }) in asked {
+        for (id, Asked { awaited, told, .. }) in asked {
             if told {
                 unanswered.push(Ticket::of(machine, id));
             }
@@ -729,7 +776,7 @@ impl Daemons {
                 Awaited::Call(_)
                 | Awaited::Head(_)
                 | Awaited::Branches(_)
-                | Awaited::Rewind(..)
+                | Awaited::Rewind(_)
                 | Awaited::Removing(_) => {}
             }
         }
@@ -1361,39 +1408,20 @@ impl Daemons {
         self.daemon(id.machine).chosen.insert(id.id, selection);
     }
 
-    /// The ticket a refusal of the rewind comes back under, once handed to the daemon, which then awaits the thread
-    /// showing it.
-    pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) -> Option<Ticket> {
+    /// The ticket the rewind is answered under, once handed to the daemon: [`ThreadResponse::Rewound`] once the thread
+    /// shows it done, or why not.
+    ///
+    /// [`ThreadResponse::Rewound`]: response::thread::ThreadResponse::Rewound
+    pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool) -> Option<Ticket> {
         let rewind = request::Rewind { thread: id.id, message, files }.into();
-        let asked = self.await_told(id.machine, rewind, Awaited::Rewind(id.id, message))?;
-        self.daemon(id.machine).rewinding.insert((id.id, message), prompt);
+        let asked = self.await_told(id.machine, rewind, Awaited::Rewind(id.id))?;
         Some(Ticket::of(id.machine, asked))
     }
 
     pub fn rewinding(&self, id: ThreadAt) -> bool {
-        self.each.get(&id.machine).is_some_and(|daemon| daemon.rewinding.keys().any(|(thread, _)| *thread == id.id))
-    }
-
-    /// The prompt of the message rewound to before, once the rewind is no longer awaited.
-    pub fn rewound(&mut self, id: ThreadAt, message: ItemId) -> Option<String> {
-        let daemon = self.each.get_mut(&id.machine)?;
-        if let Some(asked) = self.asked.get_mut().get_mut(&id.machine) {
-            asked.retain(
-                |_, asked| !matches!(asked.awaited, Awaited::Rewind(thread, at) if (thread, at) == (id.id, message)),
-            );
-        }
-        daemon.rewinding.remove(&(id.id, message))
-    }
-
-    /// The rewinds awaited of the thread that its copy shows done, whose event may have been missed while behind or
-    /// while the link was down.
-    pub fn rewinds_done(&self, id: ThreadAt) -> Vec<ItemId> {
-        let Some(daemon) = self.each.get(&id.machine) else { return Vec::new() };
-        let Some(thread) = daemon.followed.get(&id.id) else { return Vec::new() };
-        let thread = thread.read();
-        let done =
-            |(at, message): &&(ThreadId, ItemId)| *at == id.id && !thread.items.iter().any(|item| item.id == *message);
-        daemon.rewinding.keys().filter(done).map(|(_, message)| *message).collect()
+        let asked = self.asked.borrow();
+        let mut awaited = asked.get(&id.machine).into_iter().flat_map(HashMap::values);
+        awaited.any(|asked| matches!(asked.awaited, Awaited::Rewind(thread) if thread == id.id))
     }
 
     /// Of a machine that went from the group, once the app has done what it does for it. Its number is never used
@@ -1543,7 +1571,7 @@ impl Daemons {
     /// The project shows as being removed until the daemon replies, which is told under the ticket.
     pub fn remove_project(&self, project: ProjectAt) -> Option<Ticket> {
         let remove = request::RemoveProject { project: project.id }.into();
-        let removing = Asked { awaited: Awaited::Removing(project.id), told: true };
+        let removing = Asked::new(Awaited::Removing(project.id), true);
         self.awaiting(project.machine, remove, removing).map(|request| Ticket::of(project.machine, request))
     }
 
