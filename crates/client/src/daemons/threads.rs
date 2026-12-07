@@ -264,7 +264,8 @@ impl Daemons {
         }
     }
 
-    /// The connection no longer follows the thread, which is gone where the daemon deleted it.
+    /// The connection no longer follows the thread, which is gone where the daemon deleted it. A thread still held
+    /// whose stream ended otherwise is opened again, as one a dropped link took, so the copy goes on following it.
     fn thread_ended(&mut self, machine: Machine, stream: RequestId, thread: ThreadId, end: &Ended<()>) {
         let Some(daemon) = self.each.get_mut(&machine) else { return };
         if daemon.following.get(&thread) != Some(&stream) {
@@ -273,6 +274,8 @@ impl Daemons {
         daemon.following.remove(&thread);
         if let Ended::Deleted = end {
             self.changed.push_back(Change::Gone(ThreadAt::new(machine, thread)));
+        } else if daemon.followed.contains_key(&thread) {
+            let _ = self.follow_thread(machine, request::Open { thread }, Opening::Again(thread), false);
         }
     }
 }
