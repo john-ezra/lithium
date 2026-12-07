@@ -19,6 +19,8 @@ pub enum Change {
     Project(ProjectAt),
     /// What the machine's daemon has on disk and does not list.
     NotLoaded(Machine),
+    /// Which of the machine's projects are of one repository, as its daemon said.
+    Grouping(Machine),
     /// The new thread last started was made, and is held and followed, with its first message handed to it.
     Started(ThreadAt),
     /// The daemon would not make the new thread last started, for [`Daemons::start_refused`], and its first message

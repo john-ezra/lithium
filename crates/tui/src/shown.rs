@@ -36,7 +36,8 @@ impl PageContents {
         let offers = daemons.offers();
         match self {
             PageContents::Thread(conversation) => {
-                let project = list.on(on).project(conversation.borrow().thread().project);
+                let on_machine = list.on(on);
+                let project = on_machine.project(conversation.borrow().thread().project);
                 project.is_some_and(|project| offers.is_scratch(on, &project.folder))
             }
             PageContents::New(_) => offers.is_scratch(on, &daemons.unsent().new_thread().folder),

@@ -205,7 +205,7 @@ impl Actions {
                 cx.stop_hearing(ticket);
             }
             Answer::Dropped if first => self.read = GitStatusRead::Unavailable(DROPPED.to_owned()),
-            Answer::Response(_) | Answer::Said(_) | Answer::Dropped => {}
+            Answer::Response(_) | Answer::Said | Answer::Dropped => {}
         }
         self.asked = None;
     }
@@ -227,7 +227,7 @@ impl Actions {
                 (ActReport { title, description: Some(reason), failed: true }, true)
             }
             Answer::Dropped => (ActReport::failed(DROPPED), false),
-            Answer::Response(_) | Answer::Said(_) => return false,
+            Answer::Response(_) | Answer::Said => return false,
         };
         (self.running, self.said) = (None, Some(said));
         told
