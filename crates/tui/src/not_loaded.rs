@@ -1,7 +1,7 @@
 //! What the interface says of the threads a daemon has on disk and does not list, so that none goes missing unsaid.
 
 use crate::fit::{folder_as_shown, one_line};
-use lithium_protocol::{NotLoadedReason, ThreadNotLoaded};
+use lithium_client::data::{NotLoadedReason, ThreadNotLoaded};
 use opentui::prelude::App;
 use std::path::Path;
 

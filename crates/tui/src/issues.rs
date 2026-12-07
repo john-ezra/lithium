@@ -687,7 +687,7 @@ impl Feature for Issues {
         *self.latest(awaited) = None;
         match answer {
             Answer::Response(Response::Linear(LinearResponse::Answered(answer))) => self.answered(awaited, &answer, cx),
-            Answer::Response(_) | Answer::Said => {}
+            Answer::Response(_) => {}
             Answer::Dropped => self.failed = Some(DROPPED.to_owned()),
         }
     }

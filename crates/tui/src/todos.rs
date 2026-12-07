@@ -1,6 +1,6 @@
 //! The agent's list of its own work, as the conversation's row for it and the details column show it.
 
-use lithium_protocol::{ItemKind, Thread, Todo, TodoState};
+use lithium_client::data::{ItemKind, Thread, Todo, TodoState};
 use opentui::prelude::*;
 use opentui::style::Span;
 

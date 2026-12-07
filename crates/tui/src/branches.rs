@@ -8,7 +8,7 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_protocol::{Branch, BranchList, GitStanding, Head};
+use lithium_client::data::{Branch, BranchList, GitStanding, Head};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

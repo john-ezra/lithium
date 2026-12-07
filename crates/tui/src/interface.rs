@@ -10,8 +10,8 @@
 
 use crate::frame::Column;
 use crate::panes::{Panes, StoredChild};
+use lithium_client::data::SendId;
 use lithium_client::files::write_whole;
-use lithium_protocol::SendId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};

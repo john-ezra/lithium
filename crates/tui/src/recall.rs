@@ -1,4 +1,4 @@
-use lithium_protocol::{ItemId, ItemKind, Thread};
+use lithium_client::data::{ItemId, ItemKind, Thread};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {

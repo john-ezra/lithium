@@ -19,8 +19,8 @@ pub use lithium_protocol::{
     PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree, Reply, RetitleOutcome, Reviewer,
     RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, SignIn, Since, Skill,
     Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId,
-    ThreadNotLoaded, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload, Verdict, Writer,
-    checks_standing, folded,
+    ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, UncommittedCounts, Upload, Verdict,
+    Writer, checks_standing, folded,
 };
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the

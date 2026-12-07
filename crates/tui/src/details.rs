@@ -15,8 +15,8 @@ use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
 use crate::list::{ThreadStanding, standing_word};
 use crate::pull_request::PullRequestId;
 use crate::todos;
+use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
 use lithium_client::machine::ThreadAt;
-use lithium_protocol::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -392,7 +392,7 @@ impl Pen<'_> {
 
     fn pull_requests(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
-        let entry = |link: &lithium_protocol::PullRequestLink| {
+        let entry = |link: &lithium_client::data::PullRequestLink| {
             let stands = link.standing().map(|standing| standing_word(standing, theme));
             let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
             let watched = link.watching().map(|_| " · watched".fg(theme.muted));

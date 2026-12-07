@@ -4,7 +4,7 @@
 #[cfg(doc)]
 use crate::daemons::Daemons;
 use crate::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
-use lithium_protocol::{ItemId, ThreadEvent};
+use lithium_protocol::{ItemId, SendId, ThreadEvent};
 
 /// Of the copy, by the part that changed.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +30,21 @@ pub enum Change {
     NotReopened(ThreadAt),
     /// The daemon did not stop the thread's task, for [`Daemons::not_stopped`].
     NotStopped { at: ThreadAt, task: u32 },
+    /// The daemon did not keep the message sent with `send_id`, which is back in the thread's box, for
+    /// [`Daemons::not_kept`].
+    NotKept { at: ThreadAt, send_id: SendId },
+    /// The daemon did not edit or remove the message waiting, for [`Daemons::not_changed`]. An edit not made is back in
+    /// the thread's box.
+    NotChanged { at: ThreadAt, item: ItemId },
+    /// The daemon no longer has the thread, which was deleted or lost. Its copy is held until the app lets it go.
+    Gone(ThreadAt),
+    /// How this machine's daemon may be reached by the group, as [`Daemons::reachability`] reads.
+    Reachability,
+    /// The machine left the group. Its link was dropped, as the [`Daemons::next`] before told, and is not dialed again;
+    /// it is known, by its name too, until [`Daemons::forget`].
+    Went(Machine),
+    /// This machine's daemon listed the group of machines again, as [`Daemons::machines_listed`] reads.
+    Group,
     /// The machine's scheduled tasks or its time zone, as its daemon last told them.
     Schedules(Machine),
     /// What the machine's daemon offers: its agents, accounts, the choices it remembers, what a new thread starts on,

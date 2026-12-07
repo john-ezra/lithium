@@ -23,14 +23,14 @@ use crate::{attach, input, page, todos};
 use lithium_client::change::{Change, ThreadChange};
 use lithium_client::comments;
 use lithium_client::daemons::{ThreadCopy, Ticket};
+use lithium_client::data::{
+    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    TaskStatus, Thread, ThreadId, Todo,
+};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::unsent::DraftOf;
-use lithium_protocol::{
-    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadId, Todo,
-};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -2402,7 +2402,7 @@ impl Feature for Conversation {
             feature::Answer::Response(Response::Files(FilesResponse::Content { sha256, read })) => {
                 self.took_content(app, sha256, read.as_deref().map_err(String::as_str));
             }
-            feature::Answer::Response(_) | feature::Answer::Said | feature::Answer::Dropped => {}
+            feature::Answer::Response(_) | feature::Answer::Dropped => {}
         }
     }
 }

@@ -2,14 +2,19 @@
 //! nothing wrong until a person reads a thread that is not what the daemon holds.
 
 use lithium_client::change::{Change, ThreadChange};
-use lithium_client::daemons::{Daemons, Notice, ReceiveOutcome, Ticket};
+use lithium_client::daemons::{Daemons, Notice, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::new_thread::NewThread;
+use lithium_client::response::Response;
+use lithium_client::response::project::ProjectResponse;
+use lithium_client::response::thread::ThreadResponse;
+use lithium_client::unsent::DraftOf;
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, NewSchedule, OrganizeAction, Project, Schedule,
-    ScheduleAct, SendId, Thread, ThreadId, ThreadSummary,
+    Item, ItemId, ItemKind, ItemState, NewSchedule, OrganizeAction, Project, Schedule, ScheduleAct, Thread, ThreadId,
+    ThreadSummary,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
@@ -127,12 +132,13 @@ impl Client {
         Some(notice)
     }
 
-    fn until<T>(&mut self, mut found: impl FnMut(&Daemons, DaemonMessage, ReceiveOutcome) -> Option<T>) -> T {
+    /// The answer under `ticket`, taking what is heard until it comes.
+    fn answer(&mut self, ticket: Ticket) -> Response {
         loop {
-            if let Notice::Said { message, outcome, .. } = self.notice()
-                && let Some(found) = found(&self.daemons, *message, outcome)
+            if let Notice::Response { ticket: answered, response } = self.notice()
+                && answered == ticket
             {
-                return found;
+                return response;
             }
         }
     }
@@ -171,12 +177,16 @@ impl Client {
         runtime.block_on(async { Link::connect(&self.socket).await?.open(id.id).await }).unwrap()
     }
 
-    fn start(&mut self, places: &Places, work: &str) -> Option<Ticket> {
-        let send_id = SendId::new().unwrap();
-        let folder = places.work(work);
-        let start =
-            ClientMessage::Start { agent: Some("test".to_owned()), folder, worktree: None, first: None, send_id };
-        self.daemons.ask(Machine::HERE, start)
+    /// Started as the user starts one, with `first` typed into the new thread's box, and held once the daemon made it.
+    fn start(&mut self, places: &Places, work: &str, first: &str) -> ThreadAt {
+        self.daemons.open_new_thread(NewThread::named(Some("test".to_owned()), places.work(work)));
+        self.daemons.type_into(DraftOf::New, first.to_owned());
+        self.daemons.start(Machine::HERE, false).unwrap();
+        loop {
+            if let Notice::Changed(Change::Started(id)) = self.notice() {
+                return id;
+            }
+        }
     }
 
     /// Sent as the user sends it: typed into the thread's box, then sent from there.
@@ -185,13 +195,8 @@ impl Client {
     }
 
     /// Started, with one exchange done.
-    fn begun(&mut self, places: &Places) -> ThreadAt {
-        self.start(places, "alpha").unwrap();
-        let id = self.until(|_, message, _| match message {
-            DaemonMessage::Opened { thread } => Some(ThreadAt::new(Machine::HERE, thread.id)),
-            _ => None,
-        });
-        self.send(id, "first");
+    fn begun(&mut self, places: &Places, work: &str) -> ThreadAt {
+        let id = self.start(places, work, "first");
         self.replied(id, 2);
         id
     }
@@ -211,34 +216,37 @@ fn replied(item: &lithium_protocol::Item) -> bool {
     item.kind == ItemKind::AssistantText && item.text == lithiumd::REPLY
 }
 
-/// A refusal is ready at once and a start is not, so the daemon answers these out of the order asked.
+/// A refusal is ready at once and a fork is not, so the daemon answers these out of the order asked.
 #[test]
 fn overlapping_requests_are_each_answered_under_their_own_ticket_a_refusal_included() {
     let places = Places::new("tickets");
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
-    let alpha = client.start(&places, "alpha").unwrap();
+    let (alpha, beta) = (client.begun(&places, "alpha"), client.begun(&places, "beta"));
+    let reply = |client: &Client, id| client.daemons.thread(id).unwrap().items[1].id;
+    let (alpha_reply, beta_reply) = (reply(&client, alpha), reply(&client, beta));
+    let alpha_fork = client.daemons.fork_thread(alpha, alpha_reply).unwrap();
     // Asked with no ticket, so it must take no one's answer.
-    client.daemons.send(Machine::HERE, ClientMessage::Models { agent: "test".to_owned() });
-    let missing = client.daemons.ask(Machine::HERE, ClientMessage::Open { thread: ThreadId(9_999) }).unwrap();
-    let beta = client.start(&places, "beta").unwrap();
+    client.daemons.refresh_models(Machine::HERE, "test".to_owned()).unwrap();
+    let missing = client.daemons.open(ThreadAt::new(Machine::HERE, ThreadId(9_999))).unwrap();
+    let beta_fork = client.daemons.fork_thread(beta, beta_reply).unwrap();
 
-    let mut answers = Vec::new();
+    let mut answers = HashMap::new();
     while answers.len() < 3 {
-        let (ticket, said) = client.until(|_, message, outcome| match (outcome, message) {
-            (ReceiveOutcome::Answered(ticket), DaemonMessage::Opened { thread }) => {
-                Some((ticket, thread.folder.rsplit('/').next().unwrap().to_owned()))
+        let Notice::Response { ticket, response } = client.notice() else { continue };
+        let said = match response {
+            Response::Thread(ThreadResponse::Opened(id)) => {
+                let fork = client.daemons.thread(ThreadAt::new(Machine::HERE, id)).unwrap();
+                fork.folder.rsplit('/').next().unwrap().to_owned()
             }
-            (ReceiveOutcome::Answered(ticket), DaemonMessage::Refused { .. }) => Some((ticket, "refused".to_owned())),
-            (ReceiveOutcome::Answered(_), other) => panic!("{other:?} answered nothing asked"),
-            _ => None,
-        });
-        answers.push((ticket.expect("an answer to nothing asked"), said));
+            Response::Refused(_) => "refused".to_owned(),
+            other => panic!("{other:?} answered nothing asked"),
+        };
+        assert!(answers.insert(ticket, said).is_none(), "answered twice under one ticket");
     }
 
-    let expected = [(alpha, "alpha"), (missing, "refused"), (beta, "beta")];
-    let expected = HashMap::from(expected.map(|(ticket, said)| (ticket, said.to_owned())));
-    assert_eq!(answers.into_iter().collect::<HashMap<_, _>>(), expected);
+    let expected = [(alpha_fork, "alpha"), (missing, "refused"), (beta_fork, "beta")];
+    assert_eq!(answers, HashMap::from(expected.map(|(ticket, said)| (ticket, said.to_owned()))));
     daemon.stop();
 }
 
@@ -247,7 +255,7 @@ fn a_thread_followed_through_a_turn_holds_what_the_daemon_holds() {
     let places = Places::new("folded");
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
-    let id = client.begun(&places);
+    let id = client.begun(&places, "alpha");
     client.send(id, "second");
     client.replied(id, 4);
 
@@ -260,7 +268,7 @@ fn a_followed_thread_and_a_message_sent_while_the_daemon_is_down_carry_over_to_t
     let places = Places::new("restart");
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
-    let id = client.begun(&places);
+    let id = client.begun(&places, "alpha");
 
     daemon.stop();
     client.wait_down();
@@ -285,46 +293,35 @@ fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_com
     std::fs::create_dir_all(places.folder.path().join("gamma")).unwrap();
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
-    let ask = |client: &mut Client, message| client.daemons.ask(Machine::HERE, message).unwrap();
-    client.start(&places, "alpha").unwrap();
-    client.start(&places, "beta").unwrap();
-    let mut started = Vec::new();
-    while started.len() < 2 {
-        started.push(client.until(|_, message, _| match message {
-            DaemonMessage::Opened { thread } => Some(thread.id),
-            _ => None,
-        }));
+    let (alpha, beta) = (client.begun(&places, "alpha"), client.begun(&places, "beta"));
+    for (id, change) in [
+        (alpha, OrganizeAction::Pin),
+        (beta, OrganizeAction::Rename("Renamed".to_owned())),
+        (beta, OrganizeAction::Archive),
+    ] {
+        client.daemons.organize_thread(id, change).unwrap();
     }
-    let (alpha, beta) = (started[0], started[1]);
-    let organize = |thread, change| ClientMessage::Organize { thread, change };
-    ask(&mut client, organize(alpha, OrganizeAction::Pin));
-    ask(&mut client, organize(beta, OrganizeAction::Rename("Renamed".to_owned())));
-    ask(&mut client, organize(beta, OrganizeAction::Archive));
-    ask(&mut client, ClientMessage::AddProject { folder: places.work("gamma") });
-    let gamma = client.until(|_, message, _| match message {
-        DaemonMessage::Project { project } if project.folder.ends_with("gamma") => Some(project.id),
-        _ => None,
-    });
-    ask(&mut client, ClientMessage::RenameProject { project: gamma, title: "Gamma".to_owned() });
-    client.until(|_, message, _| {
-        matches!(message, DaemonMessage::Project { project } if project.title == "Gamma").then_some(())
-    });
+    let added = client.daemons.add_project(Machine::HERE, places.work("gamma")).unwrap();
+    let Response::Project(ProjectResponse::Project(gamma)) = client.answer(added) else { panic!("not added") };
+    let gamma = ProjectAt::new(Machine::HERE, gamma.id);
+    let renamed = client.daemons.rename_project(gamma, "Gamma".to_owned()).unwrap();
+    client.answer(renamed);
     // The daemon carries out each of these on its own, so each is answered before the next is asked.
     client.listed_as_the_daemon_lists();
     while client.taken().is_some() {}
     client.changes.clear();
-    ask(&mut client, ClientMessage::RemoveProject { project: gamma });
-    client.until(|_, message, _| matches!(message, DaemonMessage::ProjectRemoved { .. }).then_some(()));
-    ask(&mut client, ClientMessage::Delete { thread: beta, remove_worktree: false });
-    client.until(|_, message, _| matches!(message, DaemonMessage::Deleted { .. }).then_some(()));
+    let removed = client.daemons.remove_project(gamma).unwrap();
+    client.answer(removed);
+    let deleted = client.daemons.delete_thread(beta, false).unwrap();
+    client.answer(deleted);
 
     client.listed_as_the_daemon_lists();
     while client.taken().is_some() {}
     let changes = std::mem::take(&mut client.changes);
-    assert!(changes.contains(&Change::Summary(ThreadAt::new(Machine::HERE, beta))), "{changes:?}");
-    assert!(changes.contains(&Change::Project(ProjectAt::new(Machine::HERE, gamma))), "{changes:?}");
+    assert!(changes.contains(&Change::Summary(beta)), "{changes:?}");
+    assert!(changes.contains(&Change::Project(gamma)), "{changes:?}");
     let held = client.held_list();
-    assert!(held.1.iter().any(|thread| thread.id == alpha) && held.1.iter().all(|thread| thread.id != beta));
+    assert!(held.1.iter().any(|thread| thread.id == alpha.id) && held.1.iter().all(|thread| thread.id != beta.id));
     assert!(client.daemons.thread_list().read().listed.contains(&Machine::HERE));
 
     daemon.stop();
@@ -373,7 +370,7 @@ fn a_streamed_reply_drawn_only_where_each_change_names_it_shows_what_the_thread_
     let places = Places::new("changes");
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
-    let id = client.begun(&places);
+    let id = client.begun(&places, "alpha");
     let mut drawn = Drawn::of(&client.daemons.thread(id).unwrap());
     client.send(id, "second");
 
@@ -400,11 +397,9 @@ fn the_scheduled_tasks_followed_are_the_daemons_own_after_it_comes_back() {
     let places = Places::new("schedules");
     let daemon = Daemon::start(&places);
     let mut client = Client::new(&places);
-    client.daemons.ask(Machine::HERE, ClientMessage::AddProject { folder: places.work("alpha") }).unwrap();
-    let project = client.until(|_, message, _| match message {
-        DaemonMessage::Project { project } => Some(project.id),
-        _ => None,
-    });
+    let added = client.daemons.add_project(Machine::HERE, places.work("alpha")).unwrap();
+    let Response::Project(ProjectResponse::Project(project)) = client.answer(added) else { panic!("not added") };
+    let project = project.id;
     client.daemons.follow_schedules(Machine::HERE).unwrap();
     while client.daemons.schedules(Machine::HERE).is_none() {
         client.notice();

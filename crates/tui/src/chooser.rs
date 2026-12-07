@@ -9,14 +9,14 @@ use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::{
+    Action, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice, RuntimeMode,
+    Selection,
+};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
-use lithium_protocol::{
-    Action, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice, RuntimeMode,
-    Selection,
-};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

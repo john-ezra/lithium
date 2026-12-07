@@ -283,6 +283,7 @@ fn answers(asked: &ClientMessage, said: &DaemonMessage) -> bool {
         Said::Models { .. } => matches!(asked, Asked::Models { .. }),
         Said::Switched { .. } => matches!(asked, Asked::Switch { .. }),
         Said::NotRewound { .. } => matches!(asked, Asked::Rewind { .. }),
+        Said::Worktree { .. } => matches!(asked, Asked::Worktree { .. }),
         _ => false,
     }
 }

@@ -2,8 +2,8 @@
 //! parent names it. A child the interface cannot find so is no one's, and keeps a row of its own, so that it is never
 //! hidden where the parent's view of its agents cannot open it.
 
+use lithium_client::data::ThreadSummary;
 use lithium_client::machine::{Machines, ThreadAt};
-use lithium_protocol::ThreadSummary;
 use std::collections::HashMap;
 
 /// A child is under its parent wherever the parent shows, but for one archived while its parent is not: the archive

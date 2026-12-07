@@ -12,7 +12,7 @@ use crate::keys_line::KeysLine;
 use crate::theme;
 use crate::window::Window;
 use lithium_client::comments::{Comment, Point, QuotedLine, Rows, Side, Sign};
-use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, Since};
+use lithium_client::data::{Change, Contents, Cut, Diff, FileDiff, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
