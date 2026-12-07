@@ -12,7 +12,9 @@ use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{Action, DaemonMessage, ItemId, Thread, ThreadId};
+use lithium_client::response::Response;
+use lithium_client::response::thread::ThreadResponse;
+use lithium_protocol::{Action, ItemId, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -219,17 +221,17 @@ impl Feature for Fork {
         let Some(at) = self.asked.iter().position(|(asked, _)| *asked == ticket) else { return };
         let (_, from) = self.asked.remove(at);
         let refused = match answer {
-            Answer::Said(DaemonMessage::Opened { thread }) => {
+            Answer::Response(Response::Thread(ThreadResponse::Opened(thread))) => {
                 if cx.model().shown() == Some(ThreadAt::new(machine, from)) {
-                    cx.show(ThreadAt::new(machine, thread.id));
+                    cx.show(ThreadAt::new(machine, thread));
                 }
                 return;
             }
-            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
+            Answer::Response(Response::Refused(reason)) => reason,
             Answer::Response(_) | Answer::Said(_) => return,
-            Answer::Dropped => DROPPED,
+            Answer::Dropped => DROPPED.to_owned(),
         };
-        cx.note(format!("Cannot fork: {}", shown_reason(app, refused)));
+        cx.note(format!("Cannot fork: {}", shown_reason(app, &refused)));
     }
 }
 

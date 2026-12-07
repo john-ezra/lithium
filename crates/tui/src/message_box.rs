@@ -21,8 +21,9 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
+use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
-use lithium_protocol::{Action, DaemonMessage, ItemId};
+use lithium_protocol::{Action, ItemId};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
@@ -462,17 +463,17 @@ impl Feature for MessageBox {
         };
         let (_, parent) = self.side_chats.remove(at);
         let refused = match answer {
-            Answer::Said(DaemonMessage::Opened { thread }) => {
+            Answer::Response(Response::Thread(ThreadResponse::Opened(thread))) => {
                 if cx.model().shown() == Some(parent) {
-                    cx.queue(Ask::OpenPane(Companion::Child(ThreadAt::new(machine, thread.id))));
+                    cx.queue(Ask::OpenPane(Companion::Child(ThreadAt::new(machine, thread))));
                 }
                 return;
             }
-            Answer::Said(DaemonMessage::Refused { reason }) => reason.as_str(),
+            Answer::Response(Response::Refused(reason)) => reason,
             Answer::Response(_) | Answer::Said(_) => return,
-            Answer::Dropped => DROPPED,
+            Answer::Dropped => DROPPED.to_owned(),
         };
-        cx.note(format!("Cannot start a side chat: {}", shown_reason(app, refused)));
+        cx.note(format!("Cannot start a side chat: {}", shown_reason(app, &refused)));
         // The library put its first message back in the parent's box.
         if cx.model().shown() == Some(parent) {
             self.show_draft(cx);
