@@ -1,6 +1,6 @@
 mod client;
 
-use client::{Client, Run, SocketPath, temp_folder};
+use client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::{
     Attachment, Bytes, DaemonLine, DaemonMessage, Deleted, Failure, ItemKind, ReplyOf, SendId, Thread, ThreadEvent,
     ThreadId, ThreadSummary, Upload, request,
@@ -74,7 +74,7 @@ fn content_files(path: &SocketPath) -> Vec<String> {
 }
 
 /// What the client was told until the deletion was replied to, and the reply.
-async fn delete(client: &mut Client, thread: ThreadId) -> (Vec<DaemonMessage>, Result<Deleted, Failure>) {
+async fn delete(client: &mut Client, thread: ThreadId) -> (Vec<Heard>, Result<Deleted, Failure>) {
     let asked = request::Delete { thread, remove_worktree: false };
     let id = client.send(asked).await;
     let mut read = Vec::new();
@@ -83,17 +83,15 @@ async fn delete(client: &mut Client, thread: ThreadId) -> (Vec<DaemonMessage>, R
             DaemonLine::Reply(replied) if replied.request == id => {
                 return (read, replied.read::<ReplyOf<request::Delete>>());
             }
-            DaemonLine::Reply(_) => {}
-            DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => read.push(message),
-            DaemonLine::Stream { .. } => {}
+            line => read.extend(client.hear(&line)),
         }
     }
 }
 
 const DELETED: Result<Deleted, Failure> = Ok(Deleted { not_removed: None });
 
-async fn read_until(client: &mut Client, wanted: &[&dyn Fn(&DaemonMessage) -> bool]) -> Vec<DaemonMessage> {
-    let mut read: Vec<DaemonMessage> = Vec::new();
+async fn read_until(client: &mut Client, wanted: &[&dyn Fn(&Heard) -> bool]) -> Vec<Heard> {
+    let mut read: Vec<Heard> = Vec::new();
     while !wanted.iter().all(|wanted| read.iter().any(wanted)) {
         read.push(client.message().await.expect("the daemon sends what the test waits for"));
     }
@@ -126,15 +124,12 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
                 attachments: Vec::new(),
             })
             .await;
-        let call = |message: &DaemonMessage| {
-            matches!(
-                message,
-                DaemonMessage::Event { event: ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }, .. }
-            )
+        let call = |message: &Heard| {
+            matches!(message, Heard::Event { event: ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }, .. })
         };
         let mut running = thread.clone();
         for message in read_until(&mut deleter, &[&call]).await {
-            if let DaemonMessage::Event { event, .. } = message {
+            if let Heard::Event { event, .. } = message {
                 running.apply(&event);
             }
         }
@@ -142,9 +137,8 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
 
         let (mut deleter_read, deleted) = delete(&mut deleter, thread.id).await;
         assert_eq!(deleted, DELETED, "the client that asked was not answered");
-        let gone = |message: &DaemonMessage| matches!(message, DaemonMessage::Gone { thread } if *thread == running.id);
-        let unlisted =
-            |message: &DaemonMessage| matches!(message, DaemonMessage::Unlisted { thread } if *thread == running.id);
+        let gone = |message: &Heard| *message == Heard::Gone(running.id);
+        let unlisted = |message: &Heard| *message == Heard::Told(DaemonMessage::Unlisted { thread: running.id });
         if !deleter_read.iter().any(gone) {
             deleter_read.extend(read_until(&mut deleter, &[&gone]).await);
         }
@@ -165,7 +159,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         }
         let mut opened = Vec::new();
         for client in [&mut deleter, &mut watcher] {
-            opened.push(client.call(request::Open { thread: running.id }).await);
+            opened.push(client.opened(request::Open { thread: running.id }).await);
         }
         let listed = Client::join(&path.0).await.list().await;
         (running.id, deleter_read, watcher_read, (opened, listed))
@@ -174,12 +168,14 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
 
     assert!(!thread_file(&path, id).exists(), "the deleted thread's file is still there");
     for (who, read) in [("the client that asked", &deleter), ("the other client", &watcher)] {
-        let gone = read.iter().position(|message| *message == DaemonMessage::Gone { thread: id }).unwrap();
-        let events_after = read[gone..].iter().any(|message| matches!(message, DaemonMessage::Event { .. }));
+        let gone = read.iter().position(|message| *message == Heard::Gone(id)).unwrap();
+        let events_after = read[gone..].iter().any(|message| matches!(message, Heard::Event { .. }));
         assert!(!events_after, "{who} was sent an event of the thread after it was gone: {read:?}");
     }
-    let unlisted = watcher.iter().position(|message| *message == DaemonMessage::Unlisted { thread: id }).unwrap();
-    let listed_after = watcher[unlisted..].iter().any(|message| matches!(message, DaemonMessage::Listed { .. }));
+    let unlisted = Heard::Told(DaemonMessage::Unlisted { thread: id });
+    let unlisted = watcher.iter().position(|message| *message == unlisted).unwrap();
+    let listed_after =
+        watcher[unlisted..].iter().any(|message| matches!(message, Heard::Told(DaemonMessage::Listed { .. })));
     assert!(!listed_after, "the other client was sent the thread's summary after it was unlisted: {watcher:?}");
     let (opened, listed) = after;
     for opened in opened {
@@ -205,7 +201,7 @@ fn a_daemon_started_after_a_deletion_lists_nothing_of_the_thread_and_never_gives
     let (listed, opened, started) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
         let listed = client.list().await;
-        let opened = client.call(request::Open { thread: deleted }).await;
+        let opened = client.opened(request::Open { thread: deleted }).await;
         // On a connection of its own, as a client following the list may hear of the thread before it opens it.
         let started = Client::join(&path.0).await.start("test", &temp_folder()).await;
         (listed, opened, started)

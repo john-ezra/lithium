@@ -1,11 +1,11 @@
 mod client;
 
 use ItemState::{Complete, Failed};
-use client::{Client, Run, SocketPath, start_daemon, temp_folder};
+use client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, Attachment, Choice, ClientMessage, DaemonLine, DaemonMessage, Hello, Item, ItemId,
-    ItemKind, ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Thread, ThreadEvent, ThreadId,
-    ThreadNotLoaded, ThreadState, ThreadSummary, decode, encode, request,
+    AcceptedAnswers, Action, Answer, Attachment, Choice, ClientMessage, DaemonMessage, Ended, Hello, Item, ItemId,
+    ItemKind, ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent,
+    ThreadId, ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{
     Agent, Agents, FromUser, LocalSocket, REPLY, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -548,7 +548,7 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
         })
         .await;
     loop {
-        if let Some(DaemonMessage::Event { event: ThreadEvent::TextAppended { .. }, .. }) = first.message().await {
+        if let Some(Heard::Event { event: ThreadEvent::TextAppended { .. }, .. }) = first.message().await {
             break;
         }
     }
@@ -600,7 +600,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     let mut client = Client::join(&path.0).await;
 
     let started = client
-        .call(request::Start {
+        .opened(request::Start {
             agent: None,
             folder: temp_folder(),
             worktree: None,
@@ -628,7 +628,7 @@ async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first()
     client.send(request::List {}).await;
 
     match client.message().await {
-        Some(DaemonMessage::List { agents, .. }) => assert_eq!(agents, ["panics", "asks", "fails"]),
+        Some(Heard::Told(DaemonMessage::List { agents, .. })) => assert_eq!(agents, ["panics", "asks", "fails"]),
         other => panic!("the daemon did not list its threads: {other:?}"),
     }
 }
@@ -674,7 +674,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         ClientMessage::Open(request::Open { thread: ThreadId(41) }),
     ] {
         let asked = client.send(message).await;
-        let refused = client.reply(asked).await.read::<Thread>();
+        let refused = client.reply(asked).await.read::<()>();
         reasons.push(refused.expect_err("expected a refusal").message);
     }
     let started = client.start("test", &temp_folder()).await;
@@ -835,7 +835,7 @@ fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others
     let second = Run::start(&path, agents(Duration::ZERO));
     let (refused, answered) = second.block_on(async {
         let mut client = Client::join(&path.0).await;
-        let refused = client.call(request::Open { thread: orphan.id }).await;
+        let refused = client.opened(request::Open { thread: orphan.id }).await;
         let mut thread = client.open(kept.id).await;
         client.exchange(&mut thread, "Two").await;
         (refused, thread)
@@ -882,8 +882,10 @@ fn a_list_says_which_stored_threads_the_daemon_did_not_load_and_why() {
         let mut listed = Vec::new();
         loop {
             match client.message().await {
-                Some(DaemonMessage::List { threads, .. }) => listed = threads.iter().map(|thread| thread.id).collect(),
-                Some(DaemonMessage::NotLoaded { threads }) => break (listed, threads),
+                Some(Heard::Told(DaemonMessage::List { threads, .. })) => {
+                    listed = threads.iter().map(|thread| thread.id).collect()
+                }
+                Some(Heard::Told(DaemonMessage::NotLoaded { threads })) => break (listed, threads),
                 Some(_) => {}
                 None => panic!("the daemon closed the connection"),
             }
@@ -921,7 +923,7 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
         // Well past the first second of the reply, which the daemon writes while the rest streams.
         let mut pieces = 0;
         while pieces < 35 {
-            if let Some(DaemonMessage::Event { event: ThreadEvent::TextAppended { .. }, .. }) = client.message().await {
+            if let Some(Heard::Event { event: ThreadEvent::TextAppended { .. }, .. }) = client.message().await {
                 pieces += 1;
             }
         }
@@ -1502,7 +1504,7 @@ fn relays() -> Agents {
 async fn follow_all_until(client: &mut Client, threads: &mut [&mut Thread], until: impl Fn(&Thread) -> bool) {
     while !threads.iter().all(|thread| until(thread)) {
         match client.message().await {
-            Some(DaemonMessage::Event { thread: id, event }) => {
+            Some(Heard::Event { thread: id, event }) => {
                 let thread = threads.iter_mut().find(|thread| thread.id == id).expect("an event of a thread followed");
                 thread.apply(&event);
             }
@@ -1534,17 +1536,7 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
     let mut switching = Client::join(&path.0).await;
     let mut opened_first = switching.open(first.id).await;
     let opening = switching.send(request::Open { thread: second.id }).await;
-    let mut opened_second: Thread = loop {
-        match switching.said().await {
-            Some(DaemonLine::Told(DaemonMessage::Event { thread, event })) if thread == first.id => {
-                opened_first.apply(&event)
-            }
-            Some(DaemonLine::Reply(replied)) if replied.request == opening => {
-                break replied.read().expect("the second thread was not opened");
-            }
-            other => panic!("expected the first thread's events, then the second thread, got {other:?}"),
-        }
-    };
+    let mut opened_second = switching.first_of(opening).await.expect("the second thread was not opened");
     let answered = |thread: &Thread| thread.items.len() == 2 && thread.running_turn.is_none();
     follow_all_until(&mut client, &mut [&mut first, &mut second], answered).await;
     follow_all_until(&mut switching, &mut [&mut opened_first, &mut opened_second], answered).await;
@@ -1586,26 +1578,25 @@ async fn a_thread_left_by_a_client_behind_on_its_events_and_opened_again_is_told
         sender.send(message("x".repeat(1 << 19))).await;
     }
     assert_eq!(sender.open(thread).await.waiting.len(), 24);
-    let leaving = behind.send(request::Leave { thread }).await;
+    let left = behind.stream_of(thread);
+    behind.send(request::LeaveStream { stream: left }).await;
     let opening = behind.send(request::Open { thread }).await;
-    let opened_again: Thread = loop {
-        match behind.said().await {
-            Some(DaemonLine::Told(DaemonMessage::Event { .. } | DaemonMessage::Snapshot { .. })) => {}
-            Some(DaemonLine::Reply(replied)) if replied.request == leaving => {}
-            Some(DaemonLine::Reply(replied)) if replied.request == opening => {
-                break replied.read().expect("the thread was not opened again");
-            }
-            other => panic!("expected what the daemon had yet to send of the thread, then the thread, got {other:?}"),
-        }
-    };
+    let opened_again = behind.first_of(opening).await.expect("the thread was not opened again");
     sender.send(message("Last".to_owned())).await;
-    let next = behind.message().await;
+    let next = behind.streamed::<request::Open>(opening).await;
+    let mut ended = None;
+    while ended.is_none() {
+        if let Streamed::End(end) = behind.streamed::<request::Open>(left).await {
+            ended = Some(end);
+        }
+    }
 
     assert_eq!(opened_again.waiting.len(), 24);
     assert!(
-        matches!(&next, Some(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { text, .. }, .. }) if text == "Last"),
-        "something of the following that was left came after the thread was opened again"
+        matches!(&next, Streamed::Item(ThreadUpdate::Event { event: ThreadEvent::MessageWaiting { text, .. } }) if text == "Last"),
+        "the thread opened again began elsewhere than where the daemon held it: {next:?}"
     );
+    assert_eq!(ended, Some(Ended::Left), "the stream left did not end as left");
 }
 
 #[test]

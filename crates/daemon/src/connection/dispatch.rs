@@ -1,4 +1,4 @@
-use super::threads::{Answer, Start, StartKind, ThreadRequest};
+use super::threads::{Start, StartKind, Starting, ThreadFeed};
 use super::{Connection, Replying};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
@@ -6,7 +6,7 @@ use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, RequestId, ScheduleList, Streamed,
+    Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, RequestId, ScheduleList, Streamed, Subscription,
 };
 use std::io;
 use std::path::Path;
@@ -20,19 +20,22 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let daemon = self.daemon;
         Ok(match message {
             ClientMessage::Start(asked) => {
-                let reply = asked.replier(request);
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Start { agent, folder, worktree, first, send_id } = asked;
-                Replying::Start(reply, Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } })
+                let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
+                Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::Fork(asked) => {
-                let reply = asked.replier(request);
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
-                Replying::Start(reply, Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } })
+                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } };
+                Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::SideChat(asked) => {
-                let reply = asked.replier(request);
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::SideChat { thread, send_id } = asked;
-                Replying::Start(reply, Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } })
+                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } };
+                Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::Delete(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
@@ -89,20 +92,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
 
             ClientMessage::Open(asked) => {
-                let reply = asked.replier(request);
                 let id = asked.thread;
                 let opened = daemon.open_thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
-                match self.opened_answer(reply, ThreadRequest::Open, opened) {
-                    Answer::Now(replied) => Replying::Now(replied),
-                    Answer::Handed => unreachable!("only a start is handed to the thread's follower"),
-                }
-            }
-            ClientMessage::Leave(asked) => {
-                if let Some(follower) = self.following.remove(&asked.thread) {
-                    follower.task.abort();
-                    self.leaving = Some(follower.task.id());
-                }
-                Replying::Now(asked.replier(request).reply(Ok(())))
+                let source = opened.and_then(ThreadFeed::of);
+                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::List(_) => {
                 self.list(request).await?;
@@ -393,7 +386,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     });
                     told
                 });
-                self.open_stream(request, &asked, source)
+                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::GitStatus(asked) => {
                 let thread =
@@ -406,7 +399,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     });
                     told
                 });
-                self.open_stream(request, &asked, source)
+                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
             }
             // A checkout cut off part way would leave the folder half moved.
             ClientMessage::Switch(asked) => {

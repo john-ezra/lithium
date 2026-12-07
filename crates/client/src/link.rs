@@ -5,8 +5,9 @@
 use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION,
-    Project, Replied, RequestId, SendId, StreamLine, Thread, ThreadId, ThreadSummary, decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION,
+    Project, Replied, RequestId, SendId, StreamLine, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, decode,
+    encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -98,6 +99,13 @@ pub struct Reconnected;
 pub struct MachinesReply {
     pub request: u64,
     pub answer: Result<MachinesAnswer, String>,
+}
+
+/// A thread a link opened, and the stream that goes on with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub thread: Thread,
+    pub stream: RequestId,
 }
 
 /// What [`Link::follow`] heard of a thread.
@@ -441,8 +449,29 @@ impl Link {
         Ok(Self { lines, received: 1, writer, on: None, held, listed: false, sending, numbering })
     }
 
-    pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
-        self.call(request::Open { thread }).await
+    /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
+    /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
+    pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
+        let asked = asking(request::Open { thread });
+        self.writer.write_all(&encode(&asked)).await?;
+        loop {
+            match self.read().await? {
+                DaemonLine::Reply(replied) if replied.request == asked.id => {
+                    replied.read::<()>().map_err(|refused| refusal(&refused.message))?;
+                }
+                DaemonLine::Stream { stream, line } if stream == asked.id => {
+                    return match line.read::<ThreadUpdate, ()>() {
+                        Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => Ok(Opened { thread: *thread, stream }),
+                        Ok(Streamed::End(Ended::Failed(refused))) | Err(refused) => Err(refusal(&refused.message)),
+                        Ok(_) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the daemon's stream of the thread did not begin with the thread",
+                        )),
+                    };
+                }
+                line => self.held.push(line),
+            }
+        }
     }
 
     /// Lines that come before the daemon's list are held for the app, and so are the list and those after it, as the
@@ -489,33 +518,41 @@ impl Link {
 
     /// Only for a link never carried, and a thread it opened. Waits for the next word of the thread, folding it in.
     /// Held lines come first, in order.
-    pub async fn follow(&mut self, thread: &mut Thread) -> io::Result<Followed> {
+    pub async fn follow(&mut self, opened: &mut Opened) -> io::Result<Followed> {
+        let Opened { thread, stream } = opened;
         loop {
             let line = if self.held.is_empty() { self.read().await? } else { self.held.remove(0) };
-            let message = match line {
-                DaemonLine::Told(message) | DaemonLine::Answer { message, .. } => message,
-                DaemonLine::Stream { .. } => continue,
+            match line {
+                DaemonLine::Told(_) | DaemonLine::Answer { .. } => {}
+                DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
+                    Ok(Streamed::Item(ThreadUpdate::Event { event })) => {
+                        thread.apply(&event);
+                        return Ok(Followed::Changed);
+                    }
+                    Ok(Streamed::Item(ThreadUpdate::Snapshot { thread: now })) => {
+                        *thread = *now;
+                        return Ok(Followed::Changed);
+                    }
+                    Ok(Streamed::End(Ended::Deleted)) => return Ok(Followed::Gone),
+                    Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, failure.message));
+                    }
+                    Ok(Streamed::End(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "the daemon ended the thread's stream",
+                        ));
+                    }
+                },
+                DaemonLine::Stream { .. } => {}
                 DaemonLine::Reply(Replied { request, result }) => {
                     let Some((of, send_id)) = self.sending.remove(&request) else { continue };
-                    match result {
-                        Err(refused) if of == thread.id => {
-                            return Ok(Followed::NotKept { send_id, reason: refused.message });
-                        }
-                        _ => continue,
+                    if let Err(refused) = result
+                        && of == thread.id
+                    {
+                        return Ok(Followed::NotKept { send_id, reason: refused.message });
                     }
                 }
-            };
-            match message {
-                DaemonMessage::Event { thread: of, event } if of == thread.id => {
-                    thread.apply(&event);
-                    return Ok(Followed::Changed);
-                }
-                DaemonMessage::Snapshot { thread: now } if now.id == thread.id => {
-                    *thread = *now;
-                    return Ok(Followed::Changed);
-                }
-                DaemonMessage::Gone { thread: of } if of == thread.id => return Ok(Followed::Gone),
-                _ => {}
             }
         }
     }

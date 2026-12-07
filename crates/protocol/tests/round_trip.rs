@@ -12,8 +12,8 @@ use lithium_protocol::{
     RememberedChoice, RemovableWorktree, Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId,
     Setting, Settings, SignIn, Since, Skill, StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus,
     TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState,
-    ThreadSummary, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict, WaitingMessage, WatchWake,
-    Window, decode, encode,
+    ThreadSummary, ThreadUpdate, Todo, TodoState, TurnEnd, UncommittedCounts, UsedPercent, Verdict, WaitingMessage,
+    WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -357,7 +357,6 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::EditWaiting(request::EditWaiting { thread, item, text: text.clone() }));
     round_trip(&ClientMessage::RemoveWaiting(request::RemoveWaiting { thread, item }));
     round_trip(&ClientMessage::Open(request::Open { thread }));
-    round_trip(&ClientMessage::Leave(request::Leave { thread }));
     round_trip(&ClientMessage::Fork(request::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() }));
     round_trip(&ClientMessage::SideChat(request::SideChat { thread, send_id: SendId::new().unwrap() }));
     round_trip(&ClientMessage::Interrupt(request::Interrupt { thread, turn: item }));
@@ -763,11 +762,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         reply_round_trip(Some(RemovableWorktree { folder: text.clone(), uncommitted }));
     }
     round_trip(&DaemonMessage::Unlisted { thread });
-    round_trip(&DaemonMessage::Gone { thread });
-    round_trip(&DaemonMessage::Snapshot { thread: Box::new(Thread { started_by: None, ..snapshot.clone() }) });
-    round_trip(&DaemonMessage::Snapshot { thread: Box::new(Thread { selection: None, ..snapshot.clone() }) });
-    round_trip(&DaemonMessage::Snapshot { thread: Box::new(snapshot) });
-    for event in [
+    let whole = |thread: Thread| ThreadUpdate::Snapshot { thread: Box::new(thread) };
+    let snapshots = vec![
+        whole(Thread { started_by: None, ..snapshot.clone() }),
+        whole(Thread { selection: None, ..snapshot.clone() }),
+        whole(snapshot),
+    ];
+    stream_round_trip(&request::Open { thread }, snapshots, Ended::Deleted);
+    let events = [
         ThreadEvent::MessageWaiting {
             item,
             text: text.clone(),
@@ -878,9 +880,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
         ThreadEvent::PullRequestFound { found: Some(Box::new(found)) },
         ThreadEvent::PullRequestFound { found: None },
-    ] {
-        round_trip(&DaemonMessage::Event { thread, event });
-    }
+    ];
+    let events = events.into_iter().map(|event| ThreadUpdate::Event { event }).collect();
+    stream_round_trip(&request::Open { thread }, events, Ended::Left);
 }
 
 #[test]

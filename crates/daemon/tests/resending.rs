@@ -1,7 +1,7 @@
 mod client;
 
-use client::{Client, Run, SocketPath, temp_folder};
-use lithium_protocol::{DaemonLine, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, request};
+use client::{Client, Heard, Run, SocketPath, temp_folder};
+use lithium_protocol::{ItemKind, SendId, Streamed, Thread, ThreadEvent, ThreadId, ThreadUpdate, request};
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart};
 use std::sync::{Arc, Mutex};
 
@@ -199,7 +199,7 @@ fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does(
 }
 
 async fn opened(client: &mut Client, start: request::Start) -> Result<Thread, String> {
-    client.call(start).await.map_err(|failure| failure.message)
+    client.opened(start).await.map_err(|failure| failure.message)
 }
 
 /// A start sent again while the first is still being made is tested in the daemon's own tests, which can hold the first
@@ -260,7 +260,7 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answered_as_the_first_was() {
+async fn a_start_sent_again_on_the_connection_that_follows_its_thread_opens_its_stream_where_the_thread_stands() {
     let path = SocketPath::new();
     let go_on = Arc::new(tokio::sync::Notify::new());
     let gate = go_on.clone();
@@ -283,36 +283,32 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
     let mut sofar = first.clone();
     while !replied(&sofar).ends_with(&held) {
         match client.message().await {
-            Some(DaemonMessage::Event { event, .. }) => sofar.apply(&event),
-            Some(DaemonMessage::Snapshot { thread }) => sofar = *thread,
+            Some(Heard::Event { event, .. }) => sofar.apply(&event),
+            Some(Heard::Snapshot(thread)) => sofar = *thread,
             other => panic!("the reply never came as far as the agent holds it: {other:?}"),
         }
     }
     let again = client.send(start).await;
-    // The agent holds its reply, so nothing of the thread comes before the answer.
-    let mut copy: Thread = match client.said().await {
-        Some(DaemonLine::Reply(replied)) if replied.request == again => replied.read().expect("the start was refused"),
-        other => panic!("the start sent again was not answered as the first was: {other:?}"),
-    };
+    let mut copy = client.first_of(again).await.expect("the start was refused");
     go_on.notify_one();
     let reply = replied(&copy);
     client.send(send(first.id, "Last", last)).await;
     let mut waited = 0;
     while !answered(last)(&copy) {
-        match client.message().await {
-            Some(DaemonMessage::Event { event, .. }) => {
+        match client.streamed::<request::Start>(again).await {
+            Streamed::Item(ThreadUpdate::Event { event }) => {
                 let waits = matches!(&event, ThreadEvent::MessageWaiting { send_id: Some(id), .. } if *id == last);
                 waited += usize::from(waits);
                 copy.apply(&event);
             }
-            Some(DaemonMessage::Snapshot { thread }) => copy = *thread,
-            other => panic!("the daemon sent something other than the thread: {other:?}"),
+            Streamed::Item(ThreadUpdate::Snapshot { thread }) => copy = *thread,
+            other => panic!("the thread's stream ended: {other:?}"),
         }
     }
     let reopened = Client::join(&path.0).await.open(first.id).await;
 
-    assert_eq!(copy.id, first.id, "the start sent again was answered with another thread");
-    assert!(reply.ends_with(&held), "the start sent again was not answered between two pieces of the reply: {reply:?}");
-    assert_eq!(waited, 1, "the thread's events came more than once after the start was sent again");
-    assert_eq!(copy, reopened, "the copy taken from the answer and what followed it is not the daemon's thread");
+    assert_eq!(copy.id, first.id, "the start sent again opened another thread");
+    assert!(reply.ends_with(&held), "the stream opened again did not begin between two pieces of the reply: {reply:?}");
+    assert_eq!(waited, 1, "the stream opened again carried the thread's events more than once");
+    assert_eq!(copy, reopened, "the copy taken from the stream opened again is not the daemon's thread");
 }

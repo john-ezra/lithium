@@ -15,7 +15,7 @@ async fn start_alone(client: &mut Client, scratch: &str, first: &str) -> Thread 
         first: Some(first.to_owned()),
         send_id: SendId::new().unwrap(),
     };
-    let mut thread = client.call(start).await.expect("the thread did not start");
+    let mut thread = client.opened(start).await.expect("the thread did not start");
     client.exchange(&mut thread, first).await;
     thread
 }

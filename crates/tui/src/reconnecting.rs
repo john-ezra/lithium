@@ -5,12 +5,13 @@ use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::request;
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Deleted, Failure, Hello, ItemKind, PROTOCOL_VERSION,
-    RequestId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
+    RequestId, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, decode, encode,
 };
 use lithiumd::{
     Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
 };
 use opentui::testing::TestApp;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -443,7 +444,10 @@ async fn carry(
                 let Ok(Some(line)) = line else { return };
                 if muffled {
                     let said = decode::<DaemonLine>(&line);
-                    if let Ok(DaemonLine::Told(DaemonMessage::Event { event: ThreadEvent::MessageWaiting { .. }, .. })) = said {
+                    if let Ok(DaemonLine::Stream { line, .. }) = said
+                        && let Ok(Streamed::Item(ThreadUpdate::Event { event: ThreadEvent::MessageWaiting { .. } })) =
+                            line.read::<ThreadUpdate, ()>()
+                    {
                         let _ = telling.send(Told::Kept);
                     }
                     continue;
@@ -474,6 +478,8 @@ struct Client {
     lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     writer: tokio::net::unix::OwnedWriteHalf,
     asked: u64,
+    /// The thread each stream opened is of.
+    threads: HashMap<RequestId, ThreadId>,
 }
 
 impl Client {
@@ -482,7 +488,7 @@ impl Client {
         let mut lines = BufReader::new(reader).lines();
         writer.write_all(&encode(&Hello::current())).await.unwrap();
         lines.next_line().await.unwrap().unwrap();
-        Self { lines, writer, asked: 0 }
+        Self { lines, writer, asked: 0, threads: HashMap::new() }
     }
 
     async fn send(&mut self, message: impl Into<ClientMessage>) -> RequestId {
@@ -527,7 +533,25 @@ impl Client {
             first: None,
             send_id,
         };
-        self.call(start).await.unwrap_or_else(|refused| panic!("the daemon did not start the thread: {refused:?}"))
+        self.opened(start).await.unwrap_or_else(|refused| panic!("the daemon did not start the thread: {refused:?}"))
+    }
+
+    /// The thread whose stream the request opens, past every line before it.
+    async fn opened<S: Subscription<Item = ThreadUpdate>>(&mut self, asked: S) -> Result<Thread, Failure> {
+        let id = self.send(asked).await;
+        loop {
+            match self.line().await {
+                DaemonLine::Reply(replied) if replied.request == id => replied.read::<()>()?,
+                DaemonLine::Stream { stream, line } if stream == id => {
+                    let Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) = line.read::<ThreadUpdate, ()>() else {
+                        panic!("the thread's stream began with {line:?}")
+                    };
+                    self.threads.insert(id, thread.id);
+                    return Ok(*thread);
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn exchange(&mut self, thread: ThreadId, text: &str) {
@@ -541,9 +565,10 @@ impl Client {
         })
         .await;
         loop {
-            if let DaemonMessage::Event { thread: changed, event: ThreadEvent::TurnCompleted { .. } } =
-                self.message().await
-                && changed == thread
+            if let DaemonLine::Stream { stream, line } = self.line().await
+                && self.threads.get(&stream) == Some(&thread)
+                && let Ok(Streamed::Item(ThreadUpdate::Event { event: ThreadEvent::TurnCompleted { .. } })) =
+                    line.read::<ThreadUpdate, ()>()
             {
                 return;
             }
@@ -825,7 +850,7 @@ fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
 fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     daemon.runtime.block_on(async {
         let mut client = Client::join(places).await;
-        let opened = client.call(request::Open { thread }).await;
+        let opened = client.opened(request::Open { thread }).await;
         !opened.unwrap_or_else(|refused| panic!("the daemon did not open the thread: {refused:?}")).terminals.is_empty()
     })
 }

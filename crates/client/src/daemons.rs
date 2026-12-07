@@ -4,8 +4,7 @@
 //! Everything sent to a daemon goes through here. Whenever its [`crate::inbox::Waker`] wakes the app, the app takes
 //! what was heard through [`Daemons::next`], on its own thread, which applies it and says what changed.
 
-use crate::catch_up::same;
-use crate::change::{Change, ThreadChange};
+use crate::change::Change;
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
@@ -24,10 +23,10 @@ use lithium_protocol::machines::{MachinesRequest, Member, ReachableBy, UnusedCod
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, DaemonMessage, Defaults, Failure,
     GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId,
-    RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload, Writer, request,
+    RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -36,6 +35,7 @@ use std::sync::Arc;
 use streams::Following;
 
 mod streams;
+mod threads;
 
 pub struct Daemons {
     /// Borrowed only while it sends, so that a view reading the session can send through it.
@@ -74,9 +74,15 @@ struct Daemon {
     /// The copy of each thread something on screen draws from. Kept while the link is down, so that the next
     /// connection is asked for each again.
     followed: HashMap<ThreadId, ThreadCopy>,
-    /// Those the current connection follows. Nothing about a thread is sent until its connection follows it, as a
-    /// daemon that came back on other state may have another conversation under the same number.
-    following: HashSet<ThreadId>,
+    /// Those the current connection follows, by the stream each copy folds in. Nothing about a thread is sent until its
+    /// connection follows it, as a daemon that came back on other state may have another conversation under the same
+    /// number.
+    following: HashMap<ThreadId, RequestId>,
+    /// The stream of each thread the app asked for that has yet to send it.
+    opening: HashMap<ThreadId, RequestId>,
+    /// By the stream of each side chat that has yet to send its thread, its parent and the message it is sent first,
+    /// which goes back to the parent's box if it is not made.
+    side_chats: HashMap<RequestId, (ThreadId, Option<SubmittedMessage>)>,
     /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
     submitted: HashMap<ThreadId, Vec<SubmittedMessage>>,
     /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
@@ -222,15 +228,6 @@ enum Awaited {
         folder: String,
         shown: String,
     },
-    /// Of the thread's opening; asked again, it is not asked twice.
-    Opening(ThreadId),
-    Fork,
-    /// Of a thread followed when the link dropped.
-    Again(ThreadId),
-    /// Of the new thread held in [`Unsent`], whose first message is handed once the app says what it runs on.
-    Start,
-    /// Beside `parent`, with the message it is sent first, which goes back to the parent's box if it is not made.
-    SideChat(ThreadId, Option<SubmittedMessage>),
     /// The page asks again only once this is replied to.
     Head(String),
     Branches(String),
@@ -519,12 +516,6 @@ impl Daemons {
         request.map(|request| Ticket::of(machine, request)).ok_or(NotSent::Down)
     }
 
-    /// Of a fork, the ticket told it is held and followed, or why not.
-    pub(crate) fn ask_fork(&self, machine: Machine, asked: request::Fork) -> Result<Ticket, NotSent> {
-        let request = self.awaiting(machine, asked.into(), Asked { awaited: Awaited::Fork, told: true });
-        request.map(|request| Ticket::of(machine, request)).ok_or(NotSent::Down)
-    }
-
     /// Applied, and told as a [`Response`] where it replies to a request or carries a stream whose ticket is read.
     /// Anything else is told only as what it changed of the copy, as [`Notice::Changed`], or not at all.
     fn said(&mut self, machine: Machine, line: DaemonLine) -> Option<Notice> {
@@ -554,9 +545,6 @@ impl Daemons {
         let machine = ticket.machine;
         match awaited {
             Awaited::Call(read) => read(self, ticket, replied),
-            Awaited::Opening(_) | Awaited::Fork | Awaited::Again(_) | Awaited::Start | Awaited::SideChat(..) => {
-                self.opened(machine, awaited, replied.read())
-            }
             Awaited::Head(folder) => {
                 let standing: GitStanding = replied.read().ok()?;
                 let heads = &mut self.daemon(machine).heads;
@@ -604,7 +592,7 @@ impl Daemons {
     /// Of a ticket whose reply or stream is read, that it no longer is, as nothing waits on it. A stream ends; a reply
     /// still to come is told only as what it changes, as one to a command whose reply is not read is.
     pub fn stop_reading(&mut self, ticket: Ticket) {
-        if self.leave_stream(ticket) {
+        if self.stop_reading_stream(ticket) {
             return;
         }
         let Some(machine) = ticket.link() else { return };
@@ -703,26 +691,6 @@ impl Daemons {
             DaemonMessage::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder: folder.clone() }, agent.clone(), commands.clone());
             }
-            DaemonMessage::Event { thread, event } => {
-                let Some(daemon) = self.each.get_mut(&machine) else { return };
-                // Besides the daemon's whole copy, only a waiting message settles what was handed to the daemon.
-                if let ThreadEvent::MessageWaiting { send_id: Some(taken), .. } = event {
-                    daemon.settle(*thread, |send_id| send_id == *taken);
-                }
-                if let Some(held) = daemon.followed.get(thread) {
-                    held.change(|held| held.apply(event));
-                    let at = ThreadAt::new(machine, *thread);
-                    self.changed.push_back(Change::Thread { at, change: ThreadChange::of(event) });
-                }
-            }
-            DaemonMessage::Snapshot { thread } => {
-                let Some(daemon) = self.each.get_mut(&machine) else { return };
-                let Some(held) = daemon.followed.get(&thread.id) else { return };
-                held.replace(thread);
-                daemon.settle(thread.id, |send_id| thread.holds(send_id));
-                let at = ThreadAt::new(machine, thread.id);
-                self.changed.push_back(Change::Thread { at, change: ThreadChange::Whole });
-            }
             DaemonMessage::Listed { thread } => {
                 self.list.change(|list| list.list(machine, thread));
                 self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread.id)));
@@ -740,12 +708,6 @@ impl Daemons {
             }
             DaemonMessage::ProjectUnlisted { project } => {
                 self.unlist_project(machine, *project);
-            }
-            DaemonMessage::Gone { thread } => {
-                if let Some(daemon) = self.each.get_mut(&machine) {
-                    daemon.following.remove(thread);
-                }
-                self.changed.push_back(Change::Gone(ThreadAt::new(machine, *thread)));
             }
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { members, .. } if machine == Machine::HERE => {
@@ -775,68 +737,6 @@ impl Daemons {
             }
             _ => {}
         }
-    }
-
-    /// Of a thread asked for, a fork, a side chat, a new thread, or a thread followed when the link dropped: held and
-    /// followed, or why not.
-    fn opened(&mut self, machine: Machine, asked: Awaited, opened: Result<Thread, Failure>) -> Option<Response> {
-        let thread = match opened {
-            Ok(thread) => thread,
-            Err(refused) => {
-                match asked {
-                    Awaited::Again(thread) => {
-                        let refused = NotReopened::Refused(refused.message.clone());
-                        self.daemon(machine).not_reopened.insert(thread, refused);
-                        self.changed.push_back(Change::NotReopened(ThreadAt::new(machine, thread)));
-                    }
-                    Awaited::Start => {
-                        self.give_start_back();
-                        self.start_refused = Some(refused.message.clone());
-                        self.changed.push_back(Change::NotStarted);
-                    }
-                    Awaited::SideChat(parent, first) => {
-                        self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
-                    }
-                    _ => {}
-                }
-                return Some(Response::Refused(refused.message));
-            }
-        };
-        let id = ThreadAt::new(machine, thread.id);
-        let daemon = self.daemon(machine);
-        daemon.following.insert(thread.id);
-        if let Awaited::Again(_) = asked
-            && let Some(held) = daemon.followed.get(&thread.id)
-        {
-            if !same(&held.read(), &thread) {
-                daemon.not_reopened.insert(thread.id, NotReopened::Another(Box::new(thread)));
-                self.changed.push_back(Change::NotReopened(id));
-                return None;
-            }
-            held.replace(&thread);
-            daemon.settle(thread.id, |send_id| thread.holds(send_id));
-            self.resend(id);
-            self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Reopened });
-            return None;
-        }
-        match daemon.followed.get(&thread.id) {
-            Some(held) => held.replace(&thread),
-            None => {
-                daemon.followed.insert(thread.id, ThreadCopy::new(thread.clone()));
-                self.unsent.read(id, thread.started_by);
-            }
-        }
-        if let Awaited::Start = asked {
-            self.unsent.carry_new(id);
-            self.started(id);
-            self.changed.push_back(Change::Started(id));
-            return None;
-        }
-        if let Awaited::SideChat(_, Some(first)) = asked {
-            self.hand(id, first);
-        }
-        self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held });
-        Some(Response::Thread(response::thread::ThreadResponse::Opened(thread.id)))
     }
 
     pub(crate) fn listed_models(&mut self, machine: Machine, agent: String, models: ModelList) {
@@ -900,13 +800,15 @@ impl Daemons {
         let retrying = disconnected.retrying;
         daemon.down = Some(disconnected);
         daemon.following.clear();
+        daemon.opening.clear();
+        let side_chats: Vec<_> = daemon.side_chats.drain().map(|(_, side_chat)| side_chat).collect();
         daemon.submitted.values_mut().flatten().for_each(|submitted| submitted.handed = false);
         let mut unsent: Vec<(ThreadId, Vec<SubmittedMessage>)> = match retrying {
             true => Vec::new(),
             false => daemon.submitted.drain().collect(),
         };
         unsent.sort_by_key(|(thread, _)| thread.0);
-        let (mut unanswered, mut side_chats) = (Vec::new(), Vec::new());
+        let mut unanswered = Vec::new();
         let read = streams.into_iter().filter(|(_, following)| following.told);
         unanswered.extend(read.map(|(stream, _)| Ticket::of(machine, stream)));
         for (id, Asked { awaited, told }) in asked {
@@ -915,14 +817,8 @@ impl Daemons {
             }
             match awaited {
                 Awaited::Switch { folder, .. } => self.changed.push_back(Change::Head(FolderAt { machine, folder })),
-                Awaited::SideChat(parent, first) => side_chats.push((parent, first)),
                 Awaited::Models(agent) => models.unask(machine, &agent),
-                // A start is asked again of the next connection, or given back below.
                 Awaited::Call(_)
-                | Awaited::Opening(_)
-                | Awaited::Fork
-                | Awaited::Again(_)
-                | Awaited::Start
                 | Awaited::Head(_)
                 | Awaited::Branches(_)
                 | Awaited::Rewind(..)
@@ -971,7 +867,7 @@ impl Daemons {
         else {
             return;
         };
-        self.await_answer(machine, message, Awaited::Start);
+        self.ask_starting(machine, message);
     }
 
     /// The new connection is asked for the list.
@@ -981,46 +877,6 @@ impl Daemons {
             daemon.down = None;
         }
         self.send(machine, request::List {});
-    }
-
-    /// Asks the new connection for each thread followed, `first` before the rest.
-    fn follow_again(&mut self, machine: Machine, first: Option<ThreadId>) {
-        let others = self.held_on(machine).into_iter().filter(|id| Some(*id) != first);
-        for id in first.into_iter().chain(others.collect::<Vec<_>>()) {
-            self.await_answer(machine, request::Open { thread: id }.into(), Awaited::Again(id));
-        }
-    }
-
-    /// The ticket of the thread's opening, asked now or before. `None` where it could not be asked.
-    pub fn open(&mut self, id: ThreadAt) -> Option<Ticket> {
-        let opening =
-            |(_, asked): &(&RequestId, &Asked)| matches!(asked.awaited, Awaited::Opening(thread) if thread == id.id);
-        let asked = self.asked.get_mut().get(&id.machine).and_then(|asked| asked.iter().find(opening));
-        if let Some((asked, _)) = asked {
-            return Some(Ticket::of(id.machine, *asked));
-        }
-        if !self.up(id.machine) {
-            return None;
-        }
-        let opening = Awaited::Opening(id.id);
-        self.await_told(id.machine, request::Open { thread: id.id }.into(), opening)
-            .map(|request| Ticket::of(id.machine, request))
-    }
-
-    /// Of a thread the daemon opened before the app began.
-    pub fn follow(&mut self, id: ThreadAt, thread: Thread) -> ThreadCopy {
-        let daemon = self.daemon(id.machine);
-        daemon.following.insert(id.id);
-        let started_by = thread.started_by;
-        let copy = ThreadCopy::new(thread);
-        daemon.followed.insert(id.id, copy.clone());
-        self.unsent.read(id, started_by);
-        copy
-    }
-
-    /// Whether the current connection follows the thread.
-    pub fn follows(&self, id: ThreadAt) -> bool {
-        self.each.get(&id.machine).is_some_and(|daemon| daemon.following.contains(&id.id))
     }
 
     /// As [`ThreadCopy::read`].
@@ -1054,15 +910,6 @@ impl Daemons {
             self.each.get(&machine).map(|daemon| daemon.followed.keys().copied().collect()).unwrap_or_default();
         held.sort_by_key(|id| id.0);
         held
-    }
-
-    /// No longer drawn from: the daemon is told, where its connection follows it.
-    pub fn leave(&mut self, id: ThreadAt) {
-        let Some(daemon) = self.each.get_mut(&id.machine) else { return };
-        daemon.followed.remove(&id.id);
-        if daemon.following.remove(&id.id) && self.up(id.machine) {
-            self.send(id.machine, request::Leave { thread: id.id });
-        }
     }
 
     /// Of a thread the daemon no longer has, for `why`, in words for the user: what was typed for it, and what was sent
@@ -1337,14 +1184,14 @@ impl Daemons {
             steer: None,
             handed: false,
         });
-        let side_chat = request::SideChat { thread: parent.id, send_id }.into();
-        let Some(asked) = self.await_told(parent.machine, side_chat, Awaited::SideChat(parent.id, first)) else {
+        let side_chat = request::SideChat { thread: parent.id, send_id };
+        let Some(ticket) = self.ask_side_chat(parent, side_chat, first) else {
             return Ok(None);
         };
         if !editing {
             self.unsent.take(of);
         }
-        Ok(Some(Ticket::of(parent.machine, asked)))
+        Ok(Some(ticket))
     }
 
     /// What the thread's connection has yet to be handed. The daemon takes each message once, however many times it

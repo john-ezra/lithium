@@ -3412,7 +3412,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{AcceptedAnswers, ClientMessage, ContentHash, DaemonMessage, ThreadEvent};
+    use lithium_protocol::{AcceptedAnswers, ClientMessage, ContentHash, ThreadEvent};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
@@ -3568,7 +3568,7 @@ mod tests {
             thread.apply(&event);
         }
 
-        app.proxy().send(DaemonMessage::Snapshot { thread: Box::new(thread) }).unwrap();
+        app.proxy().send(ThreadSaid::Snapshot(Box::new(thread))).unwrap();
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Running", "Next", "waiting"]), "{frame}");
@@ -3927,7 +3927,7 @@ mod tests {
         ClientMessage::Reply(request::Reply { thread: THREAD, item: ItemId(item), question, reply })
     }
 
-    fn replied(item: u64, reply: Reply) -> DaemonMessage {
+    fn replied(item: u64, reply: Reply) -> ThreadSaid {
         event(ThreadEvent::Replied { item: ItemId(item), reply, at: None })
     }
 
@@ -4386,7 +4386,7 @@ mod tests {
 
         for event in events {
             thread.apply(&event);
-            watching.proxy().send(DaemonMessage::Event { thread: THREAD, event: event.clone() }).unwrap();
+            watching.proxy().send(event_of(THREAD, event.clone())).unwrap();
             let (late, _) = showing(80, 120, thread.clone());
 
             for screen in [&watching, &late] {
@@ -4761,7 +4761,7 @@ mod tests {
             thread.apply(&event);
         }
 
-        app.proxy().send(DaemonMessage::Snapshot { thread: Box::new(thread) }).unwrap();
+        app.proxy().send(ThreadSaid::Snapshot(Box::new(thread))).unwrap();
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Look:", "image/png · 999 B"]), "the attachment is missing:\n{frame}");

@@ -708,7 +708,6 @@ pub(crate) mod tests {
     /// The store lasts as long as its directory.
     pub(crate) struct TestThread {
         pub(crate) _directory: TestDirectory,
-        pub(crate) store: Store,
         pub(crate) thread: Thread,
         pub(crate) events: Changes,
     }
@@ -718,9 +717,9 @@ pub(crate) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let account = Account::new(agent.hears_limits());
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let thread = Thread::start(stored, store.clone(), agent, broadcast::channel(1).0, account);
+        let thread = Thread::start(stored, store, agent, broadcast::channel(1).0, account);
         let (_, events) = thread.subscribe().unwrap();
-        TestThread { _directory: directory, store, thread, events }
+        TestThread { _directory: directory, thread, events }
     }
 
     pub(crate) async fn ended(events: &mut Changes) {

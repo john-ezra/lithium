@@ -2,9 +2,9 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Failure, Hello, Home, ItemId, Replied, RequestId,
-    RuntimeMode, Selection, SendId, StreamLine, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadSummary,
-    decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure, Hello, Home, ItemId, Replied,
+    RequestId, RuntimeMode, Selection, SendId, StreamLine, Streamed, Subscription, Thread, ThreadEvent, ThreadId,
+    ThreadSummary, ThreadUpdate, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -185,13 +185,29 @@ pub struct Client {
     held: VecDeque<DaemonLine>,
     /// Of each stream open, the number of its last item.
     numbered: HashMap<RequestId, u64>,
+    /// Of each stream that follows a thread, the thread, once its first item has said which.
+    threads: HashMap<RequestId, Option<ThreadId>>,
+}
+
+/// What [`Client::message`] reads: anything the daemon tells outside a stream, and what each thread's stream says.
+#[derive(Debug, PartialEq)]
+pub enum Heard {
+    Told(DaemonMessage),
+    Event {
+        thread: ThreadId,
+        event: ThreadEvent,
+    },
+    Snapshot(Box<Thread>),
+    /// The thread's stream ended as deleted.
+    Gone(ThreadId),
 }
 
 impl Client {
     pub async fn connect(path: &Path) -> Self {
         let (reader, writer) = UnixStream::connect(path).await.expect("connect").into_split();
         let lines = BufReader::new(reader).lines();
-        Self { lines, writer, asked: 0, replies: HashMap::new(), held: VecDeque::new(), numbered: HashMap::new() }
+        let (replies, held, numbered, threads) = (HashMap::new(), VecDeque::new(), HashMap::new(), HashMap::new());
+        Self { lines, writer, asked: 0, replies, held, numbered, threads }
     }
 
     pub async fn join(path: &Path) -> Self {
@@ -236,13 +252,37 @@ impl Client {
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
         let send_id = SendId::new().unwrap();
         let (agent, folder) = (Some(agent.to_owned()), folder.to_owned());
-        let started = self.call(request::Start { agent, folder, worktree: None, first: None, send_id }).await;
+        let started = self.opened(request::Start { agent, folder, worktree: None, first: None, send_id }).await;
         started.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> Thread {
-        let opened = self.call(request::Open { thread }).await;
+        let opened = self.opened(request::Open { thread }).await;
         opened.unwrap_or_else(|failure| panic!("the daemon did not open the thread: {}", failure.message))
+    }
+
+    /// Asks, and waits for the thread the stream it opens begins with, or why not.
+    pub async fn opened<S: Subscription<Item = ThreadUpdate, Outcome = ()>>(
+        &mut self,
+        asked: S,
+    ) -> Result<Thread, Failure> {
+        let stream = self.send(asked).await;
+        self.first_of(stream).await
+    }
+
+    /// The thread the stream the request sent under `stream` opened begins with, or why it did not.
+    pub async fn first_of(&mut self, stream: RequestId) -> Result<Thread, Failure> {
+        self.reply(stream).await.read::<()>()?;
+        match self.streamed::<request::Open>(stream).await {
+            Streamed::Item(ThreadUpdate::Snapshot { thread }) => Ok(*thread),
+            other => panic!("the thread's stream began with {other:?}"),
+        }
+    }
+
+    /// The stream that follows the thread.
+    pub fn stream_of(&self, thread: ThreadId) -> RequestId {
+        let of = self.threads.iter().find(|(_, of)| **of == Some(thread));
+        *of.expect("no stream of this connection follows the thread").0
     }
 
     /// Also waits for the messages the daemon sends with the list, such as what new threads start on and which machines
@@ -276,8 +316,8 @@ impl Client {
     pub async fn listed(&mut self) -> ThreadSummary {
         loop {
             match self.message().await {
-                Some(DaemonMessage::Listed { thread }) => return thread,
-                Some(DaemonMessage::ProjectListed { .. } | DaemonMessage::ProjectUnlisted { .. }) => {}
+                Some(Heard::Told(DaemonMessage::Listed { thread })) => return thread,
+                Some(Heard::Told(DaemonMessage::ProjectListed { .. } | DaemonMessage::ProjectUnlisted { .. })) => {}
                 other => panic!("expected a change to the list, got {other:?}"),
             }
         }
@@ -297,7 +337,7 @@ impl Client {
     }
 
     pub async fn fork(&mut self, thread: ThreadId, reply: ItemId) -> Thread {
-        let forked = self.call(request::Fork { thread, reply, send_id: SendId::new().unwrap() }).await;
+        let forked = self.opened(request::Fork { thread, reply, send_id: SendId::new().unwrap() }).await;
         forked.unwrap_or_else(|failure| panic!("the daemon did not fork the thread: {}", failure.message))
     }
 
@@ -306,7 +346,7 @@ impl Client {
         rewound.unwrap_or_else(|failure| panic!("not rewound: {}", failure.message));
         loop {
             match self.message().await.expect("the daemon answers") {
-                DaemonMessage::Event { thread: id, event: event @ ThreadEvent::Rewound { .. } } if id == thread.id => {
+                Heard::Event { thread: id, event: event @ ThreadEvent::Rewound { .. } } if id == thread.id => {
                     return thread.apply(&event);
                 }
                 _ => {}
@@ -343,9 +383,16 @@ impl Client {
 
     /// The line that asks, for a test that writes several at once.
     pub fn asking(&mut self, message: impl Into<ClientMessage>) -> (RequestId, Vec<u8>) {
+        let message = message.into();
         self.asked += 1;
         let id = RequestId(self.asked);
-        (id, encode(&ClientLine { id, message: message.into() }))
+        if matches!(
+            message,
+            ClientMessage::Start(_) | ClientMessage::Open(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_)
+        ) {
+            self.threads.insert(id, None);
+        }
+        (id, encode(&ClientLine { id, message }))
     }
 
     pub async fn write(&mut self, line: &[u8]) {
@@ -359,22 +406,37 @@ impl Client {
             .expect("read")
     }
 
-    /// The next told or answered, any reply or stream's line before it kept.
-    pub async fn message(&mut self) -> Option<DaemonMessage> {
-        if let Some(at) =
-            self.held.iter().position(|line| matches!(line, DaemonLine::Answer { .. } | DaemonLine::Told(_)))
-        {
-            let (DaemonLine::Answer { message, .. } | DaemonLine::Told(message)) = self.held.remove(at)? else {
-                unreachable!()
-            };
-            return Some(message);
+    /// The next told or answered, or said by a thread's stream, any reply or other stream's line before it kept.
+    pub async fn message(&mut self) -> Option<Heard> {
+        if let Some(at) = self.held.iter().position(|line| self.hear(line).is_some()) {
+            let line = self.held.remove(at)?;
+            return self.hear(&line);
         }
         loop {
             match self.decoded().await? {
                 DaemonLine::Reply(replied) => _ = self.replies.insert(replied.request, replied),
-                DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => return Some(message),
-                line @ DaemonLine::Stream { .. } => self.held.push_back(line),
+                line => match self.hear(&line) {
+                    Some(heard) => return Some(heard),
+                    None => self.held.push_back(line),
+                },
             }
+        }
+    }
+
+    /// As [`Self::message`] reads it, where it reads it at all.
+    pub fn hear(&self, line: &DaemonLine) -> Option<Heard> {
+        match line {
+            DaemonLine::Answer { message, .. } | DaemonLine::Told(message) => Some(Heard::Told(message.clone())),
+            DaemonLine::Stream { stream, line } => {
+                let thread = (*self.threads.get(stream)?)?;
+                match line.read::<ThreadUpdate, ()>().expect("a thread's stream carries its updates") {
+                    Streamed::Item(ThreadUpdate::Event { event }) => Some(Heard::Event { thread, event }),
+                    Streamed::Item(ThreadUpdate::Snapshot { thread }) => Some(Heard::Snapshot(thread)),
+                    Streamed::End(Ended::Deleted) => Some(Heard::Gone(thread)),
+                    Streamed::End(_) => None,
+                }
+            }
+            DaemonLine::Reply(_) => None,
         }
     }
 
@@ -401,9 +463,15 @@ impl Client {
         line.read().expect("the stream's item is of its type")
     }
 
-    /// The next line read, every stream's numbers checked to rise by one, so that no test passes over a lost item.
     async fn decoded(&mut self) -> Option<DaemonLine> {
-        let line: DaemonLine = decode(&self.line().await?).expect("decode");
+        Some(self.line_as_sent().await?.1)
+    }
+
+    /// The next line read, as sent and decoded, every stream's numbers checked to rise by one, so that no test passes
+    /// over a lost item.
+    pub async fn line_as_sent(&mut self) -> Option<(String, DaemonLine)> {
+        let sent = self.line().await?;
+        let line: DaemonLine = decode(&sent).expect("decode");
         match &line {
             DaemonLine::Stream { stream, line: StreamLine::Item { number, .. } } => {
                 let last = self.numbered.insert(*stream, *number).unwrap_or(0);
@@ -412,7 +480,13 @@ impl Client {
             DaemonLine::Stream { stream, line: StreamLine::End(_) } => _ = self.numbered.remove(stream),
             _ => {}
         }
-        Some(line)
+        if let DaemonLine::Stream { stream, line } = &line
+            && let Some(None) = self.threads.get(stream)
+            && let Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) = line.read::<ThreadUpdate, ()>()
+        {
+            self.threads.insert(*stream, Some(thread.id));
+        }
+        Some((sent, line))
     }
 
     /// The next line but a reply, any reply before it kept.
@@ -440,7 +514,7 @@ impl Client {
     pub async fn follow_until(&mut self, thread: &mut Thread, until: impl Fn(&Thread) -> bool) {
         while !until(thread) {
             match self.message().await {
-                Some(DaemonMessage::Event { thread: id, event }) if id == thread.id => thread.apply(&event),
+                Some(Heard::Event { thread: id, event }) if id == thread.id => thread.apply(&event),
                 other => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
             }
         }
@@ -450,7 +524,7 @@ impl Client {
         let mut events = Vec::new();
         while !matches!(events.last(), Some(ThreadEvent::TurnCompleted { .. })) {
             match self.message().await {
-                Some(DaemonMessage::Event { thread: id, event }) if id == thread => events.push(event),
+                Some(Heard::Event { thread: id, event }) if id == thread => events.push(event),
                 other => panic!("expected an event of thread {thread:?}, got {other:?}"),
             }
         }

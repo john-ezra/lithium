@@ -26,7 +26,7 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
     let folder = text(folder).to_owned();
     let send_id = SendId::new().unwrap();
     let started =
-        client.call(request::Start { agent: Some("quiet".to_owned()), folder, worktree, first: None, send_id });
+        client.opened(request::Start { agent: Some("quiet".to_owned()), folder, worktree, first: None, send_id });
     started.await.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
 }
 

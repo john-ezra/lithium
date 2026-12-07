@@ -5,13 +5,13 @@ use lithium_client::comments::{Comment, MessageContext, QuotedLine, Rows, Sign};
 use lithium_client::daemons::Daemons;
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
-use lithium_client::link::{Disconnected, Heard, Listener, Transport};
+use lithium_client::link::{Disconnected, Heard, Listener, Opened, Transport};
 use lithium_client::machine::{Machine, Machines, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
-use lithium_protocol::{ClientLine, ClientMessage, SendId, Thread, ThreadId};
+use lithium_protocol::{ClientLine, ClientMessage, RequestId, SendId, Thread, ThreadId, ThreadUpdate};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -81,8 +81,9 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
     client.hear(Heard::Reconnected);
     let asked = client.sent.borrow().last().map(|line| line.id).unwrap();
-    let opened = lithium_testing::reply(asked, Ok(Thread::new(ThreadId(7), "test", PROJECT)));
-    client.hear(Heard::Said(Box::new(opened)));
+    client.hear(Heard::Said(Box::new(lithium_testing::reply(asked, Ok(())))));
+    let thread = Box::new(Thread::new(ThreadId(7), "test", PROJECT));
+    client.hear(Heard::Said(Box::new(lithium_testing::item(asked, 1, &ThreadUpdate::Snapshot { thread }))));
 
     let sent: Vec<ClientMessage> = client.sent.borrow().iter().map(|line| line.message.clone()).collect();
     let [
@@ -110,7 +111,7 @@ fn a_threads_draft_and_its_comments_outlast_the_app_until_sent() {
     let comment = Comment::new("src/lib.rs", "Changes", Rows { first: 1, last: 1 }, &[line], "Call it once").unwrap();
     let opened = || {
         let mut client = Client::new(Drafts::in_state(&folder.0));
-        client.daemons.follow(id, thread.clone());
+        client.daemons.follow(id, Opened { thread: thread.clone(), stream: RequestId(1) });
         client
     };
 

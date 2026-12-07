@@ -5,8 +5,8 @@
 //! The directory must be on a disk: the kernel counts no writes for a file in memory, such as on tmpfs.
 
 use lithium_protocol::{
-    Attachment, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Hello, Home, ItemKind, RequestId, SendId, Thread,
-    ThreadEvent, decode, encode, request,
+    Attachment, ClientLine, ClientMessage, DaemonLine, Hello, Home, ItemKind, RequestId, SendId, Streamed, Thread,
+    ThreadEvent, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{Agent, Agents, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFuture, TurnStart, serve};
 use std::collections::HashSet;
@@ -197,7 +197,11 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     let DaemonLine::Reply(started) = decode(&next().await?)? else {
         return Err(std::io::Error::other("the daemon did not start the thread"));
     };
-    let mut thread: Thread = started.read().map_err(|failure| std::io::Error::other(failure.message))?;
+    started.read::<()>().map_err(|failure| std::io::Error::other(failure.message))?;
+    let mut thread = match updated(&next().await?)? {
+        ThreadUpdate::Snapshot { thread } => *thread,
+        ThreadUpdate::Event { .. } => return Err(std::io::Error::other("the thread's stream began with an event")),
+    };
     let mut words = Words::new(7);
     for _ in 0..turns {
         let text = words.prose(40, 240);
@@ -212,22 +216,35 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
             })))
             .await?;
         loop {
-            match decode(&next().await?)? {
-                DaemonLine::Told(DaemonMessage::Event { event, .. }) => {
+            let line = next().await?;
+            if let DaemonLine::Reply(sent) = decode(&line)? {
+                sent.read::<()>().map_err(|failure| std::io::Error::other(failure.message))?;
+                continue;
+            }
+            match updated(&line)? {
+                ThreadUpdate::Event { event } => {
                     thread.apply(&event);
                     if matches!(event, ThreadEvent::TurnCompleted { .. }) {
                         break;
                     }
                 }
-                DaemonLine::Told(DaemonMessage::Snapshot { thread: snapshot }) => thread = *snapshot,
-                DaemonLine::Reply(sent) => {
-                    sent.read::<()>().map_err(|failure| std::io::Error::other(failure.message))?;
-                }
-                other => return Err(std::io::Error::other(format!("the daemon sent {other:?} mid-turn"))),
+                ThreadUpdate::Snapshot { thread: snapshot } => thread = *snapshot,
             }
         }
     }
     Ok(thread)
+}
+
+/// The update a line of the thread's stream carries.
+fn updated(line: &str) -> std::io::Result<ThreadUpdate> {
+    match decode(line)? {
+        DaemonLine::Stream { line, .. } => match line.read::<ThreadUpdate, ()>() {
+            Ok(Streamed::Item(update)) => Ok(update),
+            Ok(Streamed::End(end)) => Err(std::io::Error::other(format!("the thread's stream ended: {end:?}"))),
+            Err(failure) => Err(std::io::Error::other(failure.message)),
+        },
+        other => Err(std::io::Error::other(format!("the daemon sent {other:?} mid-turn"))),
+    }
 }
 
 struct Working {

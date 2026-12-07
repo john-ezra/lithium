@@ -14,10 +14,9 @@ use crate::{ClientMessage, DaemonMessage, ItemKind, Retitled, Thread, ThreadEven
 use serde::{Deserialize, Serialize};
 
 /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
-/// Answered with the thread, which the connection then follows. On a connection already following the thread, the
-/// answer replaces what it had, as a snapshot does. A `send_id` whose thread the daemon has, or is starting, is
-/// answered with that thread and starts nothing; one whose start was refused or whose thread was deleted starts afresh.
-/// A start that cannot make its `worktree` is refused and leaves nothing behind.
+/// Replied to once the thread is made, and then the thread's stream, as [`Open`]'s. A `send_id` whose thread the daemon
+/// has, or is starting, opens that thread's stream and starts nothing; one whose start was refused or whose thread was
+/// deleted starts afresh. A start that cannot make its `worktree` is refused and leaves nothing behind.
 ///
 /// In the folder [`DaemonMessage::Scratch`] names, the thread gets a new folder of its own there, named partly from
 /// `first`, the text the client will send it first, and never a worktree.
@@ -32,23 +31,18 @@ pub struct Start {
     pub send_id: SendId,
 }
 
-/// Answered as a start is. Refused on a connection that already follows the thread.
+/// The thread's stream: the thread as it stands, then each of its events, and the thread whole again under the next
+/// number wherever the connection fell too far behind its events to be sent them. It ends as deleted once the thread
+/// is. Refused where the daemon has no such thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub thread: ThreadId,
 }
 
-/// The connection follows the thread no longer. The thread's messages sent before the daemon read this may still be
-/// on their way, and all of them come before the answer to anything asked after it, so a client that opens the thread
-/// again begins from that answer. Does nothing for a thread the connection does not follow.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Leave {
-    pub thread: ThreadId,
-}
-
 /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end of
 /// the turn `reply` answered in, leaving `thread` as it was. `reply` is one of the agent's replies the thread shows,
-/// its own or one it was forked with; the turn must have ended. Answered as a start is, `send_id` included.
+/// its own or one it was forked with; the turn must have ended. Opens the new thread's stream as a start does,
+/// `send_id` included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fork {
     pub thread: ThreadId,
@@ -58,7 +52,7 @@ pub struct Fork {
 
 /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended whole,
 /// or of nothing where none has, that shows none of its items and is told, with its first message, what `thread` has
-/// done since. Answered as a start is, `send_id` included.
+/// done since. Opens the new thread's stream as a start does, `send_id` included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SideChat {
     pub thread: ThreadId,

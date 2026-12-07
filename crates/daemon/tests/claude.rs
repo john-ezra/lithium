@@ -8,9 +8,9 @@ use ItemKind::{
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, AccountChange, Answer, Attachment, Bytes, CommandList, DaemonLine, DaemonMessage, Item, ItemId,
-    ItemKind, ItemState, Limit, LimitReading, Limits, ModelList, OrganizeAction, Reply, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, TaskStatus, Thread, ThreadEvent, ThreadId, Todo, TodoState, Upload,
+    AcceptedAnswers, AccountChange, Answer, Attachment, Bytes, CommandList, DaemonLine, Item, ItemId, ItemKind,
+    ItemState, Limit, LimitReading, Limits, ModelList, OrganizeAction, Reply, Request, RuntimeMode, Selection, SendId,
+    Setting, Settings, Streamed, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadUpdate, Todo, TodoState, Upload,
     UsedPercent, Window,
 };
 use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts};
@@ -3236,8 +3236,10 @@ async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says
         let stopping = async {
             loop {
                 match client.said().await {
-                    Some(DaemonLine::Told(DaemonMessage::Event { event, .. })) => {
-                        thread.apply(&event);
+                    Some(DaemonLine::Stream { line, .. }) => {
+                        if let Ok(Streamed::Item(ThreadUpdate::Event { event })) = line.read::<ThreadUpdate, ()>() {
+                            thread.apply(&event);
+                        }
                         if thread.tasks[0].ended.is_some() {
                             return Ok::<(), String>(());
                         }

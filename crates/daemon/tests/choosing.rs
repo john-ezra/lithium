@@ -1,6 +1,6 @@
 mod client;
 
-use client::{Client, Run, SocketPath, temp_folder};
+use client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     DaemonMessage, ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId, ThreadEvent,
@@ -103,7 +103,9 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
         client.exchange_on(&mut thread, "First", Some(chosen.clone())).await;
         loop {
             match lister.message().await {
-                Some(DaemonMessage::Remembered { agent, remembered }) => break (agent, remembered.selection()),
+                Some(Heard::Told(DaemonMessage::Remembered { agent, remembered })) => {
+                    break (agent, remembered.selection());
+                }
                 Some(_) => continue,
                 None => panic!("the daemon closed the list"),
             }
@@ -115,7 +117,9 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
         let mut client = Client::join(&path.0).await;
         client.send(request::List {}).await;
         match client.message().await {
-            Some(DaemonMessage::List { remembered, .. }) => remembered.get("test").map(RememberedChoice::selection),
+            Some(Heard::Told(DaemonMessage::List { remembered, .. })) => {
+                remembered.get("test").map(RememberedChoice::selection)
+            }
             other => panic!("the daemon did not list its threads: {other:?}"),
         }
     });

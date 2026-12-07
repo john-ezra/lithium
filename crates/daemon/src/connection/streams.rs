@@ -1,5 +1,5 @@
-use super::{Connection, Replying};
-use lithium_protocol::{DaemonLine, Ended, Failure, RequestId, Streamed, Streamer, Subscription};
+use super::Connection;
+use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, RequestId, Streamed, Streamer};
 use serde::Serialize;
 use std::convert::Infallible;
 use tokio::sync::{mpsc, oneshot};
@@ -18,27 +18,22 @@ impl<I: Send + 'static, O: Send + 'static> Source<I, O> for mpsc::UnboundedRecei
 }
 
 impl<W> Connection<'_, W> {
-    /// Replied to at once, and on success followed by the stream that `source` feeds, which ends as it says or as the
-    /// client leaves it. Its lines go through the outbox, so they come after the reply.
-    pub(super) fn open_stream<S: Subscription>(
+    /// The reply, and on success the stream that `source` feeds after it, which ends as it says or as the client leaves
+    /// it. Its lines go through the outbox, so they come after the reply.
+    pub(super) fn open_stream<I: Serialize + Send + 'static, O: Serialize + Send + 'static>(
         &mut self,
-        request: RequestId,
-        asked: &S,
-        source: Result<impl Source<S::Item, S::Outcome>, Failure>,
-    ) -> Replying
-    where
-        S::Item: Send + 'static,
-        S::Outcome: Send + 'static,
-    {
-        let reply = asked.replier(request);
+        reply: Replier<()>,
+        streamer: Streamer<I, O>,
+        source: Result<impl Source<I, O>, Failure>,
+    ) -> Replied {
         let source = match source {
             Ok(source) => source,
-            Err(failure) => return Replying::Now(reply.reply(Err(failure))),
+            Err(failure) => return reply.reply(Err(failure)),
         };
         let (leaving, left) = oneshot::channel();
-        self.streams.insert(request, leaving);
-        self.streaming.spawn(forward(asked.streamer(request), source, left, self.outbox.clone()));
-        Replying::Now(reply.reply(Ok(())))
+        self.streams.insert(streamer.stream(), leaving);
+        self.streaming.spawn(forward(streamer, source, left, self.outbox.clone()));
+        reply.reply(Ok(()))
     }
 
     /// The stream ends as left, after what it has already handed on.

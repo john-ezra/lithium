@@ -9,14 +9,14 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
-use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Transport};
+use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Opened, Transport};
 use lithium_client::machine::{Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Failure, Item,
-    ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, Replied, RequestId, SendId, Thread,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    AcceptedAnswers, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Ended, Failure,
+    Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, Replied, RequestId, SendId, Thread,
+    ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -51,11 +51,61 @@ pub(crate) fn besides_visits(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Seen(request::Seen { .. }))).collect()
 }
 
+/// Besides the leaving of a thread's stream.
 pub(crate) fn besides_leaving(sent: &[ClientMessage]) -> Vec<ClientMessage> {
-    unnamed(sent)
-        .into_iter()
-        .filter(|message| !matches!(message, ClientMessage::Leave(request::Leave { .. })))
-        .collect()
+    let of_thread = |stream: &RequestId| THREADS_OPENED.with_borrow(|opened| opened.contains(stream));
+    let leaving = |message: &ClientMessage| matches!(message, ClientMessage::LeaveStream(request::LeaveStream { stream }) if of_thread(stream));
+    unnamed(sent).into_iter().filter(|message| !leaving(message)).collect()
+}
+
+fn opens_a_thread(asked: &ClientMessage) -> bool {
+    matches!(
+        asked,
+        ClientMessage::Open(_) | ClientMessage::Start(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_)
+    )
+}
+
+/// The app starting on the thread, as the link opened it, on a stream of its own: no request the app sends is
+/// numbered as high.
+pub(crate) fn thread_page(thread: Thread) -> StartPage {
+    let stream = RequestId(SHOWN_NEXT.get());
+    SHOWN_NEXT.set(stream.0 - 1);
+    StartPage::Thread(Box::new(Opened { thread, stream }))
+}
+
+/// Of an app, the stream each thread was last opened on, as its snapshot came, which what a test says of the thread is
+/// sent on.
+#[derive(Clone, Default)]
+struct ThreadStreams(Rc<RefCell<HashMap<(Machine, ThreadId), RequestId>>>);
+
+impl ThreadStreams {
+    fn opened_on(&self, machine: Machine, thread: ThreadId, stream: RequestId) {
+        self.0.borrow_mut().insert((machine, thread), stream);
+        THREADS_OPENED.with_borrow_mut(|opened| opened.insert(stream));
+    }
+
+    fn of(&self, machine: Machine, thread: ThreadId) -> Option<RequestId> {
+        self.0.borrow().get(&(machine, thread)).copied()
+    }
+
+    fn gone(&self, machine: Machine, thread: ThreadId) {
+        self.0.borrow_mut().remove(&(machine, thread));
+    }
+
+    /// A connection that ends carries no stream.
+    fn dropped(&self, machine: Machine) {
+        self.0.borrow_mut().retain(|(on, _), _| *on != machine);
+    }
+
+    fn last_built() -> Self {
+        LAST_BUILT.with_borrow(Clone::clone)
+    }
+}
+
+/// That the app last built ends the stream the thread was last opened on.
+pub(crate) fn leaving(thread: ThreadId) -> ClientMessage {
+    let stream = ThreadStreams::last_built().of(Machine::HERE, thread).expect("the thread was never opened");
+    ClientMessage::LeaveStream(request::LeaveStream { stream })
 }
 
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
@@ -156,7 +206,7 @@ pub(crate) fn earlier() -> Thread {
 }
 
 pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    starting(width, height, StartPage::Thread(Box::new(thread)))
+    starting(width, height, thread_page(thread))
 }
 
 pub(crate) fn starting(width: u16, height: u16, start: StartPage) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
@@ -206,9 +256,12 @@ fn built(
 ) -> TestApp {
     let app = TestApp::with_options(width, height, app_options());
     FOLLOWINGS.with_borrow_mut(Vec::clear);
-    NUMBERED.with_borrow_mut(HashMap::clear);
     LINES.with_borrow_mut(Vec::clear);
     UNANSWERED.with_borrow_mut(Vec::clear);
+    let shown = match &start {
+        StartPage::Thread(opened) => Some((opened.thread.id, opened.stream)),
+        _ => None,
+    };
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
     let notifications = Notifications::kept_nowhere(Box::new(RecordingNotifier));
     let home = Some("/home/someone".to_owned());
@@ -236,6 +289,10 @@ fn built(
         Box::new(Sent(Box::new(sent))),
         inbox,
     );
+    if let Some((thread, stream)) = shown {
+        ThreadStreams::last_built().opened_on(on, thread, stream);
+        NUMBERED.with_borrow_mut(|numbered| numbered.insert(stream, 1));
+    }
     app
 }
 
@@ -254,6 +311,8 @@ pub(crate) struct FromMachine<M> {
 pub(crate) struct Replying {
     to: Arc<dyn Fn(&ClientMessage) -> bool + Send + Sync>,
     replied: Replied,
+    /// The thread whose stream the request opened, its first item.
+    opens: Option<Box<Thread>>,
 }
 
 pub(crate) fn replying<T: Serialize>(
@@ -261,7 +320,7 @@ pub(crate) fn replying<T: Serialize>(
     result: Result<T, Failure>,
 ) -> Replying {
     let DaemonLine::Reply(replied) = lithium_testing::reply(RequestId(0), result) else { unreachable!() };
-    Replying { to: Arc::new(to), replied }
+    Replying { to: Arc::new(to), replied, opens: None }
 }
 
 /// The models the agent offers.
@@ -270,17 +329,9 @@ pub(crate) fn models_offered(agent: &str, listed: ModelList) -> Replying {
     replying(move |asked| matches!(asked, ClientMessage::Models(asked) if asked.agent == agent), Ok(listed))
 }
 
-/// The thread a start, an open, a fork, or a side chat asked for.
+/// The thread a start, an open, a fork, or a side chat asked for: its stream opens with it.
 pub(crate) fn thread_given(thread: Thread) -> Replying {
-    replying(
-        |asked| {
-            matches!(
-                asked,
-                ClientMessage::Open(_) | ClientMessage::Start(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_)
-            )
-        },
-        Ok(thread),
-    )
+    Replying { opens: Some(Box::new(thread)), ..replying(opens_a_thread, Ok(())) }
 }
 
 /// Of a thread or a project asked for or changed, or an account changed.
@@ -308,9 +359,54 @@ pub(crate) fn refusing(reason: impl Into<String>) -> Replying {
     replying::<()>(to, Err(Failure::refused(reason)))
 }
 
-fn replied(machine: Machine, Replying { to, mut replied }: Replying) -> DaemonLine {
-    replied.request = oldest(machine, &*to).unwrap_or(RequestId(0));
-    DaemonLine::Reply(replied)
+fn replied(
+    machine: Machine,
+    Replying { to, mut replied, opens }: Replying,
+    streams: &ThreadStreams,
+) -> Vec<DaemonLine> {
+    let request = oldest(machine, &*to);
+    replied.request = request.unwrap_or(RequestId(0));
+    let mut lines = vec![DaemonLine::Reply(replied)];
+    if let (Some(stream), Some(thread)) = (request, opens) {
+        streams.opened_on(machine, thread.id, stream);
+        lines.push(streamed(stream, &ThreadUpdate::Snapshot { thread }));
+    }
+    lines
+}
+
+/// What the stand-in daemon says of a thread, on the stream it was last opened on, of this machine's daemon or, as
+/// [`FromMachine`], another's. Nothing is said of a thread no stream was opened on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ThreadSaid {
+    Event {
+        thread: ThreadId,
+        event: Box<ThreadEvent>,
+    },
+    /// The thread whole, as a connection that fell behind its events is sent it.
+    Snapshot(Box<Thread>),
+    /// Deleted, which ends its stream.
+    Gone(ThreadId),
+}
+
+/// As this machine's daemon sends it to the app last built, of a thread opened.
+pub(crate) fn said_of_thread(said: ThreadSaid) -> DaemonLine {
+    thread_line(Machine::HERE, &said, &ThreadStreams::last_built()).expect("no stream was opened of the thread")
+}
+
+fn thread_line(machine: Machine, said: &ThreadSaid, streams: &ThreadStreams) -> Option<DaemonLine> {
+    let thread = match said {
+        ThreadSaid::Event { thread, .. } | ThreadSaid::Gone(thread) => *thread,
+        ThreadSaid::Snapshot(snapshot) => snapshot.id,
+    };
+    let stream = streams.of(machine, thread)?;
+    Some(match said {
+        ThreadSaid::Event { event, .. } => streamed(stream, &ThreadUpdate::Event { event: (**event).clone() }),
+        ThreadSaid::Snapshot(thread) => streamed(stream, &ThreadUpdate::Snapshot { thread: thread.clone() }),
+        ThreadSaid::Gone(_) => {
+            streams.gone(machine, thread);
+            lithium_testing::end(stream, Ended::<()>::Deleted)
+        }
+    })
 }
 
 /// Of the requests still unanswered on the machine, the oldest that `is` says is the one, which is then answered.
@@ -350,13 +446,31 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     app.on_message(move |cx, FromMachine { machine, said: message }: &FromMachine<DaemonMessage>| {
         said(cx.app(), *machine, Heard::Said(Box::new(DaemonLine::told(message.clone()))));
     });
-    let said = hear(inbox);
+    let streams = ThreadStreams::default();
+    LAST_BUILT.set(streams.clone());
+    let (said, of) = (hear(inbox), streams.clone());
     app.on_message(move |cx, reply: &Replying| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(replied(Machine::HERE, reply.clone()))));
+        for line in replied(Machine::HERE, reply.clone(), &of) {
+            said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
+        }
     });
-    let said = hear(inbox);
+    let (said, of) = (hear(inbox), streams.clone());
     app.on_message(move |cx, FromMachine { machine, said: reply }: &FromMachine<Replying>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(replied(*machine, reply.clone()))));
+        for line in replied(*machine, reply.clone(), &of) {
+            said(cx.app(), *machine, Heard::Said(Box::new(line)));
+        }
+    });
+    let (said, of) = (hear(inbox), streams.clone());
+    app.on_message(move |cx, of_thread: &ThreadSaid| {
+        if let Some(line) = thread_line(Machine::HERE, of_thread, &of) {
+            said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
+        }
+    });
+    let (said, of) = (hear(inbox), streams.clone());
+    app.on_message(move |cx, FromMachine { machine, said: of_thread }: &FromMachine<ThreadSaid>| {
+        if let Some(line) = thread_line(*machine, of_thread, &of) {
+            said(cx.app(), *machine, Heard::Said(Box::new(line)));
+        }
     });
     let said = hear(inbox);
     app.on_message(move |cx, line: &DaemonLine| said(cx.app(), Machine::HERE, Heard::Said(Box::new(line.clone()))));
@@ -364,14 +478,16 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     app.on_message(move |cx, FromMachine { machine, said: line }: &FromMachine<DaemonLine>| {
         said(cx.app(), *machine, Heard::Said(Box::new(line.clone())));
     });
-    let dropped = hear(inbox);
+    let (dropped, of) = (hear(inbox), streams.clone());
     app.on_message(move |cx, disconnected: &Disconnected| {
         unanswered_dropped(Machine::HERE);
+        of.dropped(Machine::HERE);
         dropped(cx.app(), Machine::HERE, Heard::Dropped(disconnected.clone()));
     });
     let dropped = hear(inbox);
     app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<Disconnected>| {
         unanswered_dropped(*machine);
+        streams.dropped(*machine);
         dropped(cx.app(), *machine, Heard::Dropped(said.clone()));
     });
     let back = hear(inbox);
@@ -460,10 +576,15 @@ thread_local! {
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, RequestId)>> = const { RefCell::new(Vec::new()) };
     static FOLLOWINGS: RefCell<Vec<RequestId>> = const { RefCell::new(Vec::new()) };
-    /// Of each stream a test sent items of, the number of the last.
+    /// Of each stream a test sent items of, the number of the last. Kept as another app is built, as no two apps have a
+    /// stream in common.
     static NUMBERED: RefCell<HashMap<RequestId, u64>> = RefCell::new(HashMap::new());
     /// Every line the app last built sent, with the id its answers carry.
     static LINES: RefCell<Vec<(Machine, RequestId, ClientMessage)>> = const { RefCell::new(Vec::new()) };
+    static LAST_BUILT: RefCell<ThreadStreams> = RefCell::new(ThreadStreams::default());
+    /// Every stream a thread was opened on.
+    static THREADS_OPENED: RefCell<std::collections::HashSet<RequestId>> = RefCell::new(Default::default());
+    static SHOWN_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
     /// Of [`LINES`], those the stand-in daemon has yet to answer.
     static UNANSWERED: RefCell<Vec<(Machine, RequestId, ClientMessage)>> = const { RefCell::new(Vec::new()) };
 }
@@ -550,11 +671,15 @@ pub(crate) fn dropped() -> Disconnected {
     Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }
 }
 
-pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {
-    DaemonMessage::Event { thread: THREAD, event }
+pub(crate) fn event(event: ThreadEvent) -> ThreadSaid {
+    event_of(THREAD, event)
 }
 
-pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
+pub(crate) fn event_of(thread: ThreadId, event: ThreadEvent) -> ThreadSaid {
+    ThreadSaid::Event { thread, event: Box::new(event) }
+}
+
+pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
     event(ThreadEvent::MessageWaiting {
         item: ItemId(id),
         text: text.to_owned(),
@@ -566,7 +691,7 @@ pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
     })
 }
 
-pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
+pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> ThreadSaid {
     event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None })
 }
 
@@ -630,7 +755,7 @@ pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<V
     (app, sent)
 }
 
-pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> DaemonMessage {
+pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> ThreadSaid {
     event(ThreadEvent::Asked {
         item: ItemId(item),
         text: text.to_owned(),
@@ -693,7 +818,7 @@ pub(crate) fn questioned(
     (app, sent)
 }
 
-pub(crate) fn attached(item: u64, attachment: Attachment) -> DaemonMessage {
+pub(crate) fn attached(item: u64, attachment: Attachment) -> ThreadSaid {
     event(ThreadEvent::AttachmentAdded { item: ItemId(item), attachment })
 }
 

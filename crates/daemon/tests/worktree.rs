@@ -4,10 +4,10 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
+use client::{Client, HUNG, Heard, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
 use lithium_protocol::{
-    DaemonMessage, Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary,
-    UncommittedCounts, Writer, request,
+    Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, Writer,
+    request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
@@ -45,7 +45,7 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
         first: None,
         send_id: SendId::new().unwrap(),
     };
-    client.call(asked).await.map_err(|failure| failure.message)
+    client.opened(asked).await.map_err(|failure| failure.message)
 }
 
 async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&str>) -> Thread {
@@ -73,7 +73,7 @@ async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<
     while thread.head != head {
         assert!(std::time::Instant::now() < hung, "the folder of thread {:?} never stood at {head:?}", thread.id);
         match tokio::time::timeout(Duration::from_secs(1), client.message()).await {
-            Ok(Some(DaemonMessage::Event { thread: id, event })) if id == thread.id => thread.apply(&event),
+            Ok(Some(Heard::Event { thread: id, event })) if id == thread.id => thread.apply(&event),
             Ok(other) => panic!("expected an event of thread {:?}, got {other:?}", thread.id),
             Err(_) => _ = client.send(request::Look { thread: thread.id }).await,
         }
@@ -616,7 +616,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
             send_id: SendId::new().unwrap(),
         })
         .await;
-    let mut thread: Thread = client.reply(started).await.read().expect("the daemon did not start the thread");
+    let mut thread = client.first_of(started).await.expect("the daemon did not start the thread");
 
     assert_eq!(thread.folder, text(&worktrees(&path, "project").join("feat-here")));
     let repository = git(Path::new(&thread.folder), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -857,7 +857,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     client.events_until_turn_completes(followed.id).await;
 
     std::fs::write(&release, "").unwrap();
-    let thread: Thread = client.reply(started).await.read().expect("the start was not answered");
+    let thread = client.first_of(started).await.expect("the start was not answered");
     assert!(thread.worktree);
 }
 
@@ -1018,7 +1018,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
                 send_id: SendId::new().unwrap(),
             })
             .await;
-        client.reply(started).await.read::<Thread>()
+        client.first_of(started).await
     });
 
     // SAFETY: kill takes integers, and the daemon is this test's child, unreaped.
@@ -1072,7 +1072,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             send_id: SendId::new().unwrap(),
         })
         .await;
-    let reason = client.reply(started).await.read::<Thread>().expect_err("the daemon started the thread").message;
+    let reason = client.first_of(started).await.expect_err("the daemon started the thread").message;
     // Every `git` of the refused start, which took away what it made before it was refused, ran by now.
     let of_the_making = std::fs::read_to_string(&seen).unwrap().lines().count();
     let started = client
@@ -1084,7 +1084,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             send_id: SendId::new().unwrap(),
         })
         .await;
-    let mut thread: Thread = client.reply(started).await.read().expect("the daemon did not start the thread");
+    let mut thread = client.first_of(started).await.expect("the daemon did not start the thread");
     until_on_asking(&mut client, &mut thread, branch("main")).await;
 
     assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");

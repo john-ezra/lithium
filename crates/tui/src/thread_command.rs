@@ -2,7 +2,7 @@
 
 use lithium_client::data::runs::{Run, RunStatus, is_message};
 use lithium_client::data::{ItemId, ItemKind, SendId, Thread, ThreadId};
-use lithium_client::link::{Followed, Link};
+use lithium_client::link::{Followed, Link, Opened};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Read;
@@ -119,25 +119,26 @@ fn read_message(given: String) -> Result<String, String> {
     Ok(message)
 }
 
-async fn opened((path, on): Daemon<'_>, id: ThreadId) -> Result<(Link, Thread), String> {
+async fn open((path, on): Daemon<'_>, id: ThreadId) -> Result<(Link, Opened), String> {
     let link = match on {
         Some(on) => Link::connect_on(path, on).await,
         None => Link::connect(path).await,
     };
     let mut link = link.map_err(|error| error.to_string())?;
-    let thread = link.open(id).await.map_err(|error| error.to_string())?;
-    Ok((link, thread))
+    let opened = link.open(id).await.map_err(|error| error.to_string())?;
+    Ok((link, opened))
 }
 
-async fn follow(link: &mut Link, thread: &mut Thread) -> Result<Followed, String> {
-    match link.follow(thread).await.map_err(|error| error.to_string())? {
-        Followed::Gone => Err(format!("Thread {} was deleted.", thread.id.0)),
+async fn follow(link: &mut Link, opened: &mut Opened) -> Result<Followed, String> {
+    match link.follow(opened).await.map_err(|error| error.to_string())? {
+        Followed::Gone => Err(format!("Thread {} was deleted.", opened.thread.id.0)),
         followed => Ok(followed),
     }
 }
 
 async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: bool) -> Result<Outcome, String> {
-    let (mut link, mut thread) = opened(daemon, id).await?;
+    let (mut link, mut opened) = open(daemon, id).await?;
+    let thread = &opened.thread;
     // Work already under way when the message is sent is not its to wait for.
     let follows_wakes = wait && thread.settled();
     // Held messages do not count: a message sent while none runs goes ahead of them.
@@ -145,10 +146,10 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
     link.send_message(id, text, send_id).await.map_err(|error| error.to_string())?;
     let run = loop {
-        if let Some(run) = run_of(&thread, send_id) {
+        if let Some(run) = run_of(&opened.thread, send_id) {
             break run;
         }
-        if let Followed::NotKept { send_id: kept, reason } = follow(&mut link, &mut thread).await?
+        if let Followed::NotKept { send_id: kept, reason } = follow(&mut link, &mut opened).await?
             && kept == send_id
         {
             return Err(reason);
@@ -156,7 +157,7 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     };
     if !wait {
         if json {
-            let status = run_named(&thread, run).map_or("cancelled", |run| run.status.name());
+            let status = run_named(&opened.thread, run).map_or("cancelled", |run| run.status.name());
             let delivery = if queued { "queued" } else { "started" };
             let said =
                 json!({"threadId": id.0, "messageId": run.0, "runId": run.0, "status": status, "delivery": delivery});
@@ -164,7 +165,7 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
         }
         return Ok(Outcome::printed(if queued { "Queued." } else { "Sent." }.to_owned()));
     }
-    finish(&mut link, &mut thread, run, follows_wakes, json).await
+    finish(&mut link, &mut opened, run, follows_wakes, json).await
 }
 
 fn run_of(thread: &Thread, send_id: SendId) -> Option<ItemId> {
@@ -184,17 +185,18 @@ enum WaitOutcome {
 
 async fn finish(
     link: &mut Link,
-    thread: &mut Thread,
+    opened: &mut Opened,
     run: ItemId,
     follows_wakes: bool,
     json: bool,
 ) -> Result<Outcome, String> {
     let waited = loop {
-        if let Some(waited) = waited(thread, run, follows_wakes) {
+        if let Some(waited) = waited(&opened.thread, run, follows_wakes) {
             break waited;
         }
-        follow(link, thread).await?;
+        follow(link, opened).await?;
     };
+    let thread = &opened.thread;
     let id = thread.id;
     let (ended, status) = match waited {
         WaitOutcome::Ended(ended, status) => (ended, status),
@@ -258,7 +260,7 @@ fn last_of(thread: &Thread, run: ItemId, kind: ItemKind) -> Option<String> {
 }
 
 async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Result<Outcome, String> {
-    let (_link, thread) = opened(daemon, id).await?;
+    let (_link, Opened { thread, .. }) = open(daemon, id).await?;
     let runs = thread.runs();
     let run_of = |at: usize| runs.iter().find(|run| run.items.contains(&at)).map(|run| run.id.0);
     let positions: Vec<usize> = (0..thread.items.len()).filter(|&at| is_message(thread.items[at].kind)).collect();
@@ -351,7 +353,8 @@ mod tests {
             let folder = folder.into_os_string().into_string().unwrap();
             let start =
                 request::Start { agent: None, folder, worktree: None, first: None, send_id: SendId::new().unwrap() };
-            link.call(start).await.unwrap().id
+            link.call(start).await.unwrap();
+            link.list().await.unwrap().1[0].id
         });
         let send = |message: &str| ThreadCommand::Send { thread, message: message.to_owned(), wait: true, json: false };
 

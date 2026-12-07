@@ -1276,8 +1276,8 @@ fn linear_answer(body: &Value) -> Value {
 async fn linear_ask(client: &mut Client, ask: LinearAsk) -> (LinearAnswer, String) {
     let request = client.send(request::Linear { ask }).await;
     loop {
-        let line = client.line().await.expect("the daemon closed the connection");
-        if let lithium_protocol::DaemonLine::Reply(replied) = lithium_protocol::decode(&line).unwrap()
+        let (line, said) = client.line_as_sent().await.expect("the daemon closed the connection");
+        if let lithium_protocol::DaemonLine::Reply(replied) = said
             && replied.request == request
         {
             return (replied.read().expect("Linear was not answered"), line);
