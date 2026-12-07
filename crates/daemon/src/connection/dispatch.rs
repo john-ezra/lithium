@@ -7,7 +7,8 @@ use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, Replies, RequestId, Streamed, Subscription,
+    At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, PullRequestAct, Replies, RequestId, Source,
+    Streamed, Subscription,
 };
 use std::io;
 use std::path::Path;
@@ -168,19 +169,21 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     // A message sent again after a dropped link is answered as before, at the thread as it stands, and
                     // starts nothing.
                     let Some(taken) = sent else { return Ok(thread.at()) };
-                    if let Some(selection) = &selection {
-                        daemon.remembered().remember(&thread.runs_on().0, selection);
-                    }
-                    daemon.projects().touch(thread.project());
-                    crate::naming::title_first(daemon, &thread, send_id);
-                    Ok(taken.at)
+                    let listed =
+                        |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
+                    let remembered = selection
+                        .as_ref()
+                        .and_then(|selection| daemon.remembered().remember(&thread.runs_on().0, selection));
+                    let touched = daemon.projects().touch(thread.project());
+                    let titling = crate::naming::title_first(daemon, &thread, send_id);
+                    Ok(taken.at.and(listed(remembered)).and(listed(touched)).and(titling))
                 });
                 Replying::Now(reply.reply(done(sent.map_err(Failure::failed).map(|at| ((), at)))))
             }
             ClientMessage::SendNow(asked) => {
                 let reply = asked.replier(request);
                 let request::SendNow { thread, item, turn } = asked;
-                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.send_now(item, turn)))))
+                Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.send_now(item, turn))))
             }
             ClientMessage::EditWaiting(asked) => {
                 let reply = asked.replier(request);
@@ -242,7 +245,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     .writes(&agent)
                     .then(|| daemon.remembered().set_writer(asked.writer, daemon.agents()));
                 let set = set.ok_or_else(|| Failure::refused(format!("{agent} does not write")));
-                Replying::Now(reply.reply(set))
+                Replying::Now(reply.reply(set.map(drop)))
             }
             ClientMessage::SetDefaultMode(asked) => {
                 daemon.remembered().set_default_mode(asked.mode);
@@ -436,14 +439,18 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::PullRequestAct { thread: id, host, repository, number, act } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
                 };
                 let Some(target) = Target::of(&host, &repository, number) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::refused(pull_requests::unnamed(&repository))))));
+                    let unnamed = Failure::refused(pull_requests::unnamed(&repository));
+                    return Ok(Replying::Now(reply.reply((Err(unnamed), At::default()))));
                 };
                 let daemon = daemon.clone();
                 Replying::run(reply, async move {
-                    pull_requests::act(&daemon, &thread, &target, act).await.map_err(Failure::failed)
+                    // Only a watch changes the thread now; the rest is GitHub's, which the thread hears of later.
+                    let watch = matches!(act, PullRequestAct::Watch { .. });
+                    let acted = pull_requests::act(&daemon, &thread, &target, act).await.map_err(Failure::failed);
+                    (acted, if watch { thread.at() } else { At::default() })
                 })
             }
         })

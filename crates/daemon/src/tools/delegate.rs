@@ -202,7 +202,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         };
         match task.machine {
             Some(_) => remote::cancel(caller.daemon.machines.clone(), parent, &task, reason),
-            None => delegation::cancel(&caller.daemon, &parent, &task),
+            None => drop(delegation::cancel(&caller.daemon, &parent, &task)),
         }
         let status = task.ended.as_ref().map_or("cancel_requested", |ended| status_name(ended.status));
         Ok(json!({"taskId": id, "status": status}))

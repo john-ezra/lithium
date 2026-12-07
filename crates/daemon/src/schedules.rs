@@ -198,17 +198,21 @@ impl Schedules {
         })
     }
 
-    pub(crate) fn forget_thread(&self, thread: ThreadId) {
+    /// The number of the change, where there was one.
+    pub(crate) fn forget_thread(&self, thread: ThreadId) -> Option<u64> {
         if !self.lock().tasks.iter().any(|kept| kept.task.thread == Some(thread)) {
-            return;
+            return None;
         }
-        let forgotten = self.change(|held| {
+        let forgotten = self.change_counted(|held| {
             held.tasks.retain(|kept| kept.task.thread != Some(thread));
             Ok(())
         });
-        if let Err(error) = forgotten {
-            eprintln!("lithiumd: the scheduled tasks of a deleted thread cannot be removed: {error}");
-        }
+        forgotten
+            .map(|((), count)| count)
+            .inspect_err(|error| {
+                eprintln!("lithiumd: the scheduled tasks of a deleted thread cannot be removed: {error}");
+            })
+            .ok()
     }
 
     pub(crate) fn move_threads(&self, threads: &[ThreadId], project: ProjectId) -> Result<(), String> {
@@ -231,14 +235,26 @@ impl Schedules {
 
     /// Where `change` refuses or the file cannot keep the tasks, nothing changes.
     fn change<T>(&self, change: impl FnOnce(&mut SchedulesFile) -> Result<T, String>) -> Result<T, String> {
+        self.change_counted(change).map(|(outcome, _)| outcome)
+    }
+
+    /// With the change's number, counted under the lock it is made under.
+    fn change_counted<T>(
+        &self,
+        change: impl FnOnce(&mut SchedulesFile) -> Result<T, String>,
+    ) -> Result<(T, u64), String> {
         let mut held = self.lock();
         let mut changed = held.clone();
         let outcome = change(&mut changed)?;
         self.write(&changed).map_err(|error| format!("the daemon cannot keep the scheduled tasks: {error}"))?;
         *held = changed;
-        self.changed.send_modify(|count| *count += 1);
+        let mut count = 0;
+        self.changed.send_modify(|counted| {
+            *counted += 1;
+            count = *counted;
+        });
         drop(held);
-        Ok(outcome)
+        Ok((outcome, count))
     }
 
     fn change_kept(&self, id: ScheduleId, change: impl FnOnce(&mut StoredTask) -> bool) -> Result<bool, String> {

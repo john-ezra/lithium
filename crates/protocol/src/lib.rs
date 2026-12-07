@@ -195,7 +195,6 @@ requests! {
     // Each changes what a stream carries, and its reply says where the change took effect.
     committed {
         Send => (),
-        SendNow => (),
         EditWaiting => (),
         RemoveWaiting => (),
         Interrupt => (),
@@ -209,8 +208,10 @@ requests! {
         MarkUnread => (),
         Organize => (),
         RegenerateTitle => Retitled,
+        PullRequestAct => PullRequestActOutcome,
     }
     replied {
+        SendNow => (),
         StopSubagent => (),
         Worktree => Option<RemovableWorktree>,
         Look => (),
@@ -223,7 +224,6 @@ requests! {
         Diff => Diff,
         PullRequest => PullRequestDetail,
         PullRequestDiff => DiffPage,
-        PullRequestAct => PullRequestActOutcome,
         Content => String,
         File => String,
         CloseTerminal => (),

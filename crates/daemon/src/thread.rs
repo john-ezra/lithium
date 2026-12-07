@@ -346,10 +346,10 @@ impl Thread {
             (added, state.log.at())
         };
         self.wake_answering();
-        Ok(Some(match steer {
-            Some(turn) => self.send_now(added, turn),
-            None => at,
-        }))
+        if let Some(turn) = steer {
+            self.send_now(added, turn);
+        }
+        Ok(Some(at))
     }
 
     pub fn resume(&self) -> At {
@@ -579,10 +579,10 @@ impl Thread {
         state.log.at()
     }
 
-    pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) -> At {
+    /// Changes nothing now: the agent's turn takes the message up later, if at all.
+    pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) {
         let state = self.record.peek();
         state.turn.send_now(&state.log, message, turn);
-        state.log.at()
     }
 
     pub fn hold_waiting(&self) {

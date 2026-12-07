@@ -22,7 +22,8 @@ use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMe
 use crate::writer::Writer;
 use lithium_protocol::{
     At, DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction,
-    ProjectId, RemovableWorktree, Selection, SendId, Task, ThreadEvent, ThreadId, ThreadNotLoaded, ThreadSummary,
+    ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId, ThreadNotLoaded,
+    ThreadSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -969,7 +970,10 @@ impl Daemon {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         let at = thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
-        self.schedules.forget_thread(id);
+        let at = match self.schedules.forget_thread(id) {
+            Some(count) => at.and(At::of(Source::Schedules, count)),
+            None => at,
+        };
         let forgetting = served.as_ref().map(|served| {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
             (served.checkpoints.clone(), [Some(thread.folder()), repository])

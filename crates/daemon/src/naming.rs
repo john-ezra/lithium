@@ -51,14 +51,16 @@ pub(crate) struct ConversationMessage {
     pub(crate) attachments: Vec<Attachment>,
 }
 
-pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) {
+/// Returns where the thread showed it begun, if it was; the title comes later.
+pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) -> At {
     let writer = daemon.writer();
     if !writer.can_write() {
-        return;
+        return At::default();
     }
-    let Some(titling) = thread.titling().begin(send_id) else { return };
+    let Some((titling, at)) = thread.titling().begin(send_id) else { return At::default() };
     let (daemon, thread) = (Arc::clone(daemon), Arc::clone(thread));
     tokio::spawn(async move { title(&daemon, &thread, &writer, titling).await });
+    at
 }
 
 /// What the provider's title came to.
