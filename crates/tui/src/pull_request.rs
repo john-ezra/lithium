@@ -17,6 +17,7 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -26,7 +27,7 @@ use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
 use lithium_protocol::{
     Action, CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, ThreadEvent, Verdict, checks_standing,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -1281,30 +1282,6 @@ impl CompanionPane for PullRequestPane {
         pointed
     }
 
-    /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
-    /// or stop the watch by how the thread holds it.
-    fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut companions::PaneSurroundings) -> bool {
-        match event {
-            ThreadEvent::PullRequestSynced { host, repository, number, snapshot }
-                if PullRequestId::named(host, repository, *number) == self.id =>
-            {
-                self.synced(app, snapshot, around);
-                true
-            }
-            ThreadEvent::PullRequestFound { found: Some(found) }
-                if let Some(snapshot) = &found.snapshot
-                    && PullRequestId::of(found) == self.id =>
-            {
-                self.synced(app, snapshot, around);
-                true
-            }
-            ThreadEvent::PullRequestWatched { host, repository, number, .. } => {
-                PullRequestId::named(host, repository, *number) == self.id
-            }
-            _ => false,
-        }
-    }
-
     /// Its bar names it as the details do, and says how it stands as last read.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let theme = app.theme();
@@ -1359,11 +1336,39 @@ impl CompanionPane for PullRequestPane {
 }
 
 impl Feature for PullRequestPane {
+    /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
+    /// or stop the watch by how the thread holds it. A pull request both linked and found on the branch is read apart
+    /// in each, so only the one that changed is compared.
+    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let &Change::Thread { at, change } = change else { return false };
+        let thread = {
+            let model = cx.model();
+            if model.shown() != Some(at) {
+                return false;
+            }
+            if let ThreadChange::PullRequestWatched(number) = change {
+                return number == self.id.number();
+            }
+            model.thread(at)
+        };
+        let Some(thread) = thread else { return false };
+        let held = match change {
+            ThreadChange::PullRequestSynced(number) if number == self.id.number() => {
+                thread.pull_requests.iter().find(|link| self.id.names(link))
+            }
+            ThreadChange::BranchPullRequest => thread.branch_pull_request.as_ref().filter(|link| self.id.names(link)),
+            _ => return false,
+        };
+        let Some(snapshot) = held.and_then(|link| link.snapshot.as_ref()) else { return false };
+        self.synced(app, snapshot, cx);
+        true
+    }
+
     /// Each part takes only the answer to its own latest request.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let response = match answer {
             Answer::Response(Response::PullRequest(response)) => response,
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => return,
+            Answer::Response(_) | Answer::Said(_) => return,
             Answer::Dropped => return self.dropped(app, ticket, cx),
         };
         match response {

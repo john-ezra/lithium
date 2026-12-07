@@ -19,10 +19,8 @@ use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::unsent::{Draft, DraftOf, Unsent};
-use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{
-    Action, BranchList, ClientMessage, DaemonMessage, GitStanding, ItemId, ModelList, Project, Selection, SendId,
-    Thread,
+    Action, BranchList, DaemonMessage, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread,
 };
 use opentui::prelude::App;
 use std::sync::Arc;
@@ -78,8 +76,6 @@ pub enum Answer<'a> {
     Said(&'a DaemonMessage),
     /// To a command whose answers are read.
     Response(Response),
-    /// Of the group, to a command about it.
-    Machines(&'a Result<MachinesAnswer, String>),
     /// The link dropped before the daemon answered, or, of a request, before it answered again.
     Dropped,
 }
@@ -451,11 +447,6 @@ pub trait Context {
     fn daemons(&mut self) -> &mut Daemons;
 
     fn queue(&mut self, ask: Ask);
-
-    /// Whether the message was handed to the link.
-    fn send(&self, machine: Machine, message: ClientMessage) -> bool {
-        self.model().daemons.send(machine, message)
-    }
 
     /// The next answer under the ticket a command gave out comes to [`Feature::heard`], or, should the link it went over
     /// drop first, [`Answer::Dropped`].

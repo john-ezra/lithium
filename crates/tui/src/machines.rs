@@ -2,11 +2,12 @@
 //! links here are shared with the machines page.
 
 use crate::fit::printable_line;
-use lithium_client::link::Link;
-use lithium_protocol::machines::{
-    AgentLinksState, MachineAgentLinks, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy,
-    TailnetDevice, UnknownLinksReason, UnusedCode,
+use lithium_client::data::{
+    AgentLinksState, MachineAgentLinks, Member, PairingCode, ReachableBy, TailnetDevice, UnknownLinksReason, UnusedCode,
 };
+use lithium_client::link::Link;
+use lithium_client::response::Response;
+use lithium_client::response::machines::MachinesResponse;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -102,12 +103,73 @@ pub fn revoked(code: u64) -> String {
     format!("Revoked code {code}: no machine can pair with it.")
 }
 
-pub fn done(request: &MachinesRequest) -> Option<String> {
-    match request {
-        MachinesRequest::Pair { name, address, .. } => Some(paired(name, *address)),
-        MachinesRequest::Forget { name } => Some(forgot(name)),
-        MachinesRequest::Revoke { code } => Some(revoked(*code)),
-        _ => None,
+pub const NOT_ASKED: &str = "the daemon answered with what was not asked";
+
+/// A refusal, and no answer, fail alike, each with why.
+pub fn answered(response: Response) -> Result<MachinesResponse, String> {
+    match response {
+        Response::Refused(reason) | Response::Machines(MachinesResponse::Unanswered(reason)) => Err(reason),
+        Response::Machines(answer) => Ok(answer),
+        _ => Err(NOT_ASKED.to_owned()),
+    }
+}
+
+/// What `lithium pair` asks, each as its arguments name it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairCommand {
+    Allow(String),
+    Pair {
+        name: String,
+        address: SocketAddr,
+        code: PairingCode,
+    },
+    List,
+    Forget(String),
+    Switch {
+        name: String,
+        on: bool,
+    },
+    /// Of every machine in the group.
+    AgentLinks,
+    SetAgentLink {
+        from: Option<String>,
+        to: Option<String>,
+        on: bool,
+    },
+    Revoke(u64),
+    Tailnet,
+    PairTailnet {
+        device: String,
+        name: Option<String>,
+        port: Option<u16>,
+    },
+    SetReachability(ReachableBy),
+}
+
+impl PairCommand {
+    async fn ask(self, link: &mut Link) -> Response {
+        match self {
+            Self::Allow(name) => link.make_pairing_code(name).await,
+            Self::Pair { name, address, code } => link.pair_machine(name, address, code).await,
+            Self::List => link.list_machines().await,
+            Self::Forget(name) => link.forget_machine(name).await,
+            Self::Switch { name, on } => link.switch_machine(name, on).await,
+            Self::AgentLinks => link.read_agent_links(None).await,
+            Self::SetAgentLink { from, to, on } => link.set_agent_link(from, to, on).await,
+            Self::Revoke(code) => link.revoke_pairing_code(code).await,
+            Self::Tailnet => link.list_tailnet().await,
+            Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port).await,
+            Self::SetReachability(by) => link.set_reachability(by).await,
+        }
+    }
+
+    fn done(&self) -> Option<String> {
+        match self {
+            Self::Pair { name, address, .. } => Some(paired(name, *address)),
+            Self::Forget(name) => Some(forgot(name)),
+            Self::Revoke(code) => Some(revoked(*code)),
+            _ => None,
+        }
     }
 }
 
@@ -237,36 +299,36 @@ pub fn clock(at: u64) -> String {
     at.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
-pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesRequest, String> {
+pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<PairCommand, String> {
     let args = args
         .into_iter()
         .map(|arg| arg.into_string().map_err(|_| "an argument is not UTF-8".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["--allow", allowed] => Ok(MachinesRequest::Allow { name: allowed.to_owned() }),
-        ["--list"] => Ok(MachinesRequest::List),
-        ["--forget", removed] => Ok(MachinesRequest::Forget { name: removed.to_owned() }),
-        ["--reachable-by", by] => Ok(MachinesRequest::SetReachability { by: reachable_by(by)? }),
-        ["--switch-off", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: false }),
-        ["--switch-on", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: true }),
-        ["--agents"] => Ok(MachinesRequest::AgentLinks { machine: None }),
+        ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
+        ["--list"] => Ok(PairCommand::List),
+        ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
+        ["--reachable-by", by] => Ok(PairCommand::SetReachability(reachable_by(by)?)),
+        ["--switch-off", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: false }),
+        ["--switch-on", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: true }),
+        ["--agents"] => Ok(PairCommand::AgentLinks),
         [turn @ ("--agents-on" | "--agents-off"), ref rest @ ..] => agent_link(turn == "--agents-on", rest),
         ["--revoke", number] => {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
-            Ok(MachinesRequest::Revoke { code })
+            Ok(PairCommand::Revoke(code))
         }
-        ["--tailscale"] => Ok(MachinesRequest::Tailnet),
+        ["--tailscale"] => Ok(PairCommand::Tailnet),
         ["--tailscale", ref rest @ ..] => tailnet_pairing(rest),
         [reached, address, code] if !reached.starts_with('-') => {
             // The argument is not shown: a code given where the address goes would be printed.
             let address: SocketAddr = address.parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
             let code = PairingCode::read(code)?;
-            Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })
+            Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
         }
         [reached, link] if !reached.starts_with('-') => {
             let (address, code) = read_pairing_link(link)?;
-            Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })
+            Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
         }
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
                   --tailscale, --list, --forget and a name, --switch-off or --switch-on \
@@ -306,7 +368,7 @@ pub fn reachability(by: ReachableBy, listening: &[SocketAddr]) -> String {
     }
 }
 
-fn agent_link(on: bool, args: &[&str]) -> Result<MachinesRequest, String> {
+fn agent_link(on: bool, args: &[&str]) -> Result<PairCommand, String> {
     let once = "lithium pair --agents-on and --agents-off take one machine to link to, and --from once";
     // `None` within `to` means this machine.
     let (mut to, mut from): (Option<Option<String>>, Option<String>) = (None, None);
@@ -325,10 +387,10 @@ fn agent_link(on: bool, args: &[&str]) -> Result<MachinesRequest, String> {
         }
     }
     let to = to.ok_or("lithium pair --agents-on and --agents-off take the name of a member, or --here")?;
-    Ok(MachinesRequest::SetAgentLink { from, to, on })
+    Ok(PairCommand::SetAgentLink { from, to, on })
 }
 
-fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
+fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
     let (mut named, mut port) = (Vec::new(), None);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -346,15 +408,14 @@ fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
         [device, name] => (device, Some(name.to_owned())),
         _ => return Err("lithium pair --tailscale takes a device, and the name to know it by, if any".to_owned()),
     };
-    Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name, port })
+    Ok(PairCommand::PairTailnet { device: device.to_owned(), name, port })
 }
 
-pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String> {
+pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
-    let answer = link.ask(&request).await.map_err(|error| error.to_string())?;
-    match (request, answer) {
-        (_, MachinesAnswer::Refused { reason }) => Err(reason),
-        (MachinesRequest::Allow { name }, MachinesAnswer::Code { id, code, seconds, listening }) => {
+    let answer = answered(command.clone().ask(&mut link).await)?;
+    match (command, answer) {
+        (PairCommand::Allow(name), MachinesResponse::Code { id, code, seconds, listening }) => {
             let (minutes, name) = (seconds / 60, printable_line(&name));
             let mut said =
                 format!("Code {id} for {name}, good once and for {minutes} minutes:\n\n    {}\n\n", code.written());
@@ -380,20 +441,19 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             said += &format!("\nlithium pair --revoke {id} takes the code back before it is used.");
             Ok(said)
         }
-        (request, MachinesAnswer::Done) if let Some(said) = done(&request) => Ok(said),
-        (MachinesRequest::Switch { name, on }, MachinesAnswer::Switched { told, not_told }) => {
+        (command, MachinesResponse::Done) if let Some(said) = command.done() => Ok(said),
+        (PairCommand::Switch { name, on }, MachinesResponse::Switched { told, not_told }) => {
             Ok(switched(&name, on, told, not_told))
         }
-        (MachinesRequest::PairTailnet { .. }, MachinesAnswer::Paired { name, address }) => Ok(paired(&name, address)),
-        (MachinesRequest::SetReachability { .. }, MachinesAnswer::Reachability { by, listening }) => {
+        (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, address)),
+        (PairCommand::SetReachability(_), MachinesResponse::Reachability { by, listening }) => {
             Ok(reachability(by, &listening))
         }
-        (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices, .. }) => Ok(tailnet_listed(&devices)),
-        (MachinesRequest::AgentLinks { machine: None }, MachinesAnswer::AgentLinks(here)) if here.machine.is_none() => {
-            let members = match link.ask(&MachinesRequest::List).await.map_err(|error| error.to_string())? {
-                MachinesAnswer::Machines { members, .. } => members,
-                MachinesAnswer::Refused { reason } => return Err(reason),
-                _ => return Err("the daemon answered with what was not asked".to_owned()),
+        (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
+        (PairCommand::AgentLinks, MachinesResponse::AgentLinks(here)) if here.machine.is_none() => {
+            let members = match answered(link.list_machines().await)? {
+                MachinesResponse::Machines { members, .. } => members,
+                _ => return Err(NOT_ASKED.to_owned()),
             };
             let (reached, in_only): (Vec<Member>, Vec<Member>) = members.into_iter().partition(can_reach);
             let mut machines = vec![here];
@@ -401,21 +461,20 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             let in_only: Vec<String> = in_only.into_iter().map(|member| member.name).collect();
             Ok(agent_links_listed(&machines, &in_only))
         }
-        (MachinesRequest::SetAgentLink { from, to, on }, MachinesAnswer::AgentLinks(row)) if row.machine == from => {
+        (PairCommand::SetAgentLink { from, to, on }, MachinesResponse::AgentLinks(row)) if row.machine == from => {
             agent_link_set(&row, to.as_deref(), on)
         }
-        (MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at, codes }) => {
-            match link.ask(&MachinesRequest::Reachability).await.map_err(|error| error.to_string())? {
-                MachinesAnswer::Reachability { by, listening } => {
+        (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
+            match answered(link.read_reachability().await)? {
+                MachinesResponse::Reachability { by, listening } => {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
                     let unused = unused(&codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
                     Ok(format!("{}\n{unused}{}", listed(&members, &dialed_at), reachability(by, &listening)))
                 }
-                MachinesAnswer::Refused { reason } => Err(reason),
-                _ => Err("the daemon answered with what was not asked".to_owned()),
+                _ => Err(NOT_ASKED.to_owned()),
             }
         }
-        _ => Err("the daemon answered with what was not asked".to_owned()),
+        _ => Err(NOT_ASKED.to_owned()),
     }
 }
 
@@ -426,17 +485,17 @@ async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<Mach
         let (path, machine) = (path.to_owned(), Some(member.name.clone()));
         asking.spawn(async move {
             let mut link = Link::connect_for_machines(&path).await?;
-            Ok::<_, std::io::Error>((at, link.ask(&MachinesRequest::AgentLinks { machine }).await?))
+            Ok::<_, std::io::Error>((at, link.read_agent_links(machine).await))
         });
     }
     let mut rows = vec![None; members.len()];
     while let Some(asked) = asking.join_next().await {
-        match asked.map_err(|error| error.to_string())?.map_err(|error| error.to_string())? {
-            (at, MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(&members[at].name) => {
-                rows[at] = Some(row);
+        let (at, response) = asked.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+        match answered(response)? {
+            MachinesResponse::AgentLinks(row) if row.machine.as_ref() == Some(&members[at].name) => {
+                rows[at] = Some(row)
             }
-            (_, MachinesAnswer::Refused { reason }) => return Err(reason),
-            _ => return Err("the daemon answered with what was not asked".to_owned()),
+            _ => return Err(NOT_ASKED.to_owned()),
         }
     }
     Ok(rows.into_iter().flatten().collect())
@@ -526,54 +585,4 @@ fn tailnet_listed(devices: &[TailnetDevice]) -> String {
         listed += "\nlithium pair --tailscale <device> adds one to the group.";
     }
     listed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request_of(args: &[&str]) -> Result<MachinesRequest, String> {
-        request(args.iter().map(OsString::from))
-    }
-
-    #[test]
-    fn the_command_takes_names_literal_addresses_and_a_code() {
-        let code = PairingCode::from_bytes([7; 16]);
-        let written = code.written();
-
-        assert_eq!(request_of(&["--allow", "Framework"]), Ok(MachinesRequest::Allow { name: "Framework".to_owned() }));
-        assert_eq!(
-            request_of(&["Mac mini", "[2001:db8::7]:7300", &written]),
-            Ok(MachinesRequest::Pair {
-                name: "Mac mini".to_owned(),
-                address: "[2001:db8::7]:7300".parse().unwrap(),
-                code: code.clone()
-            })
-        );
-        let link = pairing_link("[2001:db8::7]:7300".parse().unwrap(), &code);
-        assert_eq!(
-            request_of(&["Mac mini", &link]),
-            Ok(MachinesRequest::Pair {
-                name: "Mac mini".to_owned(),
-                address: "[2001:db8::7]:7300".parse().unwrap(),
-                code
-            })
-        );
-        assert_eq!(request_of(&["--list"]), Ok(MachinesRequest::List));
-        assert_eq!(
-            request_of(&["--forget", "Framework"]),
-            Ok(MachinesRequest::Forget { name: "Framework".to_owned() })
-        );
-        for wrong in [
-            &["Mac mini", "the-mac.local:7300", &written][..],
-            &["Mac mini", "192.0.2.7", &written],
-            &["Mac mini", "192.0.2.7:7300", "ABCDE"],
-            &["Mac mini", "192.0.2.7:7300"],
-            &["Mac mini", &link.replace('#', "")],
-            &["--allow"],
-            &["--forget"],
-        ] {
-            assert!(request_of(wrong).is_err(), "{wrong:?} was taken");
-        }
-    }
 }

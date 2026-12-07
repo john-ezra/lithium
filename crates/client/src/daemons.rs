@@ -14,13 +14,13 @@ use crate::link::{Disconnected, Heard, MachinesReply, Transport, asking, next_re
 use crate::machine::{self, FolderAt, Machine, Machines, MachinesChange, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
-use crate::response::Response;
+use crate::response::{self, Response};
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     Account, BranchList, ClientLine, ClientMessage, DaemonLine, DaemonMessage, Defaults, GitStanding, ItemId, Project,
     ProjectId, RememberedChoice, RequestId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, Upload,
@@ -393,11 +393,6 @@ pub enum Notice {
     },
     /// The new connection has been asked for the list, and for each thread followed.
     Reconnected(Machine),
-    /// The answer to what [`Daemons::ask_machines`] asked under `ticket`.
-    Machines {
-        ticket: Ticket,
-        answer: Result<MachinesAnswer, String>,
-    },
 }
 
 impl Daemons {
@@ -446,7 +441,10 @@ impl Daemons {
                 continue;
             }
             return Some(match heard {
-                Heard::Said(line) => self.said(machine, *line),
+                Heard::Said(line) => match self.said(machine, *line) {
+                    Some(notice) => notice,
+                    None => continue,
+                },
                 Heard::Dropped(disconnected) => {
                     let dropped = self.disconnected(machine, disconnected.clone());
                     Notice::Dropped { machine, disconnected, dropped }
@@ -458,9 +456,10 @@ impl Daemons {
                     self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
-                Heard::Machines(MachinesReply { request, answer }) => {
-                    Notice::Machines { ticket: Ticket::apart(RequestId(request)), answer }
-                }
+                Heard::Machines(MachinesReply { request, answer }) => Notice::Response {
+                    ticket: Ticket::apart(RequestId(request)),
+                    response: response::machines::read(answer),
+                },
             });
         }
     }
@@ -478,12 +477,16 @@ impl Daemons {
         Ok(Ticket::of(machine, request))
     }
 
-    /// Applied, and told as a [`Response`] where it answers a command whose answers are read.
-    fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Notice {
+    /// Applied, and told as a [`Response`] where it answers a command whose answers are read. An event of a thread is
+    /// told only as what it changed of the copy of a thread followed, as [`Notice::Changed`].
+    fn said(&mut self, machine: Machine, DaemonLine { request, message }: DaemonLine) -> Option<Notice> {
         let read = request.filter(|request| self.reads(machine, *request));
         let outcome = self.receive(machine, request, &message);
+        if let DaemonMessage::Event { .. } = message {
+            return None;
+        }
         let message = Box::new(message);
-        let Some(request) = read else { return Notice::Said { machine, message, outcome } };
+        let Some(request) = read else { return Some(Notice::Said { machine, message, outcome }) };
         // Read, an answer the library folds would never reach what folds it again outside the library, such as an app's
         // list.
         let folded = !matches!(outcome, ReceiveOutcome::Requested(_) | ReceiveOutcome::Nothing)
@@ -491,7 +494,7 @@ impl Daemons {
         if cfg!(debug_assertions) && folded {
             panic!("a command whose answer is folded was sent to be read: {message:?}");
         }
-        match Response::read(message) {
+        Some(match Response::read(message) {
             Ok(response) => {
                 if response.last() {
                     self.answered(machine, Some(request));
@@ -499,7 +502,7 @@ impl Daemons {
                 Notice::Response { ticket: Ticket::of(machine, request), response }
             }
             Err(message) => Notice::Said { machine, message, outcome },
-        }
+        })
     }
 
     /// Of a ticket whose answers are read, that they no longer are, as nothing waits on them. Any still to come is told

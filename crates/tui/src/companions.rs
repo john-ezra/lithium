@@ -21,7 +21,7 @@ use crate::terminal::TerminalPage;
 use crate::viewer::{self, FileId, FilePane};
 use lithium_client::daemons::Daemons;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_protocol::{TerminalNumber, ThreadEvent};
+use lithium_protocol::TerminalNumber;
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::RefCell;
@@ -63,11 +63,6 @@ pub trait CompanionPane {
     }
 
     fn paste(&mut self, _app: &App, _text: &str, _around: &mut PaneSurroundings) {}
-
-    /// What happened to the thread shown, and whether the pane took it, as a key: where it changes what the pane shows.
-    fn event(&mut self, _app: &App, _event: &ThreadEvent, _around: &mut PaneSurroundings) -> bool {
-        false
-    }
 
     /// Before it is drawn among the panes, which may have given it another room.
     fn placed(&mut self, _around: &mut PaneSurroundings) {}
@@ -416,16 +411,6 @@ impl Companions {
         {
             self.kept.insert(companion, serial);
         }
-    }
-
-    /// What happened to the thread shown, for each pane, and those that took it.
-    pub fn event(&mut self, app: &App, event: &ThreadEvent, around: &mut PaneSurroundings) -> Vec<Companion> {
-        let every = self.every().into_iter();
-        every
-            .filter(|companion| {
-                self.lend(*companion, around, |pane, around| pane.event(app, event, around)) == Some(true)
-            })
-            .collect()
     }
 
     pub fn reconnected(&mut self, app: &App, around: &mut PaneSurroundings) {

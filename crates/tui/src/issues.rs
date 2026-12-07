@@ -11,6 +11,7 @@ use crate::keys::key_named;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     Binding, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
@@ -675,13 +676,18 @@ impl Feature for Issues {
         cx.cover(DialogKind::Issues);
     }
 
+    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let &Change::Thread { at, change: ThreadChange::Issues } = change else { return false };
+        cx.model().shown() == Some(at)
+    }
+
     /// Only an answer to an ask still waited on is heard.
     fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(awaited) = self.awaited(ticket) else { return };
         *self.latest(awaited) = None;
         match answer {
             Answer::Response(Response::Linear(LinearResponse::Answered(answer))) => self.answered(awaited, &answer, cx),
-            Answer::Response(_) | Answer::Said(_) | Answer::Machines(_) => {}
+            Answer::Response(_) | Answer::Said(_) => {}
             Answer::Dropped => self.failed = Some(DROPPED.to_owned()),
         }
     }

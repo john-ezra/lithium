@@ -5,7 +5,7 @@
 use crate::agents::elapsed;
 use crate::blocks::code_blocks;
 use crate::click::{Clicks, RowClick};
-use crate::feature::{Ask, Context, Feature, Keyed, Model};
+use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
@@ -20,13 +20,16 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
+use lithium_client::change::{Change, ThreadChange};
 use lithium_client::comments;
-use lithium_client::daemons::ThreadCopy;
-use lithium_client::machine::{ChildLocator, ThreadAt};
+use lithium_client::daemons::{ThreadCopy, Ticket};
+use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
+use lithium_client::response::Response;
+use lithium_client::response::files::FilesResponse;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::{
-    Action, Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply,
-    Task, TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
+    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    TaskStatus, Thread, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -47,7 +50,8 @@ use std::time::Duration;
 enum Did {
     Passed,
     Taken,
-    Sends(Vec<ClientMessage>),
+    /// The content of each attachment, read for the call it was opened in.
+    Reads(Vec<ContentHash>),
     /// The permission request `item` of `thread` answered.
     Answers {
         thread: ThreadId,
@@ -80,9 +84,12 @@ impl Did {
         match self {
             Did::Passed => return false,
             Did::Taken => {}
-            Did::Sends(messages) => {
-                for message in messages {
-                    cx.send(cx.model().on(), message);
+            Did::Reads(attachments) => {
+                let on = cx.model().on();
+                for sha256 in attachments {
+                    if let Ok(ticket) = cx.daemons().read_attachment(on, sha256) {
+                        cx.hear(ticket);
+                    }
                 }
             }
             Did::Answers { thread, item, answer } => {
@@ -516,27 +523,23 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// The thread's copy already holds the event.
-    pub fn apply(&mut self, app: &App, event: &ThreadEvent) {
-        if let ThreadEvent::Rewound { .. } = event {
+    /// The thread's copy already holds the change.
+    fn draw_change(&mut self, app: &App, change: ThreadChange) {
+        if let ThreadChange::Rewound(_) = change {
             self.marked = None;
             self.draw_afresh(app);
             return;
         }
         self.add_new(app);
-        if let Some(item) = changed_by(event) {
-            self.draw(app, item);
-        }
-        if let ThreadEvent::SetupPrinted { .. } = event
-            && let Some(setup) = self.open_setup()
-        {
-            self.draw(app, setup);
-        }
-        if let ThreadEvent::TaskEnded { task, .. }
-        | ThreadEvent::TaskProgressed { task, .. }
-        | ThreadEvent::TaskSelected { task, .. } = event
-        {
-            self.draw_card(app, *task);
+        match change {
+            ThreadChange::Item(item) | ThreadChange::Answered(item) => self.draw(app, item),
+            ThreadChange::Setup => {
+                if let Some(setup) = self.open_setup() {
+                    self.draw(app, setup);
+                }
+            }
+            ThreadChange::Task(task) => self.draw_card(app, task),
+            _ => {}
         }
         self.follow_asking(app);
         self.lay_out(app);
@@ -1873,7 +1876,7 @@ impl Conversation {
             }
             Mark::Message(_) | Mark::Code(..) => return self.copy(app, mark),
         };
-        let mut asks = Vec::new();
+        let mut reads = Vec::new();
         if self.opened.remove(&call) {
             self.draw(app, call);
             return Did::Taken;
@@ -1891,7 +1894,7 @@ impl Conversation {
             }
             let fetched = match self.reachable {
                 true => {
-                    asks.push(ClientMessage::Content { sha256: *sha256 });
+                    reads.push(*sha256);
                     FetchState::Reading
                 }
                 false => FetchState::Failed(UNREACHABLE.to_owned()),
@@ -1899,7 +1902,7 @@ impl Conversation {
             self.contents.insert(*sha256, fetched);
         }
         self.draw(app, call);
-        if asks.is_empty() { Did::Taken } else { Did::Sends(asks) }
+        if reads.is_empty() { Did::Taken } else { Did::Reads(reads) }
     }
 
     fn copy(&mut self, app: &App, mark: Mark) -> Did {
@@ -2382,6 +2385,24 @@ impl Feature for Conversation {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
+        let &Change::Thread { at, change } = change else { return false };
+        if at != ThreadAt::new(cx.model().on(), self.thread.read().id) {
+            return false;
+        }
+        self.draw_change(app, change);
+        true
+    }
+
+    fn heard(&mut self, app: &App, _: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {
+        match answer {
+            feature::Answer::Response(Response::Files(FilesResponse::Content { sha256, read })) => {
+                self.took_content(app, sha256, read.as_deref().map_err(String::as_str));
+            }
+            feature::Answer::Response(_) | feature::Answer::Said(_) | feature::Answer::Dropped => {}
         }
     }
 }
@@ -3356,66 +3377,6 @@ fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
     })
 }
 
-fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
-    match event {
-        ThreadEvent::TextAppended { item, .. }
-        | ThreadEvent::AttachmentAdded { item, .. }
-        | ThreadEvent::InputGiven { item, .. }
-        | ThreadEvent::TodosChanged { item, .. }
-        | ThreadEvent::ItemCompleted { item, .. }
-        | ThreadEvent::ItemFailed { item, .. }
-        | ThreadEvent::Answered { item, .. }
-        | ThreadEvent::Replied { item, .. } => Some(*item),
-        ThreadEvent::MessageWaiting { .. }
-        | ThreadEvent::Rewound { .. }
-        | ThreadEvent::TurnStarted { .. }
-        | ThreadEvent::Steered { .. }
-        | ThreadEvent::WaitingEdited { .. }
-        | ThreadEvent::WaitingRemoved { .. }
-        | ThreadEvent::WaitingMoved { .. }
-        | ThreadEvent::Renamed { .. }
-        | ThreadEvent::Titled { .. }
-        | ThreadEvent::Titling { .. }
-        | ThreadEvent::Pinned { .. }
-        | ThreadEvent::Unpinned
-        | ThreadEvent::Settled { .. }
-        | ThreadEvent::Unsettled
-        | ThreadEvent::Archived { .. }
-        | ThreadEvent::Unarchived
-        | ThreadEvent::ProjectChanged { .. }
-        | ThreadEvent::Woke { .. }
-        | ThreadEvent::TurnCompleted { .. }
-        | ThreadEvent::ItemStarted { .. }
-        | ThreadEvent::Asked { .. }
-        | ThreadEvent::Questioned { .. }
-        | ThreadEvent::HeadChanged { .. }
-        | ThreadEvent::Terminal { .. }
-        | ThreadEvent::SettingsChanged { .. }
-        | ThreadEvent::LimitsChanged { .. }
-        | ThreadEvent::ContextChanged { .. }
-        | ThreadEvent::Starting { .. }
-        | ThreadEvent::SetupPrinted { .. }
-        | ThreadEvent::Commands { .. }
-        | ThreadEvent::Selected { .. }
-        | ThreadEvent::TaskStarted { .. }
-        | ThreadEvent::TaskEnded { .. }
-        | ThreadEvent::TaskProgressed { .. }
-        | ThreadEvent::TaskSelected { .. }
-        | ThreadEvent::TaskDelivered { .. }
-        | ThreadEvent::WakeWaiting { .. }
-        | ThreadEvent::Held { .. }
-        | ThreadEvent::Released { .. }
-        | ThreadEvent::Seen { .. }
-        | ThreadEvent::PullRequestLinked { .. }
-        | ThreadEvent::PullRequestUnlinked { .. }
-        | ThreadEvent::PullRequestSynced { .. }
-        | ThreadEvent::PullRequestWatched { .. }
-        | ThreadEvent::PullRequestFound { .. }
-        | ThreadEvent::IssueLinked { .. }
-        | ThreadEvent::IssueUnlinked { .. } => None,
-    }
-}
-
 struct WaitingRow {
     id: ItemId,
     view: View,
@@ -3450,7 +3411,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{AcceptedAnswers, ContentHash, DaemonMessage};
+    use lithium_protocol::{AcceptedAnswers, ClientMessage, ContentHash, DaemonLine, DaemonMessage, ThreadEvent};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
@@ -4615,7 +4576,8 @@ mod tests {
         let asked = sent.borrow().last().cloned();
         let reading = app.render().text();
         let whole: String = (1..=10).map(|n| format!("row {n}\n")).collect();
-        app.proxy().send(DaemonMessage::Content { sha256, text: whole }).unwrap();
+        let request = request_of(|asked| matches!(asked, ClientMessage::Content { .. }));
+        app.proxy().send(DaemonLine::answer(request, DaemonMessage::Content { sha256, text: whole })).unwrap();
         let read = app.render().text();
         app.press("enter");
         app.press("escape");
