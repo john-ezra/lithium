@@ -1643,7 +1643,7 @@ impl Daemons {
     pub fn set_default_mode(&mut self, machine: Machine, mode: RuntimeMode) -> bool {
         let told = self.up(machine) && self.send(machine, ClientMessage::SetDefaultMode { mode });
         if told {
-            self.offered_mut(machine, |offered| offered.default_mode = mode);
+            self.offer(machine, |offered| offered.default_mode = mode);
         }
         told
     }
