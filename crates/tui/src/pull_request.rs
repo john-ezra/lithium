@@ -17,7 +17,6 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
-use lithium_client::change::{Change, ThreadChange};
 use lithium_client::commands::pull_request::PullRequestAt;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
@@ -184,6 +183,10 @@ pub struct PullRequestPane {
     more: Option<(u32, Option<Ticket>)>,
     /// Whether it is among the panes, rather than kept closed, when it reads nothing.
     among: bool,
+    /// What it last drew of the thread shown.
+    drawn: Held,
+    /// The daemon's readings it last weighed against its own.
+    weighed: Readings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +225,29 @@ enum ActProgress {
     Done,
     Failed,
     Unknown,
+}
+
+/// What the thread shown holds of the pull request, which the pane draws besides its own reading.
+#[derive(Default, PartialEq)]
+struct Held {
+    thread: Option<ThreadAt>,
+    readings: Readings,
+    watch: Option<bool>,
+}
+
+/// The daemon's own readings of the pull request, linked and found on the branch, which it reads apart.
+#[derive(Clone, Default, PartialEq)]
+struct Readings {
+    linked: Option<PullRequestSnapshot>,
+    found: Option<PullRequestSnapshot>,
+}
+
+impl Readings {
+    /// Those that are not as they were in `was`.
+    fn moved_from<'a>(&'a self, was: &'a Self) -> impl Iterator<Item = &'a PullRequestSnapshot> {
+        let pairs = [(&self.linked, &was.linked), (&self.found, &was.found)];
+        pairs.into_iter().filter_map(|(now, was)| now.as_ref().filter(|now| was.as_ref() != Some(*now)))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -306,6 +332,8 @@ impl PullRequestPane {
             reads_changes: false,
             more: None,
             among: false,
+            drawn: Held::default(),
+            weighed: Readings::default(),
         }
     }
 
@@ -1251,8 +1279,11 @@ impl CompanionPane for PullRequestPane {
         Reach::PULL_REQUEST
     }
 
+    /// Read anew as it opens, it draws what the thread holds then.
     fn engaged(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.among = true;
+        self.drawn = self.held(&around.model());
+        self.weighed = self.drawn.readings.clone();
         self.read_again(app, around);
     }
 
@@ -1336,31 +1367,24 @@ impl CompanionPane for PullRequestPane {
 }
 
 impl Feature for PullRequestPane {
-    /// The daemon read it apart from the pane, as it keeps linked pull requests current; and its pane offers to start
-    /// or stop the watch by how the thread holds it. A pull request both linked and found on the branch is read apart
-    /// in each, so only the one that changed is compared.
-    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let &Change::Thread { at, change } = change else { return false };
-        let thread = {
-            let model = cx.model();
-            if model.shown() != Some(at) {
-                return false;
+    /// The daemon reads it apart from the pane, as it keeps linked pull requests current, and the pane reads it again
+    /// where the daemon's reading says what its own does not; and its pane offers to start or stop the watch by how the
+    /// thread holds it. A pull request both linked and found on the branch is read apart in each, so only the one that
+    /// moved is compared.
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let held = self.held(&cx.model());
+        // What the daemon reads while the pane's own read is in flight is weighed against that read's answer.
+        if self.asked.is_none() && held.readings != self.weighed {
+            let reads = held.readings.moved_from(&self.weighed).any(|reading| self.differs(reading));
+            self.weighed = held.readings.clone();
+            if reads {
+                self.read(app, cx);
             }
-            if let ThreadChange::PullRequestWatched(number) = change {
-                return number == self.id.number();
-            }
-            model.thread(at)
-        };
-        let Some(thread) = thread else { return false };
-        let held = match change {
-            ThreadChange::PullRequestSynced(number) if number == self.id.number() => {
-                thread.pull_requests.iter().find(|link| self.id.names(link))
-            }
-            ThreadChange::BranchPullRequest => thread.branch_pull_request.as_ref().filter(|link| self.id.names(link)),
-            _ => return false,
-        };
-        let Some(snapshot) = held.and_then(|link| link.snapshot.as_ref()) else { return false };
-        self.synced(app, snapshot, cx);
+        }
+        if held == self.drawn {
+            return false;
+        }
+        self.drawn = held;
         true
     }
 
@@ -1472,10 +1496,14 @@ impl PullRequestPane {
         }
     }
 
-    fn synced(&mut self, app: &App, snapshot: &PullRequestSnapshot, cx: &mut dyn Context) {
-        if self.differs(snapshot) {
-            self.read(app, cx);
-        }
+    fn held(&self, model: &Model) -> Held {
+        let thread = model.thread_shown();
+        let snapshot = |link: Option<&PullRequestLink>| link.and_then(|link| link.snapshot.clone());
+        let linked = thread.as_ref().and_then(|thread| thread.pull_requests.iter().find(|link| self.id.names(link)));
+        let found =
+            thread.as_ref().and_then(|thread| thread.branch_pull_request.as_ref()).filter(|link| self.id.names(link));
+        let readings = Readings { linked: snapshot(linked), found: snapshot(found) };
+        Held { thread: model.shown(), readings, watch: self.watch(model) }
     }
 
     /// Whether the thread's agent watches it, where the thread can watch it or does.
