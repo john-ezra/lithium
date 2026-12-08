@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 /// wanted.
 const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 
+/// Why a listing was refused is shown until it is asked again, this long after, as T3 Code retries a failed scan.
+const REFUSED_FOR: Duration = Duration::from_secs(10);
+
 type Key = (FolderAt, String);
 
 #[derive(Debug, Default)]
@@ -30,7 +33,10 @@ impl CommandLists {
     /// Unless it is held and fresh, or its last ask is still `awaited`.
     pub(crate) fn due(&self, at: &FolderAt, agent: &str, awaited: impl Fn(Ticket) -> bool) -> bool {
         let key = (at.clone(), agent.to_owned());
-        let fresh = self.lists.get(&key).is_some_and(|(_, listed)| listed.elapsed() < KEPT_FOR);
+        let fresh = self.lists.get(&key).is_some_and(|(list, listed)| {
+            let kept_for = if matches!(list, CommandList::Unavailable { .. }) { REFUSED_FOR } else { KEPT_FOR };
+            listed.elapsed() < kept_for
+        });
         !fresh && !self.asked.get(&key).is_some_and(|asked| awaited(*asked))
     }
 

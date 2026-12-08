@@ -1690,7 +1690,7 @@ impl Daemons {
 
     /// The commands and skills the agent offers in the folder, held in [`Daemons::agent_commands`] once listed and
     /// whenever the daemon lists them again. Asked only where none are held or they are stale, and not while asked; a
-    /// refusal is held as the list, so that it is not asked again until it is stale.
+    /// refusal is held as the list, and goes stale sooner.
     pub fn ask_commands(&mut self, at: FolderAt, agent: String) {
         if !self.commands.due(&at, &agent, |asked| self.awaits(asked)) {
             return;
