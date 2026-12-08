@@ -3,8 +3,7 @@
 //! under their tickets, and each snapshot replaces what an earlier connection said.
 
 use super::streams::Reading;
-use super::{Daemons, Gone, MachinesListed, Reachability, WriterOffer};
-use crate::change::Change;
+use super::{Daemons, Gone, MachinesListed, Notice, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
 use lithium_protocol::{GroupUpdate, RequestId, Streamed, Workspace, WorkspaceUpdate, request};
 
@@ -37,32 +36,28 @@ impl Daemons {
         match update {
             WorkspaceUpdate::Snapshot { workspace } => self.workspace(machine, *workspace),
             WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
-                self.offer(machine, |offered| {
+                self.offered_mut(machine, |offered| {
                     offered.agent_names = agents;
                     offered.choosing = choosing;
                     offered.accounts = accounts;
                 });
             }
             WorkspaceUpdate::Writer { writer, writers } => {
-                self.offer(machine, |offered| offered.writer = Some(WriterOffer { writer, writers }));
+                self.offered_mut(machine, |offered| offered.writer = Some(WriterOffer { writer, writers }));
             }
             WorkspaceUpdate::Remembered { agent, remembered } => {
-                self.offer(machine, |offered| {
+                self.offered_mut(machine, |offered| {
                     offered.remembered.insert(agent.clone(), remembered);
                     offered.last_agent = Some(agent);
                 });
             }
             WorkspaceUpdate::NewThreads { mode, agent } => {
-                self.offer(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
+                self.offered_mut(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
             }
             WorkspaceUpdate::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder }, agent, commands);
             }
-            WorkspaceUpdate::Listed { thread } => {
-                let at = crate::machine::ThreadAt::new(machine, thread.id);
-                self.list.change(|list| list.list(machine, &thread));
-                self.changed.push_back(Change::Summary(at));
-            }
+            WorkspaceUpdate::Listed { thread } => self.list.change(|list| list.list(machine, &thread)),
             WorkspaceUpdate::Unlisted { thread } => self.unlist(machine, thread),
             WorkspaceUpdate::ProjectListed { project } => {
                 self.list_project(machine, &project);
@@ -90,8 +85,7 @@ impl Daemons {
         } = workspace;
         self.daemon(machine);
         self.list.relist(machine, &projects, &threads);
-        self.changed.push_back(Change::List(machine));
-        self.offer(machine, |offered| {
+        self.offered_mut(machine, |offered| {
             offered.agent_names = agents;
             offered.choosing = choosing;
             offered.remembered = remembered;
@@ -100,11 +94,8 @@ impl Daemons {
             offered.writer = Some(WriterOffer { writer, writers });
         });
         self.ask_repositories(machine);
-        if self.offered_mut(machine, |offered| std::mem::replace(&mut offered.scratch, scratch.clone())) != scratch {
-            self.changed.push_back(Change::Scratch(machine));
-        }
+        self.offered_mut(machine, |offered| offered.scratch = scratch);
         self.list.change(|list| list.not_loaded(machine, &not_loaded));
-        self.changed.push_back(Change::NotLoaded(machine));
     }
 
     fn group_changed(&mut self, update: GroupUpdate) {
@@ -122,14 +113,14 @@ impl Daemons {
                 for (machine, name) in came.into_iter().chain(refused) {
                     self.transport.get_mut().link(machine, &name);
                 }
-                self.changed.extend(gone.iter().map(|gone| Change::Went(gone.machine)));
+                self.told.extend(gone.iter().map(|gone| Notice::Went(gone.machine)));
                 self.went.extend(gone);
                 self.machines_listed = Some(MachinesListed { members, dialed_at, codes });
-                self.changed.push_back(Change::Group);
+                self.group_told.0.bump();
             }
             GroupUpdate::Reachability { by, listening } => {
                 self.reachability = Some(Reachability { by, listening });
-                self.changed.push_back(Change::Reachability);
+                self.group_told.1.bump();
             }
         }
     }

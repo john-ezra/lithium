@@ -18,12 +18,13 @@ use crate::machines::{
     lasting, not_known, pairing_link, read_pairing_link,
 };
 use crate::window::Window;
-use lithium_client::daemons::{Daemons, Ticket};
+use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
 use lithium_client::data::{AgentLink, AgentLinksState, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
+use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -212,6 +213,8 @@ pub struct MachinesPage {
     settling: bool,
     said: Option<(String, bool)>,
     room: Room,
+    /// The library's tellings of the group and of the reachability, as the page last took them.
+    told: (Revision, Revision),
 }
 
 const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
@@ -261,6 +264,7 @@ impl MachinesPage {
             settling: false,
             said: None,
             room: room.clone(),
+            told: Default::default(),
         }
     }
 
@@ -1686,6 +1690,21 @@ impl Feature for MachinesPage {
         if let Answer::Response(response) = answer {
             self.answered(app, ticket, response);
         }
+    }
+
+    /// Each telling of the group or of the reachability is taken, open or not, whether or not it differs, as what was
+    /// asked waits for the telling after it.
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        let told = cx.daemons().group_told();
+        let (listed, reached) = (told.0 != self.told.0, told.1 != self.told.1);
+        self.told = told;
+        if listed && let Some(MachinesListed { members, dialed_at, codes }) = cx.daemons().machines_listed().cloned() {
+            self.listed(members, dialed_at, codes, cx);
+        }
+        if reached && let Some(Reachability { by, listening }) = cx.daemons().reachability().cloned() {
+            self.reached(by, listening);
+        }
+        listed || reached
     }
 }
 

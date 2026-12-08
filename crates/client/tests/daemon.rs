@@ -1,8 +1,8 @@
 //! Against the daemon itself, through the library's surface alone, as any client meets it: the faults these catch show
 //! nothing wrong until a person reads a thread that is not what the daemon holds.
 
-use lithium_client::change::{Change, ThreadChange};
-use lithium_client::daemons::{Daemons, Notice, Ticket};
+use lithium_client::change::ThreadChange;
+use lithium_client::daemons::{Daemons, Notice, Since, Ticket};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
@@ -98,8 +98,6 @@ struct Client {
     daemons: Daemons,
     woken: Receiver<()>,
     socket: PathBuf,
-    /// Every change noticed, in the order noticed.
-    changes: Vec<Change>,
 }
 
 impl Client {
@@ -111,25 +109,29 @@ impl Client {
         let mut links = Links::new(runtime, places.socket(), Arc::new(inbox.clone()));
         links.carry(Machine::HERE, link);
         let daemons = Daemons::new(Box::new(links), inbox, Machines::here_only(), Drafts::none());
-        Self { daemons, woken, socket: places.socket(), changes: Vec::new() }
+        Self { daemons, woken, socket: places.socket() }
     }
 
-    fn notice(&mut self) -> Notice {
+    /// What is heard next, waiting for it where nothing is: a notice, or `None` where it changed only the copy.
+    fn step(&mut self) -> Option<Notice> {
         loop {
-            if let Some(notice) = self.taken() {
-                return notice;
+            let before = self.daemons.revision();
+            if let Some(notice) = self.daemons.notice(&self.daemons.shows().clone()) {
+                return Some(notice);
+            }
+            if self.daemons.revision() != before {
+                return None;
             }
             self.woken.recv_timeout(WAIT).expect("the daemon went quiet");
         }
     }
 
-    /// What is heard already, if anything.
-    fn taken(&mut self) -> Option<Notice> {
-        let notice = self.daemons.notice(&self.daemons.shows().clone())?;
-        if let Notice::Changed(change) = &notice {
-            self.changes.push(change.clone());
+    fn notice(&mut self) -> Notice {
+        loop {
+            if let Some(notice) = self.step() {
+                return notice;
+            }
         }
-        Some(notice)
     }
 
     /// The answer under `ticket`, taking what is heard until it comes.
@@ -167,7 +169,7 @@ impl Client {
     fn listed_as_the_daemon_lists(&mut self) {
         let listed = self.daemons_list();
         while self.held_list() != listed {
-            self.notice();
+            self.step();
         }
     }
 
@@ -183,7 +185,7 @@ impl Client {
         self.daemons.type_into(DraftOf::New, first.to_owned());
         self.daemons.start(Machine::HERE, false).unwrap();
         loop {
-            if let Notice::Changed(Change::Started(id)) = self.notice() {
+            if let Notice::Started(id) = self.notice() {
                 return id;
             }
         }
@@ -207,7 +209,7 @@ impl Client {
             thread.running_turn.is_none() && thread.items.len() == items && thread.items.last().is_some_and(replied)
         };
         while !self.daemons.thread(id).is_some_and(|thread| done(&thread)) {
-            self.notice();
+            self.step();
         }
     }
 }
@@ -309,18 +311,13 @@ fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_com
     client.answer(renamed);
     // The daemon carries out each of these on its own, so each is answered before the next is asked.
     client.listed_as_the_daemon_lists();
-    while client.taken().is_some() {}
-    client.changes.clear();
     let removed = client.daemons.remove_project(gamma).unwrap();
     client.answer(removed);
     let deleted = client.daemons.delete_thread(beta, false).unwrap();
     client.answer(deleted);
 
     client.listed_as_the_daemon_lists();
-    while client.taken().is_some() {}
-    let changes = std::mem::take(&mut client.changes);
-    assert!(changes.contains(&Change::Summary(beta)), "{changes:?}");
-    assert!(changes.contains(&Change::Project(gamma)), "{changes:?}");
+    assert!(client.daemons.project(gamma).is_none(), "the list no longer holds the project once its removal is told");
     let held = client.held_list();
     assert!(held.1.iter().any(|thread| thread.id == alpha.id) && held.1.iter().all(|thread| thread.id != beta.id));
     assert!(client.daemons.thread_list().read().listed.contains(&Machine::HERE));
@@ -331,8 +328,8 @@ fn the_list_held_is_the_daemons_through_its_changes_a_drop_and_a_daemon_that_com
     assert!(!dropped.listed.contains(&Machine::HERE), "listed on no connection");
     assert_eq!(client.held_list(), held, "drawn as last listed until listed anew");
     let daemon = Daemon::start(&places);
-    while !client.changes.contains(&Change::List(Machine::HERE)) {
-        client.notice();
+    while !client.daemons.thread_list().read().listed.contains(&Machine::HERE) {
+        client.step();
     }
     assert!(client.daemons.thread_list().read().listed.contains(&Machine::HERE));
     assert_eq!(client.held_list(), client.daemons_list());
@@ -375,14 +372,22 @@ fn a_streamed_reply_drawn_only_where_each_change_names_it_shows_what_the_thread_
     let mut drawn = Drawn::of(&client.daemons.thread(id).unwrap());
     client.send(id, "second");
 
-    let mut changes = 0;
+    let (copy, mut drawn_at, mut changes) =
+        (client.daemons.copy(id).unwrap(), client.daemons.copy(id).unwrap().revision(), 0);
     loop {
-        let Notice::Changed(Change::Thread { at, change }) = client.notice() else { continue };
-        assert_eq!(at, id);
+        client.step();
+        let hints = match copy.since(drawn_at) {
+            Since::Nothing => continue,
+            Since::Afresh => panic!("the copy was replaced as the reply streamed"),
+            Since::Hints(hints) => hints,
+        };
+        drawn_at = copy.revision();
         let thread = client.daemons.thread(id).unwrap();
-        drawn.redraw(&thread, change);
-        changes += 1;
-        assert_eq!(drawn.0, Drawn::of(&thread).0, "drawn apart from the thread after {change:?}");
+        for change in hints {
+            drawn.redraw(&thread, change);
+            changes += 1;
+        }
+        assert_eq!(drawn.0, Drawn::of(&thread).0, "drawn apart from the thread after a step");
         if thread.running_turn.is_none() && thread.items.len() == 4 && thread.items.last().is_some_and(replied) {
             break;
         }
@@ -402,7 +407,7 @@ fn the_scheduled_tasks_followed_are_the_daemons_own_after_it_comes_back() {
     let Response::Project(ProjectResponse::Made(project)) = client.answer(added) else { panic!("not added") };
     client.daemons.follow_schedules(Machine::HERE).unwrap();
     while client.daemons.schedules(Machine::HERE).is_none() {
-        client.notice();
+        client.step();
     }
 
     daemon.stop();
@@ -419,11 +424,10 @@ fn the_scheduled_tasks_followed_are_the_daemons_own_after_it_comes_back() {
     };
     client.daemons.act_on_schedule(Machine::HERE, ScheduleAct::Add { task }).unwrap();
     while client.daemons.schedules(Machine::HERE).is_none_or(|held| held.tasks.is_empty()) {
-        client.notice();
+        client.step();
     }
 
     let held = client.daemons.schedules(Machine::HERE).unwrap();
     assert_eq!(held.tasks.iter().map(|task| task.prompt.as_str()).collect::<Vec<_>>(), ["Tidy up"]);
-    assert!(client.changes.contains(&Change::Schedules(Machine::HERE)));
     daemon.stop();
 }

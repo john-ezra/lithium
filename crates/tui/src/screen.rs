@@ -41,10 +41,9 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::waker::Wake;
-use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::{
-    self, DaemonOffer, Daemons, DroppedConnection, MachinesListed, NotChanged, NotReopened, Notice, Reachability,
-    Shown, ThreadCopy, Ticket, WriterOffer,
+    self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
+    WriterOffer,
 };
 use lithium_client::data::{
     BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
@@ -684,10 +683,6 @@ impl Screen {
         // the library follows waits for what is told, which may show another thread.
         while let Some(notice) = self.daemons.notice(&self.shown()) {
             match notice {
-                Notice::Changed(change) => {
-                    self.arrange(app, &change);
-                    self.changed(app, &change);
-                }
                 Notice::Response { ticket, response } => {
                     self.views_catch_up(app);
                     self.respond(app, ticket, response);
@@ -700,6 +695,7 @@ impl Screen {
                     self.views_catch_up(app);
                     self.reconnect(app, machine);
                 }
+                told => self.told(app, told),
             }
         }
         self.marks.refresh(app);
@@ -752,21 +748,17 @@ impl Screen {
         }
     }
 
-    /// What a change makes of the screen itself, before any feature hears it: which thread the page or a pane shows,
-    /// what it says of what the library asked on its own, and what it draws and asks of what a machine lists anew.
-    fn arrange(&mut self, app: &App, change: &Change) {
-        match *change {
-            // A pane opened before its thread's copy was held shows it once it is.
-            Change::Thread { at, change: ThreadChange::Whole } if self.conversation_of(at).is_none() => {
-                self.show_child(app, at);
-            }
-            Change::Thread { at, change: ThreadChange::Reopened } => self.reopened(app, at),
-            Change::Started(at) => self.started(app, at),
-            Change::NotStarted => {
+    /// What happened that the library's copy cannot say, each told once: what the screen shows moves with it, and a
+    /// refusal is said where it was asked.
+    fn told(&mut self, app: &App, notice: Notice) {
+        match notice {
+            Notice::Reopened(at) => self.reopened(app, at),
+            Notice::Started(at) => self.started(app, at),
+            Notice::NotStarted => {
                 let reason = shown_reason(app, self.daemons.start_refused().unwrap_or_default());
                 self.start_refused(app, format!("Cannot start the thread: {reason}"));
             }
-            Change::NotReopened(at) => match self.daemons.not_reopened(at) {
+            Notice::NotReopened(at) => match self.daemons.not_reopened(at) {
                 Some(NotReopened::Refused(reason)) => {
                     let why = shown_reason(app, reason);
                     self.let_go(app, at, why);
@@ -778,29 +770,22 @@ impl Screen {
                 }
                 None => {}
             },
-            Change::NotStopped { at, task } => {
+            Notice::NotStopped { at, task } => {
                 let reason = self.daemons.not_stopped(at, task).unwrap_or_default().to_owned();
                 self.not_stopped(app, at, task, &reason);
             }
-            Change::NotKept { at, send_id } => {
+            Notice::NotKept { at, send_id } => {
                 let reason = self.daemons.not_kept(at, send_id).unwrap_or_default().to_owned();
                 self.not_kept(app, at, &reason);
             }
-            Change::NotChanged { at, item } => {
+            Notice::NotChanged { at, item } => {
                 if let Some(not_changed) = self.daemons.not_changed(at, item).cloned() {
                     self.not_changed(app, at, not_changed);
                 }
             }
-            Change::Gone(at) => self.gone(app, at),
-            Change::Reachability => {
-                if let Some(Reachability { by, listening }) = self.daemons.reachability().cloned() {
-                    self.dialogs.borrow_mut().machines.reached(by, listening);
-                    self.redraw(app);
-                }
-            }
-            Change::Went(machine) => self.went(app, machine),
-            Change::Group => self.machines_listed(app),
-            _ => {}
+            Notice::Gone(at) => self.gone(app, at),
+            Notice::Went(machine) => self.went(app, machine),
+            Notice::Response { .. } | Notice::Dropped { .. } | Notice::Reconnected(_) => {}
         }
     }
 
@@ -1735,22 +1720,6 @@ impl Screen {
         }
     }
 
-    /// Offered to every feature there is: the page's conversation, its message box, the list, each pane open, then each
-    /// dialog. A side chat's or a child's conversation is reached through its pane.
-    fn changed(&mut self, app: &App, change: &Change) {
-        let page = self.page_conversation().map(|conversation| Instance::Conversation(Rc::downgrade(&conversation)));
-        let panes = self.companions.every().into_iter().filter_map(|companion| self.companions.opened(companion));
-        let every: Vec<Instance> = page
-            .into_iter()
-            .chain([Instance::MessageBox, Instance::List])
-            .chain(panes.map(Instance::Pane))
-            .chain(DialogKind::every().map(Instance::Dialog))
-            .collect();
-        for instance in every {
-            self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
-        }
-    }
-
     /// Every feature there is: the page's conversation, its message box, the list, each pane open, then each dialog. A
     /// side chat's or a child's conversation is reached through its pane.
     fn instances(&self) -> Vec<Instance> {
@@ -1774,6 +1743,7 @@ impl Screen {
 
     /// Each view draws again what moved of what it draws from.
     fn views_catch_up(&mut self, app: &App) {
+        self.show_children(app);
         self.show_drafts(app);
         for instance in self.instances() {
             self.lend_to(app, &instance, |feature, cx| feature.refresh(app, cx));
@@ -2686,16 +2656,6 @@ impl Screen {
         self.machines.several().then(|| one_line(app, &self.machines.name(machine)))
     }
 
-    fn machines_listed(&mut self, app: &App) {
-        let Some(MachinesListed { members, dialed_at, codes }) = self.daemons.machines_listed().cloned() else {
-            return;
-        };
-        self.lend(app, DialogKind::Machines, |dialogs, around| {
-            dialogs.machines.listed(members, dialed_at, codes, around);
-        });
-        self.redraw(app);
-    }
-
     /// Of a machine the group no longer has, whose dropped link the screen was told of first.
     fn went(&mut self, app: &App, machine: Machine) {
         let why = self.daemons.down(machine).map(|down| one_line(app, &down.reason)).unwrap_or_default();
@@ -3202,6 +3162,16 @@ impl Screen {
         drop(thread);
         drop(conversation);
         self.interface.keep_panes(started_by, kept.as_ref());
+    }
+
+    /// A child's pane opened before its thread's copy was held shows it once it is.
+    fn show_children(&mut self, app: &App) {
+        let children = self.companions.children().keys().copied();
+        let held: Vec<ThreadAt> =
+            children.filter(|id| self.conversation_of(*id).is_none() && self.daemons.copy(*id).is_some()).collect();
+        for id in held {
+            self.show_child(app, id);
+        }
     }
 
     fn show_child(&mut self, app: &App, id: ThreadAt) {
