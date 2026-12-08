@@ -22,7 +22,7 @@ use lithium_client::machine::{Machine, ThreadAt};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const OPENING: &str = "Opening…";
@@ -47,6 +47,8 @@ pub struct ChildPane {
     asking: View,
     question: Text,
     deleting: Option<Confirm>,
+    /// Whether a question its conversation asks held the keys when it was last drawn.
+    question_held: Cell<bool>,
 }
 
 /// T3 Code's words for it.
@@ -93,6 +95,7 @@ impl ChildPane {
             asking,
             question,
             deleting,
+            question_held: Cell::new(false),
         }
     }
 
@@ -185,9 +188,20 @@ impl ChildPane {
         };
         self.writing.in_theme(&theme);
         self.writing.height(rows.message);
+        // A question it asks stands in the box's place while it can be answered.
+        let writes = self.side_chat && rows.message > 0;
         self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
+        self.writing_box.visible(writes);
         if let Some(conversation) = self.conversation() {
             conversation.borrow_mut().fit(app, rows);
+            if lit {
+                conversation.borrow().keep_keyboard();
+            }
+        }
+        // Hidden, the box lost the keyboard, which it has again once the question is answered.
+        let held = self.conversation().is_some_and(|shown| shown.borrow().holds_keys());
+        if self.question_held.replace(held) && !held && writes && lit {
+            self.writing.focus();
         }
     }
 }
@@ -272,9 +286,11 @@ impl CompanionPane for ChildPane {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
                 });
                 let opens = conversation.is_some() && !side_chat;
+                // Enter answers a question that holds the keys, which names its own keys.
+                let sends = side_chat && !conversation.as_ref().is_some_and(|conversation| conversation.holds_keys());
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
-                    side_chat.then(|| Hint::own("enter", "send")),
+                    sends.then(|| Hint::own("enter", "send")),
                     Some(Hint::own("esc", "close")),
                     stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
@@ -409,6 +425,17 @@ impl ChildPane {
     fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
         let text = self.writing.text();
         let conversation = self.conversation().cloned();
+        // A question in the box's place holds the keys, as on the page; escape still closes the pane.
+        if let Some(conversation) = conversation.as_ref().filter(|conversation| conversation.borrow().holds_keys()) {
+            return match conversation.borrow_mut().question_key(app, key, cx) {
+                true => Keyed::Took,
+                false if key.matches("escape") => {
+                    cx.close();
+                    Keyed::Took
+                }
+                false => Keyed::Passed,
+            };
+        }
         let keyed =
             conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));
         let steer = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);

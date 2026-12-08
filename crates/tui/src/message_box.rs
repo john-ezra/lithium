@@ -117,13 +117,12 @@ impl MessageBox {
         }
     }
 
-    /// Not while a question asks, since the box may be replying to it.
     pub fn recall(&mut self, id: ThreadAt, conversation: &RefCell<Conversation>, direction: Direction) -> bool {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let position = self.recalled.as_ref().filter(|(recalled, _)| *recalled == id).map(|(_, position)| position);
         let current = self.message.text();
-        if conversation.questions_ask() || (position.is_none() && !current.is_empty()) || !self.at_edge(direction) {
+        if (position.is_none() && !current.is_empty()) || !self.at_edge(direction) {
             return false;
         }
         let Some(step) = recall::step(direction, &recall::entries(&thread), position, &current) else { return false };

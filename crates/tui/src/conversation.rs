@@ -11,12 +11,12 @@ use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
 use crate::frame::Room;
-use crate::keys::{Command, Hint, entry_of, key_named};
+use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::panes::Companion;
 use crate::steps::{self, Fold, Run};
-use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, Themed};
 use crate::visibility::Visibility;
 use crate::window::Window;
 use crate::{attach, input, page, todos};
@@ -32,11 +32,11 @@ use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
-use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use opentui::widget::{InlineSpan, MarkdownColors};
+use opentui::widget::{InlineSpan, Input as Field, MarkdownColors};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -320,11 +320,9 @@ impl Conversation {
         self.thread.read()
     }
 
-    pub fn set_typed(&mut self, app: &App, typed: String) {
-        if self.typed != typed {
-            self.typed = typed;
-            self.draw_panel(app);
-        }
+    /// What the box holds, which a request that takes words is denied with.
+    pub fn set_typed(&mut self, typed: String) {
+        self.typed = typed;
     }
 
     pub fn takes_words(&self) -> bool {
@@ -369,36 +367,67 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    pub fn answer_hints(&self) -> &'static [Hint] {
-        match self.asking_item() {
-            Some((OpenRequest { answering: RequestKind::Request, .. }, item)) => request_hints(&item),
-            Some((OpenRequest { answering: RequestKind::Question(_), .. }, _)) => QUESTION_HINTS,
-            None => &[],
+    pub fn answer_hints(&self) -> Vec<Hint> {
+        let Some((asking, item)) = self.asking_item() else { return Vec::new() };
+        match &asking.answering {
+            RequestKind::Request => request_hints(&item).to_vec(),
+            RequestKind::Question(picks) => {
+                let Some((_, question, _)) = shown_question(&item) else { return Vec::new() };
+                let row = choice_rows(question).get(picks.mark).copied().unwrap_or(Row::Own);
+                question_hints(question.several, row, picks.writing)
+            }
         }
     }
 
-    /// None while the keys cannot act or the panel is too narrow for one of them whole.
+    /// None while the keys cannot act or the panel is too narrow for one of them whole. A question's answers stand in
+    /// for the message box.
     pub fn wants(&self, app: &App) -> Option<page::RequestRows> {
         let (asking, item) = self.asking_item()?;
         let room = self.panel_room();
-        let (line, glanced, named, choices) = match &asking.answering {
+        let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+        let request = match &asking.answering {
             RequestKind::Request => {
                 let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
-                (request_line(&item), glanced, request_hints(&item), 0)
+                let line = wrapped(app, &self.led(app, asking, request_line(&item)), room).len().min(LINE_ROWS);
+                let named = request_hints(&item);
+                let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
+                let keys = if self.reachable && whole { hint_rows(named, room).len() } else { 0 };
+                page::RequestRows {
+                    line: rows(line),
+                    lead: 1,
+                    glance: rows(glanced),
+                    keys: rows(keys),
+                    replaces: false,
+                }
             }
             RequestKind::Question(_) => {
                 let (at, question, count) = shown_question(&item)?;
-                (question_line(question, at, count), 0, QUESTION_HINTS, choice_rows(question).len())
+                let heading = question_heading(app, question, at, count, self.asker(asking).as_deref());
+                let line = question_line_rows(app, room, &heading, question);
+                let lead = if heading.is_empty() { 1 } else { 2 };
+                let hints = question_hint_sets(question.several);
+                let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
+                let keys = if self.reachable && whole { answer_rows(question, room) } else { 0 };
+                page::RequestRows { line: rows(line), lead, glance: 0, keys: rows(keys), replaces: true }
             }
         };
-        let line = wrapped(app, &self.led(app, asking, line), room).len().min(LINE_ROWS);
-        let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
-        let keys = match self.reachable && whole {
-            true => choices + hint_rows(named, room).len(),
-            false => 0,
-        };
-        let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
-        Some(page::RequestRows { line: rows(line), glance: rows(glanced), keys: rows(keys) })
+        Some(request)
+    }
+
+    /// Whether a question asks with its answers in the message box's place, where they hold the keys.
+    pub fn holds_keys(&self) -> bool {
+        self.reachable && self.given.keys > 0 && self.questions_ask()
+    }
+
+    /// While the user's own answer is written, the line it is written in has the keyboard.
+    pub fn keep_keyboard(&self) {
+        let writing = matches!(
+            self.asking.as_ref().map(|asking| &asking.answering),
+            Some(RequestKind::Question(QuestionPicks { writing: true, .. }))
+        );
+        if writing && self.holds_keys() && !self.panel.own_line.is_focused() {
+            self.panel.own_line.focus();
+        }
     }
 
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
@@ -1324,6 +1353,8 @@ impl Conversation {
                 armed: false,
                 answering: answering(kind),
             });
+            // The user's own answer belongs to the question it was written for.
+            self.panel.own_line.set_value("");
             if self.asking.is_some() {
                 self.arm(app);
             }
@@ -1383,11 +1414,16 @@ impl Conversation {
     }
 
     fn led(&self, app: &App, asking: &OpenRequest, line: String) -> String {
-        let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
-        match (delegated, line.strip_prefix("? ")) {
-            (Some(delegated), Some(rest)) => format!("? {}: {rest}", one_line(app, &delegated.title)),
+        match (self.asker(asking), line.strip_prefix("? ")) {
+            (Some(asker), Some(rest)) => format!("? {}: {rest}", one_line(app, &asker)),
             _ => line,
         }
+    }
+
+    /// The task's title where what asks is a task's.
+    fn asker(&self, asking: &OpenRequest) -> Option<String> {
+        let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
+        delegated.map(|delegated| delegated.title.clone())
     }
 
     fn draw_panel(&self, app: &App) {
@@ -1399,17 +1435,28 @@ impl Conversation {
         };
         let room = self.panel_room();
         panel.choices.clear();
+        panel.own_label.clear();
         panel.rows.afresh();
-        let (line, attachments, hints) = match &asking.answering {
-            RequestKind::Request => (request_line(&item), &item.attachments[..], request_hints(&item)),
-            RequestKind::Question(choosing) => {
+        let (line, attachments, hints, padding) = match &asking.answering {
+            RequestKind::Request => {
+                let line = self.led(app, asking, request_line(&item));
+                let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
+                let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
+                let line = vec!["?".fg(theme.warning).bold(), rest.fg(theme.foreground)];
+                panel.own.visible(false);
+                (line, &item.attachments[..], request_hints(&item).to_vec(), 0)
+            }
+            RequestKind::Question(picks) => {
                 let Some((at, question, count)) = shown_question(&item) else {
                     panel.view.visible(false);
                     return;
                 };
-                let mark = asking.armed.then_some(choosing.mark);
-                let choices = choices_shown(app, room, question, mark, &choosing.picked, &self.typed, theme);
-                for (at, choice) in choices.into_iter().enumerate() {
+                let heading = question_heading(app, question, at, count, self.asker(asking).as_deref());
+                let line = question_line(app, room, &heading, question, usize::from(rows.line), theme);
+                let answers = rows.keys > 0;
+                let mark = asking.armed.then_some(picks.mark);
+                let shown = choices_shown(app, room, question, mark, &picks.picked, theme);
+                for (at, choice) in shown.into_iter().filter(|_| answers) {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
                     // Until the choices act they take no click, so that a press made before then is no click on the
                     // choice drawn in its place once they do.
@@ -1418,11 +1465,14 @@ impl Conversation {
                     }
                     panel.choices.add(&choice);
                 }
-                (question_line(question, at, count), &[][..], QUESTION_HINTS)
+                self.draw_own(app, room, question, picks, mark, answers);
+                let row = choice_rows(question).get(picks.mark).copied().unwrap_or(Row::Own);
+                let padding = if answers { QUESTION_PADDING } else { 0 };
+                (line, &[][..], question_hints(question.several, row, picks.writing), padding)
             }
         };
         // Until the keys act their rows are kept, so that nothing moves as they come.
-        let named = hint_rows(hints, room);
+        let named = hint_rows(&hints, room);
         let keys = match asking.armed {
             true => keys_line::stacked(
                 named
@@ -1437,21 +1487,58 @@ impl Conversation {
         };
         let lines = named.iter().map(|row| Line::naming(app, 0, row, room)).filter(|_| asking.armed);
         panel.named.show(lines.collect());
-        let line = self.led(app, asking, line);
-        let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
-        let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
-        panel
-            .lines
-            .line
-            .fg(theme.foreground)
-            .set_text(vec!["?".fg(theme.warning).bold(), rest.into()])
-            .height(rows.line);
+        panel.lines.line.set_text(line).height(rows.line);
         panel.lines.glance(app, room, attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
-        panel.block.border_color(theme.warning).bg(theme.surface);
-        panel.keys.fg(theme.muted).set_text(keys);
-        panel.answers.height(rows.keys).visible(rows.keys > 0);
+        panel.block.border_color(theme.warning).bg(theme.surface).padding_y(padding);
+        // A question's choices and keys are set off from its text and from each other.
+        let apart = u16::from(padding > 0);
+        panel.choices.padding_edge(Edge::Top, apart);
+        panel.keys.fg(theme.muted).set_text(keys).padding_edge(Edge::Top, apart);
+        panel.answers.height(rows.keys.saturating_sub(2 * padding)).visible(rows.keys > 0);
         panel.view.visible(true);
+    }
+
+    /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
+    /// row is for.
+    fn draw_own(
+        &self,
+        app: &App,
+        room: usize,
+        question: &Question,
+        picks: &QuestionPicks,
+        mark: Option<usize>,
+        shows: bool,
+    ) {
+        let (panel, theme) = (&self.panel, app.theme());
+        panel.own.visible(shows);
+        let at = question.choices.len();
+        let marked = mark == Some(at);
+        let number = format!("{}. ", at + 1);
+        let left = room.saturating_sub(columns(app, &number));
+        let number = if marked { number.fg(theme.warning).bold() } else { number.fg(theme.muted) };
+        let number = Text::new(app, number).wrap(WrapMode::None).shrink(0.0);
+        panel.own_label.add(&number);
+        let written = one_line(app, &panel.own_line.value());
+        let writing = picks.writing && shows;
+        panel.own_line.in_theme(&theme).visible(writing);
+        if !writing {
+            let empty = written.trim().is_empty();
+            let words = cut_end(app, if empty { OWN_ANSWER } else { &written }, left);
+            let words = match (empty, marked) {
+                (_, true) => words.fg(theme.warning).bold(),
+                (true, false) => words.fg(theme.muted),
+                (false, false) => words.fg(theme.foreground),
+            };
+            let words = Text::new(app, words).wrap(WrapMode::None);
+            if self.asking.as_ref().is_some_and(|asking| asking.armed) {
+                panel.rows.row(&words, at);
+            }
+            panel.own_label.add(&words);
+        }
+        if self.asking.as_ref().is_some_and(|asking| asking.armed) {
+            panel.rows.row(&number, at);
+        }
     }
 
     /// The keys that answer what asks are never text, so the message box keeps every other key. One that a choosing does
@@ -1483,7 +1570,8 @@ impl Conversation {
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
             Some(RequestKind::Request) => self.request_key(app, key),
-            Some(RequestKind::Question(_)) => self.questions_key(app, key),
+            // A question that asks here holds the keys while it can be answered, ahead of the box.
+            Some(RequestKind::Question(_)) => Did::Passed,
             None if ANSWER_KEYS.iter().any(|answer| key.matches(*answer)) => Did::Taken,
             None => Did::Passed,
         }
@@ -1516,15 +1604,48 @@ impl Conversation {
         Did::Answers { thread, item: request, answer }
     }
 
-    /// A reply is sent at once and changes nothing here: the next question shows once the thread holds the reply, and
-    /// until then the question shown keeps its keys acting. Enter is never taken; it always sends the message box as a
-    /// message.
-    fn questions_key(&mut self, app: &App, key: &KeyEvent) -> Did {
-        let (forward, back, choose) = (key.matches("tab"), key.matches("shift+tab"), key.matches("ctrl+y"));
-        if !(forward || back || choose) {
-            return if key.matches("ctrl+n") || key.matches("ctrl+s") { Did::Taken } else { Did::Passed };
+    /// The keys of the question that holds them, as [`Conversation::holds_keys`] says, and the keys that scroll. Says
+    /// whether it took the key: one it does not goes on to the line of the user's own answer while it is written, and
+    /// is neither text nor one of the question's.
+    pub fn question_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+        self.did_question_key(app, key).carried(cx)
+    }
+
+    fn did_question_key(&mut self, app: &App, key: &KeyEvent) -> Did {
+        if !self.holds_keys() {
+            return Did::Passed;
         }
-        if !self.asking.as_ref().is_some_and(|asking| asking.armed) {
+        if self.scroll_key(key) {
+            return Did::Taken;
+        }
+        let Some((asking, item)) = self.asking_item() else { return Did::Passed };
+        let Some((_, question, _)) = shown_question(&item) else { return Did::Passed };
+        let (count, several) = (choice_rows(question).len(), question.several);
+        drop(item);
+        let armed = asking.armed;
+        let RequestKind::Question(QuestionPicks { mark, writing, .. }) = asking.answering else { return Did::Passed };
+        let typed = typed_char(key);
+        let digit = typed.and_then(|typed| typed.to_digit(10)).map(|digit| digit as usize).filter(|&digit| digit > 0);
+        let act = match () {
+            () if writing && key.matches("enter") => QuestionAct::Send,
+            () if writing && key.matches("escape") => QuestionAct::Close,
+            () if writing && key.matches("up") => QuestionAct::Leave,
+            () if writing => return Did::Passed,
+            // As opencode's form: what is typed on the row of the user's own answer begins it.
+            () if mark + 1 == count && typed.is_some_and(|typed| typed != ' ') => {
+                QuestionAct::Write(typed.unwrap_or_default())
+            }
+            () if key.matches("up") || key.matches("k") => QuestionAct::Move(-1),
+            () if key.matches("down") || key.matches("j") => QuestionAct::Move(1),
+            () if key.matches("enter") || (several && key.matches("space")) => QuestionAct::Select(mark),
+            () if digit.is_some_and(|digit| digit <= count.min(9)) => QuestionAct::Select(digit.unwrap_or(1) - 1),
+            () if several && (key.matches("right") || key.matches("tab") || key.matches("l")) => QuestionAct::Submit,
+            // Text never reaches the box the question stands in for.
+            () if typed.is_some() => return Did::Taken,
+            () => return Did::Passed,
+        };
+        // A key pressed as a question comes, or held down since, is not yet an answer.
+        if !armed {
             self.arm(app);
             self.draw_panel(app);
             return Did::Taken;
@@ -1532,40 +1653,74 @@ impl Conversation {
         if key.kind == KeyEventKind::Repeat {
             return Did::Taken;
         }
-        let Self { thread, delegated, asking: Some(asking), typed, .. } = self else {
+        self.question_act(app, act)
+    }
+
+    /// A reply is sent at once and changes nothing here: the next question shows once the thread holds the reply, and
+    /// until then the question shown keeps its keys acting and the user's own answer as written.
+    fn question_act(&mut self, app: &App, act: QuestionAct) -> Did {
+        let Some((asking, item)) = self.asking_item() else { return Did::Taken };
+        let Some((at, question, _)) = shown_question(&item) else { return Did::Taken };
+        let (rows, several) = (choice_rows(question), question.several);
+        drop(item);
+        let (thread, id) = (asking.thread, asking.item);
+        let words = self.panel.own_line.value();
+        let Some(OpenRequest { answering: RequestKind::Question(picks), .. }) = self.asking.as_mut() else {
             return Did::Taken;
         };
-        let RequestKind::Question(choosing) = &mut asking.answering else { return Did::Taken };
-        let thread = thread.read();
-        let item = asked_in(Some(&thread), delegated, asking.thread, asking.item);
-        let Some((at, question, _)) = item.and_then(shown_question) else { return Did::Taken };
-        let rows = choice_rows(question);
-        let several = question.several;
-        drop(thread);
-        let QuestionPicks { mark, picked } = choosing;
-        let reply = match rows[*mark] {
-            _ if !choose => {
-                *mark = if back { (*mark + rows.len() - 1) % rows.len() } else { (*mark + 1) % rows.len() };
+        let reply = match act {
+            QuestionAct::Move(by) => {
+                picks.mark = (picks.mark + rows.len()).saturating_add_signed(by) % rows.len();
                 None
             }
-            Row::Choice(choice) if several => {
-                match picked.binary_search(&choice) {
-                    Ok(at) => _ = picked.remove(at),
-                    Err(at) => picked.insert(at, choice),
+            QuestionAct::Select(row) => {
+                picks.mark = row;
+                match rows.get(row) {
+                    Some(&Row::Choice(choice)) if several => {
+                        match picks.picked.binary_search(&choice) {
+                            Ok(at) => _ = picks.picked.remove(at),
+                            Err(at) => picks.picked.insert(at, choice),
+                        }
+                        None
+                    }
+                    Some(&Row::Choice(choice)) => Some(Reply::Chose(vec![choice])),
+                    Some(Row::Own) => {
+                        picks.writing = true;
+                        None
+                    }
+                    None => None,
                 }
+            }
+            QuestionAct::Write(typed) => {
+                picks.writing = true;
+                self.panel.own_line.insert(typed.to_string());
                 None
             }
-            Row::Choice(choice) => Some(Reply::Chose(vec![choice])),
-            Row::Words if typed.trim().is_empty() => None,
-            Row::Words => Some(Reply::Wrote(typed.clone())),
-            Row::Done if picked.is_empty() => None,
-            Row::Done => Some(Reply::Chose(picked.clone())),
+            QuestionAct::Submit if !picks.picked.is_empty() => Some(Reply::Chose(picks.picked.clone())),
+            QuestionAct::Submit | QuestionAct::Send if !words.trim().is_empty() => {
+                picks.writing = false;
+                Some(Reply::Wrote(words))
+            }
+            QuestionAct::Submit => None,
+            QuestionAct::Send | QuestionAct::Close => {
+                picks.writing = false;
+                None
+            }
+            QuestionAct::Leave => {
+                picks.writing = false;
+                picks.mark = rows.len().saturating_sub(2);
+                None
+            }
         };
-        let Some(reply) = reply else {
-            self.draw_panel(app);
-            return Did::Taken;
-        };
-        Did::Replies { thread: asking.thread, item: asking.item, question: at, reply }
+        let writing = picks.writing;
+        self.draw_panel(app);
+        if writing {
+            self.panel.own_line.focus();
+        }
+        match reply {
+            Some(reply) => Did::Replies { thread, item: id, question: at, reply },
+            None => Did::Taken,
+        }
     }
 
     /// Whether the click was the conversation's.
@@ -1583,11 +1738,8 @@ impl Conversation {
             return Some(self.open_or_close(app, mark));
         }
         let at = self.panel.rows.pointed(row)?;
-        let asking = self.asking.as_mut().filter(|_| self.reachable)?;
-        if let (true, RequestKind::Question(choosing)) = (asking.armed, &mut asking.answering) {
-            choosing.mark = at;
-        }
-        key_named("ctrl+y").map(|choose| self.questions_key(app, &choose))
+        let armed = self.asking.as_ref().is_some_and(|asking| asking.armed);
+        Some(if self.holds_keys() && armed { self.question_act(app, QuestionAct::Select(at)) } else { Did::Taken })
     }
 
     /// Only the keys that move through the conversation, none that answers what it asks.
@@ -2117,7 +2269,7 @@ impl Conversation {
         }
     }
 
-    pub fn questions_ask(&self) -> bool {
+    fn questions_ask(&self) -> bool {
         matches!(self.asking.as_ref().map(|asking| &asking.answering), Some(RequestKind::Question(_)))
     }
 
@@ -2779,18 +2931,38 @@ enum RequestKind {
 struct QuestionPicks {
     mark: usize,
     picked: Vec<u32>,
+    /// While the user's own answer is written in the line on its row.
+    writing: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Choice(u32),
-    Words,
-    Done,
+    /// The user's own answer, always the last.
+    Own,
 }
 
 fn choice_rows(question: &Question) -> Vec<Row> {
     let choices = (0..question.choices.len()).filter_map(|choice| u32::try_from(choice).ok()).map(Row::Choice);
-    choices.chain([Row::Words]).chain(question.several.then_some(Row::Done)).collect()
+    choices.chain([Row::Own]).collect()
+}
+
+/// What a key does to the question that holds the keys.
+enum QuestionAct {
+    Move(isize),
+    /// The row at that place: a choice is picked, or ticked where the question takes several, and the user's own answer
+    /// is begun.
+    Select(usize),
+    /// The user's own answer begun with what was typed on its row.
+    Write(char),
+    /// The choices ticked, or with none the user's own answer, as the reply.
+    Submit,
+    /// The user's own answer as the reply.
+    Send,
+    /// The user's own answer left, kept as written.
+    Close,
+    /// Left for the choice above it.
+    Leave,
 }
 
 /// The first without a reply, with where it is among them and how many there are.
@@ -2800,61 +2972,114 @@ fn shown_question(item: &Item) -> Option<(u32, &Question, usize)> {
     Some((at, question, questions.asked.len()))
 }
 
-/// `at` counts from 0.
-fn question_line(question: &Question, at: u32, count: usize) -> String {
+/// Whose question it is where it is a task's, its header, and which of the call's questions it is, `at` counting from
+/// 0: shown above its text. Empty where there is none of these.
+fn question_heading(app: &App, question: &Question, at: u32, count: usize, asker: Option<&str>) -> String {
+    let count = (count > 1).then(|| format!("{} of {count}", at + 1));
+    let parts = [asker.map(|asker| one_line(app, asker)), Some(one_line(app, &question.header)), count];
+    parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// The question's heading over its text where it has one, or else its text beside the mark alone, in `rows`.
+fn question_line(
+    app: &App,
+    room: usize,
+    heading: &str,
+    question: &Question,
+    rows: usize,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
     let text = printable(&question.text);
-    match count {
-        1 => format!("? {text}"),
-        count => format!("? {} of {count} · {text}", at + 1),
+    let mark = "?".fg(theme.warning).bold();
+    if heading.is_empty() {
+        let line = wrapped_within(app, &format!("? {text}"), room, rows).join("\n");
+        return vec![mark, line.strip_prefix('?').unwrap_or(&line).to_owned().fg(theme.foreground)];
+    }
+    let heading = cut_end(app, &format!(" {heading}"), room.saturating_sub(1)).fg(theme.muted);
+    let text = wrapped_within(app, &text, room, rows.saturating_sub(1)).join("\n");
+    let text = if text.is_empty() { String::new() } else { format!("\n{text}") };
+    vec![mark, heading, text.fg(theme.foreground)]
+}
+
+/// The question's heading over its text where it has one, or else its text beside the mark alone.
+fn question_line_rows(app: &App, room: usize, heading: &str, question: &Question) -> usize {
+    let text = printable(&question.text);
+    match heading.is_empty() {
+        true => wrapped(app, &format!("? {text}"), room).len().min(LINE_ROWS),
+        false => 1 + wrapped(app, &text, room).len().min(LINE_ROWS),
     }
 }
 
-/// What says more of a row is cut at the row's end, so that it gives way first.
+/// Each choice's number, its tick where the question takes several, and its label, with its description on a row of
+/// its own beneath: each row with the place of the choice it belongs to.
 fn choices_shown(
     app: &App,
     room: usize,
     question: &Question,
     mark: Option<usize>,
     picked: &[u32],
-    typed: &str,
     theme: &Theme,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<(usize, Vec<Span<'static>>)> {
     let mut shown = Vec::new();
-    for (at, kind) in choice_rows(question).into_iter().enumerate() {
+    for (at, choice) in question.choices.iter().enumerate() {
         let marked = mark == Some(at);
-        let pointer = if marked { "›" } else { " " };
-        let (mark, what, more) = match kind {
-            Row::Choice(index) => {
-                let Some(choice) = question.choices.get(index as usize) else { continue };
-                let mark = match (question.several, picked.contains(&index)) {
-                    (false, _) => pointer.to_owned(),
-                    (true, true) => format!("{pointer} ●"),
-                    (true, false) => format!("{pointer} ○"),
-                };
-                (mark, one_line(app, &choice.label), one_line(app, &choice.description))
-            }
-            Row::Words if typed.trim().is_empty() => {
-                (pointer.to_owned(), WORDS.to_owned(), "type them in the message box".to_owned())
-            }
-            Row::Words => (pointer.to_owned(), WORDS.to_owned(), one_line(app, typed)),
-            Row::Done => (pointer.to_owned(), "Done".to_owned(), format!("{} chosen", picked.len())),
+        let number = format!("{}. ", at + 1);
+        let tick = match (question.several, u32::try_from(at).is_ok_and(|at| picked.contains(&at))) {
+            (false, _) => "",
+            (true, true) => TICKED,
+            (true, false) => UNTICKED,
         };
-        let mark = cut_end(app, &mark, room);
-        let words = [what, more].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-        let rest = match room.saturating_sub(columns(app, &mark) + 1) {
-            0 => String::new(),
-            left => format!(" {}", cut_end(app, &words, left)),
+        let lead = columns(app, &number) + columns(app, tick);
+        let label = cut_end(app, &one_line(app, &choice.label), room.saturating_sub(lead));
+        let (number, label) = match marked {
+            true => (number.fg(theme.warning).bold(), label.fg(theme.warning).bold()),
+            false => (number.fg(theme.muted), label.fg(theme.foreground)),
         };
-        let color = if marked { theme.foreground } else { theme.muted };
-        shown.push(vec![if marked { mark.fg(theme.warning).bold() } else { mark.fg(color) }, rest.fg(color)]);
+        let tick = tick.fg(if tick == TICKED { theme.foreground } else { theme.muted });
+        shown.push((at, vec![number, tick, label]));
+        let description = one_line(app, &choice.description);
+        if !description.is_empty() {
+            let description = cut_end(app, &description, room.saturating_sub(lead));
+            shown.push((at, vec![format!("{}{description}", " ".repeat(lead)).fg(theme.muted)]));
+        }
     }
     shown
 }
 
-const WORDS: &str = "In your own words";
+/// The rows of a question's answers: a row kept clear above its choices, each choice's rows, the row of the user's own
+/// answer, a row kept clear, and the keys; and the rows kept clear inside the panel above and below.
+fn answer_rows(question: &Question, room: usize) -> usize {
+    let choices: usize = question.choices.iter().map(|choice| 1 + usize::from(!choice.description.is_empty())).sum();
+    let hints = question_hint_sets(question.several).iter().map(|hints| hint_rows(hints, room).len()).max();
+    1 + choices + 1 + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
+}
 
-const QUESTION_HINTS: &[Hint] =
-    &[Hint::own("tab", "next"), Hint::own("shift+tab", "back"), Hint::own("ctrl+y", "choose")];
+/// Above and below inside the panel, as the message box it stands in for has.
+const QUESTION_PADDING: u16 = 1;
+
+const TICKED: &str = "[✓] ";
+
+const UNTICKED: &str = "[ ] ";
+
+const OWN_ANSWER: &str = "Type your own answer";
+
+/// For the row marked, and while the user's own answer is written.
+fn question_hints(several: bool, row: Row, writing: bool) -> Vec<Hint> {
+    let [choosing, writing_own, written] = question_hint_sets(several);
+    match (writing, row) {
+        (true, _) => written,
+        (false, Row::Own) => writing_own,
+        (false, Row::Choice(_)) => choosing,
+    }
+}
+
+fn question_hint_sets(several: bool) -> [Vec<Hint>; 3] {
+    let submit = several.then(|| Hint::own("→", "submit"));
+    let marked = |enter| [Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", enter)), submit.clone()];
+    let choosing = marked(if several { "toggle" } else { "submit" });
+    let writing = [Some(Hint::own("enter", "submit")), Some(Hint::own("esc", "back")), None];
+    [choosing, marked("write"), writing].map(|hints| hints.into_iter().flatten().collect())
+}
 
 /// Each shown whole, since it is something the user reads. Questions that ended without a reply to each say each was
 /// not answered, since the agent then had none of the replies.
@@ -2918,6 +3143,12 @@ struct Panel {
     lines: Lines,
     answers: View,
     choices: View,
+    /// The row of a question's own answer, after its choices.
+    own: View,
+    /// Its number, and what was written while it is not being written.
+    own_label: View,
+    /// Where the user's own answer is written. Kept as other rows are drawn afresh, so that it keeps the keyboard.
+    own_line: Field,
     rows: Window<usize>,
     keys: Text,
     named: NamedKeys,
@@ -2933,15 +3164,19 @@ impl Panel {
         lines.line.wrap(WrapMode::None);
         lines.under.overflow(Overflow::Hidden);
         let choices = View::new(app).column().shrink(0.0);
+        let own_label = View::new(app).row().shrink(0.0);
+        let own_line = Field::new(app).placeholder(OWN_ANSWER).grow(1.0).visible(false);
+        let own = View::new(app).row().height(1).child(&own_label).child(&own_line).visible(false);
         let keys = Text::new(app, "");
         let named = NamedKeys::new(clicks);
         named.clicked_in(&keys);
-        let answers = View::new(app).column().overflow(Overflow::Hidden).child(&choices).child(&keys);
+        let answers = View::new(app).column().overflow(Overflow::Hidden).child(&choices).child(&own).child(&keys);
         inside.add(&answers);
         let block = theme::block(app).child(&inside);
         let view = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&block);
         view.visible(false);
-        Self { view, block, lines, answers, choices, rows: Window::new(clicks), keys, named }
+        let rows = Window::new(clicks);
+        Self { view, block, lines, answers, choices, own, own_label, own_line, rows, keys, named }
     }
 }
 
@@ -3148,6 +3383,14 @@ const GLANCE_INDENT: u16 = 2;
 const CHOSEN: &str = "› ";
 
 const OPENS: &str = " ›";
+
+/// A character a key types: one with no modifier but shift.
+fn typed_char(key: &KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(typed) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => Some(typed),
+        _ => None,
+    }
+}
 
 /// Long enough that a key meant for something else, or held down, as the request comes is not taken for an answer.
 pub const ARM_AFTER: Duration = Duration::from_millis(500);
@@ -3956,162 +4199,111 @@ mod tests {
         event(ThreadEvent::Replied { item: ItemId(item), reply, at: None })
     }
 
-    const CHOOSE: &str = "tab next · shift+tab back · ctrl+y choose";
-
-    #[test]
-    fn a_question_is_pinned_above_the_message_box_with_its_choices_and_the_keys_that_choose() {
-        for width in [100, 60] {
-            let (app, _) = questioned(width, 24, vec![library()]);
-
-            let frame = settled(&app);
-
-            let shown = [
-                "? Which library?",
-                "› date-fns · Small and modular",
-                "Luxon · Time zones built in",
-                "In your own words · type them in the message box",
-                CHOOSE,
-            ];
-            assert_eq!(panel(&frame), shown, "{frame}");
-            assert!(frame.contains("? Which library? · asking"), "the question is not marked as asking:\n{frame}");
-        }
+    /// The question's panel where it stands in the message box's place: the last rows down the page's left edge.
+    fn answering(frame: &str) -> Vec<String> {
+        let rows: Vec<&str> = frame.lines().collect();
+        let last = rows.iter().rposition(|row| row.starts_with(" ┃")).unwrap_or_default();
+        let first = rows[..=last].iter().rposition(|row| !row.starts_with(" ┃")).map_or(0, |row| row + 1);
+        rows[first..=last].iter().map(|row| row[" ┃".len()..].trim().to_owned()).filter(|row| !row.is_empty()).collect()
     }
 
     #[test]
-    fn the_keys_that_choose_act_and_show_only_once_the_question_has_asked_for_a_moment() {
+    fn the_keys_that_answer_a_question_act_only_once_it_has_asked_for_a_moment() {
         let (app, sent) = questioned_unarmed(80, 24, vec![library()]);
-        let coming = settled(&app);
-        for key in ["tab", "ctrl+y"] {
+        for key in ["enter", "1", "down"] {
             app.press(key);
         }
         let sent_coming = sent.borrow().clone();
         app.advance(ARM_AFTER);
-        let asking = settled(&app);
-        app.press("tab");
-        app.press("ctrl+y");
+        settled(&app);
+        app.press("2");
 
-        let choices = ["date-fns · Small and modular", "Luxon · Time zones built in"];
-        assert_eq!(panel(&coming), ["? Which library?", choices[0], choices[1], &panel(&asking)[3], ""], "{coming}");
-        assert!(sent_coming.is_empty(), "a key chose for a question that had only just come: {sent_coming:?}");
-        assert_eq!(panel(&asking)[1..3], [format!("› {}", choices[0]), choices[1].to_owned()], "{asking}");
+        assert!(sent_coming.is_empty(), "a key answered a question that had only just come: {sent_coming:?}");
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1]))]);
     }
 
     #[test]
-    fn a_question_that_takes_several_picks_each_by_ctrl_y_and_done_replies_with_those_picked() {
-        let (app, sent) = questioned(80, 24, vec![features()]);
-        for key in ["shift+tab", "ctrl+y"] {
+    fn the_users_own_answer_is_written_on_its_row_and_the_box_keeps_its_draft_for_after() {
+        let (app, sent) = showing(80, 30, earlier());
+        app.type_text("Half a thought");
+        for message in [
+            waiting(2, "Pick a date library"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.advance(ARM_AFTER);
+        settled(&app);
+        for key in ["down", "down", "enter"] {
             app.press(key);
         }
-        let nothing_picked = sent.borrow().clone();
-        // Sync, then Export picked and let go, then Dark mode.
-        for key in ["tab", "tab", "tab", "ctrl+y", "shift+tab", "ctrl+y", "ctrl+y", "shift+tab", "ctrl+y"] {
-            app.press(key);
-        }
-        let picked = settled(&app);
-        for key in ["shift+tab", "ctrl+y"] {
-            app.press(key);
-        }
+        app.type_text("Neither, try Temporal");
+        let writing = settled(&app);
+        app.press("enter");
+        app.proxy().send(replied(3, Reply::Wrote("Neither, try Temporal".to_owned()))).unwrap();
+        settled(&app);
+        app.type_text("!");
+        let after = settled(&app);
 
-        assert!(nothing_picked.is_empty(), "done replied with nothing picked: {nothing_picked:?}");
-        let shown = [
-            "? Which features?",
-            "› ● Dark mode · Follows the system",
-            "○ Export · To CSV",
-            "● Sync · Across devices",
-            "In your own words · type them in the message box",
-            "Done · 2 chosen",
-            CHOOSE,
-        ];
-        assert_eq!(panel(&picked), shown, "{picked}");
+        assert!(!writing.contains("Half a thought"), "the box shows beside the question:\n{writing}");
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Wrote("Neither, try Temporal".to_owned()))]);
+        assert!(boxed(&after).contains("Half a thought!"), "the box's draft did not come back to it:\n{after}");
+    }
+
+    #[test]
+    fn a_question_that_takes_several_replies_with_the_choices_ticked() {
+        let (app, sent) = questioned(80, 30, vec![features()]);
+        app.press("right");
+        let nothing_ticked = sent.borrow().clone();
+        // Export, then Sync, then Export let go, then Dark mode.
+        for key in ["down", "enter", "3", "2", "1"] {
+            app.press(key);
+        }
+        let ticked = settled(&app);
+        app.press("right");
+
+        assert!(nothing_ticked.is_empty(), "replied with nothing ticked: {nothing_ticked:?}");
+        let rows = answering(&ticked);
+        assert!(in_order(&rows.join("\n"), &["[✓] Dark mode", "[ ] Export", "[✓] Sync"]), "{ticked}");
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0, 2]))]);
     }
 
     #[test]
-    fn own_words_typed_in_the_message_box_reply_by_ctrl_y_on_their_row_and_enter_still_sends_a_message() {
-        let (app, sent) = questioned(80, 24, vec![library()]);
-        for key in ["shift+tab", "ctrl+y"] {
-            app.press(key);
-        }
-        let nothing_typed = sent.borrow().clone();
-        app.type_text("Neither, try Temporal");
-        let typed = settled(&app);
-        app.press("ctrl+y");
-        let sent_typed = settled(&app);
-        app.proxy().send(replied(3, Reply::Wrote("Neither, try Temporal".to_owned()))).unwrap();
-        let taken = settled(&app);
-
-        assert!(nothing_typed.is_empty(), "own words replied with nothing typed: {nothing_typed:?}");
-        assert_eq!(panel(&typed)[3], "› In your own words · Neither, try Temporal", "{typed}");
-        assert!(boxed(&typed).contains("Neither, try Temporal"), "the typing did not reach the message box:\n{typed}");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Wrote("Neither, try Temporal".to_owned()))]);
-        assert!(
-            boxed(&sent_typed).contains("Neither, try Temporal"),
-            "the words left before the reply was taken:\n{sent_typed}"
-        );
-        assert!(boxed(&taken).contains("Message the agent"), "the message box still holds the words taken:\n{taken}");
-
-        let (app, _) = questioned(80, 24, vec![library()]);
-        app.type_text("Neither");
-        app.press("shift+tab");
-        app.press("ctrl+y");
-        app.type_text(", try Temporal");
-        app.proxy().send(replied(3, Reply::Wrote("Neither".to_owned()))).unwrap();
-        let typed_on = settled(&app);
-        assert!(
-            boxed(&typed_on).contains("Neither, try Temporal"),
-            "words typed since the reply were lost:\n{typed_on}"
-        );
-
-        let (app, sent) = questioned(80, 24, vec![library()]);
-        app.type_text("Neither");
-        app.press("shift+tab");
-        app.press("enter");
-        assert_eq!(unnamed(&sent.borrow()), [send("Neither")]);
-    }
-
-    #[test]
-    fn the_mark_and_the_picks_of_one_question_never_carry_to_the_next() {
+    fn the_ticks_of_one_question_never_carry_to_the_next() {
         let two = question("Which two?", &[("Alpha", "First"), ("Beta", "Second")], true);
         let (app, sent) = questioned(80, 30, vec![features(), two]);
-        // Sync picked, then done.
-        for key in ["tab", "tab", "ctrl+y", "tab", "tab", "ctrl+y"] {
+        for key in ["3", "right"] {
             app.press(key);
         }
-        let reply_sent = sent.borrow().clone();
         app.proxy().send(replied(3, Reply::Chose(vec![2]))).unwrap();
         app.advance(ARM_AFTER);
-        let next = settled(&app);
+        settled(&app);
+        app.press("right");
+        let carried = sent.borrow().clone();
+        for key in ["1", "right"] {
+            app.press(key);
+        }
 
-        assert_eq!(reply_sent, [reply(3, 0, Reply::Chose(vec![2]))]);
-        let shown = [
-            "? 2 of 2 · Which two?",
-            "› ○ Alpha · First",
-            "○ Beta · Second",
-            "In your own words · type them in the message box",
-            "Done · 0 chosen",
-            CHOOSE,
-        ];
-        assert_eq!(panel(&next), shown, "{next}");
+        assert_eq!(unnamed(&carried), [reply(3, 0, Reply::Chose(vec![2]))], "ticks carried to the next question");
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![2])), reply(3, 1, Reply::Chose(vec![0]))]);
     }
 
     #[test]
-    fn a_reply_sent_and_not_taken_leaves_the_question_answerable_and_the_words_typed() {
-        let (app, sent) = questioned(80, 24, vec![library()]);
+    fn a_reply_sent_and_not_taken_leaves_the_question_answerable_and_the_words_written() {
+        let (app, sent) = questioned(80, 30, vec![library()]);
+        app.press("3");
         app.type_text("Neither");
-        for key in ["shift+tab", "ctrl+y"] {
-            app.press(key);
-        }
+        app.press("enter");
         let after = settled(&app);
-        for key in ["tab", "ctrl+y"] {
+        for key in ["up", "enter"] {
             app.press(key);
         }
 
-        assert_eq!(panel(&after)[3], "› In your own words · Neither", "{after}");
-        assert!(boxed(&after).contains("Neither"), "the words left the box before any reply was taken:\n{after}");
+        assert!(answering(&after).contains(&"3. Neither".to_owned()), "the words written are gone:\n{after}");
         assert_eq!(
-            *sent.borrow(),
-            [reply(3, 0, Reply::Wrote("Neither".to_owned())), reply(3, 0, Reply::Chose(vec![0]))]
+            unnamed(&sent.borrow()),
+            [reply(3, 0, Reply::Wrote("Neither".to_owned())), reply(3, 0, Reply::Chose(vec![1]))]
         );
     }
 
@@ -4119,56 +4311,48 @@ mod tests {
     fn several_questions_ask_one_at_a_time_each_once_the_one_before_is_replied_to() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
         let first = settled(&app);
-        for key in ["ctrl+y", "shift+tab", "ctrl+y"] {
+        for key in ["1", "right"] {
             app.press(key);
         }
         let sent_first = settled(&app);
         app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
         let second = settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
         let sent_early = sent.borrow().clone();
         app.advance(ARM_AFTER);
         settled(&app);
-        for key in ["tab", "ctrl+y"] {
-            app.press(key);
-        }
+        app.press("2");
         app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
         let after = settled(&app);
 
-        assert_eq!(panel(&first)[0], "? 1 of 2 · Which features?", "{first}");
-        assert_eq!(panel(&sent_first)[0], "? 1 of 2 · Which features?", "{sent_first}");
-        assert_eq!(panel(&second)[0], "? 2 of 2 · Which library?", "{second}");
-        let acts = |frame: &str| panel(frame).iter().any(|row| row.starts_with('›') || row == CHOOSE);
-        assert!(!acts(&second), "the keys act on the next question at once:\n{second}");
+        assert_eq!(answering(&first)[..2], ["? Header · 1 of 2", "Which features?"], "{first}");
+        assert_eq!(answering(&sent_first)[0], "? Header · 1 of 2", "{sent_first}");
+        assert_eq!(answering(&second)[..2], ["? Header · 2 of 2", "Which library?"], "{second}");
         assert!(
             in_order(&second, &["Answered: Which features?", "  Dark mode", "? Which library? · asking"]),
             "{second}"
         );
-        assert_eq!(sent_early, [reply(3, 0, Reply::Chose(vec![0]))], "a key chose for the next question at once");
+        assert_eq!(unnamed(&sent_early), [reply(3, 0, Reply::Chose(vec![0]))], "a key answered the next at once");
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0])), reply(3, 1, Reply::Chose(vec![1]))]);
-        assert!(panel(&after).is_empty(), "the panel still shows:\n{after}");
+        assert!(boxed(&after).contains("Message the agent"), "the box is not back:\n{after}");
         assert!(in_order(&after, &["Answered: Which library?", "  Luxon"]), "{after}");
     }
 
     #[test]
     fn a_request_that_comes_while_a_question_asks_waits_its_turn_behind_it() {
         let (app, sent) = questioned(80, 30, vec![library()]);
-        app.press("tab");
         for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))] {
             app.proxy().send(message).unwrap();
         }
         let waits = settled(&app);
-        app.press("ctrl+y");
+        app.press("2");
         app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
         let asks = settled(&app);
         app.press("ctrl+y");
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
 
-        assert_eq!(
-            panel(&waits)[..3],
-            ["? Which library?", "date-fns · Small and modular", "› Luxon · Time zones built in"]
-        );
+        assert_eq!(answering(&waits)[1], "Which library?", "{waits}");
         assert!(in_order(&waits, &["? Which library? · asking", "? Run ls · waits its turn"]), "{waits}");
         assert_eq!(panel(&asks)[0], "? Run ls", "{asks}");
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1])), answer(6, Answer::Allow)]);
@@ -4261,11 +4445,11 @@ mod tests {
         app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None })).unwrap();
         app.advance(ARM_AFTER);
         let asks = settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
 
         assert!(waits.contains("? Which library? · waits its turn"), "{waits}");
         assert_eq!(panel(&waits).last().map(String::as_str), Some(ALLOW), "{waits}");
-        assert_eq!(panel(&asks)[0], "? Which library?", "{asks}");
+        assert_eq!(answering(&asks)[1], "Which library?", "{asks}");
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), reply(5, 0, Reply::Chose(vec![0]))]);
     }
 
@@ -4275,23 +4459,12 @@ mod tests {
         app.proxy().send(dropped()).unwrap();
 
         let frame = settled(&app);
-        for key in ["tab", "ctrl+y", "shift+tab", "ctrl+y"] {
+        for key in ["1", "down", "enter"] {
             app.press(key);
         }
 
-        assert_eq!(panel(&frame), ["? Which library?"], "{frame}");
+        assert_eq!(panel(&frame), ["? Header", "Which library?"], "{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
-    }
-
-    #[test]
-    fn on_a_short_terminal_a_questions_choices_and_keys_show_whole_or_not_at_all() {
-        let (app, _) = questioned(80, 13, vec![features()]);
-        let whole = settled(&app);
-        app.resize(80, 12);
-        let none = settled(&app);
-
-        assert_eq!(panel(&whole).len(), 7, "{whole}");
-        assert_eq!(panel(&none), ["? Which features?"], "{none}");
     }
 
     #[test]

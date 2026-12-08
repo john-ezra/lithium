@@ -1921,22 +1921,22 @@ impl Screen {
     /// Each conversation with a box on screen answers a request with its draft: the page's, and each side chat's
     /// pane's. Only the boxes' change handlers and the library's commands change a draft, never this, as a box may
     /// still hold the page it is leaving.
-    fn show_typed(&mut self, app: &App) {
+    fn show_typed(&mut self) {
         let unsent = self.daemons.unsent();
         let typed = |of| unsent.draft(of).shown();
         let page = typed(self.page.draft_of(self.on));
         if let PageContents::Thread(conversation) = &*self.page.shown {
-            conversation.borrow_mut().set_typed(app, page);
+            conversation.borrow_mut().set_typed(page);
         }
         for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
             if let Some(conversation) = pane.conversation() {
-                conversation.borrow_mut().set_typed(app, typed(DraftOf::Thread(*id)));
+                conversation.borrow_mut().set_typed(typed(DraftOf::Thread(*id)));
             }
         }
     }
 
     fn draw_page(&mut self, app: &App) {
-        self.show_typed(app);
+        self.show_typed();
         let detailed = self.say_details(app);
         self.detailed.set(detailed);
         let facts = self.page_facts(app, detailed);
@@ -2980,7 +2980,7 @@ impl Screen {
             {
                 let Some(typed) = screen.companions.children().get(&id).map(|pane| pane.writing.text()) else { return };
                 screen.daemons.type_into(DraftOf::Thread(id), typed);
-                screen.show_typed(cx.app());
+                screen.show_typed();
                 screen.marks.pane(cx.app(), Companion::Child(id));
             }
         });
@@ -3362,12 +3362,16 @@ impl Screen {
     }
 
     fn stack(&self) -> Stack {
-        let choosing = match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation.borrow().ending(),
-            PageContents::New(_) => None,
+        let (choosing, question) = match &*self.page.shown {
+            PageContents::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                (conversation.ending(), conversation.holds_keys())
+            }
+            PageContents::New(_) => (None, false),
         };
         let menu = self.page.message_box.menu_shown().is_some();
-        self.cover.stack(self.panes.keys(), ThreadPane { finding: self.page.find.is_open(), menu, choosing })
+        let thread = ThreadPane { finding: self.page.find.is_open(), menu, choosing, question };
+        self.cover.stack(self.panes.keys(), thread)
     }
 
     fn keys_to(&mut self, app: &App, pane: Pane) {
@@ -4198,7 +4202,7 @@ impl Screen {
 
     fn answer_hints(&self) -> Vec<Hint> {
         match &*self.page.shown {
-            PageContents::Thread(conversation) => conversation.borrow().answer_hints().to_vec(),
+            PageContents::Thread(conversation) => conversation.borrow().answer_hints(),
             PageContents::New(_) => Vec::new(),
         }
     }
@@ -4878,12 +4882,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_in_the_box() {
+    fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_written() {
         let (app, sent) = questioned(80, 30, vec![library()]);
+        app.press("3");
         app.type_text("Neither");
-        for key in ["shift+tab", "ctrl+y"] {
-            app.press(key);
-        }
+        app.press("enter");
         let reply = sent.borrow().last().cloned().unwrap();
         app.proxy().send(dropped()).unwrap();
         // The drop shows before the link is back, as reaching the daemon again takes a while.
@@ -4891,15 +4894,16 @@ mod tests {
         app.proxy().send(Reconnected).unwrap();
         app.proxy().send(thread_given(questioning(vec![library()], &[]))).unwrap();
         let caught_up = settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
         let sent_at_once = unnamed(&sent.borrow());
         app.advance(ARM_AFTER);
         let armed = settled(&app);
-        app.press("ctrl+y");
+        for key in ["enter", "enter"] {
+            app.press(key);
+        }
 
-        assert_eq!(panel(&caught_up)[0], "? Which library?", "{caught_up}");
-        assert_eq!(panel(&armed)[3], "› In your own words · Neither", "{armed}");
-        assert!(boxed(&caught_up).contains("Neither"), "the words typed left the box:\n{caught_up}");
+        assert!(caught_up.contains("? Which library? · asking"), "{caught_up}");
+        assert!(armed.contains("3. Neither"), "the words written are gone:\n{armed}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
         assert_eq!(
             sent_at_once,
@@ -4925,7 +4929,7 @@ mod tests {
     #[test]
     fn questions_replied_to_while_the_link_was_down_show_the_next_once_caught_up_with_a_fresh_mark() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
-        for key in ["tab", "ctrl+y"] {
+        for key in ["down", "enter"] {
             app.press(key);
         }
         app.proxy().send(dropped()).unwrap();
@@ -4933,15 +4937,17 @@ mod tests {
         let meanwhile = questioning(vec![features(), library()], &[Reply::Chose(vec![0])]);
         app.proxy().send(thread_given(meanwhile)).unwrap();
         let caught_up = settled(&app);
-        app.press("ctrl+y");
+        app.press("enter");
         let sent_at_once = sent.borrow().len();
         app.advance(ARM_AFTER);
-        let armed = settled(&app);
-        app.press("ctrl+y");
+        settled(&app);
+        app.press("enter");
 
         assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
-        assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? 2 of 2 · Which library?"]));
-        assert_eq!(panel(&armed)[1], "› date-fns · Small and modular", "{armed}");
+        assert!(
+            in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? Header · 2 of 2"]),
+            "{caught_up}"
+        );
         assert_eq!(sent_at_once, 3, "a key acted the moment the thread was caught up");
         let reply = ClientMessage::Reply(request::Reply {
             thread: THREAD,

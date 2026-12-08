@@ -58,9 +58,13 @@ pub struct WantedRows {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestRows {
     pub line: u16,
+    /// The rows of the line that show with the keys or not at all.
+    pub lead: u16,
     pub glance: u16,
     /// None while they cannot act.
     pub keys: u16,
+    /// Whether, while its keys act, it stands in the message box's place, as a question does.
+    pub replaces: bool,
 }
 
 /// A part given none is not drawn.
@@ -98,13 +102,21 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
     let footer = if wants.footer { FOOTER_ROWS } else { 0 };
-    rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
-    rows.footer = if rows.message > 0 { footer } else { 0 };
-    if let Some(request) = wants.request.filter(|request| request.keys > 0)
-        && left.take_whole(request.keys.saturating_add(1)) > 0
-    {
-        rows.keys = request.keys;
-        rows.line = 1;
+    let answers = |left: &mut Left, rows: &mut Rows| {
+        if let Some(request) = wants.request.filter(|request| request.keys > 0)
+            && left.take_whole(request.keys.saturating_add(request.lead)) > 0
+        {
+            rows.keys = request.keys;
+            rows.line = request.lead;
+        }
+    };
+    if wants.request.is_some_and(|request| request.replaces) {
+        answers(&mut left, &mut rows);
+    }
+    if rows.keys == 0 {
+        rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
+        rows.footer = if rows.message > 0 { footer } else { 0 };
+        answers(&mut left, &mut rows);
     }
     if let Some(request) = wants.request {
         rows.line += left.take(request.line.saturating_sub(rows.line));
@@ -1048,6 +1060,9 @@ impl Page {
         if given.message > 0 && keys && !self.message_box.is_focused() && takes {
             self.message_box.focus();
         }
+        if let Some(conversation) = conversation.filter(|_| keys) {
+            conversation.borrow().keep_keyboard();
+        }
     }
 
     /// With the columns that choose another project, which are the project's name or the words asking for one.
@@ -1097,6 +1112,7 @@ impl Page {
             PageLayer::Find => self.find_key(app, key),
             PageLayer::Menu => self.menu_key(key, around.by(Part::MessageBox)),
             PageLayer::Choosing(_) => self.choosing_key(app, key, around.by(Part::Conversation)),
+            PageLayer::Question => self.question_key(app, key, around.by(Part::Conversation)),
             PageLayer::MessageBox => self.box_key(key, around.by(Part::MessageBox)),
             PageLayer::Shown => self.shown_key(app, key, around),
             PageLayer::Typing => self.typing_key(key, around.by(Part::MessageBox)),
@@ -1110,7 +1126,10 @@ impl Page {
             () if key.matches("escape") => {
                 self.find.close();
                 conversation.borrow_mut().end_find(app);
-                self.message_box.focus();
+                // A question in the box's place keeps the keyboard where it was.
+                if !conversation.borrow().holds_keys() {
+                    self.message_box.focus();
+                }
                 return feature::Keyed::Took;
             }
             () if key.matches("enter") => true,
@@ -1151,6 +1170,15 @@ impl Page {
     fn choosing_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
         let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
         if conversation.borrow_mut().choose(app, key, cx) { feature::Keyed::Took } else { feature::Keyed::Changed }
+    }
+
+    fn question_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
+        let PageContents::Thread(conversation) = &*self.shown else { return feature::Keyed::Passed };
+        if conversation.borrow_mut().question_key(app, key, cx) {
+            feature::Keyed::Took
+        } else {
+            feature::Keyed::Changed
+        }
     }
 
     fn box_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
@@ -1422,7 +1450,8 @@ mod tests {
 
     #[test]
     fn the_rows_given_never_come_to_more_than_the_page_has() {
-        let asks = |line, glance, keys| Some(RequestRows { line, glance, keys });
+        let asks = |line, glance, keys| Some(RequestRows { line, lead: 1, glance, keys, replaces: false });
+        let question = |line, keys| Some(RequestRows { line, lead: 2, glance: 0, keys, replaces: true });
         let little = WantedRows { message: 1, ..WantedRows::default() };
         let much = WantedRows {
             session: true,
@@ -1434,7 +1463,7 @@ mod tests {
             footer: true,
             request: None,
         };
-        for request in [None, asks(2, 1, 2), asks(3, 0, 4), asks(1, 6, 1)] {
+        for request in [None, asks(2, 1, 2), asks(3, 0, 4), asks(1, 6, 1), question(4, 12)] {
             for wants in [WantedRows { request, ..little }, WantedRows { request, ..much }] {
                 for height in 0..=40 {
                     let given = share(height, wants);
@@ -1454,10 +1483,10 @@ mod tests {
         let page = |request, notice| WantedRows { session: true, request, notice, message: 1, ..WantedRows::default() };
         let pages = [
             page(None, false),
-            page(Some(RequestRows { line: 2, glance: 3, keys: 1 }), false),
-            page(Some(RequestRows { line: 3, glance: 0, keys: 4 }), false),
+            page(Some(RequestRows { line: 2, lead: 1, glance: 3, keys: 1, replaces: false }), false),
+            page(Some(RequestRows { line: 3, lead: 1, glance: 0, keys: 4, replaces: false }), false),
             page(None, true),
-            page(Some(RequestRows { line: 1, glance: 6, keys: 1 }), true),
+            page(Some(RequestRows { line: 1, lead: 1, glance: 6, keys: 1, replaces: false }), true),
         ];
         for wants in pages {
             for height in 0..=24 {
