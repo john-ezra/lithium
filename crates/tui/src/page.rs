@@ -17,7 +17,7 @@ use crate::keys::{self, Command, Hint};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, LimitsText};
 use crate::list::{ThreadStanding, branch_shown, running_badge, standing_word};
-use crate::menu;
+use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::recall::Direction;
 use crate::search::capitalized;
@@ -1158,10 +1158,12 @@ impl Page {
     }
 
     fn menu_key(&mut self, key: &KeyEvent, cx: &mut dyn Context) -> feature::Keyed {
-        let Some(chooser) = self.message_box.menu_key(key) else { return feature::Keyed::Passed };
+        let Some(then) = self.message_box.menu_key(key) else { return feature::Keyed::Passed };
         self.typed(false, cx);
-        if chooser {
-            cx.queue(Ask::Run(Command::Model));
+        match then {
+            Then::Edit => {}
+            Then::ChooseModel => cx.queue(Ask::Run(Command::Model)),
+            Then::Send => self.message_box.send(SendMode::Steering, cx),
         }
         feature::Keyed::Took
     }
