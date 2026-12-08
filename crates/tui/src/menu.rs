@@ -18,7 +18,7 @@ const MOST_ROWS: usize = 8;
 /// One clear row above the entries and one below.
 pub const AROUND: u16 = 2;
 
-const MODEL: (&str, &str) = ("/model", "Switch response model for this thread");
+const MODEL: (&str, &str) = ("model", "Switch response model for this thread");
 
 /// T3 Code's, which start a side chat beside the thread with what follows them.
 const SIDE_CHAT: [(&str, &str); 2] = [("side", "Ask a side question in a new side chat"), ("btw", "Same as /side")];
@@ -266,7 +266,6 @@ impl Menu {
 
     /// A provider's command runs only where it starts the message, so commands are offered only there.
     fn commands_matching(&self, open: &Trigger, commands: &[Command], skills: &[Skill]) -> Vec<Entry> {
-        let skill_names: HashSet<String> = skills.iter().map(|skill| skill.name.to_lowercase()).collect();
         let mut ranked: Vec<(u32, String, Entry)> = Vec::new();
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
         let mut offer = |order: usize, kind: u8, name: &str, entry: Entry, score: Option<u32>| {
@@ -282,23 +281,29 @@ impl Menu {
                 matching(&description.to_lowercase(), &query, [20, 22, 24, 26], None, &[' ', '-', '_', '/']);
             name.into_iter().chain(description).min()
         };
-        let mut order = 0;
+        let mut own = Vec::new();
         if self.context.chooses {
-            let entry = Entry { label: MODEL.0.to_owned(), description: MODEL.1.to_owned(), action: Action::Model };
-            offer(order, 0, "model", entry, command_score("model", MODEL.1));
+            own.push((MODEL.0, MODEL.1, Action::Model));
         }
         if open.start == 0 && self.context.side_chats {
-            for (name, description) in SIDE_CHAT {
-                order += 1;
-                let action = Action::Insert(format!("/{name} "));
-                let entry = Entry { label: format!("/{name}"), description: description.to_owned(), action };
-                offer(order, 0, name, entry, command_score(name, description));
-            }
+            own.extend(SIDE_CHAT.map(|(name, description)| (name, description, Action::Insert(format!("/{name} ")))));
+        }
+        // Left out: a provider's command named as one of Lithium's own, which does that job through the daemon, and one
+        // named as a skill, which Claude lists as a command too.
+        let hidden: HashSet<String> = own
+            .iter()
+            .map(|(name, ..)| (*name).to_owned())
+            .chain(skills.iter().map(|skill| skill.name.to_lowercase()))
+            .collect();
+        let mut order = 0;
+        for (name, description, action) in own {
+            order += 1;
+            let entry = Entry { label: format!("/{name}"), description: description.to_owned(), action };
+            offer(order, 0, name, entry, command_score(name, description));
         }
         if open.start == 0 {
             for command in commands {
-                if skill_names.contains(&command.name.to_lowercase())
-                    || command.name == "compact" && !self.context.compacts
+                if hidden.contains(&command.name.to_lowercase()) || command.name == "compact" && !self.context.compacts
                 {
                     continue;
                 }
