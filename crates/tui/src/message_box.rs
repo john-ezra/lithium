@@ -16,7 +16,7 @@ use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, ItemId};
+use lithium_client::data::{Action, ItemId, ThreadState};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -168,19 +168,47 @@ impl MessageBox {
         Some(chooser)
     }
 
-    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered.
-    pub fn follow_menu(&mut self, edited: bool, context: Option<menu::MenuContext>, daemons: &mut Daemons) {
+    /// The menu as the box's text and cursor stand, opening on what the page shows. Nothing is offered while the
+    /// page's daemon is out of reach or its new thread is starting.
+    pub fn follow_menu(&mut self, edited: bool, cx: &mut dyn Context) {
+        let context = {
+            let model = cx.model();
+            menu_context(&model).filter(|_| model.reachable() && !model.starting())
+        };
+        self.follow_menu_on(edited, context, cx);
+    }
+
+    /// An open menu goes with the page to the machine, folder, or agent it now shows, keeping what was typed.
+    fn follow_page(&mut self, cx: &mut dyn Context) -> bool {
+        if !self.menu.is_open() {
+            return false;
+        }
+        let Some(context) = menu_context(&cx.model()) else { return false };
+        if *self.menu.context() == context {
+            return false;
+        }
+        self.follow_menu_on(false, Some(context), cx);
+        true
+    }
+
+    fn follow_menu_on(&mut self, edited: bool, context: Option<menu::MenuContext>, cx: &mut dyn Context) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
         let (text, cursor, context) = match context {
             Some(context) => (text, cursor, context),
             None => (String::new(), 0, menu::MenuContext::default()),
         };
-        let machine = context.machine;
+        let asked = self.menu.files_asked();
+        let (machine, daemons) = (context.machine, cx.daemons());
         let find_files = |folder, query| daemons.find_files(FolderAt { machine, folder }, query).ok();
         self.menu.follow(&text, cursor, edited, context, find_files);
+        let asking = self.menu.files_asked();
+        if asking != asked {
+            asked.into_iter().for_each(|asked| cx.stop_hearing(asked));
+            asking.into_iter().for_each(|asking| cx.hear(asking));
+        }
         self.offered = None;
-        self.offer_commands(daemons);
+        self.offer_commands(cx.daemons());
     }
 
     /// The menu's entries worked out again where the commands it opens on, or the library's of them, moved, and those
@@ -406,7 +434,7 @@ impl MessageBox {
 
 impl Feature for MessageBox {
     fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
-        self.offer_commands(cx.daemons())
+        self.follow_page(cx) | self.offer_commands(cx.daemons())
     }
 
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
@@ -498,6 +526,21 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
     }
 }
 
+/// What the menu opens on as the page stands: its machine, folder, and agent, and what the page allows of the commands
+/// that are Lithium's own. `None` while the thread shown is not yet held.
+fn menu_context(model: &Model) -> Option<menu::MenuContext> {
+    let (machine, chooses) = (model.on(), model.selection().is_some());
+    if model.shown().is_none() {
+        let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
+        return Some(menu::MenuContext { machine, agent, folder, chooses, compacts: false, side_chats: false });
+    }
+    let thread = model.thread_shown()?;
+    let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
+    let compacts = at_rest && !thread.items.is_empty();
+    let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
+    Some(menu::MenuContext { machine, agent, folder, chooses, compacts, side_chats: side_chats(model) })
+}
+
 /// Whether a side chat can start beside the thread shown.
 pub fn side_chats(model: &Model) -> bool {
     model.reachable() && !model.unsent().starting() && model.allows(Action::SideChat)
@@ -521,33 +564,49 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::{ClientMessage, Command, CommandList};
 
-    /// The quiet fault is a menu that offers none of the commands the library holds for the agent and folder: here the
-    /// new thread moves away and back, and nothing in the library moves meanwhile.
+    /// The quiet fault is a menu that offers another project's commands, so that choosing one sends the agent a command
+    /// its folder does not have. The new thread moves with the menu open, and back, where the library holds the
+    /// commands already and nothing is asked again.
     #[test]
-    fn the_menu_offers_an_agents_commands_again_once_the_new_thread_moves_away_and_back() {
-        let (app, _) = starting(80, 24, StartPage::New { agent: Some("test".to_owned()), folder: PROJECT.to_owned() });
-        let projects = vec![project(PROJECT), project("/home/someone/elsewhere")];
+    fn a_menu_open_as_the_new_thread_moves_offers_the_commands_of_where_it_moves_to() {
+        const ELSEWHERE: &str = "/home/someone/elsewhere";
+        let (app, sent) =
+            starting(80, 24, StartPage::New { agent: Some("test".to_owned()), folder: PROJECT.to_owned() });
+        let projects = vec![project(PROJECT), project(ELSEWHERE)];
         let agents = vec!["test".to_owned()];
         let (accounts, remembered, threads) = (Vec::new(), Default::default(), Vec::new());
         app.proxy().send(WholeList { agents, choosing: Vec::new(), accounts, remembered, projects, threads }).unwrap();
-        let deploy = CommandList::Listed {
-            commands: vec![Command { name: "deploy".to_owned(), description: None, hint: None }],
-            skills: Vec::new(),
+        let listing = |folder: &'static str, name: &str| {
+            let commands = vec![Command { name: name.to_owned(), description: None, hint: None }];
+            let asked =
+                move |asked: &ClientMessage| matches!(asked, ClientMessage::Commands(asked) if asked.folder == folder);
+            replying(asked, Ok(CommandList::Listed { commands, skills: Vec::new() }))
         };
-        let listing = || replying(|asked| matches!(asked, ClientMessage::Commands(_)), Ok(deploy.clone()));
-        app.type_text("/");
-        app.proxy().send(listing()).unwrap();
-        settled(&app);
-        app.press("backspace");
-        for project in ["elsewhere", "project"] {
+        let move_to = |project: &str| {
             app.press("ctrl+alt+k");
             app.type_text(project);
             app.press("enter");
-        }
+        };
         app.type_text("/");
-        app.proxy().send(listing()).unwrap();
-        let shown = settled(&app);
+        app.proxy().send(listing(PROJECT, "alpha")).unwrap();
+        settled(&app);
+        move_to("elsewhere");
+        app.proxy().send(listing(ELSEWHERE, "beta")).unwrap();
+        let elsewhere = settled(&app);
+        move_to("project");
+        app.press("enter");
+        let back = settled(&app);
 
-        assert!(shown.contains("/deploy"), "{shown}");
+        assert!(elsewhere.contains("/beta") && !elsewhere.contains("/alpha"), "{elsewhere}");
+        assert_eq!(boxed(&back).lines().next().map(str::trim), Some("/alpha"), "{back}");
+        let asked: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|sent| match sent {
+                ClientMessage::Commands(asked) => Some(asked.folder.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [PROJECT, ELSEWHERE]);
     }
 }

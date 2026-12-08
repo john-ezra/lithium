@@ -1239,36 +1239,7 @@ impl Page {
 
     /// The box's menu follows what the box holds.
     pub fn follow_menu(&mut self, edited: bool, cx: &mut dyn Context) {
-        let context = self.menu_context(&cx.model());
-        let asked = self.message_box.menu.files_asked();
-        self.message_box.follow_menu(edited, context, cx.daemons());
-        let asking = self.message_box.menu.files_asked();
-        if asking != asked {
-            asked.into_iter().for_each(|asked| cx.stop_hearing(asked));
-            asking.into_iter().for_each(|asking| cx.hear(asking));
-        }
-    }
-
-    fn menu_context(&self, model: &Model) -> Option<menu::MenuContext> {
-        if !model.reachable() || self.shown.starting() {
-            return None;
-        }
-        let chooses = model.selection().is_some();
-        Some(match &*self.shown {
-            PageContents::Thread(conversation) => {
-                let conversation = conversation.borrow();
-                let thread = conversation.thread();
-                let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
-                let compacts = at_rest && !thread.items.is_empty();
-                let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                let side_chats = message_box::side_chats(model);
-                menu::MenuContext { machine: model.on(), agent, folder, chooses, compacts, side_chats }
-            }
-            PageContents::New(_) => {
-                let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
-                menu::MenuContext { machine: model.on(), agent, folder, chooses, compacts: false, side_chats: false }
-            }
-        })
+        self.message_box.follow_menu(edited, cx);
     }
 
     /// The box's edge is lit while the thread's pane is the one the panes give the keys to.

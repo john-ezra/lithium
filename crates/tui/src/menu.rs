@@ -163,6 +163,10 @@ impl Menu {
         }
     }
 
+    pub fn context(&self) -> &MenuContext {
+        &self.context
+    }
+
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -188,8 +192,10 @@ impl Menu {
             (true, false) => at,
             (false, false) => at.filter(|at| self.open.as_ref().is_some_and(|open| open.same(at))),
         };
-        if open.as_ref().map(|open| (open.kind, &open.query)) != self.open.as_ref().map(|open| (open.kind, &open.query))
-        {
+        let opened = |open: Option<&Trigger>| open.map(|open| (open.kind, open.query.clone()));
+        let target = |context: &MenuContext| (context.machine, context.folder.clone(), context.agent.clone());
+        // A mark is of one target's entries, so another's start unmarked.
+        if opened(open.as_ref()) != opened(self.open.as_ref()) || target(&context) != target(&self.context) {
             self.marked = None;
         }
         self.open = open;
