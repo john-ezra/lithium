@@ -185,6 +185,8 @@ pub struct PullRequestPane {
     among: bool,
     /// What it last drew of the thread shown.
     drawn: Held,
+    /// The daemon's readings it last weighed against its own.
+    weighed: Readings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,14 +227,27 @@ enum ActProgress {
     Unknown,
 }
 
-/// What the thread shown holds of the pull request, which the pane draws besides its own reading: the daemon's own
-/// readings of it, linked and found on the branch, and whether the thread's agent watches it.
+/// What the thread shown holds of the pull request, which the pane draws besides its own reading.
 #[derive(Default, PartialEq)]
 struct Held {
     thread: Option<ThreadAt>,
+    readings: Readings,
+    watch: Option<bool>,
+}
+
+/// The daemon's own readings of the pull request, linked and found on the branch, which it reads apart.
+#[derive(Clone, Default, PartialEq)]
+struct Readings {
     linked: Option<PullRequestSnapshot>,
     found: Option<PullRequestSnapshot>,
-    watch: Option<bool>,
+}
+
+impl Readings {
+    /// Those that are not as they were in `was`.
+    fn moved_from<'a>(&'a self, was: &'a Self) -> impl Iterator<Item = &'a PullRequestSnapshot> {
+        let pairs = [(&self.linked, &was.linked), (&self.found, &was.found)];
+        pairs.into_iter().filter_map(|(now, was)| now.as_ref().filter(|now| was.as_ref() != Some(*now)))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -318,6 +333,7 @@ impl PullRequestPane {
             more: None,
             among: false,
             drawn: Held::default(),
+            weighed: Readings::default(),
         }
     }
 
@@ -1267,6 +1283,7 @@ impl CompanionPane for PullRequestPane {
     fn engaged(&mut self, app: &App, around: &mut companions::PaneSurroundings) {
         self.among = true;
         self.drawn = self.held(&around.model());
+        self.weighed = self.drawn.readings.clone();
         self.read_again(app, around);
     }
 
@@ -1356,17 +1373,18 @@ impl Feature for PullRequestPane {
     /// moved is compared.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let held = self.held(&cx.model());
+        // What the daemon reads while the pane's own read is in flight is weighed against that read's answer.
+        if self.asked.is_none() && held.readings != self.weighed {
+            let reads = held.readings.moved_from(&self.weighed).any(|reading| self.differs(reading));
+            self.weighed = held.readings.clone();
+            if reads {
+                self.read(app, cx);
+            }
+        }
         if held == self.drawn {
             return false;
         }
-        let moved = [(&self.drawn.linked, &held.linked), (&self.drawn.found, &held.found)];
-        let reads = moved
-            .into_iter()
-            .any(|(was, now)| now.as_ref().is_some_and(|now| was.as_ref() != Some(now) && self.differs(now)));
         self.drawn = held;
-        if reads {
-            self.read(app, cx);
-        }
         true
     }
 
@@ -1484,7 +1502,8 @@ impl PullRequestPane {
         let linked = thread.as_ref().and_then(|thread| thread.pull_requests.iter().find(|link| self.id.names(link)));
         let found =
             thread.as_ref().and_then(|thread| thread.branch_pull_request.as_ref()).filter(|link| self.id.names(link));
-        Held { thread: model.shown(), linked: snapshot(linked), found: snapshot(found), watch: self.watch(model) }
+        let readings = Readings { linked: snapshot(linked), found: snapshot(found) };
+        Held { thread: model.shown(), readings, watch: self.watch(model) }
     }
 
     /// Whether the thread's agent watches it, where the thread can watch it or does.
