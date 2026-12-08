@@ -331,8 +331,9 @@ impl Companions {
         Some(around.lent_to(by, |around| lent(pane, around)))
     }
 
-    /// Every pane there is, open among the panes or not: the views, then the terminals, the children, the pull
-    /// requests, and the files.
+    /// Every pane held, whether or not it shows among the panes now: the views, then the terminals, the children, the
+    /// pull requests open, and the files. A pull request pane closed is kept apart, in `pull_requests_closed`, and is not
+    /// among them.
     pub fn every(&self) -> Vec<Companion> {
         let views = [Companion::Changes, Companion::Launcher].into_iter();
         let terminals = self.terminals.keys().map(|number| Companion::Terminal(*number));
