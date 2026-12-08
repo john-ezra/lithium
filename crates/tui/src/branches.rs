@@ -51,9 +51,6 @@ pub struct BranchPicker {
     /// Each switch asked for and not yet answered, by its ticket, with the folder it moves. Heard after the picker is put
     /// away, as an answer comes then, and the page may since have moved to another folder and switched that too.
     switching: HashMap<Ticket, String>,
-    /// What it last drew from: the page's machine, its new thread's folder, and that folder's branches. `None` until it
-    /// draws after opening.
-    drawn: Option<(Machine, Option<String>, Option<BranchList>)>,
 }
 
 impl BranchPicker {
@@ -68,7 +65,7 @@ impl BranchPicker {
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (base, cursor, room, switching) = (false, None, room.clone(), HashMap::new());
-        Self { view, title, input, rows, keys, named, base, cursor, window, room, switching, drawn: None }
+        Self { view, title, input, rows, keys, named, base, cursor, window, room, switching }
     }
 
     pub fn show(&mut self, base: bool, chosen: Option<String>) {
@@ -245,7 +242,6 @@ impl Dialog for BranchPicker {
             (false, _) => None,
         };
         self.show(new.worktree, chosen);
-        self.drawn = None;
         let on = model.on();
         around.daemons().ask_branches(on, new.folder.clone());
     }
@@ -284,6 +280,8 @@ impl Dialog for BranchPicker {
     }
 }
 
+/// It has no `refresh`: what it draws, its cursor's row included, is read as it draws, and the screen draws the dialog
+/// on top again whenever anything in the library moves.
 impl Feature for BranchPicker {
     /// While the new thread the page shows is in a repository whose folder is not moving to another branch.
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
@@ -296,22 +294,6 @@ impl Feature for BranchPicker {
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         cx.cover(DialogKind::Branches);
-    }
-
-    /// The branches listed of the folder it chooses in, drawn again while it shows.
-    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
-        let model = cx.model();
-        if !model.has_keys() {
-            return false;
-        }
-        let folder = folder(&model);
-        let listed = folder.as_deref().and_then(|folder| model.branches(folder));
-        let from = Some((model.on(), folder, listed));
-        if self.drawn == from {
-            return false;
-        }
-        self.drawn = from;
-        true
     }
 
     /// Where the page still shows the folder switched, its branches are listed again, as its own has changed and with
