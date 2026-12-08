@@ -12,7 +12,6 @@ use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask,
@@ -98,10 +97,9 @@ pub struct Schedules {
     every: Input,
     keys: Text,
     pub named: KeysLine,
-    tasks: Vec<ScheduledTask>,
+    /// As last listed, which `refresh` compares with the library's. `None` until the daemon has told them.
+    listing: Option<ScheduledTasks>,
     zone: TimeZone,
-    /// On this connection.
-    told: bool,
     cursor: usize,
     window: Window<usize>,
     form_rows: Window<FormRow>,
@@ -222,9 +220,8 @@ impl Schedules {
             every,
             keys,
             named,
-            tasks: Vec::new(),
+            listing: None,
             zone: TimeZone::UTC,
-            told: false,
             cursor: 0,
             window,
             form_rows,
@@ -238,8 +235,7 @@ impl Schedules {
     }
 
     pub fn forget(&mut self) {
-        self.tasks.clear();
-        self.told = false;
+        self.listing = None;
         self.cursor = 0;
         self.said = None;
         self.adding = None;
@@ -247,19 +243,23 @@ impl Schedules {
         self.form.visible(false);
     }
 
-    /// `zone` names the time zone the daemon's clock keeps. A typed time is read in it, whatever the interface's, so
-    /// that the task runs when the user meant.
-    pub fn listed(&mut self, tasks: Vec<ScheduledTask>, zone: &str) {
-        let chosen = self.tasks.get(self.cursor).map(|task| task.id);
+    /// The task chosen stays chosen wherever it moved, and a task being added is left as it is. `time_zone` names the
+    /// zone the daemon's clock keeps: a typed time is read in it, whatever the interface's, so that the task runs when
+    /// the user meant.
+    fn listed(&mut self, listing: ScheduledTasks) {
+        let chosen = self.tasks().get(self.cursor).map(|task| task.id);
+        let tasks = &listing.tasks;
         self.cursor = chosen.and_then(|id| tasks.iter().position(|task| task.id == id)).unwrap_or(self.cursor);
         self.cursor = self.cursor.min(tasks.len().saturating_sub(1));
-        self.tasks = tasks;
-        self.zone = TimeZone::get(zone).unwrap_or(TimeZone::UTC);
-        self.told = true;
-        if self.confirming.as_ref().is_some_and(|confirming| !self.tasks.iter().any(|task| task.id == confirming.task))
-        {
+        self.zone = TimeZone::get(&listing.time_zone).unwrap_or(TimeZone::UTC);
+        if self.confirming.as_ref().is_some_and(|confirming| !tasks.iter().any(|task| task.id == confirming.task)) {
             self.confirming = None;
         }
+        self.listing = Some(listing);
+    }
+
+    fn tasks(&self) -> &[ScheduledTask] {
+        self.listing.as_ref().map_or(&[], |listing| &listing.tasks)
     }
 
     fn acted(&mut self, ticket: Ticket, refused: Option<&str>) {
@@ -312,8 +312,8 @@ impl Schedules {
             return self.act(ScheduleAct::Delete { task: confirming.task }, "Not deleted", reachable);
         }
         self.said = None;
-        let last = self.tasks.len().saturating_sub(1);
-        let chosen = self.tasks.get(self.cursor).cloned();
+        let last = self.tasks().len().saturating_sub(1);
+        let chosen = self.tasks().get(self.cursor).cloned();
         match () {
             () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
@@ -538,7 +538,7 @@ impl Schedules {
         self.title.set_text(cut_end(app, heading, inside));
         let said = match (&self.confirming, &self.said) {
             (Some(confirming), _) => {
-                let title = self.tasks.iter().find(|task| task.id == confirming.task).map_or("", |task| &task.title);
+                let title = self.tasks().iter().find(|task| task.id == confirming.task).map_or("", |task| &task.title);
                 Some((format!("Delete “{}”? This cannot be undone.", one_line(app, title)), false))
             }
             (None, Some(said)) => Some((said.clone(), true)),
@@ -562,8 +562,8 @@ impl Schedules {
                 _ => TEXT_KEYS,
             },
             (None, Some(_)) => CONFIRM_KEYS,
-            (None, None) if self.tasks.is_empty() => EMPTY_KEYS,
-            (None, None) if self.tasks.get(self.cursor).is_some_and(|task| !task.enabled) => PAUSED_KEYS,
+            (None, None) if self.tasks().is_empty() => EMPTY_KEYS,
+            (None, None) if self.tasks().get(self.cursor).is_some_and(|task| !task.enabled) => PAUSED_KEYS,
             (None, None) => KEYS,
         };
         let question = self.adding.is_none() && self.confirming.is_some();
@@ -579,15 +579,16 @@ impl Schedules {
             self.draw_form(app, projects, inside);
             return;
         }
-        if self.tasks.is_empty() {
-            let empty = if self.told { "  No scheduled tasks." } else { "  Reading the scheduled tasks…" };
+        if self.tasks().is_empty() {
+            let empty =
+                if self.listing.is_some() { "  No scheduled tasks." } else { "  Reading the scheduled tasks…" };
             self.rows.add(&Text::new(app, cut_end(app, empty, inside)).fg(theme.muted).padding_x(1));
             return;
         }
         let per_task = 2;
         let fit = (room / per_task).max(1);
-        let shown = self.window.show_with(self.tasks.len(), fit, self.cursor);
-        for (at, task) in self.tasks.iter().enumerate().skip(shown.start).take(shown.len()) {
+        let shown = self.window.show_with(self.tasks().len(), fit, self.cursor);
+        for (at, task) in self.tasks().iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = at == self.cursor;
             let (state, color) = match task.last_run_status {
                 RunStatus::Never => ("", theme.muted),
@@ -771,7 +772,7 @@ impl Dialog for Schedules {
         if self.on != on {
             self.on = on;
             match around.daemons().schedules(on).cloned() {
-                Some(ScheduledTasks { tasks, time_zone }) => self.listed(tasks, &time_zone),
+                Some(listing) => self.listed(listing),
                 None => self.forget(),
             }
         }
@@ -852,15 +853,17 @@ impl Dialog for Schedules {
     }
 }
 
-/// It hears what came of each act it asked, a link dropped first among them, and each change of the tasks it shows.
+/// It hears what came of each act it asked, a link dropped first among them.
 impl Feature for Schedules {
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let Change::Schedules(machine) = *change else { return false };
-        if machine != self.on {
+    /// Lists the tasks of its machine whenever they differ from what it last listed, shown or not, so that a page
+    /// reopened shows what changed while it was away. `shown` lists the new machine's as it moves there, so what was
+    /// listed is always of `self.on`.
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        let Some(held) = cx.daemons().schedules(self.on) else { return false };
+        if self.listing.as_ref() == Some(held) {
             return false;
         }
-        let Some(ScheduledTasks { tasks, time_zone }) = cx.daemons().schedules(machine).cloned() else { return false };
-        self.listed(tasks, &time_zone);
+        self.listed(held.clone());
         true
     }
 
