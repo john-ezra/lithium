@@ -63,6 +63,8 @@ pub struct MessageBox {
     side_chats: Vec<(Ticket, ThreadAt)>,
     /// The library's commands, and what the menu wanted of them, as its entries were last worked out from them.
     offered: Option<(Revision, Option<(FolderAt, String)>)>,
+    /// Whether it was given rows when last laid out: not while a question stands in its place.
+    given_rows: Cell<bool>,
 }
 
 impl MessageBox {
@@ -90,6 +92,7 @@ impl MessageBox {
             home,
             side_chats: Vec::new(),
             offered: None,
+            given_rows: Cell::new(true),
         }
     }
 
@@ -261,6 +264,7 @@ impl MessageBox {
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
         self.message.height(rows - tray).visible(shows);
         self.view.height(rows + page::BOX_ROWS + footer);
+        self.given_rows.set(rows > 0);
     }
 
     pub fn apply_theme(&self, theme: &Theme, edge: Color) {
@@ -440,7 +444,21 @@ impl Feature for MessageBox {
         let editing = || model.draft().edit.is_some();
         let takes = || model.reachable() && model.allows(Action::Send);
         let typed_any = || !self.text().trim().is_empty() || model.draft().carries();
+        // What it holds is not sent, put back, or added to while it is out of sight.
+        let seen = self.given_rows.get();
         match command {
+            Command::Kept
+            | Command::Queue
+            | Command::SendNow
+            | Command::EditQueued
+            | Command::SendInBackground
+            | Command::SendAndNew
+            | Command::Image
+            | Command::SideChat
+                if !seen =>
+            {
+                false
+            }
             Command::Kept => model.unsent().kept_count() > 0,
             Command::Queue => takes() && !editing(),
             Command::SendNow | Command::EditQueued => takes(),

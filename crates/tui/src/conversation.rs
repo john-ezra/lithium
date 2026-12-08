@@ -4252,6 +4252,30 @@ mod tests {
     }
 
     #[test]
+    fn the_boxs_own_keys_send_nothing_while_a_question_hides_it_and_send_once_it_shows_again() {
+        let (app, sent) = showing(80, 30, earlier());
+        app.type_text("Draft");
+        for message in [
+            waiting(2, "Pick a date library"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("alt+enter");
+        let hidden = unnamed(&sent.borrow());
+        app.press("1");
+        app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
+        settled(&app);
+        app.press("alt+enter");
+
+        assert!(hidden.is_empty(), "the hidden draft was sent: {hidden:?}");
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0])), message(THREAD, "Draft")]);
+    }
+
+    #[test]
     fn a_question_that_takes_several_replies_with_the_choices_ticked() {
         let (app, sent) = questioned(80, 30, vec![features()]);
         app.press("right");
