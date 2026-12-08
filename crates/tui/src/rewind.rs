@@ -341,4 +341,25 @@ mod tests {
 
         assert_eq!(besides_visits(&sent.borrow()).last(), Some(&message(THREAD, "Second question")));
     }
+
+    /// The quiet fault is a thread followed for as long as the app runs once nothing holds it: here what is shown did
+    /// not move, and the refusal that lets the thread go came as a response.
+    #[test]
+    fn a_thread_left_while_its_rewind_waits_is_let_go_once_the_rewind_is_refused() {
+        let (app, sent) = showing(100, 24, two_turns());
+        app.press("alt+e");
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("ctrl+y");
+        settled(&app);
+        app.press("alt+n");
+        settled(&app);
+        let held = sent.borrow().contains(&leaving(THREAD));
+        let refused = Err(lithium_protocol::Failure::refused("The thread is busy."));
+        app.proxy().send(replying::<()>(|asked| matches!(asked, ClientMessage::Rewind(_)), refused)).unwrap();
+        settled(&app);
+
+        assert!(!held, "the thread was let go while its rewind waited");
+        assert!(sent.borrow().contains(&leaving(THREAD)), "the thread is still followed");
+    }
 }

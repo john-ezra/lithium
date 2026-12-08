@@ -5,6 +5,7 @@
 //! dials it can.
 
 use crate::models::Catalog;
+use crate::revision::Revision;
 use lithium_protocol::machines::Member;
 use lithium_protocol::{ProjectId, Task, ThreadId};
 use std::cell::RefCell;
@@ -60,6 +61,11 @@ impl ChildLocator {
         Self { on, machines, models }
     }
 
+    /// Of the names a child's card shows: its machine's and its model's.
+    pub fn revision(&self) -> (Revision, Revision) {
+        (self.machines.revision(), self.models.revision())
+    }
+
     /// Whether the thread is on the client's own machine.
     pub fn here(&self) -> bool {
         self.on == Machine::HERE
@@ -102,6 +108,7 @@ pub struct Machines(Rc<RefCell<Registry>>);
 struct Registry {
     named: Vec<(Machine, String)>,
     next: u32,
+    revision: Revision,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -112,8 +119,11 @@ pub(crate) struct MachinesChange {
 
 impl Machines {
     pub fn new(linked: Vec<String>) -> Self {
-        let machines =
-            Self(Rc::new(RefCell::new(Registry { named: vec![(Machine::HERE, THIS_MACHINE.to_owned())], next: 1 })));
+        let machines = Self(Rc::new(RefCell::new(Registry {
+            named: vec![(Machine::HERE, THIS_MACHINE.to_owned())],
+            next: 1,
+            revision: Revision::default(),
+        })));
         machines.pair_with(linked);
         machines
     }
@@ -126,6 +136,7 @@ impl Machines {
     /// machine it was.
     pub(crate) fn pair_with(&self, mut linked: Vec<String>) -> MachinesChange {
         let mut registry = self.0.borrow_mut();
+        registry.revision.bump();
         let mut went = Vec::new();
         for (machine, held) in registry.named.iter().skip(1) {
             match linked.iter().position(|name| name == held) {
@@ -145,7 +156,13 @@ impl Machines {
 
     /// Of a machine that went, once nothing more is to be done for it.
     pub(crate) fn forget(&self, machine: Machine) {
-        self.0.borrow_mut().named.retain(|(held, _)| *held == Machine::HERE || *held != machine);
+        let mut registry = self.0.borrow_mut();
+        registry.named.retain(|(held, _)| *held == Machine::HERE || *held != machine);
+        registry.revision.bump();
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.0.borrow().revision
     }
 
     /// As the registry stood when asked, whatever changes it meanwhile.

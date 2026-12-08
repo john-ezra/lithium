@@ -159,10 +159,6 @@ impl Accounts {
         }
     }
 
-    pub fn on(&self) -> Machine {
-        self.on
-    }
-
     /// In the order shown, as the daemon last listed them.
     fn accounts(&self) -> Vec<Account> {
         by_provider(self.offers.accounts(self.on))
@@ -535,7 +531,7 @@ impl Dialog for Accounts {
 /// still shows that machine's accounts.
 impl Feature for Accounts {
     fn changed(&mut self, app: &App, change: &Change, _: &mut dyn Context) -> bool {
-        if *change != Change::Offers(self.on) {
+        if *change != Change::Offers(self.on) && *change != Change::List(self.on) {
             return false;
         }
         self.listed(app);

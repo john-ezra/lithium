@@ -1,6 +1,7 @@
 //! The models each machine's agents list. A selection holds a model's id alone, so every view takes the name from here.
 
 use crate::machine::Machine;
+use crate::revision::Revision;
 use lithium_protocol::ModelList;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -11,42 +12,70 @@ type Lists = BTreeMap<(Machine, String), Option<ModelList>>;
 
 /// Clones share the one catalog.
 #[derive(Clone, Debug, Default)]
-pub struct Catalog(Rc<RefCell<Lists>>);
+pub struct Catalog(Rc<RefCell<Held>>);
+
+#[derive(Debug, Default)]
+struct Held {
+    lists: Lists,
+    revision: Revision,
+    /// Where each list was last listed, whether or not it differs from the one before.
+    listed_at: BTreeMap<(Machine, String), Revision>,
+}
 
 impl Catalog {
     /// Whether the agent's models were asked for, answered or not.
     pub fn asked(&self, machine: Machine, agent: &str) -> bool {
-        self.0.borrow().contains_key(&(machine, agent.to_owned()))
+        self.0.borrow().lists.contains_key(&(machine, agent.to_owned()))
     }
 
     pub fn ask(&self, machine: Machine, agent: String) {
-        self.0.borrow_mut().insert((machine, agent), None);
+        self.change(|lists| lists.insert((machine, agent), None));
     }
 
     /// Asked of a connection that ended, so to be asked again unless listed meanwhile.
     pub(crate) fn unask(&self, machine: Machine, agent: &str) {
-        let mut lists = self.0.borrow_mut();
-        if let Some(None) = lists.get(&(machine, agent.to_owned())) {
-            lists.remove(&(machine, agent.to_owned()));
+        let unanswered = matches!(self.0.borrow().lists.get(&(machine, agent.to_owned())), Some(None));
+        if unanswered {
+            self.change(|lists| lists.remove(&(machine, agent.to_owned())));
         }
     }
 
     pub fn listed(&self, machine: Machine, agent: String, models: ModelList) {
-        self.0.borrow_mut().insert((machine, agent), Some(models));
+        let mut held = self.0.borrow_mut();
+        held.revision.bump();
+        let at = held.revision;
+        held.listed_at.insert((machine, agent.clone()), at);
+        held.lists.insert((machine, agent), Some(models));
     }
 
     pub fn forget(&self, machine: Machine) {
-        self.0.borrow_mut().retain(|(of, _), _| *of != machine);
+        self.0.borrow_mut().listed_at.retain(|(of, _), _| *of != machine);
+        self.change(|lists| lists.retain(|(of, _), _| *of != machine));
     }
 
     pub fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
-        self.0.borrow().get(&(machine, agent.to_owned()))?.clone()
+        self.0.borrow().lists.get(&(machine, agent.to_owned()))?.clone()
     }
 
     /// The id itself for a model the agent does not list, and until its models are listed.
     pub fn name(&self, machine: Machine, agent: &str, id: &str) -> String {
-        let lists = self.0.borrow();
-        let list = lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref);
+        let held = self.0.borrow();
+        let list = held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref);
         list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.0.borrow().revision
+    }
+
+    /// Where the agent's models were last listed, as a view that waits for them to be listed again compares.
+    pub fn listed_at(&self, machine: Machine, agent: &str) -> Option<Revision> {
+        self.0.borrow().listed_at.get(&(machine, agent.to_owned())).copied()
+    }
+
+    fn change<R>(&self, change: impl FnOnce(&mut Lists) -> R) -> R {
+        let mut held = self.0.borrow_mut();
+        held.revision.bump();
+        change(&mut held.lists)
     }
 }

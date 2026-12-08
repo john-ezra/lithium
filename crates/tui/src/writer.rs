@@ -92,10 +92,6 @@ impl WriterPage {
         }
     }
 
-    pub fn on(&self) -> Machine {
-        self.on
-    }
-
     fn agent(&self) -> Option<String> {
         self.writer.as_ref().map(|writer| writer.agent.clone())
     }

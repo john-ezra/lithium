@@ -1,6 +1,7 @@
 //! The threads and projects each machine's daemon lists, as the library holds them from what the daemons say.
 
 use crate::machine::{Machine, ProjectAt, ThreadAt};
+use crate::revision::Revision;
 use lithium_protocol::{Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -83,16 +84,39 @@ impl ThreadList {
 
 /// The list the library holds, shared with whoever reads it.
 #[derive(Clone, Default)]
-pub struct ListCopy(Rc<RefCell<Arc<ThreadList>>>);
+pub struct ListCopy(Rc<RefCell<Held>>);
+
+#[derive(Default)]
+struct Held {
+    list: Arc<ThreadList>,
+    revision: Revision,
+    relisted: HashMap<Machine, Revision>,
+}
 
 impl ListCopy {
     /// The list as it stands, which nothing heard later changes. A change folded in while a snapshot is still held
     /// copies the whole list, so one is read and let go rather than kept.
     pub fn read(&self) -> Arc<ThreadList> {
-        self.0.borrow().clone()
+        self.0.borrow().list.clone()
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.0.borrow().revision
+    }
+
+    /// Of the times the machine's daemon listed its threads and projects anew, in place of all that was held of them.
+    pub fn relisted(&self, machine: Machine) -> Revision {
+        self.0.borrow().relisted.get(&machine).copied().unwrap_or_default()
     }
 
     pub(crate) fn change<R>(&self, change: impl FnOnce(&mut ThreadList) -> R) -> R {
-        change(Arc::make_mut(&mut self.0.borrow_mut()))
+        let mut held = self.0.borrow_mut();
+        held.revision.bump();
+        change(Arc::make_mut(&mut held.list))
+    }
+
+    pub(crate) fn relist(&self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
+        self.change(|list| list.replace(machine, projects, threads));
+        self.0.borrow_mut().relisted.entry(machine).or_default().bump();
     }
 }

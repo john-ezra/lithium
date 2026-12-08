@@ -43,27 +43,29 @@ use crate::visibility;
 use crate::waker::Wake;
 use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::{
-    DaemonOffer, Daemons, DroppedConnection, MachinesListed, NotChanged, NotReopened, Notice, Reachability, ThreadCopy,
-    Ticket, WriterOffer,
+    self, DaemonOffer, Daemons, DroppedConnection, MachinesListed, NotChanged, NotReopened, Notice, Reachability,
+    Shown, ThreadCopy, Ticket, WriterOffer,
 };
 use lithium_client::data::{
-    Answer, BranchList, GitStanding, ItemId, Reply, Selection, SendId, Task, TerminalNumber, Thread, ThreadId,
-    ThreadState, ThreadSummary,
+    BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
+    ThreadSummary,
 };
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
-use lithium_client::machine::{ChildLocator, FolderAt, Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
+use lithium_client::revision::Revision;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::mem;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -221,6 +223,9 @@ pub fn build(
             columns: Columns::default(),
             interface,
             visited: None,
+            page_drawn: Revision::default(),
+            relisted: (Machine::HERE, Revision::default()),
+            drafts_shown: HashMap::new(),
             history: Vec::new(),
             history_at: 0,
             stepping: None,
@@ -607,6 +612,12 @@ struct Screen {
     interface: Interface,
     /// The last turn of the thread shown to end while the user had it on screen.
     visited: Option<ItemId>,
+    /// Of everything the library holds, as the page and the dialog last drew from it.
+    page_drawn: Revision,
+    /// Of the page's machine, as the page last saw its daemon list anew.
+    relisted: (Machine, Revision),
+    /// What each box on screen last showed of its draft.
+    drafts_shown: HashMap<DraftOf, String>,
     /// `history_at` is where the page is among them; `stepping` is where back or forward goes, until that thread shows.
     history: Vec<ThreadAt>,
     history_at: usize,
@@ -669,24 +680,33 @@ const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(5);
 impl Screen {
     /// Everything heard that waits, each as the library applied it.
     fn hear(&mut self, app: &App) {
-        while let Some(notice) = self.daemons.next(self.shown_id()) {
+        // Every view draws what the library holds before anything else is told, which may act on what one shows. What
+        // the library follows waits for what is told, which may show another thread.
+        while let Some(notice) = self.daemons.notice(&self.shown()) {
             match notice {
-                Notice::Response { ticket, response } => self.respond(app, ticket, response),
                 Notice::Changed(change) => {
                     self.arrange(app, &change);
                     self.changed(app, &change);
                 }
+                Notice::Response { ticket, response } => {
+                    self.views_catch_up(app);
+                    self.respond(app, ticket, response);
+                }
                 Notice::Dropped { machine, disconnected, dropped } => {
+                    self.views_catch_up(app);
                     self.disconnect(app, machine, &disconnected, dropped);
                 }
-                Notice::Reconnected(machine) => self.reconnect(app, machine),
+                Notice::Reconnected(machine) => {
+                    self.views_catch_up(app);
+                    self.reconnect(app, machine);
+                }
             }
         }
+        self.marks.refresh(app);
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
-    /// rewind, or deletion of a side chat. What the answer changed of the library's copy was told before it, as a
-    /// change, which the rest of the screen was caught up with.
+    /// rewind, or deletion of a side chat. What the answer changed of the library's copy every view has drawn already.
     fn respond(&mut self, app: &App, ticket: Ticket, response: Response) {
         let machine = ticket.machine();
         let by = match self.asked.remove(&ticket) {
@@ -736,14 +756,10 @@ impl Screen {
     /// what it says of what the library asked on its own, and what it draws and asks of what a machine lists anew.
     fn arrange(&mut self, app: &App, change: &Change) {
         match *change {
-            Change::List(machine) => {
-                if machine == self.on {
-                    self.ask_head();
-                }
-                self.accounts_listed(app, machine);
-                self.marks.page(app);
+            // A pane opened before its thread's copy was held shows it once it is.
+            Change::Thread { at, change: ThreadChange::Whole } if self.conversation_of(at).is_none() => {
+                self.show_child(app, at);
             }
-            Change::Thread { at, change: ThreadChange::Whole } => self.install(app, at),
             Change::Thread { at, change: ThreadChange::Reopened } => self.reopened(app, at),
             Change::Started(at) => self.started(app, at),
             Change::NotStarted => {
@@ -1733,46 +1749,120 @@ impl Screen {
         for instance in every {
             self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
         }
-        self.redraw_for(app, change);
-        // After the list, which places its cursor by what it last saw before the page moves.
-        self.page_changed(app, change);
-        self.catch_up(app, true);
     }
 
-    /// What the screen draws itself of a change: a thread followed, on the page or in a child's pane, the page, which
-    /// shows what the daemons offer, the names of models and the folder's Git standing, the list, which the scratch
-    /// folder groups, and the cards of a conversation's children, which name their models.
-    fn redraw_for(&mut self, app: &App, change: &Change) {
-        match *change {
-            Change::Thread { at, change } => self.thread_changed(app, at, change),
-            Change::Offers(_) => self.marks.page(app),
-            Change::Scratch(_) => self.list_changed(app),
-            Change::Models { .. } => {
-                self.name_models(app);
-                self.marks.page(app);
+    /// Every feature there is: the page's conversation, its message box, the list, each pane open, then each dialog. A
+    /// side chat's or a child's conversation is reached through its pane.
+    fn instances(&self) -> Vec<Instance> {
+        let page = self.page_conversation().map(|conversation| Instance::Conversation(Rc::downgrade(&conversation)));
+        let panes = self.companions.every().into_iter().filter_map(|companion| self.companions.opened(companion));
+        page.into_iter()
+            .chain([Instance::MessageBox, Instance::List])
+            .chain(panes.map(Instance::Pane))
+            .chain(DialogKind::every().map(Instance::Dialog))
+            .collect()
+    }
+
+    /// Before anything is drawn: the library follows what the screen shows, and each view draws again what moved of
+    /// what it draws from, as T3 Code's components render again when what they read of its store changes. Nothing
+    /// here decides for a view whether it moved: a view's own comparison is the only one, as what moved may be the
+    /// screen's own (the page, a pane, the dialog on top, what has the keys) with nothing moved in the library.
+    fn refresh(&mut self, app: &App) {
+        self.daemons.show(self.shown());
+        self.views_catch_up(app);
+    }
+
+    /// Each view draws again what moved of what it draws from.
+    fn views_catch_up(&mut self, app: &App) {
+        self.show_drafts(app);
+        for instance in self.instances() {
+            self.lend_to(app, &instance, |feature, cx| feature.refresh(app, cx));
+        }
+        // A connection that came back lists anew, and the folder's Git standing is asked again.
+        let relisted = (self.on, self.daemons.thread_list().relisted(self.on));
+        let before = mem::replace(&mut self.relisted, relisted);
+        if before.0 == relisted.0 && before != relisted {
+            self.ask_head();
+        }
+        self.page_moved(app);
+        // What the page and a dialog draw from is more than any one part with a revision of its own, so they draw again
+        // whenever anything moved.
+        let revision = self.daemons.revision();
+        if mem::replace(&mut self.page_drawn, revision) != revision {
+            self.marks.page(app);
+            if self.stack().dialog().is_some() {
+                self.marks.over(app);
             }
-            Change::Head(ref at) => self.head_changed(app, at),
-            Change::Branches(_) => {
-                self.page.notes.retain(|note| note != BRANCHES_LOADING);
-                self.marks.page(app);
-            }
-            _ => {}
         }
     }
 
-    /// What follows anything heard that may have changed the library's copy, a response to an asker aside: the shown
-    /// thread's children followed when `follow`, Settings drawn again, the shown thread marked seen, and models asked
-    /// for. Moving the asking for models into the library goes with the native entry point.
-    fn catch_up(&mut self, app: &App, follow: bool) {
-        if follow {
-            self.follow_shown(app);
+    /// What the library follows for the screen: the page's thread, or its new thread's machine, and each child's pane.
+    fn shown(&self) -> Shown {
+        let page = self.shown_id().map_or(daemons::Page::New(self.on), daemons::Page::Thread);
+        Shown { page, panes: self.companions.children().keys().copied().collect() }
+    }
+
+    /// What the page draws of the library beyond its views, each against what it last drew: notes that waited on the
+    /// folder's Git standing go once it no longer says so, a new thread whose project went is put away, the shown
+    /// thread's children ask on its page, and the shown thread is seen.
+    fn page_moved(&mut self, app: &App) {
+        self.mark_editing(app);
+        if let Some(folder) = self.shown_folder() {
+            let switching = self.daemons.switching(self.on, &folder);
+            let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
+            if let Some(note) = ended.map(still_switching) {
+                self.page.notes.retain(|shown| *shown != note);
+            }
+            self.ask_branches_unknown();
         }
-        // Settings' choices may show anything a daemon tells.
-        if self.stack().dialog() == Some(DialogKind::Settings) {
-            self.marks.over(app);
+        if self.start_waits(app).as_deref() != Some(BRANCHES_LOADING) {
+            self.page.notes.retain(|note| note != BRANCHES_LOADING);
         }
+        if let Some(id) = self.new_in.filter(|id| !self.list.read().projects.contains_key(id)) {
+            self.project_gone(app, id);
+        }
+        self.see_new();
+        self.ask_delegated(app);
         self.visit();
-        self.ask_models();
+    }
+
+    /// The requests of the unended tasks under the thread shown, which it asks on its page.
+    fn ask_delegated(&mut self, app: &App) {
+        let PageContents::Thread(conversation) = &*self.page.shown else { return };
+        let conversation = conversation.clone();
+        let Some(shown) = self.shown_id() else { return };
+        let mut delegated = Vec::new();
+        for id in self.daemons.delegated(shown) {
+            let Some(child) = self.daemons.thread(ThreadAt::new(shown.machine, id)) else { continue };
+            if let Some(item) = conversation::asking(&child) {
+                let title = child.title().into_owned();
+                delegated.push(DelegatedRequest { thread: id, title, item: item.clone() });
+            }
+        }
+        conversation.borrow_mut().set_delegated(app, delegated);
+    }
+
+    /// Each box on screen shows what the library holds of its draft where that moved since the screen last looked:
+    /// what the library put back, or took once the thread took it. What the user types goes to the draft as it is
+    /// typed, so that it never moves the draft from what the box shows.
+    fn show_drafts(&mut self, app: &App) {
+        let of = self.page.draft_of(self.on);
+        let draft = self.daemons.unsent().draft(of).shown();
+        // A box not yet looked at is set to what the library holds, which may have moved since the box was made.
+        if self.drafts_shown.get(&of).is_none_or(|shown| *shown != draft) {
+            self.show_draft(app, of);
+        }
+        let side_chats = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
+        let mut shown: HashMap<DraftOf, String> = side_chats
+            .map(|(id, _)| (DraftOf::Thread(*id), self.daemons.unsent().draft(DraftOf::Thread(*id)).shown()))
+            .collect();
+        for (of, draft) in &shown {
+            if self.drafts_shown.get(of).is_none_or(|before| before != draft) {
+                self.show_draft(app, *of);
+            }
+        }
+        shown.insert(of, draft);
+        self.drafts_shown = shown;
     }
 
     /// Gives what came back under `ticket` to the feature `by` that asked, wherever the keys are.
@@ -2010,20 +2100,6 @@ impl Screen {
         }
     }
 
-    /// What the page and its waiting notes show of a folder's Git standing. The note that the folder is still
-    /// switching goes once the copy no longer says it switches to the branch the page last showed.
-    fn head_changed(&mut self, app: &App, at: &FolderAt) {
-        if at.machine == self.on && self.shown_folder().as_ref() == Some(&at.folder) {
-            let switching = self.daemons.switching(at.machine, &at.folder);
-            let ended = self.page.switching_drawn().filter(|drawn| switching.as_deref() != Some(*drawn));
-            if let Some(note) = ended.map(still_switching) {
-                self.page.notes.retain(|shown| *shown != note);
-            }
-            self.ask_branches_unknown();
-        }
-        self.marks.page(app);
-    }
-
     /// A thread waits while its folder moves to another branch, which would change under it, and in a new worktree
     /// until its base branch is known, without which it would start from the folder's commit. A folder outside any
     /// repository is the daemon's to refuse.
@@ -2085,7 +2161,6 @@ impl Screen {
         self.page.message_box.menu.forget();
         self.on = machine;
         self.see_new();
-        self.ask_models();
         self.ask_head();
         self.redraw(app);
     }
@@ -2248,7 +2323,6 @@ impl Screen {
         {
             self.open_beside(app, chat);
         }
-        self.follow_shown(app);
         self.find_waiting(app);
         let went_on = self.onward.take();
         if listed && went_on == Some(Onward(self.shown_id())) {
@@ -2270,12 +2344,6 @@ impl Screen {
             }
             Some(EditTakenUp::Ended) | None => {}
         }
-    }
-
-    /// The page's box shows `text` for the edit of a waiting message begun or ended, which the conversation marks.
-    fn edit_shown(&mut self, app: &App, text: &str) {
-        self.mark_editing(app);
-        self.page.message_box.show(text);
     }
 
     /// The conversation shown marks the waiting message its draft edits, if any.
@@ -2448,7 +2516,6 @@ impl Screen {
         self.cover.put_up(kind);
         self.tell_showing(app);
         app.blur();
-        self.ask_models();
         self.frame(app);
         self.marks.list(app);
         self.marks.page(app);
@@ -2473,7 +2540,6 @@ impl Screen {
             let here = self.list_here(&folder, project);
             self.list.show(&here);
         }
-        self.ask_models();
         self.frame(app);
         self.marks.list(app);
         self.marks.page(app);
@@ -2623,12 +2689,6 @@ impl Screen {
     }
 
     fn machines_listed(&mut self, app: &App) {
-        if let PageContents::Thread(conversation) = &*self.page.shown {
-            conversation.borrow_mut().set_children(app, self.children());
-        }
-        for (id, conversation) in self.children_shown() {
-            conversation.borrow_mut().set_children(app, self.children_on(id.machine));
-        }
         let Some(MachinesListed { members, dialed_at, codes }) = self.daemons.machines_listed().cloned() else {
             return;
         };
@@ -2727,59 +2787,6 @@ impl Screen {
 
     fn offered(&self, machine: Machine) -> Option<DaemonOffer> {
         self.daemons.offered(machine)
-    }
-
-    /// Only the agents whose models the screen names are asked, since a provider may start its program to list them.
-    fn ask_models(&mut self) {
-        let mut named: Vec<(Machine, String)> = self.shown_agent().map(|agent| (self.on, agent)).into_iter().collect();
-        let shown = match &*self.page.shown {
-            PageContents::Thread(conversation) => Some((self.on, conversation)),
-            PageContents::New(_) => None,
-        };
-        for (machine, conversation) in
-            shown.into_iter().chain(self.children_shown().map(|(id, pane)| (id.machine, pane)))
-        {
-            let (children, conversation) = (self.children_on(machine), conversation.borrow());
-            let chose = |task: &&Task| task.selection.as_ref().is_some_and(|selection| selection.model.is_some());
-            let thread = conversation.thread();
-            let tasks = thread.tasks.iter().filter(chose);
-            named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
-        }
-        if self.stack().dialog() == Some(DialogKind::Settings) {
-            let writer = self.offered(self.on).and_then(|offered| Some(offered.writer.as_ref()?.writer.agent.clone()));
-            named.extend(writer.map(|agent| (self.on, agent)));
-            let projects = self.machines.all().into_iter().flat_map(|machine| {
-                let defaults =
-                    self.list.on(machine).projects().into_iter().filter_map(|project| project.defaults.model);
-                defaults.map(move |model| (machine, model.agent))
-            });
-            named.extend(projects);
-        }
-        for (machine, agent) in named {
-            self.daemons.ask_models(machine, agent);
-        }
-    }
-
-    /// Draws again what names a model, once the list that names it is in.
-    fn name_models(&mut self, app: &App) {
-        if let PageContents::Thread(conversation) = &*self.page.shown {
-            conversation.borrow_mut().set_children(app, self.children());
-        }
-        for (id, conversation) in self.children_shown() {
-            conversation.borrow_mut().set_children(app, self.children_on(id.machine));
-        }
-        self.marks.over(app);
-    }
-
-    fn accounts_listed(&mut self, app: &App, machine: Machine) {
-        let writes = self.stack().dialog() == Some(DialogKind::Writer);
-        let mut dialogs = self.dialogs.borrow_mut();
-        if machine == dialogs.accounts.on() {
-            dialogs.accounts.listed(app);
-        }
-        if machine == dialogs.writer.on() && writes {
-            self.marks.over(app);
-        }
     }
 
     /// The thread `id` is a side chat beside, as its summary or its copy here says.
@@ -2898,76 +2905,6 @@ impl Screen {
 
     fn children_on(&self, machine: Machine) -> ChildLocator {
         ChildLocator::new(machine, self.machines.clone(), self.daemons.models().clone())
-    }
-
-    /// The threads of the unended tasks under the thread shown, as far down as the screen has a copy of each.
-    fn delegated(&self) -> Vec<ThreadId> {
-        let PageContents::Thread(conversation) = &*self.page.shown else { return Vec::new() };
-        let unended = |thread: &Thread| -> Vec<ThreadId> {
-            // A child on another machine asks on that machine's page.
-            let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
-            thread.tasks.iter().filter(here).map(|task| task.child).collect()
-        };
-        let mut under: VecDeque<ThreadId> = unended(&conversation.borrow().thread()).into();
-        let mut delegated = Vec::new();
-        while let Some(id) = under.pop_front() {
-            if let Some(child) = self.daemons.thread(ThreadAt::new(self.on, id)) {
-                under.extend(unended(&child));
-            }
-            delegated.push(id);
-        }
-        delegated
-    }
-
-    /// Leaves each thread nothing on screen draws from, as T3 Code ends a thread's subscription once no view of it is
-    /// mounted: neither a pane's, nor one whose requests the page shows. A thread the screen still holds something for
-    /// stays too, since only the thread's own events settle it or say that it has gone: a message or a rewind it has
-    /// yet to show it took, and what was typed for it and not sent.
-    fn leave_unshown(&mut self, delegated: &[ThreadId]) {
-        let held_for = |id: &ThreadAt| {
-            self.daemons.unsettled(*id) || self.daemons.rewinding(*id) || self.daemons.unsent().holds(*id)
-        };
-        let shown = |id: &ThreadAt| {
-            Some(*id) == self.shown_id()
-                || self.companions.children().contains_key(id)
-                || (id.machine == self.on && delegated.contains(&id.id))
-                || held_for(id)
-        };
-        let unshown: Vec<ThreadAt> = self.daemons.followed().into_iter().filter(|id| !shown(id)).collect();
-        for id in unshown {
-            self.daemons.leave(id);
-        }
-    }
-
-    /// Follows what the screen draws from, and nothing else.
-    fn follow_shown(&mut self, app: &App) {
-        let under = self.delegated();
-        self.leave_unshown(&under);
-        let PageContents::Thread(conversation) = &*self.page.shown else { return };
-        let conversation = conversation.clone();
-        let (mut delegated, mut unopened) = (Vec::new(), Vec::new());
-        for id in under {
-            match self.daemons.thread(ThreadAt::new(self.on, id)) {
-                Some(child) => {
-                    if let Some(item) = conversation::asking(&child) {
-                        let title = child.title().into_owned();
-                        delegated.push(DelegatedRequest { thread: id, title, item: item.clone() });
-                    }
-                }
-                None if !self.daemons.follows(ThreadAt::new(self.on, id)) => unopened.push(id),
-                None => {}
-            }
-        }
-        let on = self.on;
-        for id in unopened {
-            self.open_thread(ThreadAt::new(on, id));
-        }
-        if conversation.borrow_mut().set_delegated(app, delegated) {
-            self.marks.page(app);
-        }
-        if self.stack().dialog() == Some(DialogKind::Agents) {
-            self.marks.over(app);
-        }
     }
 
     /// As T3 Code's drawer shows every terminal the thread has, or else starts its first.
@@ -3363,7 +3300,6 @@ impl Screen {
             }
         }
         self.reveal(app);
-        self.follow_shown(app);
     }
 
     fn unused_side_chat(&self, id: ThreadAt) -> bool {
@@ -3523,7 +3459,6 @@ impl Screen {
         }
         self.on = machine;
         self.see_new();
-        self.ask_models();
         self.page.find.close();
         self.visited = None;
         self.moved_to_page();
@@ -3822,7 +3757,9 @@ impl Screen {
     /// A thread followed when the link dropped, followed again on the new connection.
     fn reopened(&mut self, app: &App, id: ThreadAt) {
         let Some(running) = self.daemons.thread(id).map(|thread| thread.terminals.clone()) else { return };
-        self.install(app, id);
+        if self.conversation_of(id).is_none() {
+            self.show_child(app, id);
+        }
         if let Some(conversation) = self.conversation_of(id) {
             conversation.borrow_mut().set_reachable(app, true);
             self.with_panes(app, |companions, around| companions.follow_again(id, around));
@@ -3841,19 +3778,6 @@ impl Screen {
             }
         }
         self.redraw(app);
-    }
-
-    /// Once the held copy is the daemon's whole copy.
-    fn install(&mut self, app: &App, id: ThreadAt) {
-        let Some(thread) = self.daemons.copy(id) else { return };
-        match self.conversation_of(id) {
-            Some(conversation) => {
-                conversation.borrow_mut().show(app, thread);
-                self.follow_edit(app);
-                self.marks.page(app);
-            }
-            None => self.show_child(app, id),
-        }
     }
 
     /// As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
@@ -3879,35 +3803,6 @@ impl Screen {
                 }
             }
         }
-    }
-
-    /// What the page shows of the list: its note of threads not loaded, and a new thread, put away where its project
-    /// went.
-    fn page_changed(&mut self, app: &App, change: &Change) {
-        match *change {
-            Change::Thread { .. }
-            | Change::Schedules(_)
-            | Change::Started(_)
-            | Change::NotStarted
-            | Change::NotReopened(_)
-            | Change::NotStopped { .. }
-            | Change::Offers(_)
-            | Change::Scratch(_)
-            | Change::Models { .. }
-            | Change::Commands { .. }
-            | Change::NotKept { .. }
-            | Change::NotChanged { .. }
-            | Change::Gone(_)
-            | Change::Reachability
-            | Change::Went(_)
-            | Change::Group
-            | Change::Head(_)
-            | Change::Branches(_) => return,
-            Change::NotLoaded(_) => self.marks.page(app),
-            Change::Project(id) if !self.list.read().projects.contains_key(&id) => self.project_gone(app, id),
-            Change::List(_) | Change::Summary(_) | Change::Project(_) | Change::Grouping(_) => {}
-        }
-        self.see_new();
     }
 
     /// Saved while it can still be told, as a project gone from the list no longer says which folder was its.
@@ -4110,49 +4005,10 @@ impl Screen {
         _ = self.show_page(app, self.on, Showing::New(Box::new(new)));
     }
 
-    fn follow_edit(&mut self, app: &App) {
-        let Some(id) = self.shown_id() else { return };
-        if let Some(text) = self.daemons.edit_gone(id) {
-            self.edit_shown(app, &text);
-        }
-    }
-
     fn empty_box(&mut self, app: &App) {
         self.daemons.clear_draft(self.page.draft_of(self.on));
         self.page.message_box.message.set_text("");
         self.follow_menu(app, false);
-    }
-
-    /// What a thread's change does beyond what its views draw, which spans the boxes and the drafts: a waiting message
-    /// being edited that went is let go, words taken as an answer leave the box, and a child's change may ask on its
-    /// parent's page with what is typed there.
-    fn thread_changed(&mut self, app: &App, at: ThreadAt, change: ThreadChange) {
-        let (page, child) = (self.conversation_of(at).is_some(), self.child(at).is_some());
-        if page {
-            self.follow_edit(app);
-        }
-        if page || child {
-            self.answer_taken(app, at, change);
-        }
-        if child && !page {
-            self.show_typed(app);
-        }
-    }
-
-    /// Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an answer refused
-    /// loses nothing typed. What is attached waits for a message, which an answer is not.
-    fn answer_taken(&mut self, app: &App, id: ThreadAt, change: ThreadChange) {
-        let ThreadChange::Answered(item) = change else { return };
-        let Some(thread) = self.daemons.thread(id) else { return };
-        let Some(item) = thread.items.iter().find(|held| held.id == item) else { return };
-        let answer = item.request.as_ref().and_then(|request| request.answer.as_ref());
-        let reply = item.questions.as_ref().and_then(|questions| questions.replies.last());
-        let ((Some(Answer::DenyWith(words)), _) | (_, Some(Reply::Wrote(words)))) = (answer, reply) else { return };
-        let of = DraftOf::Thread(id);
-        if self.box_on_screen(id) && self.daemons.unsent().draft(of).shown() == *words {
-            self.daemons.type_into(of, String::new());
-            self.show_draft(app, of);
-        }
     }
 
     /// Said on the page wherever the thread's box is on screen, as a side chat's pane has no line of its own for it.
@@ -4502,6 +4358,7 @@ impl Screen {
 
     /// The one place the screen draws: each part marked since the last flush, once.
     fn flush(&mut self, app: &App) {
+        self.refresh(app);
         let Marked { list, panes, over, page } = self.marks.take();
         if list || over && self.stack().column() == Some(Column::Threads) {
             self.draw_list(app);
@@ -5907,6 +5764,7 @@ mod tests {
     fn head_read(app: &TestApp, standing: GitStanding) {
         app.advance(HEADS_EVERY);
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Head(_)), Ok(standing))).unwrap();
+        settled(app);
     }
 
     fn in_repository(app: &TestApp) {
@@ -6750,6 +6608,7 @@ mod tests {
         let (parent, child, other, list) = delegating_twice();
         let (app, _) = showing(200, 30, parent.clone());
         app.proxy().send(list.clone()).unwrap();
+        settled(&app);
         for thread in [child.clone(), other.clone()] {
             app.proxy().send(thread_given(thread)).unwrap();
         }
@@ -6778,6 +6637,31 @@ mod tests {
         assert!(!going.contains("Writing the notes"), "the pane shows another child's conversation:\n{going}");
         assert_eq!(back.matches("Reviewing the notes").count(), 1, "{back}");
         assert!(back.contains("Reviewed, and all is well"), "{back}");
+    }
+
+    /// The quiet fault is an agent waiting on an answer the user cannot see to give: what the screen shows moved, and
+    /// nothing in the library did, as the parent's copy was held all along by what was typed for it.
+    #[test]
+    fn a_childs_request_asks_again_on_its_parents_page_once_the_page_comes_back_to_the_parent() {
+        let (parent, child, list) = delegating();
+        let (app, _) = showing(80, 24, parent);
+        app.proxy().send(list).unwrap();
+        settled(&app);
+        app.proxy().send(thread_given(child)).unwrap();
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.type_text("draft");
+        for key in ["alt+a", "ctrl+enter"] {
+            app.press(key);
+            settled(&app);
+        }
+        let on_child = settled(&app);
+        app.press("alt+-");
+        let back = settled(&app);
+
+        assert!(rows(&on_child)[0].contains("Write the notes"), "{on_child}");
+        assert!(rows(&back)[0].contains("Earlier question"), "{back}");
+        assert!(back.contains("? Write the notes: Write notes.txt"), "{back}");
     }
 
     #[test]
@@ -7147,6 +7031,30 @@ mod tests {
             sent.borrow().contains(&ClientMessage::RemoveProject(request::RemoveProject { project: id })),
             "{shown}"
         );
+        let starts_in = |message: &ClientMessage| matches!(message, ClientMessage::Start(request::Start { folder, .. }) if folder == PROJECT);
+        assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
+    }
+
+    /// The quiet fault is a page still drafting in a project gone from the list, as no change named the project: here
+    /// it goes as the daemon lists everything anew.
+    #[test]
+    fn a_project_gone_from_a_listing_anew_while_the_page_drafts_in_it_leaves_the_page_out_of_it() {
+        let (app, sent) = new_thread(Some("test"), PROJECT);
+        let whole = |projects| WholeList {
+            agents: vec!["test".to_owned()],
+            choosing: Vec::new(),
+            accounts: Vec::new(),
+            remembered: Default::default(),
+            projects,
+            threads: Vec::new(),
+        };
+        app.proxy().send(whole(vec![project(PROJECT), project("/elsewhere")])).unwrap();
+        settled(&app);
+        app.proxy().send(whole(vec![project("/elsewhere")])).unwrap();
+        let shown = settled(&app);
+        app.type_text("hello");
+        app.press("enter");
+
         let starts_in = |message: &ClientMessage| matches!(message, ClientMessage::Start(request::Start { folder, .. }) if folder == PROJECT);
         assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
     }

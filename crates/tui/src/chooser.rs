@@ -7,7 +7,6 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     Action, DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, RememberedChoice, RuntimeMode,
@@ -17,10 +16,11 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
+use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChooserChoice {
@@ -162,8 +162,11 @@ pub struct Chooser {
     reported: Option<String>,
     shows: ChooserList,
     models: Catalog,
-    /// The agents whose models were listed since the chooser showed, which it asks for afresh each time.
-    heard: BTreeSet<String>,
+    /// Where the catalog stood as the chooser showed, which asks for every agent's models afresh: a list from before
+    /// is not shown.
+    shown_at: Revision,
+    /// Where the catalog stood as the chooser last drew.
+    drawn: Revision,
     /// The machine whose models it lists.
     on: Machine,
     /// For the options last chosen with each model.
@@ -205,7 +208,8 @@ impl Chooser {
             reported: None,
             shows: ChooserList::Model,
             models,
-            heard: BTreeSet::new(),
+            shown_at: Revision::default(),
+            drawn: Revision::default(),
             on: Machine::HERE,
             remembered: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -230,7 +234,7 @@ impl Chooser {
         remembered: BTreeMap<String, RememberedChoice>,
         names: BTreeMap<String, String>,
     ) {
-        self.heard.clear();
+        (self.shown_at, self.drawn) = (self.models.revision(), self.models.revision());
         (self.on, self.remembered, self.names) = (on, remembered, names);
         self.defaults = defaults;
         self.window.to_first();
@@ -272,17 +276,16 @@ impl Chooser {
         &self.agents
     }
 
-    fn listed(&mut self, app: &App, agent: &str) {
-        if self.agents.iter().any(|offered| offered == agent) {
-            self.heard.insert(agent.to_owned());
-            if let Some((agent, model)) = self.current().filter(|_| !self.placed) {
-                let listed = self.listed_models(&agent).into_iter().find(|listed| listed.id == model);
-                let reasoning = self.effort.then(|| self.reasoning()).flatten();
-                if let Some(choice) = reasoning.or_else(|| Some(Choice::Model(agent, listed?))) {
-                    (self.cursor, self.placed) = (Some(choice), true);
-                }
-            }
-            self.draw(app);
+    /// The cursor goes to the model in use once its agent's models are listed.
+    fn place(&mut self) {
+        let Some((agent, model)) = self.current().filter(|_| !self.placed) else { return };
+        if self.list(&agent).is_none() {
+            return;
+        }
+        let listed = self.listed_models(&agent).into_iter().find(|listed| listed.id == model);
+        let reasoning = self.effort.then(|| self.reasoning()).flatten();
+        if let Some(choice) = reasoning.or_else(|| Some(Choice::Model(agent, listed?))) {
+            (self.cursor, self.placed) = (Some(choice), true);
         }
     }
 
@@ -374,7 +377,8 @@ impl Chooser {
 
     /// `None` until the agent's models are listed since the chooser showed.
     fn list(&self, agent: &str) -> Option<ModelList> {
-        self.heard.contains(agent).then(|| self.models.list(self.on, agent)).flatten()
+        let listed = self.models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
+        listed.then(|| self.models.list(self.on, agent)).flatten()
     }
 
     fn listed_models(&self, agent: &str) -> Vec<Model> {
@@ -701,13 +705,15 @@ impl Feature for Chooser {
         }
     }
 
-    /// A listing of an agent's models, while the view shows on its machine.
-    fn changed(&mut self, app: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let Change::Models { machine, agent } = change else { return false };
-        if *machine != self.on || !cx.model().has_keys() {
+    /// Drawn again as the agents' models are listed, while it has the keys.
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let catalog = self.models.revision();
+        if catalog == self.drawn || !cx.model().has_keys() {
             return false;
         }
-        self.listed(app, agent);
+        self.drawn = catalog;
+        self.place();
+        self.draw(app);
         true
     }
 
