@@ -7,18 +7,16 @@ use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Command, CommandList, FileEntry, Skill};
+use lithium_client::machine::{FolderAt, Machine};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
 
 const MOST_ROWS: usize = 8;
 
 /// One clear row above the entries and one below.
 pub const AROUND: u16 = 2;
-
-const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 
 const MODEL: (&str, &str) = ("/model", "Switch response model for this thread");
 
@@ -94,8 +92,16 @@ struct Entry {
     action: Action,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Listing {
+    Awaited,
+    Listed,
+    Unavailable(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuContext {
+    pub machine: Machine,
     pub agent: Option<String>,
     pub folder: String,
     /// Whether the agent takes the user's choice of model, which `/model` needs.
@@ -133,8 +139,8 @@ pub struct Menu {
     /// `None` until the user moves the mark.
     marked: Option<usize>,
     context: MenuContext,
-    commands: HashMap<(String, String), (Instant, CommandList)>,
-    asking: HashSet<(String, String)>,
+    /// What the agent's commands came to as the entries were last worked out.
+    listing: Listing,
     files: Files,
     entries: Vec<Entry>,
     window: Window<usize>,
@@ -151,8 +157,7 @@ impl Menu {
             dismissed: None,
             marked: None,
             context: MenuContext::default(),
-            commands: HashMap::new(),
-            asking: HashSet::new(),
+            listing: Listing::Awaited,
             files: Files::default(),
             entries: Vec::new(),
         }
@@ -162,9 +167,8 @@ impl Menu {
         self.open.is_some()
     }
 
-    /// `cursor` is a byte offset. The agent and folder whose commands are to be asked for are returned, and the files are
-    /// asked for through `find_files`, given the folder and the query, which answers `None` where the daemon could not
-    /// be asked.
+    /// `cursor` is a byte offset. The files are asked for through `find_files`, given the folder and the query, which
+    /// answers `None` where the daemon could not be asked. The entries are worked out by [`Menu::offer`], which follows.
     pub fn follow(
         &mut self,
         text: &str,
@@ -172,7 +176,7 @@ impl Menu {
         edited: bool,
         context: MenuContext,
         find_files: impl FnOnce(String, String) -> Option<Ticket>,
-    ) -> Option<(String, String)> {
+    ) {
         let at = Trigger::at(text, cursor);
         let dismissed =
             self.dismissed.as_ref().is_some_and(|dismissed| at.as_ref().is_some_and(|at| dismissed.same(at)));
@@ -190,16 +194,24 @@ impl Menu {
         }
         self.open = open;
         self.context = context;
-        let asks = self.asks(find_files);
-        self.entries = self.worked_out();
-        asks
+        self.ask_files(find_files);
     }
 
-    pub fn listed(&mut self, agent: &str, folder: &str, commands: CommandList) {
-        let key = (agent.to_owned(), folder.to_owned());
-        self.asking.remove(&key);
-        self.commands.insert(key, (Instant::now(), commands));
-        self.entries = self.worked_out();
+    /// The folder and agent whose commands the menu opens on, while it opens on them.
+    pub fn wants_commands(&self) -> Option<(FolderAt, String)> {
+        self.open.as_ref().filter(|open| matches!(open.kind, Kind::Command | Kind::Skill))?;
+        let MenuContext { machine, agent, folder, .. } = &self.context;
+        Some((FolderAt { machine: *machine, folder: folder.clone() }, agent.clone()?))
+    }
+
+    /// The entries worked out with the agent's commands as offered now, `None` while they are awaited.
+    pub fn offer(&mut self, offered: Option<&CommandList>) {
+        self.listing = match offered {
+            None => Listing::Awaited,
+            Some(CommandList::Unavailable { reason }) => Listing::Unavailable(reason.clone()),
+            Some(CommandList::Listed { .. }) => Listing::Listed,
+        };
+        self.entries = self.worked_out(offered);
     }
 
     /// The ticket of the files last asked for, while their answer is still awaited or shows.
@@ -213,41 +225,24 @@ impl Menu {
             return;
         };
         self.files.found = Some((asked, folder, query, entries));
-        self.entries = self.worked_out();
-    }
-
-    fn asks(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) -> Option<(String, String)> {
-        let Some(open) = &self.open else { return None };
-        let MenuContext { agent, folder, .. } = &self.context;
-        match open.kind {
-            Kind::Command | Kind::Skill => {
-                let key = (agent.clone()?, folder.clone());
-                let fresh = self.commands.get(&key).is_some_and(|(said, _)| said.elapsed() < KEPT_FOR);
-                if fresh || !self.asking.insert(key.clone()) {
-                    return None;
-                }
-                Some(key)
-            }
-            Kind::Path => {
-                let query = open.query.trim().to_owned();
-                if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
-                    return None;
-                }
-                let ticket = find_files(folder.clone(), query.clone());
-                self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
-                None
-            }
+        if self.open.as_ref().is_some_and(|open| open.kind == Kind::Path) {
+            self.entries = self.paths();
         }
     }
 
-    fn offered(&self) -> Option<&CommandList> {
-        let agent = self.context.agent.clone()?;
-        self.commands.get(&(agent, self.context.folder.clone())).map(|(_, commands)| commands)
+    fn ask_files(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) {
+        let Some(open) = self.open.as_ref().filter(|open| open.kind == Kind::Path) else { return };
+        let (query, folder) = (open.query.trim().to_owned(), &self.context.folder);
+        if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
+            return;
+        }
+        let ticket = find_files(folder.clone(), query.clone());
+        self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
     }
 
-    fn worked_out(&self) -> Vec<Entry> {
+    fn worked_out(&self, offered: Option<&CommandList>) -> Vec<Entry> {
         let Some(open) = &self.open else { return Vec::new() };
-        let (commands, skills) = match self.offered() {
+        let (commands, skills) = match offered {
             Some(CommandList::Listed { commands, skills }) => (&commands[..], &skills[..]),
             _ => (&[][..], &[][..]),
         };
@@ -339,13 +334,7 @@ impl Menu {
             .collect()
     }
 
-    pub fn forget(&mut self) {
-        self.commands.clear();
-        self.asking.clear();
-    }
-
     pub fn unasked(&mut self) {
-        self.asking.clear();
         if self.files.asked.as_ref().map(|(asked, ..)| *asked) != self.files.found.as_ref().map(|(found, ..)| *found) {
             self.files.asked = None;
         }
@@ -353,7 +342,7 @@ impl Menu {
 
     fn waiting(&self) -> bool {
         match self.open.as_ref().map(|open| open.kind) {
-            Some(Kind::Command | Kind::Skill) => self.offered().is_none() && self.context.agent.is_some(),
+            Some(Kind::Command | Kind::Skill) => self.listing == Listing::Awaited && self.context.agent.is_some(),
             Some(Kind::Path) => match (&self.files.asked, &self.files.found) {
                 (Some((asked, ..)), Some((found, ..))) => found != asked,
                 (Some(_), None) => true,
@@ -372,7 +361,7 @@ impl Menu {
             }
             .to_owned();
         }
-        if let Some(CommandList::Unavailable { reason }) = self.offered() {
+        if let Listing::Unavailable(reason) = &self.listing {
             return one_line(app, reason);
         }
         match kind {

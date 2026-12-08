@@ -14,15 +14,15 @@ use crate::page;
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
-use lithium_client::change::Change;
 use lithium_client::comments::MessageContext;
-use lithium_client::daemons::Ticket;
+use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, ItemId};
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
+use lithium_client::revision::Revision;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -61,6 +61,8 @@ pub struct MessageBox {
     home: Option<String>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
+    /// The library's commands, and what the menu wanted of them, as its entries were last worked out from them.
+    offered: Option<(Revision, Option<(FolderAt, String)>)>,
 }
 
 impl MessageBox {
@@ -87,6 +89,7 @@ impl MessageBox {
             notes: HashMap::new(),
             home,
             side_chats: Vec::new(),
+            offered: None,
         }
     }
 
@@ -165,27 +168,35 @@ impl MessageBox {
         Some(chooser)
     }
 
-    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered. `list_commands` asks for an
-    /// agent's commands in a folder, saying whether the daemon could be asked, and `find_files` asks for the files in a
-    /// folder that match a query, answering `None` where the daemon could not be asked.
-    pub fn follow_menu(
-        &mut self,
-        edited: bool,
-        context: Option<menu::MenuContext>,
-        list_commands: impl FnOnce(String, String) -> bool,
-        find_files: impl FnOnce(String, String) -> Option<Ticket>,
-    ) {
+    /// The menu as the box's text and cursor stand. Without a `context` nothing is offered.
+    pub fn follow_menu(&mut self, edited: bool, context: Option<menu::MenuContext>, daemons: &mut Daemons) {
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
         let cursor = self.message.buffer().cell_offset_to_byte_index(cell).unwrap_or(text.len());
-        let commands = match context {
-            Some(context) => self.menu.follow(&text, cursor, edited, context, find_files),
-            None => self.menu.follow("", 0, edited, menu::MenuContext::default(), find_files),
+        let (text, cursor, context) = match context {
+            Some(context) => (text, cursor, context),
+            None => (String::new(), 0, menu::MenuContext::default()),
         };
-        if let Some((agent, folder)) = commands
-            && !list_commands(agent, folder)
-        {
-            self.menu.unasked();
+        let machine = context.machine;
+        let find_files = |folder, query| daemons.find_files(FolderAt { machine, folder }, query).ok();
+        self.menu.follow(&text, cursor, edited, context, find_files);
+        self.offered = None;
+        self.offer_commands(daemons);
+    }
+
+    /// The menu's entries worked out again where the commands it opens on, or the library's of them, moved, and those
+    /// commands asked for where they are due. Whether the entries were worked out again.
+    fn offer_commands(&mut self, daemons: &mut Daemons) -> bool {
+        let wanted = self.menu.wants_commands();
+        if let Some((at, agent)) = &wanted {
+            daemons.ask_commands(at.clone(), agent.clone());
         }
+        let from = (daemons.commands_revision(), wanted);
+        if self.offered.as_ref() == Some(&from) {
+            return false;
+        }
+        self.menu.offer(from.1.as_ref().and_then(|(at, agent)| daemons.agent_commands(at, agent)));
+        self.offered = Some(from);
+        true
     }
 
     /// The menu while it shows.
@@ -394,15 +405,8 @@ impl MessageBox {
 }
 
 impl Feature for MessageBox {
-    /// A listing of an agent's commands on the page's machine, which the menu offers.
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let Change::Commands { at, agent } = change else { return false };
-        if at.machine != cx.model().on() {
-            return false;
-        }
-        let Some(commands) = cx.daemons().agent_commands(at, agent).cloned() else { return false };
-        self.menu.listed(agent, &at.folder, commands);
-        true
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        self.offer_commands(cx.daemons())
     }
 
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
@@ -509,4 +513,41 @@ pub fn side_command(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix('/')?;
     let (name, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
     (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw")).then(|| after.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::screen::StartPage;
+    use crate::testing::*;
+    use lithium_protocol::{ClientMessage, Command, CommandList};
+
+    /// The quiet fault is a menu that offers none of the commands the library holds for the agent and folder: here the
+    /// new thread moves away and back, and nothing in the library moves meanwhile.
+    #[test]
+    fn the_menu_offers_an_agents_commands_again_once_the_new_thread_moves_away_and_back() {
+        let (app, _) = starting(80, 24, StartPage::New { agent: Some("test".to_owned()), folder: PROJECT.to_owned() });
+        let projects = vec![project(PROJECT), project("/home/someone/elsewhere")];
+        let agents = vec!["test".to_owned()];
+        let (accounts, remembered, threads) = (Vec::new(), Default::default(), Vec::new());
+        app.proxy().send(WholeList { agents, choosing: Vec::new(), accounts, remembered, projects, threads }).unwrap();
+        let deploy = CommandList::Listed {
+            commands: vec![Command { name: "deploy".to_owned(), description: None, hint: None }],
+            skills: Vec::new(),
+        };
+        let listing = || replying(|asked| matches!(asked, ClientMessage::Commands(_)), Ok(deploy.clone()));
+        app.type_text("/");
+        app.proxy().send(listing()).unwrap();
+        settled(&app);
+        app.press("backspace");
+        for project in ["elsewhere", "project"] {
+            app.press("ctrl+alt+k");
+            app.type_text(project);
+            app.press("enter");
+        }
+        app.type_text("/");
+        app.proxy().send(listing()).unwrap();
+        let shown = settled(&app);
+
+        assert!(shown.contains("/deploy"), "{shown}");
+    }
 }

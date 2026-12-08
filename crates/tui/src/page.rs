@@ -30,7 +30,7 @@ use lithium_client::data::{
     ThreadId, ThreadState,
 };
 use lithium_client::link::Disconnected;
-use lithium_client::machine::{FolderAt, Machine, ThreadAt};
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
@@ -1239,12 +1239,9 @@ impl Page {
 
     /// The box's menu follows what the box holds.
     pub fn follow_menu(&mut self, edited: bool, cx: &mut dyn Context) {
-        let (context, on) = (self.menu_context(&cx.model()), cx.model().on());
+        let context = self.menu_context(&cx.model());
         let asked = self.message_box.menu.files_asked();
-        let daemons = &*cx.daemons();
-        let list_commands = |agent, folder| daemons.list_commands(FolderAt { machine: on, folder }, agent).is_ok();
-        let find_files = |folder, query| daemons.find_files(FolderAt { machine: on, folder }, query).ok();
-        self.message_box.follow_menu(edited, context, list_commands, find_files);
+        self.message_box.follow_menu(edited, context, cx.daemons());
         let asking = self.message_box.menu.files_asked();
         if asking != asked {
             asked.into_iter().for_each(|asked| cx.stop_hearing(asked));
@@ -1264,11 +1261,12 @@ impl Page {
                 let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
                 let compacts = at_rest && !thread.items.is_empty();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                menu::MenuContext { agent, folder, chooses, compacts, side_chats: message_box::side_chats(model) }
+                let side_chats = message_box::side_chats(model);
+                menu::MenuContext { machine: model.on(), agent, folder, chooses, compacts, side_chats }
             }
             PageContents::New(_) => {
                 let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
-                menu::MenuContext { agent, folder, chooses, compacts: false, side_chats: false }
+                menu::MenuContext { machine: model.on(), agent, folder, chooses, compacts: false, side_chats: false }
             }
         })
     }

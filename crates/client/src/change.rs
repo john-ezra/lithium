@@ -55,9 +55,6 @@ pub enum Change {
     /// The daemon listed the agent's models. Told each time it lists them, whether or not the list differs, as a view
     /// that asked waits for the listing.
     Models { machine: Machine, agent: String },
-    /// The daemon listed the agent's commands and skills in the folder. Told each time it lists them, whether or not
-    /// the list differs, as a view that asked waits for the listing.
-    Commands { at: FolderAt, agent: String },
     /// Where the folder's Git checkout stands, or the branch it is switching to, or that it no longer is.
     Head(FolderAt),
     /// The branches the folder's repository lists, or why it lists none.

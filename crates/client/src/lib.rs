@@ -8,6 +8,7 @@
 
 mod catch_up;
 pub mod change;
+mod command_lists;
 pub mod commands;
 pub mod comments;
 pub mod daemons;

@@ -7,6 +7,7 @@
 //! never told before the copy shows it.
 
 use crate::change::{Change, ThreadChange};
+use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
@@ -53,7 +54,7 @@ pub struct Daemons {
     offers: Offers,
     models: Catalog,
     /// As each daemon last listed them, by folder and agent.
-    commands: HashMap<(FolderAt, String), CommandList>,
+    commands: CommandLists,
     machines: Machines,
     /// Of each machine's current connection, which alone replies to them, by the id each reply carries. Borrowed only
     /// while asking, so that a view reading the session can ask through it.
@@ -545,7 +546,7 @@ impl Daemons {
             grouping: Grouping::new(offers.clone()),
             offers,
             models: Catalog::default(),
-            commands: HashMap::new(),
+            commands: CommandLists::default(),
             machines,
             asked: RefCell::default(),
             streams: RefCell::default(),
@@ -840,8 +841,13 @@ impl Daemons {
     }
 
     pub(crate) fn listed_commands(&mut self, at: FolderAt, agent: String, commands: CommandList) {
-        self.commands.insert((at.clone(), agent.clone()), commands);
-        self.changed.push_back(Change::Commands { at, agent });
+        self.commands.listed(at, agent, commands);
+    }
+
+    /// Whether the request is still asked of a connection that has not dropped.
+    pub(crate) fn awaits(&self, ticket: Ticket) -> bool {
+        let asked = self.asked.borrow();
+        asked.get(&ticket.machine).is_some_and(|asked| asked.contains_key(&RequestId(ticket.request)))
     }
 
     /// The scheduled tasks are followed on the stream opened under `ticket`.
@@ -1584,7 +1590,7 @@ impl Daemons {
         self.each.remove(&machine);
         self.offers.forget(machine);
         self.models.forget(machine);
-        self.commands.retain(|(at, _), _| at.machine != machine);
+        self.commands.forget(machine);
         self.schedules.forget(machine);
         self.machines.forget(machine);
     }
@@ -1624,9 +1630,14 @@ impl Daemons {
         self.offers.clone()
     }
 
-    /// As the daemon last listed them, told by [`Change::Commands`].
+    /// As the daemon last listed them, or why it would not, once asked with [`Daemons::ask_commands`] or told.
     pub fn agent_commands(&self, at: &FolderAt, agent: &str) -> Option<&CommandList> {
-        self.commands.get(&(at.clone(), agent.to_owned()))
+        self.commands.list(at, agent)
+    }
+
+    /// Of every agent's commands in every folder.
+    pub fn commands_revision(&self) -> Revision {
+        self.commands.revision()
     }
 
     /// Shared with whatever names a model.
@@ -1674,6 +1685,24 @@ impl Daemons {
                 .is_some()
         {
             self.models.ask(machine, agent);
+        }
+    }
+
+    /// The commands and skills the agent offers in the folder, held in [`Daemons::agent_commands`] once listed and
+    /// whenever the daemon lists them again. Asked only where none are held or they are stale, and not while asked; a
+    /// refusal is held as the list, so that it is not asked again until it is stale.
+    pub fn ask_commands(&mut self, at: FolderAt, agent: String) {
+        if !self.commands.due(&at, &agent, |asked| self.awaits(asked)) {
+            return;
+        }
+        let asked = request::Commands { agent: agent.clone(), folder: at.folder.clone() };
+        let (machine, folder, named) = (at.machine, at.clone(), agent.clone());
+        let listed = move |daemons: &mut Daemons, _, commands: Result<CommandList, Failure>| {
+            let commands = commands.unwrap_or_else(|refused| CommandList::Unavailable { reason: refused.message });
+            daemons.listed_commands(folder, named, commands);
+        };
+        if let Ok(ticket) = self.call_quietly(machine, asked, listed) {
+            self.commands.asked(at, agent, ticket);
         }
     }
 
