@@ -5,7 +5,7 @@
 use super::streams::Reading;
 use super::{Daemons, Gone, MachinesListed, Notice, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
-use lithium_protocol::{GroupUpdate, RequestId, Streamed, Workspace, WorkspaceUpdate, request};
+use lithium_protocol::{Account, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request};
 
 /// Folds into a copy the library holds, told under no ticket.
 const QUIET: Reading = Reading { told: false, held: true };
@@ -36,6 +36,7 @@ impl Daemons {
         match update {
             WorkspaceUpdate::Snapshot { workspace } => self.workspace(machine, *workspace),
             WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
+                self.accounts_told(machine, &accounts);
                 self.offered_mut(machine, |offered| {
                     offered.agent_names = agents;
                     offered.choosing = choosing;
@@ -67,6 +68,16 @@ impl Daemons {
         }
     }
 
+    /// An account changed otherwise than in name starts its agent's program otherwise, whose commands may then differ,
+    /// and the daemon tells of an agent's commands only as their files change.
+    fn accounts_told(&mut self, machine: Machine, accounts: &[Account]) {
+        let held = self.offered(machine).map(|offered| offered.accounts).unwrap_or_default();
+        let starts = |account: &Account| Account { name: String::new(), limits: Limits::NoSource, ..account.clone() };
+        for account in accounts.iter().filter(|account| !held.iter().any(|before| starts(before) == starts(account))) {
+            self.commands.stale(machine, &account.id);
+        }
+    }
+
     /// Replaces what was held of the machine's workspace.
     fn workspace(&mut self, machine: Machine, workspace: Workspace) {
         let Workspace {
@@ -84,6 +95,7 @@ impl Daemons {
             not_loaded,
         } = workspace;
         self.daemon(machine);
+        self.accounts_told(machine, &accounts);
         self.list.relist(machine, &projects, &threads);
         self.offered_mut(machine, |offered| {
             offered.agent_names = agents;

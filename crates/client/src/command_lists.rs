@@ -18,8 +18,8 @@ type Key = (FolderAt, String);
 
 #[derive(Debug, Default)]
 pub(crate) struct CommandLists {
-    /// Each with when it was last listed, whether or not it differs from the one before.
-    lists: HashMap<Key, (CommandList, Instant)>,
+    /// Each with when it was last listed, whether or not it differs from the one before, or `None` once due again.
+    lists: HashMap<Key, (CommandList, Option<Instant>)>,
     /// The last ask of each, which may have been answered since.
     asked: HashMap<Key, Ticket>,
     revision: Revision,
@@ -35,7 +35,7 @@ impl CommandLists {
         let key = (at.clone(), agent.to_owned());
         let fresh = self.lists.get(&key).is_some_and(|(list, listed)| {
             let kept_for = if matches!(list, CommandList::Unavailable { .. }) { REFUSED_FOR } else { KEPT_FOR };
-            listed.elapsed() < kept_for
+            listed.is_some_and(|listed| listed.elapsed() < kept_for)
         });
         !fresh && !self.asked.get(&key).is_some_and(|asked| awaited(*asked))
     }
@@ -46,7 +46,13 @@ impl CommandLists {
 
     pub(crate) fn listed(&mut self, at: FolderAt, agent: String, list: CommandList) {
         self.revision.bump();
-        self.lists.insert((at, agent), (list, Instant::now()));
+        self.lists.insert((at, agent), (list, Some(Instant::now())));
+    }
+
+    /// Each of the agent's on the machine is asked for again as it is wanted, and shows until listed anew.
+    pub(crate) fn stale(&mut self, machine: Machine, agent: &str) {
+        let of = |(at, named): &Key| at.machine == machine && named == agent;
+        self.lists.iter_mut().filter(|(key, _)| of(key)).for_each(|(_, (_, listed))| *listed = None);
     }
 
     pub(crate) fn forget(&mut self, machine: Machine) {
