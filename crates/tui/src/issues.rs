@@ -11,7 +11,6 @@ use crate::keys::key_named;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{
     Binding, IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues,
@@ -667,6 +666,8 @@ impl Dialog for Issues {
     }
 }
 
+/// It draws from more than any one part, the issues linked to the thread shown among them, so the screen draws it again
+/// whenever anything moved.
 impl Feature for Issues {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
         model.reachable()
@@ -675,11 +676,6 @@ impl Feature for Issues {
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         self.show(cx.model().on());
         cx.cover(DialogKind::Issues);
-    }
-
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let &Change::Thread { at, change: ThreadChange::Issues } = change else { return false };
-        cx.model().shown() == Some(at)
     }
 
     /// Only an answer to an ask still waited on is heard.
