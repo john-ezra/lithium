@@ -9,8 +9,8 @@ use crate::schedules::ScheduledTasks;
 use lithium_protocol::{ScheduleAct, ScheduleList, Streamed, request};
 
 impl Daemons {
-    /// Follows the machine's tasks from now on, each change told as [`crate::change::Change::Schedules`] and read with
-    /// [`Daemons::schedules`]. Following again changes nothing.
+    /// Follows the machine's tasks from now on, each change read with [`Daemons::schedules`]. Following again changes
+    /// nothing.
     pub fn follow_schedules(&mut self, machine: Machine) -> Result<(), NotSent> {
         if self.schedules.follows(machine) {
             return Ok(());

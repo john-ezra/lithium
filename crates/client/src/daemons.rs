@@ -6,7 +6,7 @@
 //! says where its change took effect is held until the copy has folded that change in, so that what it answers is
 //! never told before the copy shows it.
 
-use crate::change::{Change, ThreadChange};
+use crate::change::ThreadChange;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::drafts::Drafts;
@@ -65,14 +65,17 @@ pub struct Daemons {
     grouping: Grouping,
     list: ListCopy,
     pub(crate) schedules: Schedules,
-    /// What changed of the copy as the messages taken were folded in, told before anything more is taken.
-    changed: VecDeque<Change>,
+    /// What happened as the messages taken were folded in that the copy cannot say, told before anything more is
+    /// taken.
+    told: VecDeque<Notice>,
     /// The reason the daemon gave for not making the new thread last started.
     start_refused: Option<String>,
     /// Each machine that left the group, whose dropped link is told before anything more.
     went: VecDeque<Gone>,
     reachability: Option<Reachability>,
     machines_listed: Option<MachinesListed>,
+    /// Of the group's listing and of the reachability, each moving with every telling.
+    group_told: (Revision, Revision),
     shown: Shown,
     /// What was shown, and the revision, as the library last followed it.
     followed: Option<(Shown, Revision)>,
@@ -154,8 +157,8 @@ pub struct MachinesListed {
 #[derive(Clone, Debug)]
 pub enum NotReopened {
     Refused(String),
-    /// What it holds under the thread's number is this other conversation, which is held in its place once the app
-    /// lets the thread go.
+    /// What it holds under the thread's number is this other conversation, which is left once the app lets the thread
+    /// go.
     Another(Box<Thread>),
 }
 
@@ -526,12 +529,32 @@ struct Gone {
 pub enum Notice {
     /// What the daemon answered to the command that gave out `ticket`.
     Response { ticket: Ticket, response: Response },
-    /// Something the library holds changed, which the app reads again.
-    Changed(Change),
     /// Whatever the connection was asked or sent and had yet to answer or take is in `dropped`.
     Dropped { machine: Machine, disconnected: Disconnected, dropped: DroppedConnection },
     /// The new connection has been asked for its workspace, and for each thread followed.
     Reconnected(Machine),
+    /// A thread followed when the link dropped, followed again on the new connection, its copy the daemon's.
+    Reopened(ThreadAt),
+    /// The new thread last started was made, and is held and followed, with its first message handed to it.
+    Started(ThreadAt),
+    /// The daemon would not make the new thread last started, for [`Daemons::start_refused`], and its first message
+    /// is back in the new thread's box.
+    NotStarted,
+    /// A thread followed when the link dropped that the daemon did not open again, for [`Daemons::not_reopened`].
+    NotReopened(ThreadAt),
+    /// The daemon did not stop the thread's task, for [`Daemons::not_stopped`].
+    NotStopped { at: ThreadAt, task: u32 },
+    /// The daemon did not keep the message sent with `send_id`, which is back in the thread's box, for
+    /// [`Daemons::not_kept`].
+    NotKept { at: ThreadAt, send_id: SendId },
+    /// The daemon did not edit or remove the message waiting, for [`Daemons::not_changed`]. An edit not made is back in
+    /// the thread's box.
+    NotChanged { at: ThreadAt, item: ItemId },
+    /// The daemon no longer has the thread, which was deleted or lost. Its copy is held until the app lets it go.
+    Gone(ThreadAt),
+    /// The machine left the group. Its link was dropped, as the [`Notice::Dropped`] before told, and is not dialed
+    /// again; it is known, by its name too, until [`Daemons::forget`].
+    Went(Machine),
 }
 
 impl Daemons {
@@ -553,11 +576,12 @@ impl Daemons {
             unsent: Unsent::new(drafts),
             list: ListCopy::default(),
             schedules: Schedules::default(),
-            changed: VecDeque::new(),
+            told: VecDeque::new(),
             start_refused: None,
             went: VecDeque::new(),
             reachability: None,
             machines_listed: None,
+            group_told: Default::default(),
             shown: Shown::default(),
             followed: None,
             revision: Revision::default(),
@@ -606,8 +630,8 @@ impl Daemons {
             if let Some(Gone { machine, disconnected, dropped }) = self.went.pop_front() {
                 return Some(Notice::Dropped { machine, disconnected, dropped });
             }
-            if let Some(change) = self.changed.pop_front() {
-                return Some(Notice::Changed(change));
+            if let Some(notice) = self.told.pop_front() {
+                return Some(notice);
             }
             if let Some(notice) = self.release() {
                 return Some(notice);
@@ -681,7 +705,8 @@ impl Daemons {
     }
 
     /// Applied, and told as a [`Response`] where it replies to a request or carries a stream whose ticket is read.
-    /// Anything else is told only as what it changed of the copy, as [`Notice::Changed`], or not at all.
+    /// Anything else is told only by what it changed of the copy, which the app reads, or as a notice of what the copy
+    /// cannot say.
     fn said(&mut self, machine: Machine, line: DaemonLine) -> Option<Notice> {
         let (request, response) = match line {
             // The library awaits the reply of each request whose reply says anything, and no other.
@@ -734,19 +759,14 @@ impl Daemons {
             Awaited::Head(folder) => {
                 let standing: GitStanding = replied.read().ok()?;
                 let heads = &mut self.daemon(machine).heads;
-                if heads.insert(folder.clone(), standing.clone()).as_ref() != Some(&standing) {
-                    self.changed.push_back(Change::Head(FolderAt { machine, folder }));
-                }
+                heads.insert(folder, standing);
                 None
             }
             Awaited::Branches(folder) => {
                 // A refusal is kept as the list, so that nothing asks for it again on its own: the branch list asks as
                 // it opens.
                 let listed = replied.read().unwrap_or_else(|refused| BranchList::Unsaid { reason: refused.message });
-                let branches = &mut self.daemon(machine).branches;
-                if branches.insert(folder.clone(), listed.clone()).as_ref() != Some(&listed) {
-                    self.changed.push_back(Change::Branches(FolderAt { machine, folder }));
-                }
+                self.daemon(machine).branches.insert(folder, listed);
                 None
             }
             Awaited::Models(agent) => {
@@ -770,9 +790,8 @@ impl Daemons {
             // nothing.
             Awaited::Switch { folder, .. } => {
                 let switched = replied.read::<GitStanding>().map(|standing| {
-                    self.daemon(machine).heads.insert(folder.clone(), standing);
+                    self.daemon(machine).heads.insert(folder, standing);
                 });
-                self.changed.push_back(Change::Head(FolderAt { machine, folder }));
                 let switched = switched.map_err(|refused| refused.message);
                 Some(Response::Git(response::git::GitResponse::Switched(switched)))
             }
@@ -836,8 +855,7 @@ impl Daemons {
     }
 
     pub(crate) fn listed_models(&mut self, machine: Machine, agent: String, models: ModelList) {
-        self.models.listed(machine, agent.clone(), models);
-        self.changed.push_back(Change::Models { machine, agent });
+        self.models.listed(machine, agent, models);
     }
 
     pub(crate) fn listed_commands(&mut self, at: FolderAt, agent: String, commands: CommandList) {
@@ -856,35 +874,29 @@ impl Daemons {
     }
 
     pub(crate) fn told_schedules(&mut self, machine: Machine, tasks: &[ScheduledTask], time_zone: &str) {
-        if self.schedules.told(machine, tasks, time_zone) {
-            self.changed.push_back(Change::Schedules(machine));
-        }
+        self.schedules.told(machine, tasks, time_zone);
     }
 
     pub(crate) fn refused_stop(&mut self, at: ThreadAt, task: u32, reason: String) {
         self.daemon(at.machine).not_stopped.insert((at.id, task), reason);
-        self.changed.push_back(Change::NotStopped { at, task });
+        self.told.push_back(Notice::NotStopped { at, task });
     }
 
     fn refused_change(&mut self, at: ThreadAt, item: ItemId, not_changed: NotChanged) {
         self.daemon(at.machine).not_changed.insert((at.id, item), not_changed);
-        self.changed.push_back(Change::NotChanged { at, item });
+        self.told.push_back(Notice::NotChanged { at, item });
     }
 
     pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
         self.list.change(|list| list.list_project(machine, project));
-        self.changed.push_back(Change::Project(ProjectAt::new(machine, project.id)));
     }
 
-    /// Told as a change whether or not it was listed, as every change the workspace's stream says is.
     pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
         self.list.change(|list| list.unlist(machine, thread));
-        self.changed.push_back(Change::Summary(ThreadAt::new(machine, thread)));
     }
 
     fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
         self.list.change(|list| list.unlist_project(machine, project));
-        self.changed.push_back(Change::Project(ProjectAt::new(machine, project)));
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
@@ -925,9 +937,9 @@ impl Daemons {
                 unanswered.push(Ticket::of(machine, id));
             }
             match awaited {
-                Awaited::Switch { folder, .. } => self.changed.push_back(Change::Head(FolderAt { machine, folder })),
                 Awaited::Models(agent) => models.unask(machine, &agent),
                 Awaited::Call(_)
+                | Awaited::Switch { .. }
                 | Awaited::Head(_)
                 | Awaited::Branches(_)
                 | Awaited::Rewind(_)
@@ -1018,11 +1030,12 @@ impl Daemons {
     }
 
     /// Of a thread the daemon no longer has, for `why`, in words for the user: what was typed for it, and what was sent
-    /// to it that it had yet to show it took, are kept, and the copy that was held is returned. Another conversation the
-    /// daemon opened again under its number is then held in its place.
+    /// to it that it had yet to show it took, are kept, and the copy that was held is returned. Nothing is held or
+    /// followed under its number after, not even another conversation the daemon opened again under it, so that nothing
+    /// shown of the thread, nor sent to it, can reach that other.
     pub fn let_go(&mut self, id: ThreadAt, why: String) -> Option<ThreadCopy> {
         let daemon = self.each.get_mut(&id.machine)?;
-        let another = daemon.not_reopened.remove(&id.id);
+        daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
         let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
@@ -1053,16 +1066,8 @@ impl Daemons {
             };
             self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
         }
-        match another {
-            Some(NotReopened::Another(thread)) => {
-                self.hold(id, *thread);
-                self.daemon(id.machine).threads.entry(id.id).or_default().stream = stream;
-            }
-            _ => {
-                if let Some(stream) = stream {
-                    self.leave_stream(id.machine, stream.request);
-                }
-            }
+        if let Some(stream) = stream {
+            self.leave_stream(id.machine, stream.request);
         }
         held
     }
@@ -1094,7 +1099,7 @@ impl Daemons {
             let Err(not_kept) = kept else { return };
             if daemons.give_back_unkept(id, send_id) {
                 daemons.daemon(id.machine).not_kept.insert((id.id, send_id), not_kept.message);
-                daemons.changed.push_back(Change::NotKept { at: id, send_id });
+                daemons.told.push_back(Notice::NotKept { at: id, send_id });
             }
         };
         self.call_quietly(id.machine, message, kept).is_ok()
@@ -1340,6 +1345,12 @@ impl Daemons {
     /// The group as this machine's daemon last listed it.
     pub fn machines_listed(&self) -> Option<&MachinesListed> {
         self.machines_listed.as_ref()
+    }
+
+    /// Of [`Daemons::machines_listed`] and of [`Daemons::reachability`], each moving every time the daemon tells it,
+    /// whether or not it differs, as a view that asked for either waits for the next telling.
+    pub fn group_told(&self) -> (Revision, Revision) {
+        self.group_told
     }
 
     /// The message the daemon could not keep is no longer sent, and is back in the thread's box. Says whether there was
@@ -1613,18 +1624,6 @@ impl Daemons {
         self.offers.change(machine, change)
     }
 
-    /// Told as a change where it changed anything.
-    fn offer(&mut self, machine: Machine, change: impl FnOnce(&mut DaemonOffer)) {
-        let changed = self.offered_mut(machine, |offered| {
-            let before = offered.clone();
-            change(offered);
-            *offered != before
-        });
-        if changed {
-            self.changed.push_back(Change::Offers(machine));
-        }
-    }
-
     /// Shared with whatever reads what the daemons offer.
     pub fn offers(&self) -> Offers {
         self.offers.clone()
@@ -1651,11 +1650,9 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
-    /// Told as a change whether or not it was taken, as every change the workspace's stream says is.
     fn ask_repositories(&self, machine: Machine) {
         let listed = move |daemons: &mut Daemons, ticket, listed: Result<Vec<ProjectRepository>, Failure>| {
             daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default());
-            daemons.changed.push_back(Change::Grouping(machine));
         };
         self.grouping.asking(machine, self.call_quietly(machine, request::Repositories {}, listed).ok());
     }

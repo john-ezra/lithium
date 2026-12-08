@@ -3,9 +3,9 @@
 //! earlier one is left once a later one opens.
 
 use super::streams::{Reading, reader};
-use super::{Daemons, Followed, NotReopened, NotSent, SubmittedMessage, ThreadCopy, ThreadStream, Ticket};
+use super::{Daemons, Followed, NotReopened, NotSent, Notice, SubmittedMessage, ThreadCopy, ThreadStream, Ticket};
 use crate::catch_up::same;
-use crate::change::{Change, ThreadChange};
+use crate::change::ThreadChange;
 use crate::link::Opened;
 use crate::machine::{Machine, ThreadAt};
 use crate::response::{self, Response};
@@ -84,7 +84,7 @@ impl Daemons {
         self.follow_thread(machine, asked, Opening::Fork, true)
     }
 
-    /// Of a new thread, whose making is told as a change rather than under a ticket.
+    /// Of a new thread, whose making is told as [`Notice::Started`] rather than under a ticket.
     pub(super) fn ask_starting(&mut self, machine: Machine, asked: request::Start) {
         self.daemon(machine);
         let _ = self.follow_thread(machine, asked, Opening::Start, false);
@@ -213,14 +213,14 @@ impl Daemons {
         {
             if !same(&held.read(), &thread) {
                 daemon.not_reopened.insert(thread.id, NotReopened::Another(Box::new(thread)));
-                self.changed.push_back(Change::NotReopened(id));
+                self.told.push_back(Notice::NotReopened(id));
                 return None;
             }
             held.replace(&thread);
             daemon.settle(thread.id, |send_id| thread.holds(send_id));
             self.resend(id);
-            self.boxes_take(id, ThreadChange::Reopened);
-            self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Reopened });
+            self.drafts_take(id, None);
+            self.told.push_back(Notice::Reopened(id));
             return None;
         }
         match daemon.copy(thread.id) {
@@ -230,13 +230,12 @@ impl Daemons {
         if let Opening::Start = opening {
             self.unsent.carry_new(id);
             self.started(id);
-            self.changed.push_back(Change::Started(id));
+            self.told.push_back(Notice::Started(id));
             return None;
         }
         if let Some((_, Some(first))) = side_chat {
             self.hand(id, first);
         }
-        self.changed.push_back(Change::Thread { at: id, change: ThreadChange::Held });
         Some(Response::Thread(response::thread::ThreadResponse::Opened(thread.id)))
     }
 
@@ -253,12 +252,12 @@ impl Daemons {
             Opening::Again(thread) => {
                 let refused = NotReopened::Refused(refused.message.clone());
                 self.daemon(machine).not_reopened.insert(thread, refused);
-                self.changed.push_back(Change::NotReopened(ThreadAt::new(machine, thread)));
+                self.told.push_back(Notice::NotReopened(ThreadAt::new(machine, thread)));
             }
             Opening::Start => {
                 self.give_start_back();
                 self.start_refused = Some(refused.message.clone());
-                self.changed.push_back(Change::NotStarted);
+                self.told.push_back(Notice::NotStarted);
             }
             Opening::SideChat => {
                 if let Some((parent, first)) = side_chat {
@@ -280,8 +279,7 @@ impl Daemons {
         held.replace(thread);
         daemon.settle(thread.id, |send_id| thread.holds(send_id));
         let at = ThreadAt::new(machine, thread.id);
-        self.boxes_take(at, ThreadChange::Whole);
-        self.changed.push_back(Change::Thread { at, change: ThreadChange::Whole });
+        self.drafts_take(at, None);
     }
 
     fn thread_event(&mut self, machine: Machine, stream: RequestId, thread: ThreadId, event: &ThreadEvent) {
@@ -295,11 +293,12 @@ impl Daemons {
             return;
         }
         if let Some(held) = daemon.copy(thread) {
-            let change = ThreadChange::of(event);
-            held.change(change, |held| held.apply(event));
-            let at = ThreadAt::new(machine, thread);
-            self.boxes_take(at, change);
-            self.changed.push_back(Change::Thread { at, change });
+            held.change(ThreadChange::of(event), |held| held.apply(event));
+            let answered = match event {
+                ThreadEvent::Answered { item, .. } | ThreadEvent::Replied { item, .. } => Some(*item),
+                _ => None,
+            };
+            self.drafts_take(ThreadAt::new(machine, thread), answered);
         }
     }
 
@@ -313,7 +312,7 @@ impl Daemons {
         let Some(followed) = daemon.threads.get_mut(&thread) else { return };
         followed.stream = None;
         if let Ended::Deleted = end {
-            self.changed.push_back(Change::Gone(ThreadAt::new(machine, thread)));
+            self.told.push_back(Notice::Gone(ThreadAt::new(machine, thread)));
         } else if followed.copy.is_some() {
             self.reopen(ThreadAt::new(machine, thread));
         }

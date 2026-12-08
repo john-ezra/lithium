@@ -31,14 +31,8 @@ impl Schedules {
         self.0.get(&machine)?.as_ref()
     }
 
-    /// Whether they changed.
-    pub(crate) fn told(&mut self, machine: Machine, tasks: &[ScheduledTask], time_zone: &str) -> bool {
-        let held = self.0.entry(machine).or_default();
-        let same = held.as_ref().is_some_and(|held| held.tasks == tasks && held.time_zone == time_zone);
-        if !same {
-            *held = Some(ScheduledTasks { tasks: tasks.to_vec(), time_zone: time_zone.to_owned() });
-        }
-        !same
+    pub(crate) fn told(&mut self, machine: Machine, tasks: &[ScheduledTask], time_zone: &str) {
+        self.0.insert(machine, Some(ScheduledTasks { tasks: tasks.to_vec(), time_zone: time_zone.to_owned() }));
     }
 
     pub(crate) fn forget(&mut self, machine: Machine) {

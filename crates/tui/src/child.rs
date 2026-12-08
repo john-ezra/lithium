@@ -134,7 +134,7 @@ impl ChildPane {
         &self.room
     }
 
-    /// `None` until the thread is opened, and once it is gone.
+    /// `None` until the copy of its thread is held, which a daemon coming back is asked for again.
     pub fn conversation(&self) -> Option<&Rc<RefCell<Conversation>>> {
         self.conversation.as_ref()
     }
@@ -145,8 +145,8 @@ impl ChildPane {
         self.conversation = Some(conversation);
     }
 
-    /// In place of the conversation, for why there is none.
-    pub fn say(&mut self, said: String) {
+    /// Why its thread could not be opened, while it waits.
+    pub fn unopened(&mut self, said: String) {
         self.conversation = None;
         self.body.clear();
         self.body.add(&self.said);
@@ -177,7 +177,7 @@ impl ChildPane {
                 let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
-                let wants = self.conversation.as_ref().and_then(|conversation| conversation.borrow().wants(app));
+                let wants = self.conversation().and_then(|conversation| conversation.borrow().wants(app));
                 let wants = page::WantedRows { request: wants, message: typed, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }
@@ -186,7 +186,7 @@ impl ChildPane {
         self.writing.in_theme(&theme);
         self.writing.height(rows.message);
         self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
-        if let Some(conversation) = &self.conversation {
+        if let Some(conversation) = self.conversation() {
             conversation.borrow_mut().fit(app, rows);
         }
     }

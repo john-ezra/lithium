@@ -551,7 +551,7 @@ impl Conversation {
         let (mut items, mut cards) = (Vec::new(), Vec::new());
         for hint in hints {
             match hint {
-                ThreadChange::Item(item) | ThreadChange::Answered(item) => items.push(item),
+                ThreadChange::Item(item) => items.push(item),
                 ThreadChange::Setup => items.extend(self.open_setup()),
                 ThreadChange::Task(task) => cards.push(task),
                 _ => {}

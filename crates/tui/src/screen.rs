@@ -41,10 +41,9 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer::{self, FileId};
 use crate::visibility;
 use crate::waker::Wake;
-use lithium_client::change::{Change, ThreadChange};
 use lithium_client::daemons::{
-    self, DaemonOffer, Daemons, DroppedConnection, MachinesListed, NotChanged, NotReopened, Notice, Reachability,
-    Shown, ThreadCopy, Ticket, WriterOffer,
+    self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
+    WriterOffer,
 };
 use lithium_client::data::{
     BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
@@ -684,10 +683,6 @@ impl Screen {
         // the library follows waits for what is told, which may show another thread.
         while let Some(notice) = self.daemons.notice(&self.shown()) {
             match notice {
-                Notice::Changed(change) => {
-                    self.arrange(app, &change);
-                    self.changed(app, &change);
-                }
                 Notice::Response { ticket, response } => {
                     self.views_catch_up(app);
                     self.respond(app, ticket, response);
@@ -700,6 +695,7 @@ impl Screen {
                     self.views_catch_up(app);
                     self.reconnect(app, machine);
                 }
+                told => self.told(app, told),
             }
         }
         self.marks.refresh(app);
@@ -752,21 +748,17 @@ impl Screen {
         }
     }
 
-    /// What a change makes of the screen itself, before any feature hears it: which thread the page or a pane shows,
-    /// what it says of what the library asked on its own, and what it draws and asks of what a machine lists anew.
-    fn arrange(&mut self, app: &App, change: &Change) {
-        match *change {
-            // A pane opened before its thread's copy was held shows it once it is.
-            Change::Thread { at, change: ThreadChange::Whole } if self.conversation_of(at).is_none() => {
-                self.show_child(app, at);
-            }
-            Change::Thread { at, change: ThreadChange::Reopened } => self.reopened(app, at),
-            Change::Started(at) => self.started(app, at),
-            Change::NotStarted => {
+    /// What happened that the library's copy cannot say, each told once: what the screen shows moves with it, and a
+    /// refusal is said where it was asked.
+    fn told(&mut self, app: &App, notice: Notice) {
+        match notice {
+            Notice::Reopened(at) => self.reopened(app, at),
+            Notice::Started(at) => self.started(app, at),
+            Notice::NotStarted => {
                 let reason = shown_reason(app, self.daemons.start_refused().unwrap_or_default());
                 self.start_refused(app, format!("Cannot start the thread: {reason}"));
             }
-            Change::NotReopened(at) => match self.daemons.not_reopened(at) {
+            Notice::NotReopened(at) => match self.daemons.not_reopened(at) {
                 Some(NotReopened::Refused(reason)) => {
                     let why = shown_reason(app, reason);
                     self.let_go(app, at, why);
@@ -778,29 +770,22 @@ impl Screen {
                 }
                 None => {}
             },
-            Change::NotStopped { at, task } => {
+            Notice::NotStopped { at, task } => {
                 let reason = self.daemons.not_stopped(at, task).unwrap_or_default().to_owned();
                 self.not_stopped(app, at, task, &reason);
             }
-            Change::NotKept { at, send_id } => {
+            Notice::NotKept { at, send_id } => {
                 let reason = self.daemons.not_kept(at, send_id).unwrap_or_default().to_owned();
                 self.not_kept(app, at, &reason);
             }
-            Change::NotChanged { at, item } => {
+            Notice::NotChanged { at, item } => {
                 if let Some(not_changed) = self.daemons.not_changed(at, item).cloned() {
                     self.not_changed(app, at, not_changed);
                 }
             }
-            Change::Gone(at) => self.gone(app, at),
-            Change::Reachability => {
-                if let Some(Reachability { by, listening }) = self.daemons.reachability().cloned() {
-                    self.dialogs.borrow_mut().machines.reached(by, listening);
-                    self.redraw(app);
-                }
-            }
-            Change::Went(machine) => self.went(app, machine),
-            Change::Group => self.machines_listed(app),
-            _ => {}
+            Notice::Gone(at) => self.gone(app, at),
+            Notice::Went(machine) => self.went(app, machine),
+            Notice::Response { .. } | Notice::Dropped { .. } | Notice::Reconnected(_) => {}
         }
     }
 
@@ -1735,22 +1720,6 @@ impl Screen {
         }
     }
 
-    /// Offered to every feature there is: the page's conversation, its message box, the list, each pane open, then each
-    /// dialog. A side chat's or a child's conversation is reached through its pane.
-    fn changed(&mut self, app: &App, change: &Change) {
-        let page = self.page_conversation().map(|conversation| Instance::Conversation(Rc::downgrade(&conversation)));
-        let panes = self.companions.every().into_iter().filter_map(|companion| self.companions.opened(companion));
-        let every: Vec<Instance> = page
-            .into_iter()
-            .chain([Instance::MessageBox, Instance::List])
-            .chain(panes.map(Instance::Pane))
-            .chain(DialogKind::every().map(Instance::Dialog))
-            .collect();
-        for instance in every {
-            self.lend_to(app, &instance, |feature, cx| feature.changed(app, change, cx));
-        }
-    }
-
     /// Every feature there is: the page's conversation, its message box, the list, each pane open, then each dialog. A
     /// side chat's or a child's conversation is reached through its pane.
     fn instances(&self) -> Vec<Instance> {
@@ -1774,6 +1743,7 @@ impl Screen {
 
     /// Each view draws again what moved of what it draws from.
     fn views_catch_up(&mut self, app: &App) {
+        self.show_children(app);
         self.show_drafts(app);
         for instance in self.instances() {
             self.lend_to(app, &instance, |feature, cx| feature.refresh(app, cx));
@@ -2221,7 +2191,7 @@ impl Screen {
         self.previous_agents.is_some_and(|thread| Some(thread) == self.shown_id())
     }
 
-    /// `None` until its pane has its thread, and once its thread is gone.
+    /// `None` until its pane has the copy of its thread.
     fn child(&self, id: ThreadAt) -> Option<&Rc<RefCell<Conversation>>> {
         self.companions.children().get(&id).and_then(ChildPane::conversation)
     }
@@ -2684,16 +2654,6 @@ impl Screen {
 
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
         self.machines.several().then(|| one_line(app, &self.machines.name(machine)))
-    }
-
-    fn machines_listed(&mut self, app: &App) {
-        let Some(MachinesListed { members, dialed_at, codes }) = self.daemons.machines_listed().cloned() else {
-            return;
-        };
-        self.lend(app, DialogKind::Machines, |dialogs, around| {
-            dialogs.machines.listed(members, dialed_at, codes, around);
-        });
-        self.redraw(app);
     }
 
     /// Of a machine the group no longer has, whose dropped link the screen was told of first.
@@ -3204,6 +3164,17 @@ impl Screen {
         self.interface.keep_panes(started_by, kept.as_ref());
     }
 
+    /// A child's pane opened before the copy of its thread was held shows it once it is, and only then: its
+    /// conversation then draws what moves of the copy itself.
+    fn show_children(&mut self, app: &App) {
+        let children = self.companions.children().keys();
+        let held: Vec<ThreadAt> =
+            children.filter(|id| self.child(**id).is_none() && self.daemons.copy(**id).is_some()).copied().collect();
+        for id in held {
+            self.show_child(app, id);
+        }
+    }
+
     fn show_child(&mut self, app: &App, id: ThreadAt) {
         let reachable = self.up(id.machine) && self.daemons.follows(id);
         let has_keys = self.stack().companion() == Some(Companion::Child(id));
@@ -3259,7 +3230,7 @@ impl Screen {
 
     fn unopened(&mut self, app: &App, id: ThreadAt, reason: &str) {
         if let Some(pane) = self.companions.child_mut(id) {
-            pane.say(format!("Cannot open it: {}", shown_reason(app, reason)));
+            pane.unopened(format!("Cannot open it: {}", shown_reason(app, reason)));
             self.marks.pane(app, Companion::Child(id));
         }
     }
@@ -3283,21 +3254,27 @@ impl Screen {
         self.close_companions(app, [companion]);
     }
 
-    /// As [`Screen::open_companions`], laid out and drawn once all are gone.
+    /// As [`Screen::open_companions`], laid out and drawn once all are gone, with the user back on the page.
     fn close_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
-        let (middle, height) = self.panes_room(app);
         for companion in companions {
-            let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
-            if self.panes.close(companion, middle, height) {
-                self.release_companion(app, companion);
-                if let Companion::Child(id) = companion
-                    && unused
-                {
-                    self.ask_to_delete(id);
-                }
-            }
+            self.take_away(app, companion);
         }
         self.reveal(app);
+    }
+
+    /// Gone as closing it takes it, the keys it had going to the pane beside it, and nothing over the page touched.
+    fn take_away(&mut self, app: &App, companion: Companion) {
+        let (middle, height) = self.panes_room(app);
+        let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
+        if !self.panes.close(companion, middle, height) {
+            return;
+        }
+        self.release_companion(app, companion);
+        if let Companion::Child(id) = companion
+            && unused
+        {
+            self.ask_to_delete(id);
+        }
     }
 
     fn unused_side_chat(&self, id: ThreadAt) -> bool {
@@ -3575,6 +3552,13 @@ impl Screen {
         }
         self.frame(app);
         self.marks.list(app);
+        self.give_keys(app);
+        self.visit();
+        self.find_home(app);
+    }
+
+    /// The keyboard to what has the keys, as the panes and what is over them stand.
+    fn give_keys(&mut self, app: &App) {
         let keys = self.stack().keys();
         self.tell_showing(app);
         match keys {
@@ -3592,8 +3576,6 @@ impl Screen {
         self.page.light_box(app, self.panes.keys() == Pane::Thread);
         self.marks.panes(app);
         self.marks.page(app);
-        self.visit();
-        self.find_home(app);
     }
 
     /// Sent once per turn ended, so that a thread marked unread as it shows stays so until it is shown again or another
@@ -3740,8 +3722,8 @@ impl Screen {
         }
     }
 
-    /// What the daemon opened again under the number of a thread followed is another conversation, which is followed
-    /// in its place.
+    /// What the daemon opened again under the number of a thread followed is another conversation, which is not
+    /// followed: opened from the list, it shows as any thread does.
     fn another(&mut self, app: &App, id: ThreadAt, folder: &str) {
         let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
         self.let_go(app, id, format!("what it holds as thread {} is another conversation, in {folder}", id.id.0));
@@ -4065,12 +4047,25 @@ impl Screen {
                 self.page.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
             }
+            // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
+            // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
+            // open on its way, stay.
             None => {
                 self.page.message_box.take_notes(id);
-                if let Some(pane) = self.companions.child_mut(id) {
-                    pane.writing.set_text("");
-                    pane.say(format!("The daemon no longer has this thread: {why}."));
-                    self.marks.pane(app, Companion::Child(id));
+                self.find_after.take_if(|(waits, ..)| *waits == id);
+                if let Some(pane) = self.companions.children().get(&id) {
+                    let (title, _) = pane.named(&self.list, self.on);
+                    let named = match title.is_empty() {
+                        true => "the thread of a pane".to_owned(),
+                        false => format!("the thread “{title}”"),
+                    };
+                    self.take_away(app, Companion::Child(id));
+                    self.frame(app);
+                    match self.stack().covered() {
+                        true => self.marks.panes(app),
+                        false => self.give_keys(app),
+                    }
+                    self.note(format!("The daemon no longer has {named}: {why}. Its pane is closed."));
                 }
             }
         }
@@ -7708,5 +7703,68 @@ mod tests {
         assert!(open.contains("Delete thread"), "{open}");
         assert!(!closed.contains("Delete thread"), "{closed}");
         assert_eq!(row_of(&open, &title), row_of(&closed, &title), "{open}\n{closed}");
+    }
+
+    /// The costly fault is the user's words, or a deletion, reaching another conversation: a daemon back on other state
+    /// holds another under the side chat's number, so its pane closes as the page says why, and neither the daemon coming
+    /// back again nor the page coming back to the thread opens it.
+    #[test]
+    fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_closes_for_good() {
+        let (app, sent) = screen_of_height(30);
+        app.type_text("Which file is it?");
+        app.press("ctrl+alt+a");
+        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+        let side_chat = Thread {
+            id: ThreadId(2),
+            started_by: Some(SendId::new().unwrap()),
+            forked_from: Some(from),
+            turns: Vec::new(),
+            items: Vec::new(),
+            ended: None,
+            seen: None,
+            ..earlier()
+        };
+        app.proxy().send(thread_given(side_chat)).unwrap();
+        settled(&app);
+        let other = || Thread {
+            started_by: Some(SendId::new().unwrap()),
+            ..asked_in(2, "/srv/other", "Another store's question")
+        };
+        let back = || {
+            app.proxy().send(dropped()).unwrap();
+            app.proxy().send(Reconnected).unwrap();
+            app.proxy().send(opened_as(other())).unwrap();
+            app.proxy().send(thread_given(earlier())).unwrap();
+            settled(&app)
+        };
+        app.press("ctrl+alt+d");
+        let closed = back();
+        app.advance(ARM_AFTER);
+        for key in ["ctrl+y", "alt+o"] {
+            app.press(key);
+        }
+        app.type_text("Meant for the side chat");
+        app.press("enter");
+        back();
+        for key in ["alt+n", "alt+-"] {
+            app.press(key);
+            settled(&app);
+        }
+        app.proxy().send(opened_as(other())).unwrap();
+        let returned = settled(&app);
+
+        let why = "The daemon no longer has the thread “Side chat”: what it holds as thread 2 is another conversation";
+        assert!(under_bar(&closed).contains(why), "{closed}");
+        assert!(rows(&returned)[0].starts_with("Earlier question"), "{returned}");
+        for frame in [&closed, &returned] {
+            assert!(!frame.contains("Side chat ·") && !frame.contains("Its answer"), "{frame}");
+        }
+        let reached = |sent: &ClientMessage| match sent {
+            ClientMessage::Send(request::Send { thread, .. })
+            | ClientMessage::Delete(request::Delete { thread, .. }) => *thread == ThreadId(2),
+            _ => false,
+        };
+        let words = sent.borrow().iter().filter(|sent| reached(sent)).count();
+        assert_eq!(words, 1, "only the side chat's first message, before the daemon went: {:?}", sent.borrow());
     }
 }

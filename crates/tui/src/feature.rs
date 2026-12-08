@@ -13,7 +13,6 @@ use crate::dialogs::{DialogKind, DialogOpen};
 use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
-use lithium_client::change::Change;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::data::{Action, BranchList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread};
 use lithium_client::link::Disconnected;
@@ -62,13 +61,6 @@ pub trait Feature {
 
     /// An answer to what the feature asked under `ticket`, of the daemon on `machine`.
     fn heard(&mut self, _app: &App, _ticket: Ticket, _machine: Machine, _answer: Answer, _cx: &mut dyn Context) {}
-
-    /// What changed of the library's copy, offered to every feature there is, whether or not it shows. Says whether
-    /// what the feature shows changed with it, which is then drawn again; most changes are of something else. Being
-    /// replaced by [`Feature::refresh`], feature by feature.
-    fn changed(&mut self, _app: &App, _change: &Change, _cx: &mut dyn Context) -> bool {
-        false
-    }
 
     /// Asked of every feature there is, whether or not it shows, each time the screen draws, so that it draws again what
     /// moved of what it draws from, however it moved and whatever else did. Nothing tells a feature what changed, and

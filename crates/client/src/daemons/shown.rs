@@ -4,10 +4,9 @@
 //! open, and asks for the models they name.
 
 use super::Daemons;
-use crate::change::ThreadChange;
 use crate::machine::{ChildLocator, Machine, ThreadAt};
 use crate::unsent::DraftOf;
-use lithium_protocol::{Answer, Reply, Task, Thread, ThreadId};
+use lithium_protocol::{Answer, ItemId, Reply, Task, Thread, ThreadId};
 use std::collections::VecDeque;
 
 /// What the app shows of the threads.
@@ -43,14 +42,15 @@ impl Page {
 
 impl Daemons {
     /// Follows what `shown` draws from, and leaves what nothing does. Told before every frame, it follows again only
-    /// where what is shown, or anything the library holds, moved since it last did.
+    /// where what is shown, or anything the library holds, moved since it last did. The models named on screen are
+    /// asked for every time, as what names the page's agent, a new thread's folder among it, is not all in `shown`.
     pub fn show(&mut self, shown: Shown) {
-        if self.followed.as_ref().is_some_and(|(followed, at)| *followed == shown && *at == self.revision) {
-            return;
+        if !self.followed.as_ref().is_some_and(|(followed, at)| *followed == shown && *at == self.revision) {
+            self.shown = shown.clone();
+            self.follow_shown();
+            self.followed = Some((shown, self.revision));
         }
-        self.shown = shown.clone();
-        self.follow_shown();
-        self.followed = Some((shown, self.revision));
+        self.ask_shown_models();
     }
 
     /// What the app last said it shows.
@@ -75,12 +75,6 @@ impl Daemons {
             delegated.push(child);
         }
         delegated
-    }
-
-    /// Whether the thread's box is on screen: the page's, as it shows the thread, or its side chat's pane's.
-    pub(super) fn box_shown(&self, id: ThreadAt) -> bool {
-        let side_chat = || self.thread(id).is_some_and(|thread| thread.side_chat_of().is_some());
-        self.shown.page == Page::Thread(id) || (self.shown.panes.contains(&id) && side_chat())
     }
 
     /// Run whenever what the app shows may have changed, or what it draws from: a thread nothing on screen draws from is
@@ -109,7 +103,6 @@ impl Daemons {
                 }
             }
         }
-        self.ask_shown_models();
     }
 
     /// Of the agent the page shows and of each task with a model chosen in the threads shown, as only those are named
@@ -134,18 +127,15 @@ impl Daemons {
         }
     }
 
-    /// What the boxes on screen take of a thread's change, which spans the copy and the drafts: an edit of a waiting
-    /// message that went ends, as the page's box shows the thread, and words sent as a reply, or with a denial, leave the
-    /// box only once the thread has taken them, so an answer refused loses nothing typed. What is attached waits for a
-    /// message, which an answer is not.
-    pub(super) fn boxes_take(&mut self, id: ThreadAt, change: ThreadChange) {
+    /// What the drafts take of a thread's change, which spans the copy and the drafts: an edit of a waiting message that
+    /// went ends, as the page's box shows the thread, and words sent as a reply, or with a denial, leave the thread's
+    /// draft only once the thread has taken them, so an answer refused loses nothing typed, whatever shows by then. What
+    /// is attached waits for a message, which an answer is not.
+    pub(super) fn drafts_take(&mut self, id: ThreadAt, answered: Option<ItemId>) {
         if self.shown.page == Page::Thread(id) {
             self.edit_gone(id);
         }
-        let ThreadChange::Answered(item) = change else { return };
-        if !self.box_shown(id) {
-            return;
-        }
+        let Some(item) = answered else { return };
         let Some(thread) = self.thread(id) else { return };
         let Some(item) = thread.items.iter().find(|held| held.id == item) else { return };
         let answer = item.request.as_ref().and_then(|request| request.answer.as_ref());
