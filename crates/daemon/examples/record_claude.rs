@@ -13,8 +13,8 @@
 //! and replace whatever identifies the user, the machine, or the account.
 
 use lithium_protocol::{
-    Answer, ClientLine, ClientMessage, DaemonLine, Hello, Reply, RequestId, RuntimeMode, Selection, SendId, Streamed,
-    ThreadEvent, ThreadUpdate, decode, encode, request,
+    Answer, ClientLine, ClientMessage, DaemonLine, Hello, Question, Reply, RequestId, RuntimeMode, Selection, SendId,
+    Streamed, ThreadEvent, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
 use std::io::Write;
@@ -202,14 +202,12 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
                         eprintln!("record_claude: allowing a request");
                         ClientMessage::Answer(request::Answer { thread: thread.id, item, answer: Answer::Allow })
                     }
-                    ThreadEvent::Questioned { item, .. } | ThreadEvent::Replied { item, .. } => {
-                        let asked = thread.items.iter().rev().find(|asked| asked.id == item);
-                        let Some((question, next)) = asked.and_then(|asked| asked.questions.as_ref()?.next()) else {
-                            continue;
-                        };
-                        eprintln!("record_claude: replying to a question");
-                        let reply = Reply::Chose(if next.several { vec![0, 1] } else { vec![0] });
-                        ClientMessage::Reply(request::Reply { thread: thread.id, item, question, reply })
+                    ThreadEvent::Questioned { item, questions, .. } => {
+                        eprintln!("record_claude: replying to questions");
+                        let reply =
+                            |question: &Question| Reply::Chose(if question.several { vec![0, 1] } else { vec![0] });
+                        let replies = questions.iter().map(reply).collect();
+                        ClientMessage::Reply(request::Reply { thread: thread.id, item, first: 0, replies })
                     }
                     ThreadEvent::TurnCompleted { .. } => {
                         turns -= 1;

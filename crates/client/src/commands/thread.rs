@@ -50,10 +50,16 @@ impl Daemons {
         self.tell(at.machine, request::Answer { thread: at.id, item, answer })
     }
 
-    /// `question` counts from 0 and must be the first of `item` without a reply, the item must be open, and the reply
-    /// must fit it; otherwise nothing changes.
-    pub fn reply_to_question(&self, at: ThreadAt, item: ItemId, question: u32, reply: Reply) -> Result<(), NotSent> {
-        self.tell(at.machine, request::Reply { thread: at.id, item, question, reply })
+    /// Replies in order from `first`, which counts from 0 and must be the first of `item`'s questions without a reply.
+    /// The item must be open and each reply must fit its question; otherwise none is taken.
+    pub fn reply_to_questions(
+        &self,
+        at: ThreadAt,
+        item: ItemId,
+        first: u32,
+        replies: Vec<Reply>,
+    ) -> Result<(), NotSent> {
+        self.tell(at.machine, request::Reply { thread: at.id, item, first, replies })
     }
 
     /// With `remove_worktree`, Git removes the worktree the daemon made for the thread, whatever it holds, once nothing

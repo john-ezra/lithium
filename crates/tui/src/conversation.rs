@@ -15,6 +15,7 @@ use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::panes::Companion;
+use crate::question::{self, Act, Call, Outcome, Row};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, Themed};
 use crate::visibility::Visibility;
@@ -32,7 +33,7 @@ use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
-use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -59,12 +60,17 @@ enum Did {
         item: ItemId,
         answer: Answer,
     },
-    /// The `question` of `item` of `thread` replied to.
+    /// The questions of `item` of `thread` replied to in order from `first`.
     Replies {
         thread: ThreadId,
         item: ItemId,
-        question: u32,
-        reply: Reply,
+        first: u32,
+        replies: Vec<Reply>,
+    },
+    /// The turn of `thread` interrupted.
+    Interrupts {
+        thread: ThreadId,
+        turn: ItemId,
     },
     /// As the thread shown.
     Opens(ThreadAt),
@@ -97,9 +103,13 @@ impl Did {
                 let at = ThreadAt::new(cx.model().on(), thread);
                 _ = cx.daemons().answer_request(at, item, answer);
             }
-            Did::Replies { thread, item, question, reply } => {
+            Did::Replies { thread, item, first, replies } => {
                 let at = ThreadAt::new(cx.model().on(), thread);
-                _ = cx.daemons().reply_to_question(at, item, question, reply);
+                _ = cx.daemons().reply_to_questions(at, item, first, replies);
+            }
+            Did::Interrupts { thread, turn } => {
+                let at = ThreadAt::new(cx.model().on(), thread);
+                _ = cx.daemons().interrupt_turn(at, turn);
             }
             Did::Opens(thread) => cx.open(thread),
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
@@ -371,10 +381,8 @@ impl Conversation {
         let Some((asking, item)) = self.asking_item() else { return Vec::new() };
         match &asking.answering {
             RequestKind::Request => request_hints(&item).to_vec(),
-            RequestKind::Question(picks) => {
-                let Some((_, question, _)) = shown_question(&item) else { return Vec::new() };
-                let row = choice_rows(question).get(picks.mark).copied().unwrap_or(Row::Own);
-                question_hints(question.several, row, picks.writing)
+            RequestKind::Question(call) => {
+                unanswered(&item).map(|(_, questions)| question_hints(call, questions)).unwrap_or_default()
             }
         }
     }
@@ -400,14 +408,16 @@ impl Conversation {
                     replaces: false,
                 }
             }
-            RequestKind::Question(_) => {
-                let (at, question, count) = shown_question(&item)?;
-                let heading = question_heading(app, question, at, count, self.asker(asking).as_deref());
-                let line = question_line_rows(app, room, &heading, question);
-                let lead = if heading.is_empty() { 1 } else { 2 };
-                let hints = question_hint_sets(question.several);
+            RequestKind::Question(call) => {
+                let (_, questions) = unanswered(&item)?;
+                let theme = app.theme();
+                let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, &theme);
+                let question = call.question(questions);
+                let line = question_line_rows(app, room, heading.is_empty(), question);
+                let lead = if heading.is_empty() || question.is_none() { 1 } else { 2 };
+                let hints = question_hint_sets(questions);
                 let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
-                let keys = if self.reachable && whole { answer_rows(question, room) } else { 0 };
+                let keys = if self.reachable && whole { answer_rows(call, questions, room) } else { 0 };
                 page::RequestRows { line: rows(line), lead, glance: 0, keys: rows(keys), replaces: true }
             }
         };
@@ -423,7 +433,7 @@ impl Conversation {
     pub fn keep_keyboard(&self) {
         let writing = matches!(
             self.asking.as_ref().map(|asking| &asking.answering),
-            Some(RequestKind::Question(QuestionPicks { writing: true, .. }))
+            Some(RequestKind::Question(call)) if call.writing()
         );
         if writing && self.holds_keys() && !self.panel.own_line.is_focused() {
             self.panel.own_line.focus();
@@ -1331,10 +1341,13 @@ impl Conversation {
         let thread = copy.read();
         let own = asking(&thread).map(|item| (thread.id, item));
         let delegated = self.delegated.iter().map(|delegated| (delegated.thread, &delegated.item));
-        let now = own.or(delegated.into_iter().next()).map(|(thread, item)| (thread, item.id, item.kind, shown(item)));
+        let now = own.or(delegated.into_iter().next()).map(|(thread, item)| {
+            let unanswered = unanswered(item).map_or(0, |(_, questions)| questions.len());
+            (thread, item.id, item.kind, shown(item), unanswered)
+        });
         let before = self.asking.as_ref().map(|asking| (asking.thread, asking.item));
         let unchanged = match (&self.asking, &now) {
-            (Some(asking), Some((thread, item, _, shown))) => {
+            (Some(asking), Some((thread, item, _, shown, _))) => {
                 (asking.thread, asking.item) == (*thread, *item) && asking.shown == *shown
             }
             (None, None) => true,
@@ -1342,16 +1355,16 @@ impl Conversation {
         };
         if !unchanged {
             let after = now.as_ref().map(|(thread, item, ..)| (*thread, *item));
-            let answering = |kind| match kind {
-                ItemKind::Question => RequestKind::Question(QuestionPicks::default()),
+            let answering = |kind, unanswered| match kind {
+                ItemKind::Question => RequestKind::Question(Call::new(unanswered)),
                 _ => RequestKind::Request,
             };
-            self.asking = now.map(|(thread, item, kind, shown)| OpenRequest {
+            self.asking = now.map(|(thread, item, kind, shown, unanswered)| OpenRequest {
                 thread,
                 item,
                 shown,
                 armed: false,
-                answering: answering(kind),
+                answering: answering(kind, unanswered),
             });
             // The user's own answer belongs to the question it was written for.
             self.panel.own_line.set_value("");
@@ -1446,29 +1459,35 @@ impl Conversation {
                 panel.own.visible(false);
                 (line, &item.attachments[..], request_hints(&item).to_vec(), 0)
             }
-            RequestKind::Question(picks) => {
-                let Some((at, question, count)) = shown_question(&item) else {
+            RequestKind::Question(call) => {
+                let Some((_, questions)) = unanswered(&item) else {
                     panel.view.visible(false);
                     return;
                 };
-                let heading = question_heading(app, question, at, count, self.asker(asking).as_deref());
-                let line = question_line(app, room, &heading, question, usize::from(rows.line), theme);
+                let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, theme);
+                let question = call.question(questions);
+                let line = question_line(app, room, heading, question, usize::from(rows.line), theme);
                 let answers = rows.keys > 0;
-                let mark = asking.armed.then_some(picks.mark);
-                let shown = choices_shown(app, room, question, mark, &picks.picked, theme);
+                let mark = asking.armed.then_some(call.mark());
+                let shown = match question {
+                    Some(question) => choices_shown(app, room, question, mark, call.picked(), theme),
+                    None => review_shown(app, room, call, questions, theme),
+                };
                 for (at, choice) in shown.into_iter().filter(|_| answers) {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
                     // Until the choices act they take no click, so that a press made before then is no click on the
                     // choice drawn in its place once they do.
-                    if asking.armed {
+                    if asking.armed && question.is_some() {
                         panel.rows.row(&choice, at);
                     }
                     panel.choices.add(&choice);
                 }
-                self.draw_own(app, room, question, picks, mark, answers);
-                let row = choice_rows(question).get(picks.mark).copied().unwrap_or(Row::Own);
+                match question {
+                    Some(question) => self.draw_own(app, room, question, call, mark, answers),
+                    None => _ = panel.own.visible(false),
+                }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
-                (line, &[][..], question_hints(question.several, row, picks.writing), padding)
+                (line, &[][..], question_hints(call, questions), padding)
             }
         };
         // Until the keys act their rows are kept, so that nothing moves as they come.
@@ -1501,36 +1520,38 @@ impl Conversation {
 
     /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
     /// row is for.
-    fn draw_own(
-        &self,
-        app: &App,
-        room: usize,
-        question: &Question,
-        picks: &QuestionPicks,
-        mark: Option<usize>,
-        shows: bool,
-    ) {
+    fn draw_own(&self, app: &App, room: usize, question: &Question, call: &Call, mark: Option<usize>, shows: bool) {
         let (panel, theme) = (&self.panel, app.theme());
         panel.own.visible(shows);
         let at = question.choices.len();
         let marked = mark == Some(at);
+        let (written, wrote) = call.words();
+        let tick = match (question.several, wrote) {
+            (false, _) => "",
+            (true, true) => TICKED,
+            (true, false) => UNTICKED,
+        };
         let number = format!("{}. ", at + 1);
-        let left = room.saturating_sub(columns(app, &number));
+        let left = room.saturating_sub(columns(app, &number) + columns(app, tick));
         let number = if marked { number.fg(theme.warning).bold() } else { number.fg(theme.muted) };
-        let number = Text::new(app, number).wrap(WrapMode::None).shrink(0.0);
+        let tick = tick.fg(if tick == TICKED { theme.foreground } else { theme.muted });
+        let number = Text::new(app, vec![number, tick]).wrap(WrapMode::None).shrink(0.0);
         panel.own_label.add(&number);
-        let written = one_line(app, &panel.own_line.value());
-        let writing = picks.writing && shows;
+        let writing = call.writing() && shows;
         panel.own_line.in_theme(&theme).visible(writing);
         if !writing {
+            let written = one_line(app, written);
             let empty = written.trim().is_empty();
-            let words = cut_end(app, if empty { OWN_ANSWER } else { &written }, left);
+            let chose = !question.several && wrote;
+            let room = left.saturating_sub(if chose { columns(app, PICKED) } else { 0 });
+            let words = cut_end(app, if empty { OWN_ANSWER } else { &written }, room);
             let words = match (empty, marked) {
                 (_, true) => words.fg(theme.warning).bold(),
                 (true, false) => words.fg(theme.muted),
                 (false, false) => words.fg(theme.foreground),
             };
-            let words = Text::new(app, words).wrap(WrapMode::None);
+            let chosen = if chose { PICKED } else { "" }.fg(theme.foreground);
+            let words = Text::new(app, vec![words, chosen]).wrap(WrapMode::None);
             if self.asking.as_ref().is_some_and(|asking| asking.armed) {
                 panel.rows.row(&words, at);
             }
@@ -1619,30 +1640,14 @@ impl Conversation {
             return Did::Taken;
         }
         let Some((asking, item)) = self.asking_item() else { return Did::Passed };
-        let Some((_, question, _)) = shown_question(&item) else { return Did::Passed };
-        let (count, several) = (choice_rows(question).len(), question.several);
+        let RequestKind::Question(call) = &asking.answering else { return Did::Passed };
+        let Some((_, questions)) = unanswered(&item) else { return Did::Passed };
+        let (act, writing, armed) = (call.act_of(key, questions), call.writing(), asking.armed);
         drop(item);
-        let armed = asking.armed;
-        let RequestKind::Question(QuestionPicks { mark, writing, .. }) = asking.answering else { return Did::Passed };
-        let typed = typed_char(key);
-        let digit = typed.and_then(|typed| typed.to_digit(10)).map(|digit| digit as usize).filter(|&digit| digit > 0);
-        let act = match () {
-            () if writing && key.matches("enter") => QuestionAct::Send,
-            () if writing && key.matches("escape") => QuestionAct::Close,
-            () if writing && key.matches("up") => QuestionAct::Leave,
-            () if writing => return Did::Passed,
-            // As opencode's form: what is typed on the row of the user's own answer begins it.
-            () if mark + 1 == count && typed.is_some_and(|typed| typed != ' ') => {
-                QuestionAct::Write(typed.unwrap_or_default())
-            }
-            () if key.matches("up") || key.matches("k") => QuestionAct::Move(-1),
-            () if key.matches("down") || key.matches("j") => QuestionAct::Move(1),
-            () if key.matches("enter") || (several && key.matches("space")) => QuestionAct::Select(mark),
-            () if digit.is_some_and(|digit| digit <= count.min(9)) => QuestionAct::Select(digit.unwrap_or(1) - 1),
-            () if several && (key.matches("right") || key.matches("tab") || key.matches("l")) => QuestionAct::Submit,
-            // Text never reaches the box the question stands in for.
-            () if typed.is_some() => return Did::Taken,
-            () => return Did::Passed,
+        let Some(act) = act else {
+            // Text never reaches the box the question stands in for; while the user's own answer is written, its line
+            // takes what is typed.
+            return if !writing && question::typed_char(key).is_some() { Did::Taken } else { Did::Passed };
         };
         // A key pressed as a question comes, or held down since, is not yet an answer.
         if !armed {
@@ -1656,71 +1661,45 @@ impl Conversation {
         self.question_act(app, act)
     }
 
-    /// A reply is sent at once and changes nothing here: the next question shows once the thread holds the reply, and
-    /// until then the question shown keeps its keys acting and the user's own answer as written.
-    fn question_act(&mut self, app: &App, act: QuestionAct) -> Did {
+    /// Replies are sent at once and change nothing here: the call shows until the thread holds them, and until then
+    /// keeps its keys acting and its answers as given.
+    fn question_act(&mut self, app: &App, act: Act) -> Did {
+        let line = self.panel.own_line.value();
+        let turn = self.asking_turn();
         let Some((asking, item)) = self.asking_item() else { return Did::Taken };
-        let Some((at, question, _)) = shown_question(&item) else { return Did::Taken };
-        let (rows, several) = (choice_rows(question), question.several);
+        let Some((first, questions)) = unanswered(&item) else { return Did::Taken };
+        let (questions, thread, id) = (questions.to_vec(), asking.thread, asking.item);
         drop(item);
-        let (thread, id) = (asking.thread, asking.item);
-        let words = self.panel.own_line.value();
-        let Some(OpenRequest { answering: RequestKind::Question(picks), .. }) = self.asking.as_mut() else {
+        let Some(OpenRequest { answering: RequestKind::Question(call), .. }) = self.asking.as_mut() else {
             return Did::Taken;
         };
-        let reply = match act {
-            QuestionAct::Move(by) => {
-                picks.mark = (picks.mark + rows.len()).saturating_add_signed(by) % rows.len();
-                None
+        let outcome = call.act(&questions, act, &line);
+        let writing = call.writing();
+        let did = match outcome {
+            Outcome::Kept => Did::Taken,
+            Outcome::Writes(words) => {
+                self.panel.own_line.set_value(words);
+                Did::Taken
             }
-            QuestionAct::Select(row) => {
-                picks.mark = row;
-                match rows.get(row) {
-                    Some(&Row::Choice(choice)) if several => {
-                        match picks.picked.binary_search(&choice) {
-                            Ok(at) => _ = picks.picked.remove(at),
-                            Err(at) => picks.picked.insert(at, choice),
-                        }
-                        None
-                    }
-                    Some(&Row::Choice(choice)) => Some(Reply::Chose(vec![choice])),
-                    Some(Row::Own) => {
-                        picks.writing = true;
-                        None
-                    }
-                    None => None,
-                }
-            }
-            QuestionAct::Write(typed) => {
-                picks.writing = true;
-                self.panel.own_line.insert(typed.to_string());
-                None
-            }
-            QuestionAct::Submit if !picks.picked.is_empty() => Some(Reply::Chose(picks.picked.clone())),
-            QuestionAct::Submit | QuestionAct::Send if !words.trim().is_empty() => {
-                picks.writing = false;
-                Some(Reply::Wrote(words))
-            }
-            QuestionAct::Submit => None,
-            QuestionAct::Send | QuestionAct::Close => {
-                picks.writing = false;
-                None
-            }
-            QuestionAct::Leave => {
-                picks.writing = false;
-                picks.mark = rows.len().saturating_sub(2);
-                None
-            }
+            Outcome::Sends(replies) => Did::Replies { thread, item: id, first, replies },
+            // As opencode's form, dismissing ends the turn that asks.
+            Outcome::Dismisses => turn.map_or(Did::Taken, |turn| Did::Interrupts { thread, turn }),
         };
-        let writing = picks.writing;
         self.draw_panel(app);
         if writing {
             self.panel.own_line.focus();
         }
-        match reply {
-            Some(reply) => Did::Replies { thread, item: id, question: at, reply },
-            None => Did::Taken,
+        did
+    }
+
+    /// The turn that asks what is shown asking.
+    fn asking_turn(&self) -> Option<ItemId> {
+        let asking = self.asking.as_ref()?;
+        let thread = self.thread.read();
+        if asking.thread == thread.id {
+            return thread.running_turn;
         }
+        self.delegated.iter().find(|delegated| delegated.thread == asking.thread)?.turn
     }
 
     /// Whether the click was the conversation's.
@@ -1739,7 +1718,7 @@ impl Conversation {
         }
         let at = self.panel.rows.pointed(row)?;
         let armed = self.asking.as_ref().is_some_and(|asking| asking.armed);
-        Some(if self.holds_keys() && armed { self.question_act(app, QuestionAct::Select(at)) } else { Did::Taken })
+        Some(if self.holds_keys() && armed { self.question_act(app, Act::Select(at)) } else { Did::Taken })
     }
 
     /// Only the keys that move through the conversation, none that answers what it asks.
@@ -2869,6 +2848,8 @@ pub struct DelegatedRequest {
     pub title: String,
     /// The first that asks in it.
     pub item: Item,
+    /// The turn it asks in, which dismissing a question interrupts.
+    pub turn: Option<ItemId>,
 }
 
 fn item_at<'a>(thread: &'a Thread, at: &HashMap<ItemId, usize>, id: ItemId) -> Option<&'a Item> {
@@ -2923,95 +2904,116 @@ struct OpenRequest {
 
 enum RequestKind {
     Request,
-    Question(QuestionPicks),
+    /// Made anew whenever another call asks, or the thread takes a reply to one of its questions.
+    Question(Call),
 }
 
-/// It belongs to the question shown alone, and is made anew whenever another shows. Picks are kept in order.
-#[derive(Default)]
-struct QuestionPicks {
-    mark: usize,
-    picked: Vec<u32>,
-    /// While the user's own answer is written in the line on its row.
-    writing: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Row {
-    Choice(u32),
-    /// The user's own answer, always the last.
-    Own,
-}
-
-fn choice_rows(question: &Question) -> Vec<Row> {
-    let choices = (0..question.choices.len()).filter_map(|choice| u32::try_from(choice).ok()).map(Row::Choice);
-    choices.chain([Row::Own]).collect()
-}
-
-/// What a key does to the question that holds the keys.
-enum QuestionAct {
-    Move(isize),
-    /// The row at that place: a choice is picked, or ticked where the question takes several, and the user's own answer
-    /// is begun.
-    Select(usize),
-    /// The user's own answer begun with what was typed on its row.
-    Write(char),
-    /// The choices ticked, or with none the user's own answer, as the reply.
-    Submit,
-    /// The user's own answer as the reply.
-    Send,
-    /// The user's own answer left, kept as written.
-    Close,
-    /// Left for the choice above it.
-    Leave,
-}
-
-/// The first without a reply, with where it is among them and how many there are.
-fn shown_question(item: &Item) -> Option<(u32, &Question, usize)> {
+/// The questions without a reply, with where the first of them is among the call's.
+fn unanswered(item: &Item) -> Option<(u32, &[Question])> {
     let questions = item.questions.as_ref()?;
-    let (at, question) = questions.next()?;
-    Some((at, question, questions.asked.len()))
+    let (first, _) = questions.next()?;
+    Some((first, &questions.asked[first as usize..]))
 }
 
-/// Whose question it is where it is a task's, its header, and which of the call's questions it is, `at` counting from
-/// 0: shown above its text. Empty where there is none of these.
-fn question_heading(app: &App, question: &Question, at: u32, count: usize, asker: Option<&str>) -> String {
-    let count = (count > 1).then(|| format!("{} of {count}", at + 1));
-    let parts = [asker.map(|asker| one_line(app, asker)), Some(one_line(app, &question.header)), count];
-    parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+/// Above the question: whose it is where it is a task's, and then its header where it is alone, or else a tab for each
+/// question and one for the review, the answered marked, or where they do not fit which tab shows. Empty where there is
+/// none of these.
+fn question_heading(
+    app: &App,
+    call: &Call,
+    questions: &[Question],
+    asker: Option<&str>,
+    room: usize,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let room = room.saturating_sub(2);
+    let asker = asker.map(|asker| one_line(app, asker)).filter(|asker| !asker.is_empty());
+    if question::single(questions) {
+        let header = questions.first().map(|question| one_line(app, &question.header));
+        let parts: Vec<String> = [asker, header].into_iter().flatten().filter(|part| !part.is_empty()).collect();
+        return match parts.is_empty() {
+            true => Vec::new(),
+            false => vec![cut_end(app, &parts.join(" · "), room).fg(theme.muted)],
+        };
+    }
+    let lead = asker.map(|asker| format!("{asker} · ")).unwrap_or_default();
+    let label = |at: usize, question: &Question| match one_line(app, &question.header) {
+        header if header.is_empty() => format!("Question {}", at + 1),
+        header => cut_end(app, &header, TAB_MOST),
+    };
+    let answered = (0..questions.len()).filter(|&at| call.reply(at).is_some()).count();
+    let mut tabs: Vec<(String, bool)> = questions
+        .iter()
+        .enumerate()
+        .map(|(at, question)| {
+            let tick = if call.reply(at).is_some() { "✓ " } else { "" };
+            (format!("{tick}{}", label(at, question)), at == call.tab())
+        })
+        .collect();
+    tabs.push((SUBMIT.to_owned(), call.question(questions).is_none()));
+    let width = columns(app, &lead)
+        + tabs.iter().map(|(tab, _)| columns(app, tab)).sum::<usize>()
+        + TAB_GAP.len() * (tabs.len() - 1);
+    if width > room {
+        let at = call.tab();
+        let shown = match call.question(questions) {
+            Some(question) => format!("{lead}{} · {} of {}", label(at, question), at + 1, questions.len()),
+            None => format!("{lead}Review · {answered} of {} answered", questions.len()),
+        };
+        return vec![cut_end(app, &shown, room).fg(theme.muted)];
+    }
+    let mut shown = vec![lead.fg(theme.muted)];
+    for (at, (tab, current)) in tabs.into_iter().enumerate() {
+        if at > 0 {
+            shown.push(TAB_GAP.into());
+        }
+        shown.push(if current { tab.fg(theme.foreground).bold() } else { tab.fg(theme.muted) });
+    }
+    shown
 }
 
-/// The question's heading over its text where it has one, or else its text beside the mark alone, in `rows`.
+/// Opencode's limit on a tab's label.
+const TAB_MOST: usize = 24;
+
+const TAB_GAP: &str = "  ";
+
+/// Opencode's name for the review's tab.
+const SUBMIT: &str = "Submit";
+
+/// The mark and the heading over the question's text where there is a heading, or else its text beside the mark alone,
+/// in `rows`; on the review, the heading alone.
 fn question_line(
     app: &App,
     room: usize,
-    heading: &str,
-    question: &Question,
+    heading: Vec<Span<'static>>,
+    question: Option<&Question>,
     rows: usize,
     theme: &Theme,
 ) -> Vec<Span<'static>> {
-    let text = printable(&question.text);
     let mark = "?".fg(theme.warning).bold();
+    let Some(question) = question else { return [mark, " ".into()].into_iter().chain(heading).collect() };
+    let text = printable(&question.text);
     if heading.is_empty() {
         let line = wrapped_within(app, &format!("? {text}"), room, rows).join("\n");
         return vec![mark, line.strip_prefix('?').unwrap_or(&line).to_owned().fg(theme.foreground)];
     }
-    let heading = cut_end(app, &format!(" {heading}"), room.saturating_sub(1)).fg(theme.muted);
     let text = wrapped_within(app, &text, room, rows.saturating_sub(1)).join("\n");
     let text = if text.is_empty() { String::new() } else { format!("\n{text}") };
-    vec![mark, heading, text.fg(theme.foreground)]
+    [mark, " ".into()].into_iter().chain(heading).chain([text.fg(theme.foreground)]).collect()
 }
 
-/// The question's heading over its text where it has one, or else its text beside the mark alone.
-fn question_line_rows(app: &App, room: usize, heading: &str, question: &Question) -> usize {
+/// As [`question_line`] draws it.
+fn question_line_rows(app: &App, room: usize, headless: bool, question: Option<&Question>) -> usize {
+    let Some(question) = question else { return 1 };
     let text = printable(&question.text);
-    match heading.is_empty() {
+    match headless {
         true => wrapped(app, &format!("? {text}"), room).len().min(LINE_ROWS),
         false => 1 + wrapped(app, &text, room).len().min(LINE_ROWS),
     }
 }
 
-/// Each choice's number, its tick where the question takes several, and its label, with its description on a row of
-/// its own beneath: each row with the place of the choice it belongs to.
+/// Each choice's number, its tick where the question takes several, and its label, marked where it is picked, with its
+/// description on a row of its own beneath: each row with the place of the choice it belongs to.
 fn choices_shown(
     app: &App,
     room: usize,
@@ -3024,19 +3026,21 @@ fn choices_shown(
     for (at, choice) in question.choices.iter().enumerate() {
         let marked = mark == Some(at);
         let number = format!("{}. ", at + 1);
-        let tick = match (question.several, u32::try_from(at).is_ok_and(|at| picked.contains(&at))) {
+        let chosen = u32::try_from(at).is_ok_and(|at| picked.contains(&at));
+        let tick = match (question.several, chosen) {
             (false, _) => "",
             (true, true) => TICKED,
             (true, false) => UNTICKED,
         };
+        let after = if chosen && !question.several { PICKED } else { "" };
         let lead = columns(app, &number) + columns(app, tick);
-        let label = cut_end(app, &one_line(app, &choice.label), room.saturating_sub(lead));
+        let label = cut_end(app, &one_line(app, &choice.label), room.saturating_sub(lead + columns(app, after)));
         let (number, label) = match marked {
             true => (number.fg(theme.warning).bold(), label.fg(theme.warning).bold()),
             false => (number.fg(theme.muted), label.fg(theme.foreground)),
         };
         let tick = tick.fg(if tick == TICKED { theme.foreground } else { theme.muted });
-        shown.push((at, vec![number, tick, label]));
+        shown.push((at, vec![number, tick, label, after.fg(theme.foreground)]));
         let description = one_line(app, &choice.description);
         if !description.is_empty() {
             let description = cut_end(app, &description, room.saturating_sub(lead));
@@ -3046,12 +3050,45 @@ fn choices_shown(
     shown
 }
 
-/// The rows of a question's answers: a row kept clear above its choices, each choice's rows, the row of the user's own
-/// answer, a row kept clear, and the keys; and the rows kept clear inside the panel above and below.
-fn answer_rows(question: &Question, room: usize) -> usize {
-    let choices: usize = question.choices.iter().map(|choice| 1 + usize::from(!choice.description.is_empty())).sum();
-    let hints = question_hint_sets(question.several).iter().map(|hints| hint_rows(hints, room).len()).max();
-    1 + choices + 1 + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
+/// Each question's header, or its text where it has none, and the answer held for it.
+fn review_shown(
+    app: &App,
+    room: usize,
+    call: &Call,
+    questions: &[Question],
+    theme: &Theme,
+) -> Vec<(usize, Vec<Span<'static>>)> {
+    let shown = questions.iter().enumerate().map(|(at, question)| {
+        let header = one_line(app, &question.header);
+        let named = if header.is_empty() { one_line(app, &question.text) } else { header };
+        let named = cut_end(app, &format!("{named}: "), room.min(REVIEW_NAME_MOST));
+        let left = room.saturating_sub(columns(app, &named));
+        let answer = match call.reply(at) {
+            Some(reply) => cut_end(app, &reply_words(app, question, &reply), left).fg(theme.foreground),
+            None => cut_end(app, NOT_ANSWERED, left).fg(theme.warning),
+        };
+        (at, vec![named.fg(theme.muted), answer])
+    });
+    shown.collect()
+}
+
+/// Opencode's limit on a name in its review.
+const REVIEW_NAME_MOST: usize = 42;
+
+const NOT_ANSWERED: &str = "not answered";
+
+/// The rows of a question's answers, or of the review: a row kept clear above them, the choices' rows and that of the
+/// user's own answer, or a row for each question; a row kept clear; the keys; and the rows kept clear inside the panel
+/// above and below.
+fn answer_rows(call: &Call, questions: &[Question], room: usize) -> usize {
+    let answers = match call.question(questions) {
+        Some(question) => {
+            question.choices.iter().map(|choice| 1 + usize::from(!choice.description.is_empty())).sum::<usize>() + 1
+        }
+        None => questions.len(),
+    };
+    let hints = question_hint_sets(questions).iter().map(|hints| hint_rows(hints, room).len()).max();
+    1 + answers + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
 }
 
 /// Above and below inside the panel, as the message box it stands in for has.
@@ -3061,24 +3098,54 @@ const TICKED: &str = "[✓] ";
 
 const UNTICKED: &str = "[ ] ";
 
+/// After the choice picked where only one may be.
+const PICKED: &str = " ✓";
+
 const OWN_ANSWER: &str = "Type your own answer";
 
-/// For the row marked, and while the user's own answer is written.
-fn question_hints(several: bool, row: Row, writing: bool) -> Vec<Hint> {
-    let [choosing, writing_own, written] = question_hint_sets(several);
-    match (writing, row) {
-        (true, _) => written,
-        (false, Row::Own) => writing_own,
-        (false, Row::Choice(_)) => choosing,
-    }
+/// For what is shown and marked, as opencode's form names them.
+fn question_hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
+    let single = question::single(questions);
+    let tab = (!single).then(|| Hint::own("⇆", "tab"));
+    let enter = |does| Some(Hint::own("enter", does));
+    let hints = match call.question(questions) {
+        None => [tab, enter("submit"), Some(DISMISS), None],
+        Some(question) if call.writing() => {
+            let does = match () {
+                () if single => "submit",
+                () if question.several => "done",
+                () => "confirm",
+            };
+            [tab, enter(does), Some(Hint::own("esc", "close")), None]
+        }
+        Some(question) => {
+            let does = match question::rows(question).get(call.mark()) {
+                Some(Row::Own) | None => "write",
+                Some(Row::Choice(_)) if question.several => "toggle",
+                Some(Row::Choice(_)) if single => "submit",
+                Some(Row::Choice(_)) => "confirm",
+            };
+            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(DISMISS)]
+        }
+    };
+    hints.into_iter().flatten().collect()
 }
 
-fn question_hint_sets(several: bool) -> [Vec<Hint>; 3] {
-    let submit = several.then(|| Hint::own("→", "submit"));
-    let marked = |enter| [Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", enter)), submit.clone()];
-    let choosing = marked(if several { "toggle" } else { "submit" });
-    let writing = [Some(Hint::own("enter", "submit")), Some(Hint::own("esc", "back")), None];
-    [choosing, marked("write"), writing].map(|hints| hints.into_iter().flatten().collect())
+const DISMISS: Hint = Hint::own("esc", "dismiss");
+
+/// Every set [`question_hints`] can give for these questions.
+fn question_hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
+    let single = question::single(questions);
+    let tab = (!single).then(|| Hint::own("⇆", "tab"));
+    let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
+    let choosing =
+        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(DISMISS)]);
+    let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
+    for does in ["submit", "done", "confirm"] {
+        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(Hint::own("esc", "close")), None]));
+    }
+    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(DISMISS), None]));
+    sets
 }
 
 /// Each shown whole, since it is something the user reads. Questions that ended without a reply to each say each was
@@ -3385,13 +3452,6 @@ const CHOSEN: &str = "› ";
 const OPENS: &str = " ›";
 
 /// A character a key types: one with no modifier but shift.
-fn typed_char(key: &KeyEvent) -> Option<char> {
-    match key.code {
-        KeyCode::Char(typed) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => Some(typed),
-        _ => None,
-    }
-}
-
 /// Long enough that a key meant for something else, or held down, as the request comes is not taken for an answer.
 pub const ARM_AFTER: Duration = Duration::from_millis(500);
 
@@ -4191,8 +4251,8 @@ mod tests {
         }
     }
 
-    fn reply(item: u64, question: u32, reply: Reply) -> ClientMessage {
-        ClientMessage::Reply(request::Reply { thread: THREAD, item: ItemId(item), question, reply })
+    fn reply(item: u64, first: u32, replies: Vec<Reply>) -> ClientMessage {
+        ClientMessage::Reply(request::Reply { thread: THREAD, item: ItemId(item), first, replies })
     }
 
     fn replied(item: u64, reply: Reply) -> ThreadSaid {
@@ -4219,7 +4279,7 @@ mod tests {
         app.press("2");
 
         assert!(sent_coming.is_empty(), "a key answered a question that had only just come: {sent_coming:?}");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![1])])]);
     }
 
     #[test]
@@ -4247,7 +4307,7 @@ mod tests {
         let after = settled(&app);
 
         assert!(!writing.contains("Half a thought"), "the box shows beside the question:\n{writing}");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Wrote("Neither, try Temporal".to_owned()))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Wrote("Neither, try Temporal".to_owned())])]);
         assert!(boxed(&after).contains("Half a thought!"), "the box's draft did not come back to it:\n{after}");
     }
 
@@ -4272,45 +4332,40 @@ mod tests {
         app.press("alt+enter");
 
         assert!(hidden.is_empty(), "the hidden draft was sent: {hidden:?}");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0])), message(THREAD, "Draft")]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![0])]), message(THREAD, "Draft")]);
     }
 
     #[test]
-    fn a_question_that_takes_several_replies_with_the_choices_ticked() {
+    fn a_question_that_takes_several_replies_with_the_choices_ticked_from_the_review() {
         let (app, sent) = questioned(80, 30, vec![features()]);
-        app.press("right");
+        for key in ["right", "enter"] {
+            app.press(key);
+        }
         let nothing_ticked = sent.borrow().clone();
         // Export, then Sync, then Export let go, then Dark mode.
         for key in ["down", "enter", "3", "2", "1"] {
             app.press(key);
         }
         let ticked = settled(&app);
-        app.press("right");
+        for key in ["right", "enter"] {
+            app.press(key);
+        }
 
         assert!(nothing_ticked.is_empty(), "replied with nothing ticked: {nothing_ticked:?}");
         let rows = answering(&ticked);
         assert!(in_order(&rows.join("\n"), &["[✓] Dark mode", "[ ] Export", "[✓] Sync"]), "{ticked}");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0, 2]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![0, 2])])]);
     }
 
     #[test]
     fn the_ticks_of_one_question_never_carry_to_the_next() {
         let two = question("Which two?", &[("Alpha", "First"), ("Beta", "Second")], true);
         let (app, sent) = questioned(80, 30, vec![features(), two]);
-        for key in ["3", "right"] {
-            app.press(key);
-        }
-        app.proxy().send(replied(3, Reply::Chose(vec![2]))).unwrap();
-        app.advance(ARM_AFTER);
-        settled(&app);
-        app.press("right");
-        let carried = sent.borrow().clone();
-        for key in ["1", "right"] {
+        for key in ["3", "right", "1", "right", "enter"] {
             app.press(key);
         }
 
-        assert_eq!(unnamed(&carried), [reply(3, 0, Reply::Chose(vec![2]))], "ticks carried to the next question");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![2])), reply(3, 1, Reply::Chose(vec![0]))]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![2]), Reply::Chose(vec![0])])]);
     }
 
     #[test]
@@ -4324,42 +4379,28 @@ mod tests {
             app.press(key);
         }
 
-        assert!(answering(&after).contains(&"3. Neither".to_owned()), "the words written are gone:\n{after}");
+        assert!(answering(&after).contains(&"3. Neither ✓".to_owned()), "the words written are gone:\n{after}");
         assert_eq!(
             unnamed(&sent.borrow()),
-            [reply(3, 0, Reply::Wrote("Neither".to_owned())), reply(3, 0, Reply::Chose(vec![1]))]
+            [reply(3, 0, vec![Reply::Wrote("Neither".to_owned())]), reply(3, 0, vec![Reply::Chose(vec![1])])]
         );
     }
 
     #[test]
-    fn several_questions_ask_one_at_a_time_each_once_the_one_before_is_replied_to() {
+    fn the_questions_of_a_call_are_answered_in_any_order_and_sent_together_from_the_review() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
-        let first = settled(&app);
-        for key in ["1", "right"] {
+        // The second first: its pick moves on, here to the review, which sends nothing while the first has no answer.
+        for key in ["right", "2", "enter"] {
             app.press(key);
         }
-        let sent_first = settled(&app);
-        app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
-        let second = settled(&app);
-        app.press("enter");
-        let sent_early = sent.borrow().clone();
-        app.advance(ARM_AFTER);
-        settled(&app);
-        app.press("2");
-        app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
-        let after = settled(&app);
+        let sent_short = sent.borrow().clone();
+        for key in ["1", "3", "right", "right", "enter"] {
+            app.press(key);
+        }
 
-        assert_eq!(answering(&first)[..2], ["? Header · 1 of 2", "Which features?"], "{first}");
-        assert_eq!(answering(&sent_first)[0], "? Header · 1 of 2", "{sent_first}");
-        assert_eq!(answering(&second)[..2], ["? Header · 2 of 2", "Which library?"], "{second}");
-        assert!(
-            in_order(&second, &["Answered: Which features?", "  Dark mode", "? Which library? · asking"]),
-            "{second}"
-        );
-        assert_eq!(unnamed(&sent_early), [reply(3, 0, Reply::Chose(vec![0]))], "a key answered the next at once");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0])), reply(3, 1, Reply::Chose(vec![1]))]);
-        assert!(boxed(&after).contains("Message the agent"), "the box is not back:\n{after}");
-        assert!(in_order(&after, &["Answered: Which library?", "  Luxon"]), "{after}");
+        assert!(sent_short.is_empty(), "sent with a question not answered: {sent_short:?}");
+        let replies = vec![Reply::Chose(vec![0, 2]), Reply::Chose(vec![1])];
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, replies)]);
     }
 
     #[test]
@@ -4379,7 +4420,7 @@ mod tests {
         assert_eq!(answering(&waits)[1], "Which library?", "{waits}");
         assert!(in_order(&waits, &["? Which library? · asking", "? Run ls · waits its turn"]), "{waits}");
         assert_eq!(panel(&asks)[0], "? Run ls", "{asks}");
-        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1])), answer(6, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![1])]), answer(6, Answer::Allow)]);
     }
 
     #[test]
@@ -4436,7 +4477,7 @@ mod tests {
             let wrote = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![long_question()]);
-            app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(3), at: None })).unwrap();
+            app.proxy().send(event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None })).unwrap();
             let ended = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![library()]);
@@ -4474,7 +4515,7 @@ mod tests {
         assert!(waits.contains("? Which library? · waits its turn"), "{waits}");
         assert_eq!(panel(&waits).last().map(String::as_str), Some(ALLOW), "{waits}");
         assert_eq!(answering(&asks)[1], "Which library?", "{asks}");
-        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), reply(5, 0, Reply::Chose(vec![0]))]);
+        assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), reply(5, 0, vec![Reply::Chose(vec![0])])]);
     }
 
     #[test]
@@ -4660,7 +4701,7 @@ mod tests {
             waiting(2, "Sleep a minute"),
             event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, "Bash sleep 60"),
-            event(ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
+            event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
             started(4, ItemKind::Interruption, "You interrupted this turn."),
             event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
             event(ThreadEvent::TurnCompleted { at: None }),
@@ -4708,7 +4749,7 @@ mod tests {
             waiting(2, "Ping"),
             event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::AssistantText, "Po"),
-            event(ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
+            event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
             started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),
             event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
             event(ThreadEvent::TurnCompleted { at: None }),

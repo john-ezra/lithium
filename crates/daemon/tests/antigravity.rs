@@ -515,12 +515,8 @@ async fn recorded_questions_asked_together_are_put_to_the_user_and_the_replies_r
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
     let asked = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
-    for (question, reply) in
-        [Reply::Chose(vec![0]), Reply::Wrote("Teal, none of those".to_owned())].into_iter().enumerate()
-    {
-        let question = question as u32;
-        client.send(request::Reply { thread: thread.id, item: asked, question, reply }).await;
-    }
+    let replies = vec![Reply::Chose(vec![0]), Reply::Wrote("Teal, none of those".to_owned())];
+    client.send(request::Reply { thread: thread.id, item: asked, first: 0, replies }).await;
     client.settle(&mut thread).await;
 
     let item = thread.items.iter().find(|item| item.kind == Question).unwrap();

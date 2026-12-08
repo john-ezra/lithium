@@ -1444,7 +1444,7 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
         };
         client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
         let item = asking(&thread).unwrap();
-        client.send(request::Reply { thread: thread.id, item, question: 0, reply: Reply::Chose(vec![1]) }).await;
+        client.send(request::Reply { thread: thread.id, item, first: 0, replies: vec![Reply::Chose(vec![1])] }).await;
         client.follow_until(&mut thread, |thread| asking(thread).is_some_and(|open| open != item)).await;
         thread.id
     });

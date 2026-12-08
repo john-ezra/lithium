@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 96;
+pub const PROTOCOL_VERSION: u32 = 97;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1960,8 +1960,12 @@ impl Questions {
         Some((u32::try_from(at).ok()?, self.asked.get(at)?))
     }
 
-    pub fn takes(&self, question: u32, reply: &Reply) -> bool {
-        self.next().is_some_and(|(next, asked)| next == question && reply.fits(asked))
+    /// Replies in order from `first`, which must be the first without one, each fitting its question.
+    pub fn takes(&self, first: u32, replies: &[Reply]) -> bool {
+        let Some((next, _)) = self.next() else { return false };
+        let asked = self.asked.get(next as usize..).unwrap_or_default();
+        let fit = replies.iter().zip(asked).all(|(reply, question)| reply.fits(question));
+        next == first && !replies.is_empty() && replies.len() <= asked.len() && fit
     }
 }
 
@@ -2763,13 +2767,20 @@ mod tests {
             assert_eq!((reply.fits(&one), reply.fits(&several)), (fits_one, fits_several), "{reply:?}");
         }
         let mut questions = Questions { asked: vec![one, several], replies: Vec::new() };
-        assert!(questions.takes(0, &Reply::Chose(vec![0])));
-        assert!(!questions.takes(0, &Reply::Chose(vec![0, 1])), "a reply that does not fit its question was taken");
-        assert!(!questions.takes(1, &Reply::Chose(vec![0, 1])), "a reply skipped the question before it");
-        questions.replies.push(Reply::Chose(vec![0]));
-        assert!(!questions.takes(0, &Reply::Chose(vec![1])), "a question was replied to twice");
-        assert!(questions.takes(1, &Reply::Chose(vec![0, 1])));
-        questions.replies.push(Reply::Chose(vec![0, 1]));
-        assert!(!questions.takes(1, &Reply::Chose(vec![0])), "questions replied to took another reply");
+        let (pick, ticks) = (Reply::Chose(vec![0]), Reply::Chose(vec![0, 1]));
+        assert!(questions.takes(0, &[pick.clone(), ticks.clone()]));
+        assert!(questions.takes(0, std::slice::from_ref(&pick)));
+        assert!(
+            !questions.takes(0, &[ticks.clone(), ticks.clone()]),
+            "a reply that does not fit its question was taken"
+        );
+        assert!(!questions.takes(1, std::slice::from_ref(&ticks)), "a reply skipped the question before it");
+        assert!(!questions.takes(0, &[pick.clone(), ticks.clone(), pick.clone()]), "more replies than questions");
+        assert!(!questions.takes(0, &[]), "no reply was taken as one");
+        questions.replies.push(pick.clone());
+        assert!(!questions.takes(0, std::slice::from_ref(&pick)), "a question was replied to twice");
+        assert!(questions.takes(1, std::slice::from_ref(&ticks)));
+        questions.replies.push(ticks);
+        assert!(!questions.takes(1, &[pick]), "questions replied to took another reply");
     }
 }

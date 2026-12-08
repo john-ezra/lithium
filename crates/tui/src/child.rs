@@ -286,12 +286,12 @@ impl CompanionPane for ChildPane {
                     conversation.thread().items.iter().any(|item| item.kind == ItemKind::UserMessage)
                 });
                 let opens = conversation.is_some() && !side_chat;
-                // Enter answers a question that holds the keys, which names its own keys.
-                let sends = side_chat && !conversation.as_ref().is_some_and(|conversation| conversation.holds_keys());
+                // Enter and escape answer a question that holds the keys, which names its own keys.
+                let held = conversation.as_ref().is_some_and(|conversation| conversation.holds_keys());
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
-                    sends.then(|| Hint::own("enter", "send")),
-                    Some(Hint::own("esc", "close")),
+                    (side_chat && !held).then(|| Hint::own("enter", "send")),
+                    (!held).then(|| Hint::own("esc", "close")),
                     stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
                     side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
@@ -425,16 +425,9 @@ impl ChildPane {
     fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
         let text = self.writing.text();
         let conversation = self.conversation().cloned();
-        // A question in the box's place holds the keys, as on the page; escape still closes the pane.
+        // A question in the box's place holds the keys, as on the page, escape among them.
         if let Some(conversation) = conversation.as_ref().filter(|conversation| conversation.borrow().holds_keys()) {
-            return match conversation.borrow_mut().question_key(app, key, cx) {
-                true => Keyed::Took,
-                false if key.matches("escape") => {
-                    cx.close();
-                    Keyed::Took
-                }
-                false => Keyed::Passed,
-            };
+            return Keyed::of(conversation.borrow_mut().question_key(app, key, cx));
         }
         let keyed =
             conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));
