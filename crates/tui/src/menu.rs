@@ -67,6 +67,11 @@ impl Trigger {
     }
 }
 
+/// Claude writes an optional argument as `[name]`, and a required one as `<name>`.
+fn takes_argument(command: &Command) -> bool {
+    command.hint.as_deref().map(str::trim).is_some_and(|hint| !hint.is_empty() && !hint.starts_with('['))
+}
+
 fn is_amount(query: &str) -> bool {
     let query = query.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
     let query = query.strip_prefix('.').unwrap_or(query);
@@ -81,6 +86,8 @@ fn is_amount(query: &str) -> bool {
 enum Action {
     Model,
     Insert(String),
+    /// A command that takes no argument, which enter sends and tab only writes.
+    Run(String),
     /// Only where the files shown are those found for the word as typed now.
     Path(String),
 }
@@ -125,8 +132,16 @@ pub enum MenuKeyOutcome {
     Chose {
         text: String,
         cursor: usize,
-        chooser: bool,
+        then: Then,
     },
+}
+
+/// What follows a choice, once the box holds what it wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    Edit,
+    ChooseModel,
+    Send,
 }
 
 #[derive(Default)]
@@ -311,7 +326,11 @@ impl Menu {
                 let description = command.description.clone().or_else(|| command.hint.clone());
                 let description = description.unwrap_or_else(|| "Run provider command".to_owned());
                 let score = command_score(&command.name, &description);
-                let action = Action::Insert(format!("/{} ", command.name));
+                let action = if takes_argument(command) {
+                    Action::Insert(format!("/{} ", command.name))
+                } else {
+                    Action::Run(format!("/{}", command.name))
+                };
                 let entry = Entry { label: format!("/{}", command.name), description, action };
                 offer(order, 1, &command.name, entry, score);
             }
@@ -423,9 +442,11 @@ impl Menu {
             return None;
         }
         let entry = self.entries[self.mark()].clone();
-        let (replacement, chooser) = match entry.action {
-            Action::Model => (String::new(), true),
-            Action::Insert(replacement) => (replacement, false),
+        let (replacement, then) = match entry.action {
+            Action::Model => (String::new(), Then::ChooseModel),
+            Action::Insert(replacement) => (replacement, Then::Edit),
+            Action::Run(command) if key.matches("enter") => (command, Then::Send),
+            Action::Run(command) => (format!("{command} "), Then::Edit),
             Action::Path(path) => {
                 let current = self.files.found.as_ref().is_some_and(|(_, folder, query, _)| {
                     *folder == self.context.folder_at() && *query == open.query.trim()
@@ -433,7 +454,7 @@ impl Menu {
                 if !current {
                     return Some(MenuKeyOutcome::Taken);
                 }
-                (format!("{} ", link(&path)), false)
+                (format!("{} ", link(&path)), Then::Edit)
             }
         };
         // A replacement that ends in a space takes the place of one already after the word.
@@ -441,7 +462,7 @@ impl Menu {
         let text = format!("{}{replacement}{}", &text[..open.start], &text[end..]);
         self.open = None;
         self.entries.clear();
-        Some(MenuKeyOutcome::Chose { text, cursor: open.start + replacement.len(), chooser })
+        Some(MenuKeyOutcome::Chose { text, cursor: open.start + replacement.len(), then })
     }
 
     pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {

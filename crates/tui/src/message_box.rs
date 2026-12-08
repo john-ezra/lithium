@@ -9,7 +9,7 @@ use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
-use crate::menu::{self, Menu, MenuKeyOutcome};
+use crate::menu::{self, Menu, MenuKeyOutcome, Then};
 use crate::page;
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
@@ -159,15 +159,15 @@ impl MessageBox {
         self.recalled.take_if(|(id, _)| id.machine == machine);
     }
 
-    /// What the menu takes of a key: `Some` once it has, saying whether what it chose asks for the models.
-    pub fn menu_key(&mut self, key: &KeyEvent) -> Option<bool> {
+    /// What the menu takes of a key: `Some` once it has, saying what follows.
+    pub fn menu_key(&mut self, key: &KeyEvent) -> Option<Then> {
         let keyed = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0)?;
-        let MenuKeyOutcome::Chose { text, cursor, chooser } = keyed else { return Some(false) };
+        let MenuKeyOutcome::Chose { text, cursor, then } = keyed else { return Some(Then::Edit) };
         self.message.set_text(&text);
         if let Ok(cell) = self.message.buffer().byte_index_to_cell_offset(cursor) {
             self.message.set_cursor_offset(cell);
         }
-        Some(chooser)
+        Some(then)
     }
 
     /// The menu as the box's text and cursor stand, opening on what the page shows. Nothing is offered while the
@@ -611,7 +611,7 @@ mod tests {
         app.proxy().send(listing(ELSEWHERE, "beta")).unwrap();
         let elsewhere = settled(&app);
         move_to("project");
-        app.press("enter");
+        app.press("tab");
         let back = settled(&app);
 
         assert!(elsewhere.contains("/beta") && !elsewhere.contains("/alpha"), "{elsewhere}");
