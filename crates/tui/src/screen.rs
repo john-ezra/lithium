@@ -3164,11 +3164,11 @@ impl Screen {
         self.interface.keep_panes(started_by, kept.as_ref());
     }
 
-    /// A child's pane opened before its thread's copy was held shows it once it is.
+    /// A child's pane opened before the copy of its thread was held shows it once it is, and only then: its
+    /// conversation then draws what moves of the copy itself, and a pane told why it has none keeps saying so.
     fn show_children(&mut self, app: &App) {
-        let children = self.companions.children().keys().copied();
-        let held: Vec<ThreadAt> =
-            children.filter(|id| self.conversation_of(*id).is_none() && self.daemons.copy(*id).is_some()).collect();
+        let opening = self.companions.children().iter().filter(|(_, pane)| pane.opening()).map(|(id, _)| *id);
+        let held: Vec<ThreadAt> = opening.filter(|id| self.daemons.copy(*id).is_some()).collect();
         for id in held {
             self.show_child(app, id);
         }
@@ -3710,8 +3710,8 @@ impl Screen {
         }
     }
 
-    /// What the daemon opened again under the number of a thread followed is another conversation, which is followed
-    /// in its place.
+    /// What the daemon opened again under the number of a thread followed is another conversation, which is not
+    /// followed: opened from the list, it shows as any thread does.
     fn another(&mut self, app: &App, id: ThreadAt, folder: &str) {
         let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
         self.let_go(app, id, format!("what it holds as thread {} is another conversation, in {folder}", id.id.0));
@@ -7678,5 +7678,42 @@ mod tests {
         assert!(open.contains("Delete thread"), "{open}");
         assert!(!closed.contains("Delete thread"), "{closed}");
         assert_eq!(row_of(&open, &title), row_of(&closed, &title), "{open}\n{closed}");
+    }
+
+    /// The costly fault is what the user types for a side chat going to another conversation: a daemon back on other
+    /// state holds another under the side chat's number, and the pane must keep saying so and send it nothing.
+    #[test]
+    fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_shows_and_takes_none_of_it() {
+        let (app, sent) = screen_of_height(30);
+        app.type_text("Which file is it?");
+        app.press("ctrl+alt+a");
+        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+        let side_chat = Thread {
+            id: ThreadId(2),
+            started_by: Some(SendId::new().unwrap()),
+            forked_from: Some(from),
+            turns: Vec::new(),
+            items: Vec::new(),
+            ended: None,
+            seen: None,
+            ..earlier()
+        };
+        app.proxy().send(thread_given(side_chat)).unwrap();
+        settled(&app);
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        let other = asked_in(2, "/srv/other", "Another store's question");
+        app.proxy().send(opened_as(Thread { started_by: Some(SendId::new().unwrap()), ..other })).unwrap();
+        settled(&app);
+        app.type_text("Meant for the side chat");
+        app.press("enter");
+        let typed = settled(&app);
+
+        assert!(typed.contains("The daemon no longer has this thread: what it holds as thread 2"), "{typed}");
+        assert!(!typed.contains("Another store's question") && !typed.contains("Its answer"), "{typed}");
+        let sent_to_it =
+            |sent: &ClientMessage| matches!(sent, ClientMessage::Send(request::Send { thread: ThreadId(2), .. }));
+        let words = sent.borrow().iter().filter(|sent| sent_to_it(sent)).count();
+        assert_eq!(words, 1, "only the side chat's first message, before the daemon went: {:?}", sent.borrow());
     }
 }

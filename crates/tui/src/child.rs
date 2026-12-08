@@ -38,7 +38,7 @@ pub struct ChildPane {
     keys: Text,
     pub named: KeysLine,
     room: Room,
-    conversation: Option<Rc<RefCell<Conversation>>>,
+    shows: Shows,
     writing_box: View,
     pub writing: Textarea,
     side_chat: bool,
@@ -47,6 +47,15 @@ pub struct ChildPane {
     asking: View,
     question: Text,
     deleting: Option<Confirm>,
+}
+
+/// What the pane's body holds.
+enum Shows {
+    /// Until the copy of its thread is held.
+    Opening,
+    Conversation(Rc<RefCell<Conversation>>),
+    /// Why it has no conversation, which only opening the thread again replaces.
+    Said,
 }
 
 /// T3 Code's words for it.
@@ -74,7 +83,7 @@ impl ChildPane {
         let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys);
         let view = view.child(&asking).visible(false);
         let room = Room::new(0, 0);
-        let (conversation, side_chat, deleting) = (None, false, None);
+        let (shows, side_chat, deleting) = (Shows::Opening, false, None);
         Self {
             view,
             id,
@@ -86,7 +95,7 @@ impl ChildPane {
             keys,
             named,
             room,
-            conversation,
+            shows,
             writing_box,
             writing,
             side_chat,
@@ -136,18 +145,26 @@ impl ChildPane {
 
     /// `None` until the thread is opened, and once it is gone.
     pub fn conversation(&self) -> Option<&Rc<RefCell<Conversation>>> {
-        self.conversation.as_ref()
+        match &self.shows {
+            Shows::Conversation(conversation) => Some(conversation),
+            Shows::Opening | Shows::Said => None,
+        }
+    }
+
+    /// Whether it waits for the copy of its thread, having been told nothing yet.
+    pub fn opening(&self) -> bool {
+        matches!(self.shows, Shows::Opening)
     }
 
     pub fn show(&mut self, conversation: Rc<RefCell<Conversation>>) {
         self.body.clear();
         self.body.add(&conversation.borrow().view);
-        self.conversation = Some(conversation);
+        self.shows = Shows::Conversation(conversation);
     }
 
     /// In place of the conversation, for why there is none.
     pub fn say(&mut self, said: String) {
-        self.conversation = None;
+        self.shows = Shows::Said;
         self.body.clear();
         self.body.add(&self.said);
         self.said.set_text(said);
@@ -177,7 +194,7 @@ impl ChildPane {
                 let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
-                let wants = self.conversation.as_ref().and_then(|conversation| conversation.borrow().wants(app));
+                let wants = self.conversation().and_then(|conversation| conversation.borrow().wants(app));
                 let wants = page::WantedRows { request: wants, message: typed, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }
@@ -186,7 +203,7 @@ impl ChildPane {
         self.writing.in_theme(&theme);
         self.writing.height(rows.message);
         self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
-        if let Some(conversation) = &self.conversation {
+        if let Some(conversation) = self.conversation() {
             conversation.borrow_mut().fit(app, rows);
         }
     }

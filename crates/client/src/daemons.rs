@@ -157,8 +157,8 @@ pub struct MachinesListed {
 #[derive(Clone, Debug)]
 pub enum NotReopened {
     Refused(String),
-    /// What it holds under the thread's number is this other conversation, which is held in its place once the app
-    /// lets the thread go.
+    /// What it holds under the thread's number is this other conversation, which is left once the app lets the thread
+    /// go.
     Another(Box<Thread>),
 }
 
@@ -1030,11 +1030,12 @@ impl Daemons {
     }
 
     /// Of a thread the daemon no longer has, for `why`, in words for the user: what was typed for it, and what was sent
-    /// to it that it had yet to show it took, are kept, and the copy that was held is returned. Another conversation the
-    /// daemon opened again under its number is then held in its place.
+    /// to it that it had yet to show it took, are kept, and the copy that was held is returned. Nothing is held or
+    /// followed under its number after, not even another conversation the daemon opened again under it, so that nothing
+    /// shown of the thread, nor sent to it, can reach that other.
     pub fn let_go(&mut self, id: ThreadAt, why: String) -> Option<ThreadCopy> {
         let daemon = self.each.get_mut(&id.machine)?;
-        let another = daemon.not_reopened.remove(&id.id);
+        daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
         let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
@@ -1065,16 +1066,8 @@ impl Daemons {
             };
             self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
         }
-        match another {
-            Some(NotReopened::Another(thread)) => {
-                self.hold(id, *thread);
-                self.daemon(id.machine).threads.entry(id.id).or_default().stream = stream;
-            }
-            _ => {
-                if let Some(stream) = stream {
-                    self.leave_stream(id.machine, stream.request);
-                }
-            }
+        if let Some(stream) = stream {
+            self.leave_stream(id.machine, stream.request);
         }
         held
     }

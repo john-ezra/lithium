@@ -410,6 +410,13 @@ pub(crate) fn thread_given(thread: Thread) -> Replying {
     Replying { opens: Some(Box::new(thread)), ..replying(opens_a_thread, Ok(())) }
 }
 
+/// The thread an open of its number asked for: its stream opens with it.
+pub(crate) fn opened_as(thread: Thread) -> Replying {
+    let id = thread.id;
+    let asked = move |asked: &ClientMessage| matches!(asked, ClientMessage::Open(asked) if asked.thread == id);
+    Replying { opens: Some(Box::new(thread)), ..replying(asked, Ok(())) }
+}
+
 /// Of a thread or a project asked for or changed, or an account changed.
 pub(crate) fn refusing(reason: impl Into<String>) -> Replying {
     let to = |asked: &ClientMessage| {
