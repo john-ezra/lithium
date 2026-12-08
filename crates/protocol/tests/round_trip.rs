@@ -368,7 +368,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::Deny }));
     round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::AllowForSession }));
     round_trip(&ClientMessage::Answer(request::Answer { thread, item, answer: Answer::DenyWith(text.clone()) }));
-    round_trip(&ClientMessage::Reply(request::Reply { thread, item, question: 1, reply: replies[0].clone() }));
+    round_trip(&ClientMessage::Reply(request::Reply { thread, item, first: 1, replies: replies.clone() }));
     round_trip(&ClientMessage::Look(request::Look { thread }));
     round_trip(&ClientMessage::Diff(request::Diff { thread, turn: None }));
     round_trip(&ClientMessage::Diff(request::Diff { thread, turn: Some(item) }));

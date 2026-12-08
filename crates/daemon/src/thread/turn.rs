@@ -218,18 +218,21 @@ impl TurnState {
         }
     }
 
-    pub(super) fn reply(&self, log: &mut Log, item: ItemId, question: u32, reply: Reply) {
+    pub(super) fn reply(&self, log: &mut Log, item: ItemId, first: u32, replies: Vec<Reply>) {
         let Some(questions) = self.answerable(log, item).and_then(|item| item.questions.as_ref()) else { return };
-        let mut replies = questions.replies.clone();
-        let last = replies.len() + 1 == questions.asked.len();
-        if !questions.takes(question, &reply)
-            || !log.publish(ThreadEvent::Replied { item, reply: reply.clone(), at: None })
-        {
+        if !questions.takes(first, &replies) {
             return;
         }
-        if last {
-            replies.push(reply);
-            self.tell_agent(FromUser::Reply { questions: item, replies });
+        let mut taken = questions.replies.clone();
+        let asked = questions.asked.len();
+        for reply in replies {
+            if !log.publish(ThreadEvent::Replied { item, reply: reply.clone(), at: None }) {
+                return;
+            }
+            taken.push(reply);
+        }
+        if taken.len() == asked {
+            self.tell_agent(FromUser::Reply { questions: item, replies: taken });
         }
     }
 

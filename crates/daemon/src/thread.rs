@@ -557,9 +557,9 @@ impl Thread {
         state.log.at()
     }
 
-    pub(crate) fn reply(&self, item: ItemId, question: u32, reply: Reply) -> At {
+    pub(crate) fn reply(&self, item: ItemId, first: u32, replies: Vec<Reply>) -> At {
         let state = &mut *self.record.lock();
-        state.turn.reply(&mut state.log, item, question, reply);
+        state.turn.reply(&mut state.log, item, first, replies);
         state.log.at()
     }
 
@@ -1983,15 +1983,21 @@ mod tests {
         asked(&mut events).await;
         let (request, questions) = (ItemId(1), ItemId(2));
         thread.answer(questions, Answer::Allow);
-        thread.reply(request, 0, Reply::Chose(vec![0]));
-        let unfit = [(0, Reply::Chose(vec![2])), (0, Reply::Chose(vec![0, 1])), (0, Reply::Wrote(" ".into()))];
-        for (question, reply) in unfit.into_iter().chain([(1, Reply::Chose(vec![0]))]) {
-            thread.reply(questions, question, reply);
+        thread.reply(request, 0, vec![Reply::Chose(vec![0])]);
+        let unfit = [
+            (0, vec![Reply::Chose(vec![2])]),
+            (0, vec![Reply::Chose(vec![0, 1])]),
+            (0, vec![Reply::Wrote(" ".into())]),
+            (0, vec![Reply::Chose(vec![1]), Reply::Chose(vec![0])]),
+            (1, vec![Reply::Chose(vec![0])]),
+        ];
+        for (first, replies) in unfit {
+            thread.reply(questions, first, replies);
         }
         let open = thread.subscribe().unwrap().0.items.iter().filter(|item| item.state == ItemState::Open).count();
-        thread.reply(questions, 0, Reply::Chose(vec![1]));
+        thread.reply(questions, 0, vec![Reply::Chose(vec![1])]);
         // A second reply that would fit, to a question replied to already.
-        thread.reply(questions, 0, Reply::Chose(vec![0]));
+        thread.reply(questions, 0, vec![Reply::Chose(vec![0])]);
         thread.interrupt(ItemId(0));
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
         thread.send(SentMessage::typed("Second".to_owned())).unwrap();

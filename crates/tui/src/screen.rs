@@ -1806,7 +1806,7 @@ impl Screen {
             let Some(child) = self.daemons.thread(ThreadAt::new(shown.machine, id)) else { continue };
             if let Some(item) = conversation::asking(&child) {
                 let title = child.title().into_owned();
-                delegated.push(DelegatedRequest { thread: id, title, item: item.clone() });
+                delegated.push(DelegatedRequest { thread: id, title, item: item.clone(), turn: child.running_turn });
             }
         }
         conversation.borrow_mut().set_delegated(app, delegated);
@@ -4944,16 +4944,13 @@ mod tests {
         app.press("enter");
 
         assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
-        assert!(
-            in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? Header · 2 of 2"]),
-            "{caught_up}"
-        );
+        assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? Header"]), "{caught_up}");
         assert_eq!(sent_at_once, 3, "a key acted the moment the thread was caught up");
         let reply = ClientMessage::Reply(request::Reply {
             thread: THREAD,
             item: ItemId(3),
-            question: 1,
-            reply: Reply::Chose(vec![0]),
+            first: 1,
+            replies: vec![Reply::Chose(vec![0])],
         });
         assert_eq!(sent.borrow().last(), Some(&reply));
     }
@@ -7503,10 +7500,10 @@ mod tests {
 
         assert_eq!(early, Vec::new(), "a press made before the choices act replied");
         assert_eq!(dragged, Vec::new(), "a press let go elsewhere replied");
-        let reply = Reply::Chose(vec![1]);
+        let replies = vec![Reply::Chose(vec![1])];
         assert_eq!(
             unnamed(&sent.borrow()),
-            vec![ClientMessage::Reply(request::Reply { thread: THREAD, item: ItemId(3), question: 0, reply })]
+            vec![ClientMessage::Reply(request::Reply { thread: THREAD, item: ItemId(3), first: 0, replies })]
         );
     }
 

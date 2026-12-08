@@ -225,11 +225,11 @@ fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture 
             .iter()
             .enumerate()
             .skip(first as usize)
-            .map_while(|(at, question)| answers.get(&at.to_string()).map(|answer| (at as u32, question, answer)))
-            .map(|(at, question, answer)| Ok((at, reply(question, answer)?)))
+            .map_while(|(at, question)| answers.get(&at.to_string()).map(|answer| (question, answer)))
+            .map(|(question, answer)| reply(question, answer))
             .collect::<Result<Vec<_>, Failure>>()?;
-        for (at, reply) in replies {
-            target.reply(request, at, reply);
+        if !replies.is_empty() {
+            target.reply(request, first, replies);
         }
         let left = target.read(found).ok_or_else(|| gone(&target))?;
         if left.is_some_and(|(open, asked)| open && asked.replies.len() == first as usize) {

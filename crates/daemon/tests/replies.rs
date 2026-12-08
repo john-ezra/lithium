@@ -120,7 +120,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Delete { thread, remove_worktree: false }.into(),
         request::Rewind { thread, message: item, files: false }.into(),
         request::Worktree { thread }.into(),
-        request::Reply { thread, item, question: 0, reply: Reply::Chose(vec![0]) }.into(),
+        request::Reply { thread, item, first: 0, replies: vec![Reply::Chose(vec![0])] }.into(),
         request::Look { thread }.into(),
         request::Models { agent: "test".to_owned() }.into(),
         request::Commands { agent: "test".to_owned(), folder: folder() }.into(),

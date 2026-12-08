@@ -1833,9 +1833,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
     let replies = vec![Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])];
     let item = asking(&thread).unwrap();
-    for (question, reply) in (0..).zip(replies.clone()) {
-        client.send(request::Reply { thread: thread.id, item, question, reply }).await;
-    }
+    client.send(request::Reply { thread: thread.id, item, first: 0, replies: replies.clone() }).await;
     client.settle(&mut thread).await;
 
     let launches = given.lock().unwrap().clone();

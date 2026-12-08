@@ -181,15 +181,15 @@ pub struct Worktree {
     pub thread: ThreadId,
 }
 
-/// `question` counts from 0 and must be the first without a reply, the item must be open, and the reply must
-/// [fit](crate::Reply::fits) it; otherwise nothing changes. Clients are told with [`ThreadEvent::Replied`], and the
-/// agent once every question has a reply.
+/// Replies to the call's questions in order from `first`, which counts from 0 and must be the first without a reply.
+/// The item must be open and each reply must [fit](crate::Reply::fits) its question, or none is taken. Clients are
+/// told with a [`ThreadEvent::Replied`] for each, and the agent once every question has a reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     pub thread: ThreadId,
     pub item: ItemId,
-    pub question: u32,
-    pub reply: crate::Reply,
+    pub first: u32,
+    pub replies: Vec<crate::Reply>,
 }
 
 /// Sent when a client shows again a thread it follows. A [`ThreadEvent::HeadChanged`] follows if Git says otherwise
