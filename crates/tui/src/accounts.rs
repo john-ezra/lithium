@@ -10,12 +10,12 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
-use lithium_client::change::Change;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::data::{Account, AccountChange, SignIn};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
+use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -118,6 +118,8 @@ pub struct Accounts {
     on: Machine,
     /// The tickets the changes asked are answered under.
     changing: Vec<Ticket>,
+    /// The machine and the offers as it last drew them.
+    drawn: (Machine, Revision),
 }
 
 impl Accounts {
@@ -156,6 +158,7 @@ impl Accounts {
             room: room.clone(),
             on: Machine::HERE,
             changing: Vec::new(),
+            drawn: (Machine::HERE, Revision::default()),
         }
     }
 
@@ -179,11 +182,12 @@ impl Accounts {
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
+        self.drawn = (self.on, self.offers.revision());
     }
 
     /// The cursor stays on its account, and on the account's own line where its row has gone; on the first where the
     /// account has gone.
-    pub fn listed(&mut self, app: &App) {
+    fn listed(&mut self, app: &App) {
         let rows = self.cursor_rows();
         self.cursor = match self.cursor.take() {
             Some(row) if rows.contains(&row) => Some(row),
@@ -527,13 +531,15 @@ impl Dialog for Accounts {
     }
 }
 
-/// It hears what its machine's daemon offers, and whether the daemon took a change it asked, saying why not where it
-/// still shows that machine's accounts.
+/// It draws its machine's accounts as the daemon offers them, and hears whether the daemon took a change it asked,
+/// saying why not where it still shows that machine's accounts.
 impl Feature for Accounts {
-    fn changed(&mut self, app: &App, change: &Change, _: &mut dyn Context) -> bool {
-        if *change != Change::Offers(self.on) && *change != Change::List(self.on) {
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let now = (self.on, self.offers.revision());
+        if now == self.drawn || !cx.model().has_keys() {
             return false;
         }
+        self.drawn = now;
         self.listed(app);
         true
     }

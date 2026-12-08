@@ -8,15 +8,14 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::change::Change;
 use lithium_client::daemons::{Offers, WriterOffer};
 use lithium_client::data::{Account, Model, ModelList, ModelOption, OptionValue, Options, Writer};
 use lithium_client::machine::Machine;
 use lithium_client::models::Catalog;
+use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriterChoice {
@@ -43,8 +42,11 @@ pub struct WriterPage {
     writer: Option<Writer>,
     writers: Vec<String>,
     models: Catalog,
-    /// The agents whose models were listed since the page showed, which it asks for afresh each time.
-    heard: BTreeSet<String>,
+    /// Where the catalog stood as the page showed, which asks for the writer's models afresh: a list from before is not
+    /// shown.
+    shown_at: Revision,
+    /// The machine and the offers as it last took the writer from them.
+    drawn: (Machine, Revision),
     offers: Offers,
     machine: Option<String>,
     cursor: Option<Choice>,
@@ -72,7 +74,7 @@ impl WriterPage {
         let view = dialog::content(app, &title, None, &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
-        let (writer, writers, heard, cursor, machine) = (None, Vec::new(), BTreeSet::new(), None, None);
+        let (writer, writers, cursor, machine) = (None, Vec::new(), None, None);
         Self {
             view,
             title,
@@ -82,7 +84,8 @@ impl WriterPage {
             writer,
             writers,
             models,
-            heard,
+            shown_at: Revision::default(),
+            drawn: (Machine::HERE, Revision::default()),
             offers,
             machine,
             cursor,
@@ -99,11 +102,12 @@ impl WriterPage {
     fn show(&mut self, app: &App, told: Option<WriterOffer>, machine: Option<String>) {
         let (writer, writers) = told.map(|told| (told.writer, told.writers)).unzip();
         (self.writer, self.writers, self.machine) = (writer, writers.unwrap_or_default(), machine);
-        self.heard.clear();
+        self.shown_at = self.models.revision();
         self.cursor = self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone()));
         self.window.to_first();
         self.view.visible(true);
         self.draw(app);
+        self.drawn = (self.on, self.offers.revision());
     }
 
     fn name(&self, agent: &str) -> String {
@@ -116,7 +120,8 @@ impl WriterPage {
 
     /// `None` until the agent's models are listed since the page showed.
     fn list(&self, agent: &str) -> Option<ModelList> {
-        self.heard.contains(agent).then(|| self.models.list(self.on, agent)).flatten()
+        let listed = self.models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
+        listed.then(|| self.models.list(self.on, agent)).flatten()
     }
 
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<WriterChoice> {
@@ -296,23 +301,22 @@ impl Dialog for WriterPage {
     }
 }
 
-/// It hears its machine's writer and accounts as the daemon offers them, and each listing of models while it shows.
+/// It takes its machine's writer as the daemon offers it, while it has the keys. It compares nothing of the catalog: a
+/// listing of models changes no state of its own, and the screen draws the dialog on top again whenever the library
+/// moves.
 impl Feature for WriterPage {
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        match change {
-            Change::Offers(machine) if *machine == self.on => {
-                let told = cx.model().offered(self.on).and_then(|offered| offered.writer);
-                if let Some(WriterOffer { writer, writers }) = told {
-                    (self.writer, self.writers) = (Some(writer), writers);
-                }
-                true
-            }
-            Change::Models { machine, agent } if *machine == self.on && cx.model().has_keys() => {
-                self.heard.insert(agent.clone());
-                true
-            }
-            _ => false,
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        // Only an offer the daemon made since overrides the writer just chosen here.
+        let now = (self.on, self.offers.revision());
+        if now == self.drawn || !cx.model().has_keys() {
+            return false;
         }
+        if let Some(WriterOffer { writer, writers }) = self.offers.of(self.on).and_then(|offered| offered.writer) {
+            (self.writer, self.writers) = (Some(writer), writers);
+        }
+        self.drawn = now;
+        self.draw(app);
+        true
     }
 }
 
