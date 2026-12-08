@@ -45,7 +45,8 @@ pub struct WriterPage {
     /// Where the catalog stood as the page showed, which asks for the writer's models afresh: a list from before is not
     /// shown.
     shown_at: Revision,
-    drawn: Drawn,
+    /// The machine and the offers as it last took the writer from them.
+    drawn: (Machine, Revision),
     offers: Offers,
     machine: Option<String>,
     cursor: Option<Choice>,
@@ -53,14 +54,6 @@ pub struct WriterPage {
     room: Room,
     /// Whose daemon's writer shows.
     on: Machine,
-}
-
-/// What the page last drew from.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Drawn {
-    on: Machine,
-    offers: Revision,
-    models: Revision,
 }
 
 /// `haiku` is the name Claude's own model list gives Haiku, an alias of its default.
@@ -92,7 +85,7 @@ impl WriterPage {
             writers,
             models,
             shown_at: Revision::default(),
-            drawn: Drawn::default(),
+            drawn: (Machine::HERE, Revision::default()),
             offers,
             machine,
             cursor,
@@ -114,11 +107,7 @@ impl WriterPage {
         self.window.to_first();
         self.view.visible(true);
         self.draw(app);
-        self.drawn = self.now();
-    }
-
-    fn now(&self) -> Drawn {
-        Drawn { on: self.on, offers: self.offers.revision(), models: self.models.revision() }
+        self.drawn = (self.on, self.offers.revision());
     }
 
     fn name(&self, agent: &str) -> String {
@@ -312,18 +301,17 @@ impl Dialog for WriterPage {
     }
 }
 
-/// It draws its machine's writer and accounts as the daemon offers them, and each listing of models since it showed,
-/// while it has the keys.
+/// It takes its machine's writer as the daemon offers it, while it has the keys. It compares nothing of the catalog: a
+/// listing of models changes no state of its own, and the screen draws the dialog on top again whenever the library
+/// moves.
 impl Feature for WriterPage {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
-        let now = self.now();
+        // Only an offer the daemon made since overrides the writer just chosen here.
+        let now = (self.on, self.offers.revision());
         if now == self.drawn || !cx.model().has_keys() {
             return false;
         }
-        // Only an offer the daemon made since overrides the writer just chosen here.
-        if (now.on, now.offers) != (self.drawn.on, self.drawn.offers)
-            && let Some(WriterOffer { writer, writers }) = self.offers.of(self.on).and_then(|offered| offered.writer)
-        {
+        if let Some(WriterOffer { writer, writers }) = self.offers.of(self.on).and_then(|offered| offered.writer) {
             (self.writer, self.writers) = (Some(writer), writers);
         }
         self.drawn = now;
