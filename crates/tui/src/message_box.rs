@@ -199,8 +199,8 @@ impl MessageBox {
             None => (String::new(), 0, menu::MenuContext::default()),
         };
         let asked = self.menu.files_asked();
-        let (machine, daemons) = (context.machine, cx.daemons());
-        let find_files = |folder, query| daemons.find_files(FolderAt { machine, folder }, query).ok();
+        let daemons = cx.daemons();
+        let find_files = |folder, query| daemons.find_files(folder, query).ok();
         self.menu.follow(&text, cursor, edited, context, find_files);
         let asking = self.menu.files_asked();
         if asking != asked {

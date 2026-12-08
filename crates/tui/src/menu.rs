@@ -112,6 +112,12 @@ pub struct MenuContext {
     pub side_chats: bool,
 }
 
+impl MenuContext {
+    fn folder_at(&self) -> FolderAt {
+        FolderAt { machine: self.machine, folder: self.folder.clone() }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum MenuKeyOutcome {
     Taken,
@@ -125,9 +131,9 @@ pub enum MenuKeyOutcome {
 
 #[derive(Default)]
 struct Files {
-    asked: Option<(Ticket, String, String)>,
+    asked: Option<(Ticket, FolderAt, String)>,
     /// Shows until the answer to a later request comes.
-    found: Option<(Ticket, String, String, Vec<FileEntry>)>,
+    found: Option<(Ticket, FolderAt, String, Vec<FileEntry>)>,
 }
 
 pub struct Menu {
@@ -171,7 +177,7 @@ impl Menu {
         self.open.is_some()
     }
 
-    /// `cursor` is a byte offset. The files are asked for through `find_files`, given the folder and the query, which
+    /// `cursor` is a byte offset. The files are asked for through `find_files`, given the machine's folder and the query, which
     /// answers `None` where the daemon could not be asked. The entries are worked out by [`Menu::offer`], which follows.
     pub fn follow(
         &mut self,
@@ -179,7 +185,7 @@ impl Menu {
         cursor: usize,
         edited: bool,
         context: MenuContext,
-        find_files: impl FnOnce(String, String) -> Option<Ticket>,
+        find_files: impl FnOnce(FolderAt, String) -> Option<Ticket>,
     ) {
         let at = Trigger::at(text, cursor);
         let dismissed =
@@ -206,8 +212,7 @@ impl Menu {
     /// The folder and agent whose commands the menu opens on, while it opens on them.
     pub fn wants_commands(&self) -> Option<(FolderAt, String)> {
         self.open.as_ref().filter(|open| matches!(open.kind, Kind::Command | Kind::Skill))?;
-        let MenuContext { machine, agent, folder, .. } = &self.context;
-        Some((FolderAt { machine: *machine, folder: folder.clone() }, agent.clone()?))
+        Some((self.context.folder_at(), self.context.agent.clone()?))
     }
 
     /// The entries worked out with the agent's commands as offered now, `None` while they are awaited.
@@ -236,14 +241,14 @@ impl Menu {
         }
     }
 
-    fn ask_files(&mut self, find_files: impl FnOnce(String, String) -> Option<Ticket>) {
+    fn ask_files(&mut self, find_files: impl FnOnce(FolderAt, String) -> Option<Ticket>) {
         let Some(open) = self.open.as_ref().filter(|open| open.kind == Kind::Path) else { return };
-        let (query, folder) = (open.query.trim().to_owned(), &self.context.folder);
-        if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| asked == folder && *typed == query) {
+        let (query, folder) = (open.query.trim().to_owned(), self.context.folder_at());
+        if self.files.asked.as_ref().is_some_and(|(_, asked, typed)| *asked == folder && *typed == query) {
             return;
         }
         let ticket = find_files(folder.clone(), query.clone());
-        self.files.asked = ticket.map(|ticket| (ticket, folder.clone(), query));
+        self.files.asked = ticket.map(|ticket| (ticket, folder, query));
     }
 
     fn worked_out(&self, offered: Option<&CommandList>) -> Vec<Entry> {
@@ -327,7 +332,7 @@ impl Menu {
 
     fn paths(&self) -> Vec<Entry> {
         let Some((_, folder, _, entries)) = &self.files.found else { return Vec::new() };
-        if *folder != self.context.folder {
+        if *folder != self.context.folder_at() {
             return Vec::new();
         }
         entries
@@ -417,10 +422,9 @@ impl Menu {
             Action::Model => (String::new(), true),
             Action::Insert(replacement) => (replacement, false),
             Action::Path(path) => {
-                let current =
-                    self.files.found.as_ref().is_some_and(|(_, folder, query, _)| {
-                        *folder == self.context.folder && *query == open.query.trim()
-                    });
+                let current = self.files.found.as_ref().is_some_and(|(_, folder, query, _)| {
+                    *folder == self.context.folder_at() && *query == open.query.trim()
+                });
                 if !current {
                     return Some(MenuKeyOutcome::Taken);
                 }
