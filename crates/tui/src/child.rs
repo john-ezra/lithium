@@ -51,11 +51,13 @@ pub struct ChildPane {
 
 /// What the pane's body holds.
 enum Shows {
-    /// Until the copy of its thread is held.
+    /// Until the copy of its thread is held, saying why where it could not be opened, which is asked for again as its
+    /// daemon comes back.
     Opening,
     Conversation(Rc<RefCell<Conversation>>),
-    /// Why it has no conversation, which only opening the thread again replaces.
-    Said,
+    /// For good, as the daemon no longer has its thread: it says why, and takes neither a message nor a conversation,
+    /// so that nothing of another the daemon holds under the number reaches it or is sent to it.
+    LetGo,
 }
 
 /// T3 Code's words for it.
@@ -118,8 +120,9 @@ impl ChildPane {
         Some(deletes == Some(true))
     }
 
-    pub fn is_side_chat(&self) -> bool {
-        self.side_chat
+    /// Whether it shows a message box: a side chat's pane does until it is let go.
+    pub fn takes_messages(&self) -> bool {
+        self.side_chat && !self.is_let_go()
     }
 
     /// As T3 Code deletes a side chat whose tab the user closes before it has run; one with words waiting, sent or typed,
@@ -143,17 +146,21 @@ impl ChildPane {
         &self.room
     }
 
-    /// `None` until the thread is opened, and once it is gone.
+    /// `None` until the thread is opened, and once it is let go.
     pub fn conversation(&self) -> Option<&Rc<RefCell<Conversation>>> {
         match &self.shows {
             Shows::Conversation(conversation) => Some(conversation),
-            Shows::Opening | Shows::Said => None,
+            Shows::Opening | Shows::LetGo => None,
         }
     }
 
-    /// Whether it waits for the copy of its thread, having been told nothing yet.
+    /// Whether it waits for the copy of its thread.
     pub fn opening(&self) -> bool {
         matches!(self.shows, Shows::Opening)
+    }
+
+    pub fn is_let_go(&self) -> bool {
+        matches!(self.shows, Shows::LetGo)
     }
 
     pub fn show(&mut self, conversation: Rc<RefCell<Conversation>>) {
@@ -162,9 +169,23 @@ impl ChildPane {
         self.shows = Shows::Conversation(conversation);
     }
 
-    /// In place of the conversation, for why there is none.
-    pub fn say(&mut self, said: String) {
-        self.shows = Shows::Said;
+    /// Why its thread could not be opened, while it waits.
+    pub fn unopened(&mut self, said: String) {
+        self.say(Shows::Opening, said);
+    }
+
+    /// Why the daemon no longer has its thread, in place of its conversation and its message box.
+    pub fn let_go(&mut self, app: &App, said: String) {
+        if self.writing.is_focused() {
+            app.blur();
+        }
+        self.writing.set_text("");
+        self.writing_box.visible(false);
+        self.say(Shows::LetGo, said);
+    }
+
+    fn say(&mut self, shows: Shows, said: String) {
+        self.shows = shows;
         self.body.clear();
         self.body.add(&self.said);
         self.said.set_text(said);
@@ -231,7 +252,7 @@ impl CompanionPane for ChildPane {
     }
 
     fn focus(&self, _app: &App) {
-        if self.side_chat {
+        if self.takes_messages() {
             self.writing.focus();
         }
     }
@@ -246,7 +267,7 @@ impl CompanionPane for ChildPane {
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
         let mut cx = At::new(around, self.id.machine);
-        match self.side_chat {
+        match self.takes_messages() {
             true => self.side_chat_key(app, key, &mut cx),
             false => Keyed::of(self.child_key(app, key, &mut cx)),
         }
@@ -282,7 +303,7 @@ impl CompanionPane for ChildPane {
                 let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
                     (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
                 });
-                let side_chat = self.side_chat;
+                let side_chat = self.takes_messages();
                 let model = model.at(self.id.machine).keyed(true);
                 let stop = conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model));
                 let said = conversation.as_ref().is_some_and(|conversation| {

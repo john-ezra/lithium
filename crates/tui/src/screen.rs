@@ -1822,7 +1822,7 @@ impl Screen {
         if self.drafts_shown.get(&of).is_none_or(|shown| *shown != draft) {
             self.show_draft(app, of);
         }
-        let side_chats = self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat());
+        let side_chats = self.companions.children().iter().filter(|(_, pane)| pane.takes_messages());
         let mut shown: HashMap<DraftOf, String> = side_chats
             .map(|(id, _)| (DraftOf::Thread(*id), self.daemons.unsent().draft(DraftOf::Thread(*id)).shown()))
             .collect();
@@ -1928,7 +1928,7 @@ impl Screen {
         if let PageContents::Thread(conversation) = &*self.page.shown {
             conversation.borrow_mut().set_typed(app, page);
         }
-        for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
+        for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.takes_messages()) {
             if let Some(conversation) = pane.conversation() {
                 conversation.borrow_mut().set_typed(app, typed(DraftOf::Thread(*id)));
             }
@@ -2460,7 +2460,7 @@ impl Screen {
         if let PageContents::Thread(conversation) = &*self.page.shown {
             conversation.borrow_mut().set_showing(app, keys == Some(Pane::Thread));
         }
-        for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.is_side_chat()) {
+        for (id, pane) in self.companions.children().iter().filter(|(_, pane)| pane.takes_messages()) {
             if let Some(conversation) = pane.conversation() {
                 conversation.borrow_mut().set_showing(app, keys == Some(Pane::Companion(Companion::Child(*id))));
             }
@@ -2763,7 +2763,7 @@ impl Screen {
     }
 
     fn is_side_chat_pane(&self, id: ThreadAt) -> bool {
-        self.companions.children().get(&id).is_some_and(ChildPane::is_side_chat)
+        self.companions.children().get(&id).is_some_and(ChildPane::takes_messages)
     }
 
     /// Of a side chat, whose deletion the list neither asked for nor tells of.
@@ -3174,12 +3174,16 @@ impl Screen {
         }
     }
 
+    /// Nothing is shown in a pane let go, nor taken from the page for it.
     fn show_child(&mut self, app: &App, id: ThreadAt) {
+        if self.companions.children().get(&id).is_none_or(ChildPane::is_let_go) {
+            return;
+        }
         let reachable = self.up(id.machine) && self.daemons.follows(id);
         let has_keys = self.stack().companion() == Some(Companion::Child(id));
         let Some(thread) = self.daemons.copy(id) else { return };
         let side_chat = thread.read().side_chat_of().is_some();
-        let takes = side_chat && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
+        let takes = side_chat && self.companions.children().get(&id).is_some_and(|pane| !pane.takes_messages());
         // As the page's box takes the draft of the thread it shows.
         let draft = takes.then(|| {
             (self.daemons.unsent().draft(DraftOf::Thread(id)).text.clone(), self.page.message_box.take_notes(id))
@@ -3229,7 +3233,7 @@ impl Screen {
 
     fn unopened(&mut self, app: &App, id: ThreadAt, reason: &str) {
         if let Some(pane) = self.companions.child_mut(id) {
-            pane.say(format!("Cannot open it: {}", shown_reason(app, reason)));
+            pane.unopened(format!("Cannot open it: {}", shown_reason(app, reason)));
             self.marks.pane(app, Companion::Child(id));
         }
     }
@@ -3985,7 +3989,7 @@ impl Screen {
 
     /// Whether the thread's box is on screen: the page's, as it shows the thread, or its side chat's pane's.
     fn box_on_screen(&self, id: ThreadAt) -> bool {
-        self.shown_id() == Some(id) || self.companions.children().get(&id).is_some_and(|pane| pane.is_side_chat())
+        self.shown_id() == Some(id) || self.companions.children().get(&id).is_some_and(|pane| pane.takes_messages())
     }
 
     /// The box on screen that holds what is typed for `of` shows what the library holds of it.
@@ -3999,7 +4003,7 @@ impl Screen {
             return;
         }
         let DraftOf::Thread(id) = of else { return };
-        if let Some(pane) = self.companions.children().get(&id).filter(|pane| pane.is_side_chat())
+        if let Some(pane) = self.companions.children().get(&id).filter(|pane| pane.takes_messages())
             && pane.writing.text() != text
         {
             pane.writing.set_text(text);
@@ -4038,8 +4042,7 @@ impl Screen {
             None => {
                 self.page.message_box.take_notes(id);
                 if let Some(pane) = self.companions.child_mut(id) {
-                    pane.writing.set_text("");
-                    pane.say(format!("The daemon no longer has this thread: {why}."));
+                    pane.let_go(app, format!("The daemon no longer has this thread: {why}."));
                     self.marks.pane(app, Companion::Child(id));
                 }
             }
@@ -4111,9 +4114,9 @@ impl Screen {
         if self.on == machine {
             self.page.message_box.menu.unasked();
         }
-        let children = self.companions.children().keys();
-        let unopened = children.filter(|id| id.machine == machine && self.child(**id).is_none());
-        for id in unopened.copied().collect::<Vec<_>>() {
+        let children = self.companions.children().iter();
+        let unopened = children.filter(|(id, pane)| id.machine == machine && pane.opening()).map(|(id, _)| *id);
+        for id in unopened.collect::<Vec<_>>() {
             self.open_child(app, id);
         }
         if self.on == machine {
@@ -7681,7 +7684,8 @@ mod tests {
     }
 
     /// The costly fault is what the user types for a side chat going to another conversation: a daemon back on other
-    /// state holds another under the side chat's number, and the pane must keep saying so and send it nothing.
+    /// state holds another under the side chat's number, and the pane must keep saying so and send it nothing, however
+    /// often the daemon comes back after.
     #[test]
     fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_shows_and_takes_none_of_it() {
         let (app, sent) = screen_of_height(30);
@@ -7700,13 +7704,18 @@ mod tests {
         };
         app.proxy().send(thread_given(side_chat)).unwrap();
         settled(&app);
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
-        let other = asked_in(2, "/srv/other", "Another store's question");
-        app.proxy().send(opened_as(Thread { started_by: Some(SendId::new().unwrap()), ..other })).unwrap();
-        settled(&app);
-        app.type_text("Meant for the side chat");
-        app.press("enter");
+        let other = || Thread {
+            started_by: Some(SendId::new().unwrap()),
+            ..asked_in(2, "/srv/other", "Another store's question")
+        };
+        for _ in 0..2 {
+            app.proxy().send(dropped()).unwrap();
+            app.proxy().send(Reconnected).unwrap();
+            app.proxy().send(opened_as(other())).unwrap();
+            settled(&app);
+            app.type_text("Meant for the side chat");
+            app.press("enter");
+        }
         let typed = settled(&app);
 
         assert!(typed.contains("The daemon no longer has this thread: what it holds as thread 2"), "{typed}");
