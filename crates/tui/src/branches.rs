@@ -8,7 +8,6 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Branch, BranchList, GitStanding, Head};
 use lithium_client::machine::Machine;
@@ -281,6 +280,8 @@ impl Dialog for BranchPicker {
     }
 }
 
+/// It has no `refresh`: what it draws, its cursor's row included, is read as it draws, and the screen draws the dialog
+/// on top again whenever anything in the library moves.
 impl Feature for BranchPicker {
     /// While the new thread the page shows is in a repository whose folder is not moving to another branch.
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
@@ -293,13 +294,6 @@ impl Feature for BranchPicker {
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         cx.cover(DialogKind::Branches);
-    }
-
-    /// The branches listed of the folder it chooses in, drawn again while it shows.
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let Change::Branches(at) = change else { return false };
-        let model = cx.model();
-        at.machine == model.on() && folder(&model).as_ref() == Some(&at.folder)
     }
 
     /// Where the page still shows the folder switched, its branches are listed again, as its own has changed and with
