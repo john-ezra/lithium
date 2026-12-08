@@ -3254,21 +3254,27 @@ impl Screen {
         self.close_companions(app, [companion]);
     }
 
-    /// As [`Screen::open_companions`], laid out and drawn once all are gone.
+    /// As [`Screen::open_companions`], laid out and drawn once all are gone, with the user back on the page.
     fn close_companions(&mut self, app: &App, companions: impl IntoIterator<Item = Companion>) {
-        let (middle, height) = self.panes_room(app);
         for companion in companions {
-            let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
-            if self.panes.close(companion, middle, height) {
-                self.release_companion(app, companion);
-                if let Companion::Child(id) = companion
-                    && unused
-                {
-                    self.ask_to_delete(id);
-                }
-            }
+            self.take_away(app, companion);
         }
         self.reveal(app);
+    }
+
+    /// Gone as closing it takes it, the keys it had going to the pane beside it, and nothing over the page touched.
+    fn take_away(&mut self, app: &App, companion: Companion) {
+        let (middle, height) = self.panes_room(app);
+        let unused = matches!(companion, Companion::Child(id) if self.unused_side_chat(id));
+        if !self.panes.close(companion, middle, height) {
+            return;
+        }
+        self.release_companion(app, companion);
+        if let Companion::Child(id) = companion
+            && unused
+        {
+            self.ask_to_delete(id);
+        }
     }
 
     fn unused_side_chat(&self, id: ThreadAt) -> bool {
@@ -3546,6 +3552,13 @@ impl Screen {
         }
         self.frame(app);
         self.marks.list(app);
+        self.give_keys(app);
+        self.visit();
+        self.find_home(app);
+    }
+
+    /// The keyboard to what has the keys, as the panes and what is over them stand.
+    fn give_keys(&mut self, app: &App) {
         let keys = self.stack().keys();
         self.tell_showing(app);
         match keys {
@@ -3563,8 +3576,6 @@ impl Screen {
         self.page.light_box(app, self.panes.keys() == Pane::Thread);
         self.marks.panes(app);
         self.marks.page(app);
-        self.visit();
-        self.find_home(app);
     }
 
     /// Sent once per turn ended, so that a thread marked unread as it shows stays so until it is shown again or another
@@ -4037,13 +4048,24 @@ impl Screen {
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
             }
             // As the page stops being the thread, its pane closes, so that nothing keyed on the number can reach what
-            // the daemon may hold under it now.
+            // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
+            // open on its way, stay.
             None => {
                 self.page.message_box.take_notes(id);
+                self.find_after.take_if(|(waits, ..)| *waits == id);
                 if let Some(pane) = self.companions.children().get(&id) {
                     let (title, _) = pane.named(&self.list, self.on);
-                    self.close_companion(app, Companion::Child(id));
-                    self.note(format!("The daemon no longer has the thread “{title}”: {why}. Its pane is closed."));
+                    let named = match title.is_empty() {
+                        true => "the thread of a pane".to_owned(),
+                        false => format!("the thread “{title}”"),
+                    };
+                    self.take_away(app, Companion::Child(id));
+                    self.frame(app);
+                    match self.stack().covered() {
+                        true => self.marks.panes(app),
+                        false => self.give_keys(app),
+                    }
+                    self.note(format!("The daemon no longer has {named}: {why}. Its pane is closed."));
                 }
             }
         }
