@@ -7,11 +7,8 @@ use lithium_protocol::{ItemId, ThreadEvent};
 /// one comes with every piece of a streamed reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadChange {
-    /// What an item already in the thread holds: its text, attachments, input, todos, or end.
+    /// What an item already in the thread holds: its text, attachments, input, todos, answer, or end.
     Item(ItemId),
-    /// The item's request was answered, or one of its questions replied to: as [`ThreadChange::Item`], and the words
-    /// are the request's answer or the questions' last reply.
-    Answered(ItemId),
     /// How far along the task with this id is, its end, or what it runs on.
     Task(u32),
     /// What the thread's setup printed.
@@ -31,8 +28,9 @@ impl ThreadChange {
             | ThreadEvent::InputGiven { item, .. }
             | ThreadEvent::TodosChanged { item, .. }
             | ThreadEvent::ItemCompleted { item, .. }
-            | ThreadEvent::ItemFailed { item, .. } => Self::Item(*item),
-            ThreadEvent::Answered { item, .. } | ThreadEvent::Replied { item, .. } => Self::Answered(*item),
+            | ThreadEvent::ItemFailed { item, .. }
+            | ThreadEvent::Answered { item, .. }
+            | ThreadEvent::Replied { item, .. } => Self::Item(*item),
             ThreadEvent::TaskEnded { task, .. }
             | ThreadEvent::TaskProgressed { task, .. }
             | ThreadEvent::TaskSelected { task, .. } => Self::Task(*task),

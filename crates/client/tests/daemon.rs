@@ -346,7 +346,7 @@ impl Drawn {
 
     fn redraw(&mut self, thread: &Thread, change: ThreadChange) {
         match change {
-            ThreadChange::Item(id) | ThreadChange::Answered(id) => {
+            ThreadChange::Item(id) => {
                 let item = thread.items.iter().find(|item| item.id == id).expect("a change names an item held");
                 let at = self.0.iter().position(|(drawn, ..)| *drawn == id).expect("a change names an item drawn");
                 self.0[at] = drawn(item);

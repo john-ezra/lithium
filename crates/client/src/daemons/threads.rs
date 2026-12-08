@@ -293,10 +293,9 @@ impl Daemons {
             return;
         }
         if let Some(held) = daemon.copy(thread) {
-            let change = ThreadChange::of(event);
-            held.change(change, |held| held.apply(event));
-            let answered = match change {
-                ThreadChange::Answered(item) => Some(item),
+            held.change(ThreadChange::of(event), |held| held.apply(event));
+            let answered = match event {
+                ThreadEvent::Answered { item, .. } | ThreadEvent::Replied { item, .. } => Some(*item),
                 _ => None,
             };
             self.drafts_take(ThreadAt::new(machine, thread), answered);
