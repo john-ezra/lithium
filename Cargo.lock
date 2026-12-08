@@ -714,7 +714,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lithium"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "inotify",
  "jiff 1.0.3",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "lithium-client"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "lithium-protocol",
  "lithium-testing",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "lithium-protocol"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "libc",
  "serde",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "lithium-reach"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "libc",
  "lithium-protocol",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "lithium-testing"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "lithium-protocol",
  "serde",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "lithiumd"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "agent-client-protocol-schema",
  "jiff 1.0.3",
