@@ -8,7 +8,6 @@ use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
-use lithium_client::change::Change;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Branch, BranchList, GitStanding, Head};
 use lithium_client::machine::Machine;
@@ -52,6 +51,9 @@ pub struct BranchPicker {
     /// Each switch asked for and not yet answered, by its ticket, with the folder it moves. Heard after the picker is put
     /// away, as an answer comes then, and the page may since have moved to another folder and switched that too.
     switching: HashMap<Ticket, String>,
+    /// What it last drew from: the page's machine, its new thread's folder, and that folder's branches. `None` until it
+    /// draws after opening.
+    drawn: Option<(Machine, Option<String>, Option<BranchList>)>,
 }
 
 impl BranchPicker {
@@ -66,7 +68,7 @@ impl BranchPicker {
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (base, cursor, room, switching) = (false, None, room.clone(), HashMap::new());
-        Self { view, title, input, rows, keys, named, base, cursor, window, room, switching }
+        Self { view, title, input, rows, keys, named, base, cursor, window, room, switching, drawn: None }
     }
 
     pub fn show(&mut self, base: bool, chosen: Option<String>) {
@@ -243,6 +245,7 @@ impl Dialog for BranchPicker {
             (false, _) => None,
         };
         self.show(new.worktree, chosen);
+        self.drawn = None;
         let on = model.on();
         around.daemons().ask_branches(on, new.folder.clone());
     }
@@ -296,10 +299,19 @@ impl Feature for BranchPicker {
     }
 
     /// The branches listed of the folder it chooses in, drawn again while it shows.
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let Change::Branches(at) = change else { return false };
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
         let model = cx.model();
-        at.machine == model.on() && folder(&model).as_ref() == Some(&at.folder)
+        if !model.has_keys() {
+            return false;
+        }
+        let folder = folder(&model);
+        let listed = folder.as_deref().and_then(|folder| model.branches(folder));
+        let from = Some((model.on(), folder, listed));
+        if self.drawn == from {
+            return false;
+        }
+        self.drawn = from;
+        true
     }
 
     /// Where the page still shows the folder switched, its branches are listed again, as its own has changed and with
