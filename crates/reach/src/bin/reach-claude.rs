@@ -200,12 +200,25 @@ impl StandIn {
     }
 
     /// `initialize` is the one request the SDK makes of its own accord, and the daemon asks for `get_usage` as each
-    /// turn ends. Done tells of no limits.
+    /// turn ends, and for `reload_skills` as it lists the commands and skills in a folder. Done tells of no limits. The
+    /// commands and skills are two of each, for the message box's menu to offer.
     fn answered(&mut self, request: &Value) -> Result<(), String> {
-        match subtype_of(request) {
-            Some("initialize" | "get_usage") => self.done(request),
-            _ => Err(unknown("as a request", request)),
-        }
+        let response = match subtype_of(request) {
+            Some("get_usage") => return self.done(request),
+            Some("initialize") => json!({"commands": [
+                {"name": "review", "description": "Review the changes on this branch", "argumentHint": "[focus]"},
+                {"name": "notes", "description": "Write notes on what was done", "argumentHint": ""},
+            ]}),
+            Some("reload_skills") => json!({"skills": [
+                {"name": "deploy", "description": "Deploy the project"},
+                {"name": "release-notes", "description": "Draft release notes"},
+            ]}),
+            _ => return Err(unknown("as a request", request)),
+        };
+        self.write(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request["request_id"], "response": response},
+        }))
     }
 
     fn turn(&mut self, message: &Value) -> Result<(), String> {

@@ -2157,8 +2157,6 @@ impl Screen {
         self.daemons.move_new(machine, folder);
         // A place chosen by hand no longer follows the default one.
         self.homing = false;
-        // The menu's commands are the old daemon's, offered in its folder.
-        self.page.message_box.menu.forget();
         self.on = machine;
         self.see_new();
         self.ask_head();
@@ -3453,10 +3451,6 @@ impl Screen {
         };
         self.page.shown.replace(leave, shown);
         self.page.fit_lane();
-        // The menu's commands are one daemon's, though another machine may have a folder of the same path.
-        if machine != self.on {
-            self.page.message_box.menu.forget();
-        }
         self.on = machine;
         self.see_new();
         self.page.find.close();
