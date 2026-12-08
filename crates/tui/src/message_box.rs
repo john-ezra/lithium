@@ -14,12 +14,11 @@ use crate::page;
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::theme::{self, Themed};
-use lithium_client::change::Change;
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Action, ItemId};
+use lithium_client::data::{Action, CommandList, ItemId};
 use lithium_client::link::DROPPED;
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -61,6 +60,9 @@ pub struct MessageBox {
     home: Option<String>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
+    /// Each agent's commands in a folder as last given to the menu, keyed by agent and folder as the menu keys them. A
+    /// listing is given only once the library's differs, as giving one marks it fresh, which puts off asking again.
+    given: HashMap<(String, String), CommandList>,
 }
 
 impl MessageBox {
@@ -87,6 +89,7 @@ impl MessageBox {
             notes: HashMap::new(),
             home,
             side_chats: Vec::new(),
+            given: HashMap::new(),
         }
     }
 
@@ -181,9 +184,12 @@ impl MessageBox {
             Some(context) => self.menu.follow(&text, cursor, edited, context, find_files),
             None => self.menu.follow("", 0, edited, menu::MenuContext::default(), find_files),
         };
-        if let Some((agent, folder)) = commands
-            && !list_commands(agent, folder)
-        {
+        let Some(asked) = commands else { return };
+        if list_commands(asked.0.clone(), asked.1.clone()) {
+            // The menu asks only for a listing it lacks, as after the screen has it forget its listings, or holds stale,
+            // so it is given the library's again whether or not that has moved.
+            self.given.remove(&asked);
+        } else {
             self.menu.unasked();
         }
     }
@@ -394,14 +400,18 @@ impl MessageBox {
 }
 
 impl Feature for MessageBox {
-    /// A listing of an agent's commands on the page's machine, which the menu offers.
-    fn changed(&mut self, _: &App, change: &Change, cx: &mut dyn Context) -> bool {
-        let Change::Commands { at, agent } = change else { return false };
-        if at.machine != cx.model().on() {
+    /// The library's listing of the commands of the page's agent in its folder, which the menu offers.
+    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+        let model = cx.model();
+        let Some((agent, folder)) = offering(&model) else { return false };
+        let at = FolderAt { machine: model.on(), folder };
+        let Some(listed) = cx.daemons().agent_commands(&at, &agent) else { return false };
+        let key = (agent, at.folder);
+        if self.given.get(&key) == Some(listed) {
             return false;
         }
-        let Some(commands) = cx.daemons().agent_commands(at, agent).cloned() else { return false };
-        self.menu.listed(agent, &at.folder, commands);
+        self.menu.listed(&key.0, &key.1, listed.clone());
+        self.given.insert(key, listed.clone());
         true
     }
 
@@ -499,6 +509,14 @@ pub fn side_chats(model: &Model) -> bool {
     model.reachable() && !model.unsent().starting() && model.allows(Action::SideChat)
 }
 
+/// The agent and folder whose commands the menu offers, as the page shows them.
+fn offering(model: &Model) -> Option<(String, String)> {
+    match model.shown() {
+        Some(id) => model.thread(id).map(|thread| (thread.agent.clone(), thread.folder.clone())),
+        None => Some((model.agent()?, model.unsent().new_thread().folder.clone())),
+    }
+}
+
 /// Whether the page shows a new thread that can be started, placed and not yet sent.
 fn to_start(model: &Model) -> bool {
     model.shown().is_none() && !model.unsent().starting() && !model.unsent().new_thread().folder.is_empty()
@@ -509,4 +527,41 @@ pub fn side_command(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix('/')?;
     let (name, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
     (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw")).then(|| after.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::screen::StartPage;
+    use crate::testing::*;
+    use lithium_protocol::{ClientMessage, Command, CommandList};
+
+    /// Moving the new thread empties the menu's listings, and the agent's listing the daemon then gives is the one it
+    /// gave before, so nothing in the library moves as it comes.
+    #[test]
+    fn the_menu_offers_an_agents_commands_again_once_the_new_thread_moves_away_and_back() {
+        let (app, _) = starting(80, 24, StartPage::New { agent: Some("test".to_owned()), folder: PROJECT.to_owned() });
+        let projects = vec![project(PROJECT), project("/home/someone/elsewhere")];
+        let agents = vec!["test".to_owned()];
+        let (accounts, remembered, threads) = (Vec::new(), Default::default(), Vec::new());
+        app.proxy().send(WholeList { agents, choosing: Vec::new(), accounts, remembered, projects, threads }).unwrap();
+        let deploy = CommandList::Listed {
+            commands: vec![Command { name: "deploy".to_owned(), description: None, hint: None }],
+            skills: Vec::new(),
+        };
+        let listing = || replying(|asked| matches!(asked, ClientMessage::Commands(_)), Ok(deploy.clone()));
+        app.type_text("/");
+        app.proxy().send(listing()).unwrap();
+        settled(&app);
+        app.press("backspace");
+        for project in ["elsewhere", "project"] {
+            app.press("ctrl+alt+k");
+            app.type_text(project);
+            app.press("enter");
+        }
+        app.type_text("/");
+        app.proxy().send(listing()).unwrap();
+        let shown = settled(&app);
+
+        assert!(shown.contains("/deploy"), "{shown}");
+    }
 }
