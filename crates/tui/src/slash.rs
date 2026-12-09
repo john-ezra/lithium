@@ -17,6 +17,9 @@ pub enum Does {
     Clear,
     /// The usage limits of the agent's account show, and what follows the name stays in the box.
     Usage,
+    /// The message goes to the thread as typed, and the daemon carries it out through the agent's own goal; with
+    /// nothing after the name, nothing goes.
+    Goal,
 }
 
 pub struct Own {
@@ -104,12 +107,13 @@ pub const OWN: [Own; 10] = [
         does: None,
         offered: |context, listed| listed && context.compacts,
     },
+    // Every provider Lithium runs keeps goals, whatever its list says.
     Own {
         name: "goal",
-        description: "Set a goal the agent keeps working toward",
+        description: "Set, pause, resume, or clear the agent's goal",
         argument: true,
-        does: None,
-        offered: |_, listed| listed,
+        does: Some(Does::Goal),
+        offered: |_, _| true,
     },
 ];
 
@@ -126,7 +130,7 @@ pub enum Typed<'t> {
 }
 
 impl Typed<'_> {
-    /// Whether Lithium takes it rather than sending it.
+    /// Whether it is one of Lithium's commands, or one Lithium refuses, rather than words or a skill for the agent.
     pub fn taken(&self) -> bool {
         !matches!(self, Self::Sent)
     }

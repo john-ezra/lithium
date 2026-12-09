@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 98;
+pub const PROTOCOL_VERSION: u32 = 99;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -864,6 +864,11 @@ pub enum ThreadEvent {
     ContextChanged {
         context: ContextUsage,
     },
+    /// In place of the goal said before; `None` where the thread has none.
+    GoalChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<Goal>,
+    },
     /// `starting` says, in words for the user, what the provider is doing before the turn has taken up its message;
     /// `None` once it has started. Not recorded in the thread's file, since a provider starts only while the daemon
     /// runs.
@@ -953,7 +958,7 @@ pub enum ThreadEvent {
         message: ItemId,
     },
     /// The agent's conversation starts afresh, as [`request::Clear`] asks: the [`ItemKind::Cleared`] `item` joins the
-    /// conversation complete, outside any turn, and the context said before is no longer the agent's.
+    /// conversation complete, outside any turn, and the context and goal said before are no longer the agent's.
     Cleared {
         item: ItemId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1232,6 +1237,9 @@ pub struct Thread {
     /// As the provider last said during a turn. Not kept: unknown after a restart until a turn says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    /// As the agent last said it. A new session the thread starts with `/clear` has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
     /// In words for the user, before the provider has answered anything; `None` once it has, and while no turn runs.
     /// Not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1660,6 +1668,26 @@ impl Deref for Setting {
     }
 }
 
+/// What the thread's agent works toward until it is met, as `/goal` sets it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goal {
+    pub objective: String,
+    pub status: GoalStatus,
+}
+
+/// As Codex names them; Claude's and Antigravity's goals are only ever active, paused, or complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    /// The agent goes on with it, turn after turn, until it is met.
+    Active,
+    Paused,
+    Blocked,
+    UsageLimited,
+    BudgetLimited,
+    Complete,
+}
+
 /// In tokens: what the provider said the last request used, and the window's size where the provider says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
@@ -2079,6 +2107,7 @@ impl Thread {
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             context: None,
+            goal: None,
             starting: None,
             commands: Vec::new(),
             setup_printed: Vec::new(),
@@ -2173,6 +2202,7 @@ impl Thread {
             ThreadEvent::Cleared { item, at } => {
                 self.items.push(Item::new(*item, ItemKind::Cleared, String::new(), ItemState::Complete, *at));
                 self.context = None;
+                self.goal = None;
             }
             ThreadEvent::Woke { item, text, at } => {
                 self.running_turn = Some(*item);
@@ -2212,6 +2242,7 @@ impl Thread {
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
+            ThreadEvent::GoalChanged { goal } => self.goal.clone_from(goal),
             ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
             ThreadEvent::SetupPrinted { lines } => self.setup_printed.clone_from(lines),

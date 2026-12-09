@@ -4,7 +4,7 @@ use crate::store::Store;
 use crate::subagents::Subagents;
 use crate::thread::TurnRecord;
 use lithium_protocol::{
-    AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Input, ItemId,
+    AcceptedAnswers, Answer, Attachment, BackgroundCommand, Command, CommandList, ContextUsage, Goal, Input, ItemId,
     ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent, ThreadId, Todo, WaitingMessage,
 };
 use std::any::Any;
@@ -620,6 +620,17 @@ impl Turn {
     /// For an agent that asks its program for the limits after the turn, whose answer may come once the turn has ended.
     pub(crate) fn account(&self) -> &Account {
         &self.account
+    }
+
+    /// As the thread shows it, which is what an agent last said of it, kept through restarts.
+    pub fn goal(&self) -> Option<Goal> {
+        self.record.goal()
+    }
+
+    /// In place of the goal said before. It is what the program says it holds, or for a program that holds none while
+    /// the goal is paused, the goal the agent holds for it.
+    pub fn set_goal(&mut self, goal: Option<Goal>) {
+        self.record.set_goal(goal);
     }
 
     /// Kept only while the daemon runs.

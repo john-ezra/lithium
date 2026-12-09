@@ -20,6 +20,7 @@ mod files;
 mod git;
 mod git_actions;
 mod github;
+mod goal;
 mod guidance;
 mod handoff;
 mod head;

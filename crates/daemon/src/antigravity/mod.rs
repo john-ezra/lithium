@@ -18,6 +18,7 @@ use crate::agent::{
 };
 use crate::child::group::{Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
+use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::skills;
@@ -30,7 +31,8 @@ use agent_client_protocol_schema::v1::{
     SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use lithium_protocol::{
-    AcceptedAnswers, Answer, CommandList, ItemId, Limit, Model, ModelList, Selection, TaskStatus, ThreadId,
+    AcceptedAnswers, Answer, CommandList, Goal, GoalStatus, ItemId, ItemKind, Limit, Model, ModelList, Selection,
+    TaskStatus, ThreadId,
 };
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
@@ -1009,6 +1011,11 @@ async fn apply(
             Step::Launched { call, launch } => natives.start(call, launch),
             Step::LaunchFailed { call, why } => natives.failed(&call, why),
             Step::Todos(todos) => turn.todos(todos),
+            Step::GoalEnded { met } => {
+                if let Some(goal) = turn.goal().filter(|goal| goal.status == GoalStatus::Active) {
+                    turn.set_goal(met.then_some(Goal { status: GoalStatus::Complete, ..goal }));
+                }
+            }
         }
     }
 }
@@ -1030,10 +1037,37 @@ impl Agent for AntigravityAgent {
             let TurnStart::Message(text) = start else {
                 return Ok(());
             };
+            let pursuing;
+            let commanded = goal::command(text).filter(|_| turn.attachments().is_empty());
+            let (text, pursued) = match commanded.map(|command| goal::plan(command, turn.goal())) {
+                None => (text, None),
+                Some(Plan::Pursue(objective)) => {
+                    pursuing = goal::pursuing(&objective);
+                    (pursuing.as_str(), Some(objective))
+                }
+                // Antigravity holds no goal outside the prompt that set it, which a goal command stops.
+                Some(Plan::Drop(goal) | Plan::Show(goal)) => {
+                    turn.set_goal(goal);
+                    return Ok(());
+                }
+                Some(Plan::Say(notice)) => {
+                    turn.say(ItemKind::Notice, notice);
+                    return Ok(());
+                }
+                Some(Plan::Nothing) => return Ok(()),
+            };
             let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
             let (connection, prompt) = self.deliver(carried.as_deref().unwrap_or(text), turn).await?;
             self.history = None;
-            self.follow(connection, prompt, turn).await
+            if let Some(objective) = pursued {
+                turn.set_goal(Some(Goal { objective, status: GoalStatus::Active }));
+            }
+            let followed = self.follow(connection, prompt, turn).await;
+            // The prompt ended without Antigravity marking its goal met or given up, so it can go on with it again.
+            if let Some(goal) = turn.goal().filter(|goal| goal.status == GoalStatus::Active) {
+                turn.set_goal(Some(Goal { status: GoalStatus::Paused, ..goal }));
+            }
+            followed
         })
     }
 

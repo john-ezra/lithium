@@ -948,6 +948,7 @@ pub(crate) mod tests {
             turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1764547204100 }],
             issues: Vec::new(),
             context: None,
+            goal: None,
             starting: None,
             setup_printed: Vec::new(),
             commands: Vec::new(),

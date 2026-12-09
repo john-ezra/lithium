@@ -20,13 +20,14 @@ use crate::agent::{
 use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, LineWait};
+use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{Bridge, Server, ToolToken};
 use lithium_protocol::{
-    AcceptedAnswers, Answer, CommandList, ContextUsage, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection,
-    ThreadId,
+    AcceptedAnswers, Answer, CommandList, ContextUsage, Goal, GoalStatus, ItemId, ItemKind, Limit, ModelList,
+    RuntimeMode, Selection, ThreadId,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,7 +41,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use translate::{BetweenTurns, CallAnswer, NamelessFailure, Step, Taking, Todos, Translator};
+use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
 
@@ -417,6 +418,7 @@ impl Claude {
             windows: HashMap::new(),
             used: None,
             todos: Todos::default(),
+            goal_command: None,
         }
     }
 }
@@ -463,6 +465,8 @@ pub struct ClaudeAgent {
     used: Option<(String, u64)>,
     /// As this daemon has heard it said in the session.
     todos: Todos,
+    /// While the turn answers `/goal`: the goal the thread shows once Claude Code says it holds none.
+    goal_command: Option<Option<Goal>>,
 }
 
 struct TurnHandles {
@@ -826,6 +830,8 @@ struct TurnReader {
     /// Claude is in no turn of its own, and the turn goes on only for what it still asks the user: one a request
     /// opened, or one Claude has ended well with a request of its background work unanswered.
     over: bool,
+    /// What the thread shows once Claude Code says it holds no goal.
+    then: Option<Goal>,
 }
 
 impl TurnReader {
@@ -878,7 +884,17 @@ fn unread(text: &str) -> String {
 
 const WOKEN: &str = "Claude started this turn by itself.";
 
+const CLEAR_GOAL: &str = "/goal clear";
+
 impl ClaudeAgent {
+    /// A turn Lithium answers itself leaves Claude's conversation where the turn before it left it.
+    fn answered_here(&mut self) {
+        let before = self.turns.iter().rev().nth(1).and_then(|(_, cursor)| cursor.clone());
+        if let Some((_, cursor)) = self.turns.last_mut() {
+            *cursor = before;
+        }
+    }
+
     /// The adapter passes them to the SDK's `query()` untouched. The error is for the user.
     fn options(&self, on: &SessionSettings, tools: Option<&Server>) -> Result<Value, String> {
         let setup = self.claude.launching.now();
@@ -1033,7 +1049,11 @@ impl ClaudeAgent {
             steers: HashMap::new(),
             // A turn Claude began by itself says so in its first line.
             over: answering.is_none(),
+            then: self.goal_command.clone().flatten(),
         };
+        if self.goal_command.is_some() {
+            reading.translator.answer_goal();
+        }
         // The message, until Claude takes it up, and the lines of a turn Claude has begun meanwhile, until one says
         // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
@@ -1190,7 +1210,7 @@ impl ClaudeAgent {
             eprintln!("lithiumd: skipped a line from Claude's adapter, which is {error}");
             Vec::new()
         });
-        let TurnReader { items, asked, .. } = reading;
+        let TurnReader { translator, items, asked, then, .. } = reading;
         for step in steps {
             if let Some(answer) = kept.answers(&step) {
                 kept.adapter.send(&answer);
@@ -1272,7 +1292,21 @@ impl ClaudeAgent {
                     }
                 }
                 Step::Background(background) => kept.backgrounded(background),
-                Step::TurnEnded(outcome) => return Read::Ended(outcome),
+                Step::Goal(GoalSaid::Active(objective)) => {
+                    turn.set_goal(Some(Goal { objective, status: GoalStatus::Active }));
+                }
+                Step::Goal(GoalSaid::Nothing) => turn.set_goal(then.take()),
+                Step::Goal(GoalSaid::Other(words)) => turn.say(ItemKind::Notice, &words),
+                Step::TurnEnded(outcome) => {
+                    // Claude Code clears a goal it finds met as the turn ends, and says nothing of it.
+                    let active = turn.goal().filter(|goal| goal.status == GoalStatus::Active);
+                    if let Some(goal) = active.filter(|_| outcome.is_ok() && !translator.interrupted())
+                        && translator.let_end()
+                    {
+                        turn.set_goal(Some(Goal { status: GoalStatus::Complete, ..goal }));
+                    }
+                    return Read::Ended(outcome);
+                }
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
                 Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter"),
                 Step::Todos(listed) => {
@@ -1359,12 +1393,36 @@ impl Agent for ClaudeAgent {
     fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.turns.push((turn.opening(), None));
+            self.goal_command = None;
             let TurnStart::Message(prompt) = start else {
                 // A turn Claude started by itself is read from the adapter that started it, which is kept.
                 let Some(kept) = self.kept.take() else {
                     return Ok(());
                 };
                 return self.follow(kept, turn, None).await.map_err(Unfinished::why);
+            };
+            let pursuing;
+            let commanded = goal::command(prompt).filter(|_| turn.attachments().is_empty());
+            let prompt = match commanded.map(|command| goal::plan(command, turn.goal())) {
+                None => prompt,
+                Some(Plan::Pursue(objective)) => {
+                    self.goal_command = Some(None);
+                    pursuing = goal::pursuing(&objective);
+                    &pursuing
+                }
+                Some(Plan::Drop(then)) => {
+                    self.goal_command = Some(then);
+                    CLEAR_GOAL
+                }
+                Some(answered) => {
+                    match answered {
+                        Plan::Show(goal) => turn.set_goal(goal),
+                        Plan::Say(notice) => turn.say(ItemKind::Notice, notice),
+                        _ => {}
+                    }
+                    self.answered_here();
+                    return Ok(());
+                }
             };
             let uuid = message_uuid(turn.thread(), turn.opening());
             let sent = self.sent;

@@ -36,6 +36,10 @@ pub(crate) enum Step {
     },
     /// Antigravity's list of its own work, whole.
     Todos(Vec<Todo>),
+    /// Antigravity marked the goal it works toward as ended: met, or given up as the user asked.
+    GoalEnded {
+        met: bool,
+    },
 }
 
 impl From<item::Step<Key>> for Step {
@@ -77,6 +81,8 @@ pub(crate) struct Translator {
     /// Calls of [`TODOS_TOOL`], which show as the list they say.
     todo_calls: HashSet<String>,
     keys: Keys,
+    /// The end of the reply so far that may begin a goal's mark, shown only once what follows says it does not.
+    held: String,
 }
 
 struct Call {
@@ -93,6 +99,10 @@ struct Call {
 
 const UNTITLED: &str = "Tool call";
 
+/// What Antigravity is told to write once the goal set by `/goal` is met, and what once the user asks it to stop, as
+/// nothing else ends the prompt that set it. They are for Lithium, so the reply shows without them.
+const GOAL_MARKS: [(&str, bool); 2] = [("<!-- GOAL_COMPLETE -->", true), ("<!-- GOAL_CANCELLED -->", false)];
+
 /// Antigravity says its list of its own work only by calling this tool, never by the protocol's `plan` update.
 const TODOS_TOOL: &str = "Run update_steps";
 
@@ -101,8 +111,8 @@ pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
 impl Translator {
     pub(crate) fn new(session: &str) -> Self {
         let (calls, launches, todo_calls) = (HashMap::new(), HashMap::new(), HashSet::new());
-        let keys = Keys::default();
-        Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys }
+        let (keys, held) = (Keys::default(), String::new());
+        Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys, held }
     }
 
     pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
@@ -160,12 +170,30 @@ impl Translator {
         if self.streaming.as_ref().is_some_and(|shown| shown.kind() != kind) {
             self.end_streaming(steps);
         }
+        let text = if kind == ItemKind::AssistantText { self.unmarked(text, steps) } else { text };
         let keys = &mut self.keys;
         self.streaming.get_or_insert_with(|| TextBlock::new(kind)).show(&text, || keys.next(), steps);
     }
 
+    /// `text` and what was held before it, without the goal's marks, and less what may begin one, which is held.
+    fn unmarked(&mut self, text: String, steps: &mut Vec<Step>) -> String {
+        let mut said = std::mem::take(&mut self.held) + &text;
+        for (mark, met) in GOAL_MARKS {
+            if let Some(at) = said.find(mark) {
+                said.replace_range(at..at + mark.len(), "");
+                steps.push(Step::GoalEnded { met });
+            }
+        }
+        let begins_a_mark = |at: usize| GOAL_MARKS.iter().any(|(mark, _)| mark.starts_with(&said[at..]));
+        let held = (0..said.len()).find(|at| said.is_char_boundary(*at) && begins_a_mark(*at));
+        self.held = held.map(|at| said.split_off(at)).unwrap_or_default();
+        said
+    }
+
     fn end_streaming(&mut self, steps: &mut Vec<Step>) {
+        let held = std::mem::take(&mut self.held);
         if let Some(mut block) = self.streaming.take() {
+            block.show(&held, || self.keys.next(), steps);
             block.end(steps);
         }
     }
