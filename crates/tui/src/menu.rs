@@ -277,13 +277,11 @@ impl Menu {
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
         let mut ranked: Vec<(u32, usize, Entry)> = Vec::new();
         for (order, own) in slash::OWN.iter().filter(|own| own.offered(&self.context, offered)).enumerate() {
-            let score = if query.is_empty() {
-                Some(0)
-            } else {
-                let name = matching(own.name, &query, [0, 2, 4, 6], Some(100), &['-', '_', '/']);
-                let description =
-                    matching(&own.description.to_lowercase(), &query, [20, 22, 24, 26], None, &[' ', '-', '_', '/']);
-                name.into_iter().chain(description).min()
+            // By name alone, since enter runs what matches: a provider's name such as `context` must not find
+            // `compact` by its description.
+            let score = match query.is_empty() {
+                true => Some(0),
+                false => matching(own.name, &query, [0, 2, 4, 6], Some(100), &['-', '_', '/']),
             };
             let action = if own.argument {
                 Action::Insert(format!("/{} ", own.name))
