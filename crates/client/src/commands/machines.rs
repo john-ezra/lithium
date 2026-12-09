@@ -120,6 +120,15 @@ impl Link {
         }
     }
 
+    /// This machine's kind, as its daemon keeps it.
+    pub async fn own_kind(&mut self) -> io::Result<MachineKind> {
+        match self.read_reachability().await {
+            Response::Machines(MachinesResponse::Reachability { kind, .. }) => Ok(kind),
+            Response::Machines(MachinesResponse::Unanswered(reason)) => Err(io::Error::other(reason)),
+            _ => Err(answered_otherwise()),
+        }
+    }
+
     pub async fn forget_machine(&mut self, name: String) -> Response {
         self.ask_group(MachinesRequest::Forget { name }).await
     }

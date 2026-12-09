@@ -76,7 +76,7 @@ mod worktree;
 mod writer;
 
 use interface::Interface;
-use lithium_client::data::{ProjectId, ThreadId, ThreadSummary};
+use lithium_client::data::{MachineKind, Project, ProjectId, ThreadId, ThreadSummary};
 use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
@@ -309,7 +309,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         Some(on) => runtime.block_on(Link::connect_on(&path, on))?,
         None => runtime.block_on(Link::connect(&path))?,
     };
-    let machines = Machines::new(runtime.block_on(paired(&path))?);
+    let (paired, kind) = runtime.block_on(group(&path))?;
+    let machines = Machines::new(paired);
     let started_on = match &on {
         Some(name) => machines
             .named(name)
@@ -328,18 +329,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             }
         }
         Request::Home { agent } => {
-            // Settled here where this machine's daemon alone can, so that the first frame is drawn in the project;
-            // the screen finds any other home as the group's machines list.
-            let last = interface.last_project().filter(|last| last.machine.is_none());
-            let here = last.map(|last| last.folder.clone());
-            let projects = match &here {
-                Some(_) => runtime.block_on(link.list())?.0,
-                None => Vec::new(),
-            };
-            match here.filter(|folder| projects.iter().any(|project| project.folder == *folder)) {
-                Some(folder) => StartPage::New { agent, folder },
-                None => StartPage::Home { agent },
-            }
+            let avoided = machines.avoided(kind).is_some();
+            home_page(agent, &interface, avoided, || Ok(runtime.block_on(link.list())?.0))?
         }
         Request::Start { agent, folder } => {
             // `project.folder`, not `folder`, is the daemon's name for it, with every link in its path resolved.
@@ -372,9 +363,28 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// In the order the interface lists them.
-async fn paired(path: &Path) -> io::Result<Vec<String>> {
-    Link::connect_for_machines(path).await?.linked_machines().await
+/// The machines this one links to, in the order the interface lists them, and this machine's kind.
+async fn group(path: &Path) -> io::Result<(Vec<String>, MachineKind)> {
+    let mut link = Link::connect_for_machines(path).await?;
+    Ok((link.linked_machines().await?, link.own_kind().await?))
+}
+
+/// Where `lithium` opens when given no folder. The project last used is settled here where it is this machine's and
+/// its daemon still has it, so that the first frame is drawn in the project; the screen finds any other home as the
+/// group's machines list. Starting `lithium` picks no machine, so where no thread starts on this one unasked, having
+/// used it last settles nothing.
+fn home_page(
+    agent: Option<String>,
+    interface: &Interface,
+    avoided: bool,
+    list: impl FnOnce() -> io::Result<Vec<Project>>,
+) -> io::Result<StartPage> {
+    let last = interface.last_project().filter(|last| last.machine.is_none() && !avoided);
+    let Some(folder) = last.map(|last| last.folder.clone()) else { return Ok(StartPage::Home { agent }) };
+    Ok(match list()?.iter().any(|project| project.folder == folder) {
+        true => StartPage::New { agent, folder },
+        false => StartPage::Home { agent },
+    })
 }
 
 /// The oldest, where T3 Code opens the least recently changed: Lithium does not keep when a thread last changed.

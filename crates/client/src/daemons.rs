@@ -1344,11 +1344,9 @@ impl Daemons {
         self.reachability.as_ref()
     }
 
-    /// The machine no new thread starts on unless the user picks it: this one, while it is a controller and is linked
-    /// to another machine.
+    /// [`Machines::avoided`], which is none until this machine's daemon has said its kind.
     pub fn avoided(&self) -> Option<Machine> {
-        let controller = self.reachability.as_ref().is_some_and(|said| said.kind == MachineKind::Controller);
-        (controller && self.machines.several()).then_some(Machine::HERE)
+        self.machines.avoided(self.reachability.as_ref()?.kind)
     }
 
     /// The group as this machine's daemon last listed it.

@@ -224,7 +224,6 @@ pub fn build(
             visited: None,
             page_drawn: Revision::default(),
             relisted: (Machine::HERE, Revision::default()),
-            kind_told: Revision::default(),
             avoided: None,
             drafts_shown: HashMap::new(),
             history: Vec::new(),
@@ -617,9 +616,8 @@ struct Screen {
     page_drawn: Revision,
     /// Of the page's machine, as the page last saw its daemon list anew.
     relisted: (Machine, Revision),
-    /// Of this machine's kind, as a new thread's place last went by it.
-    kind_told: Revision,
-    /// As this machine's daemon last said its kind: `None` until it has.
+    /// The machine no new thread starts on unasked, as a new thread's place last went by it: `None` while this
+    /// machine's daemon has not said its kind.
     avoided: Option<Option<Machine>>,
     /// What each box on screen last showed of its draft.
     drafts_shown: HashMap<DraftOf, String>,
@@ -1761,10 +1759,7 @@ impl Screen {
         if before.0 == relisted.0 && before != relisted {
             self.ask_head();
         }
-        let kind_told = self.daemons.group_told().1;
-        if mem::replace(&mut self.kind_told, kind_told) != kind_told {
-            self.kind_said(app);
-        }
+        self.follow_avoided(app);
         self.page_moved(app);
         // What the page and a dialog draw from is more than any one part with a revision of its own, so they draw again
         // whenever anything moved.
@@ -2675,7 +2670,22 @@ impl Screen {
         }
         self.list.forget(app, machine, self.shown_id());
         if self.on == machine {
-            self.go_home(app);
+            let (listing, machines) = (
+                self.stack().keys() == Layer::Column(Column::Threads),
+                self.stack().dialog() == Some(DialogKind::Machines),
+            );
+            let (named, carried) = match self.new_shown() {
+                Some(new) => (new.named.clone(), new.carried.clone()),
+                None => (None, None),
+            };
+            if self.show_home(app, None, named, carried) {
+                self.find_home(app);
+                if machines {
+                    self.cover(app, DialogKind::Machines);
+                } else if listing {
+                    self.show_list(app);
+                }
+            }
         }
         self.daemons.forget(machine);
         self.wanted.take_if(|id| id.machine == machine);
@@ -3807,38 +3817,21 @@ impl Screen {
         left
     }
 
-    /// Leaves the page for the one a new thread opens on, under whichever of the machines and the list covers it.
-    fn go_home(&mut self, app: &App) {
-        let (listing, machines) = (
-            self.stack().keys() == Layer::Column(Column::Threads),
-            self.stack().dialog() == Some(DialogKind::Machines),
-        );
-        let (named, carried) = match self.new_shown() {
-            Some(new) => (new.named.clone(), new.carried.clone()),
-            None => (None, None),
-        };
-        if self.show_home(app, None, named, carried) {
-            self.find_home(app);
-            if machines {
-                self.cover(app, DialogKind::Machines);
-            } else if listing {
-                self.show_list(app);
-            }
+    /// An unwritten new thread waiting on the machine that has just come to be the one no thread starts on unasked was
+    /// put there by the default and not picked, so it follows the default again. What this machine avoids is not known
+    /// until its daemon has said its kind, and the first word of it moves nothing: where the interface opened was either
+    /// asked for or settled knowing it.
+    fn follow_avoided(&mut self, app: &App) {
+        let avoided = self.daemons.reachability().map(|_| self.daemons.avoided());
+        let before = mem::replace(&mut self.avoided, avoided);
+        if before == avoided {
+            return;
         }
-    }
-
-    /// A new thread not yet written, waiting on the machine that has just come to be the one no thread starts on
-    /// unasked, was put there by the default and not picked, so it goes where one opens now.
-    fn kind_said(&mut self, app: &App) {
-        let avoided = self.daemons.avoided();
-        let newly = self.avoided.replace(avoided).is_some_and(|before| before != avoided);
-        let waits_there = self.new_shown().is_some()
-            && Some(self.on) == avoided
-            && self.page.box_empty(self.daemons.unsent(), self.on);
-        match newly && waits_there {
-            true => self.go_home(app),
-            false => self.find_home(app),
+        let came = before.is_some() && avoided == Some(Some(self.on));
+        if came && self.new_shown().is_some() && self.page.box_empty(self.daemons.unsent(), self.on) {
+            self.homing = true;
         }
+        self.find_home(app);
     }
 
     fn find_home(&mut self, app: &App) {
@@ -3855,10 +3848,12 @@ impl Screen {
             let machine = self.model().starts_alone()?;
             Some((machine, self.offered(machine)?.scratch.clone()?))
         };
+        // A page in a folder leaves it for no thread without a project, unless no thread starts on its machine unasked.
+        let placed = !folder.is_empty() && Some(self.on) != self.daemons.avoided();
         // Which project was at work most recently is not known until every machine has listed its own.
         let home = match self.unlisted() {
             true => self.last_used(None),
-            false => self.home(None).or_else(|| alone().filter(|_| folder.is_empty())),
+            false => self.home(None).or_else(|| alone().filter(|_| !placed)),
         };
         let Some((machine, folder)) = home.filter(|(machine, home)| (*machine, home) != (self.on, folder)) else {
             return;
@@ -6935,17 +6930,21 @@ mod tests {
     }
 
     /// A controller is where the user sits, not where work runs: a thread started there unasked would run an agent on
-    /// the machine the user set to take no work.
+    /// the machine the user set to take no work, and starting `lithium` asks for no machine.
     #[test]
-    fn a_controller_opens_in_another_machines_project_though_its_own_was_at_work_more_recently() {
+    fn lithium_started_on_a_controller_opens_in_another_machines_project_though_its_own_was_used_last() {
         let list = |folder: &str, active| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = vec![Project { active: Some(active), ..project(folder) }];
             WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
         };
         for kind in [MachineKind::Both, MachineKind::Controller] {
+            let mut kept = Interface::kept_nowhere();
+            kept.use_project(LastProject { machine: None, folder: "/home/someone/app".to_owned() });
+            let avoided = Machines::new(vec!["mini".to_owned()]).avoided(kind).is_some();
+            let start = crate::home_page(None, &kept, avoided, || Ok(vec![project("/home/someone/app")])).unwrap();
             last_used(None, "/home/someone/app");
-            let (app, machines, sent) = among(100, 24, StartPage::Home { agent: None }, &["mini"], |_| Machine::HERE);
+            let (app, machines, sent) = among(100, 24, start, &["mini"], |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
             app.proxy().send(GroupUpdate::Reachability { kind, by: None, listening: Vec::new() }).unwrap();
             app.proxy().send(list("/home/someone/app", 9)).unwrap();
