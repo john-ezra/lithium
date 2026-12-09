@@ -112,6 +112,8 @@ pub struct MenuContext {
     pub side_chats: bool,
     /// A thread whose agent's conversation can start afresh, which `/clear` needs.
     pub clears: bool,
+    /// An agent whose plan's limits Lithium follows, which `/usage` needs.
+    pub usage: bool,
 }
 
 impl MenuContext {

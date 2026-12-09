@@ -5,6 +5,7 @@
 use crate::attach;
 use crate::click::Clicks;
 use crate::conversation::Conversation;
+use crate::dialogs::DialogKind;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
@@ -15,6 +16,7 @@ use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::slash::{self, Does, Typed};
 use crate::theme::{self, Themed};
+use crate::usage;
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, ItemId, ThreadState};
@@ -368,6 +370,10 @@ impl MessageBox {
                 self.clear(cx);
                 self.hold(rest.to_owned(), cx);
             }
+            Typed::Carried(Does::Usage, rest) => {
+                self.hold(rest.to_owned(), cx);
+                cx.cover(DialogKind::Usage);
+            }
         }
         true
     }
@@ -615,11 +621,11 @@ pub fn send_typed(id: ThreadAt, text: &str, steer: Option<ItemId>, cx: &mut dyn 
 /// What the menu opens on as the page stands: its machine, folder, and agent, and what the page allows of the commands
 /// that are Lithium's own. `None` while the thread shown is not yet held.
 fn menu_context(model: &Model) -> Option<menu::MenuContext> {
-    let (machine, chooses) = (model.on(), model.selection().is_some());
+    let (machine, chooses, usage) = (model.on(), model.selection().is_some(), usage::follows(model));
+    let page = menu::MenuContext { machine, chooses, usage, ..Default::default() };
     if model.shown().is_none() {
         let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
-        let (renames, compacts, side_chats, clears) = (false, false, false, false);
-        return Some(menu::MenuContext { machine, agent, folder, chooses, renames, compacts, side_chats, clears });
+        return Some(menu::MenuContext { agent, folder, ..page });
     }
     let thread = model.thread_shown()?;
     let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
@@ -627,7 +633,7 @@ fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
     let (renames, side_chats) = (true, side_chats(model));
     let clears = model.reachable() && model.allows(Action::Clear);
-    Some(menu::MenuContext { machine, agent, folder, chooses, renames, compacts, side_chats, clears })
+    Some(menu::MenuContext { agent, folder, renames, compacts, side_chats, clears, ..page })
 }
 
 /// Whether a side chat can start beside the thread shown.
