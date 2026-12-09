@@ -14,7 +14,9 @@ use crate::keys::{Command, entry_of};
 use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
-use lithium_client::data::{Action, BranchList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread};
+use lithium_client::data::{
+    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread,
+};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -244,6 +246,11 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// What the agent offers in the folder, as last told; `None` until it has been asked for and told.
+    pub fn commands(&self, at: &FolderAt, agent: &str) -> Option<&'a CommandList> {
+        self.daemons.agent_commands(at, agent)
+    }
+
     /// Where the new thread the page shows could run, with its folder on each machine; nothing for a thread.
     pub fn run_on(&self) -> Vec<FolderAt> {
         if self.shown.is_some() {
@@ -396,6 +403,11 @@ pub enum Ask {
     UseProject,
     /// What the page says under its bar goes.
     ClearNotes,
+    /// The thread takes the title, as renaming it in the list gives it.
+    Rename {
+        thread: ThreadAt,
+        title: String,
+    },
     /// A new thread's page, in the project of the page shown.
     NewHere,
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the

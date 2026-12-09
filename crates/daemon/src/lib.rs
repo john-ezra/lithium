@@ -36,6 +36,7 @@ mod scratch;
 mod search;
 mod service;
 mod setup;
+mod skills;
 mod socket;
 mod store;
 mod subagents;

@@ -1162,7 +1162,6 @@ impl Page {
         self.typed(false, cx);
         match then {
             Then::Edit => {}
-            Then::ChooseModel => cx.queue(Ask::Run(Command::Model)),
             Then::Send => self.message_box.send(SendMode::Steering, cx),
         }
         feature::Keyed::Took
@@ -1205,9 +1204,10 @@ impl Page {
 
     fn shown_key(&mut self, app: &App, key: &KeyEvent, around: &mut Around) -> feature::Keyed {
         let cx = around.by(Part::MessageBox);
-        // As T3 Code lets a side chat command win over a request that would take the words as its answer.
-        let side_command = message_box::side_command(&self.message_box.text()).is_some();
-        if key.matches("enter") && self.editing().is_none() && message_box::side_chats(&cx.model()) && side_command {
+        // As T3 Code lets a side chat command win over a request that would take the words as its answer, so do all the
+        // commands Lithium takes.
+        let taken = || message_box::typed(&self.message_box.text(), &cx.model()).taken();
+        if key.matches("enter") && self.editing().is_none() && taken() {
             self.message_box.send(SendMode::Steering, cx);
             return feature::Keyed::Took;
         }

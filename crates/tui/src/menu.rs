@@ -3,25 +3,20 @@ use crate::dialog;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
+use crate::slash;
 use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Command, CommandList, FileEntry, Skill};
+use lithium_client::data::{CommandList, FileEntry, Skill};
 use lithium_client::machine::{FolderAt, Machine};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::collections::HashSet;
 
 const MOST_ROWS: usize = 8;
 
 /// One clear row above the entries and one below.
 pub const AROUND: u16 = 2;
-
-const MODEL: (&str, &str) = ("model", "Switch response model for this thread");
-
-/// T3 Code's, which start a side chat beside the thread with what follows them.
-const SIDE_CHAT: [(&str, &str); 2] = [("side", "Ask a side question in a new side chat"), ("btw", "Same as /side")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -40,13 +35,15 @@ struct Trigger {
 }
 
 impl Trigger {
-    /// A `/` word that holds another `/` or `\` is a path, and a `$` word that is an amount of money opens nothing.
+    /// A `/` word opens only where it starts the message, and one that holds another `/` or `\` is a path; a `$` word that
+    /// is an amount of money opens nothing.
     fn at(text: &str, cursor: usize) -> Option<Self> {
         let cursor = cursor.min(text.len());
         let space = text[..cursor].char_indices().rev().find(|(_, character)| character.is_whitespace());
         let start = space.map_or(0, |(at, space)| at + space.len_utf8());
         let word = &text[start..cursor];
         let kind = match word.chars().next()? {
+            '/' if !text[..start].trim().is_empty() => return None,
             '/' => {
                 let to = text[cursor..].find(char::is_whitespace).map_or(text.len(), |at| cursor + at);
                 if text[start + 1..to].contains(['/', '\\']) {
@@ -67,11 +64,6 @@ impl Trigger {
     }
 }
 
-/// Claude writes an optional argument as `[name]`, and a required one as `<name>`.
-fn takes_argument(command: &Command) -> bool {
-    command.hint.as_deref().map(str::trim).is_some_and(|hint| !hint.is_empty() && !hint.starts_with('['))
-}
-
 fn is_amount(query: &str) -> bool {
     let query = query.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
     let query = query.strip_prefix('.').unwrap_or(query);
@@ -84,7 +76,6 @@ fn is_amount(query: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
-    Model,
     Insert(String),
     /// A command that takes no argument, which enter sends and tab only writes.
     Run(String),
@@ -113,6 +104,8 @@ pub struct MenuContext {
     pub folder: String,
     /// Whether the agent takes the user's choice of model, which `/model` needs.
     pub chooses: bool,
+    /// A thread shown, which `/rename` needs.
+    pub renames: bool,
     /// A conversation to compact and nothing running or asking, which `/compact` needs.
     pub compacts: bool,
     /// A thread a side chat can be started beside, which `/side` and `/btw` need.
@@ -120,7 +113,7 @@ pub struct MenuContext {
 }
 
 impl MenuContext {
-    fn folder_at(&self) -> FolderAt {
+    pub fn folder_at(&self) -> FolderAt {
         FolderAt { machine: self.machine, folder: self.folder.clone() }
     }
 }
@@ -140,7 +133,6 @@ pub enum MenuKeyOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
     Edit,
-    ChooseModel,
     Send,
 }
 
@@ -268,89 +260,40 @@ impl Menu {
 
     fn worked_out(&self, offered: Option<&CommandList>) -> Vec<Entry> {
         let Some(open) = &self.open else { return Vec::new() };
-        let (commands, skills) = match offered {
-            Some(CommandList::Listed { commands, skills }) => (&commands[..], &skills[..]),
-            _ => (&[][..], &[][..]),
+        let skills = match offered {
+            Some(CommandList::Listed { skills, .. }) => &skills[..],
+            _ => &[][..],
         };
         match open.kind {
-            Kind::Command => self.commands_matching(open, commands, skills),
+            Kind::Command => self.commands_matching(open, offered),
             Kind::Skill => skills_matching(skills, &open.query),
             Kind::Path => self.paths(),
         }
     }
 
-    /// A provider's command runs only where it starts the message, so commands are offered only there.
-    fn commands_matching(&self, open: &Trigger, commands: &[Command], skills: &[Skill]) -> Vec<Entry> {
-        let mut ranked: Vec<(u32, String, Entry)> = Vec::new();
+    /// Lithium's commands are read from the first word of the message sent, so they are offered only there.
+    /// Lithium's commands act only where they start the message, so the menu opens only there.
+    fn commands_matching(&self, open: &Trigger, offered: Option<&CommandList>) -> Vec<Entry> {
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
-        let mut offer = |order: usize, kind: u8, name: &str, entry: Entry, score: Option<u32>| {
-            if let Some(score) = if query.is_empty() { Some(0) } else { score } {
-                // With nothing typed, entries keep their order.
-                let tie = if query.is_empty() { format!("{order:08}") } else { format!("{kind}\0{name}") };
-                ranked.push((score, tie, entry));
-            }
-        };
-        let command_score = |name: &str, description: &str| {
-            let name = matching(&name.to_lowercase(), &query, [0, 2, 4, 6], Some(100), &['-', '_', '/']);
-            let description =
-                matching(&description.to_lowercase(), &query, [20, 22, 24, 26], None, &[' ', '-', '_', '/']);
-            name.into_iter().chain(description).min()
-        };
-        let mut own = Vec::new();
-        if self.context.chooses {
-            own.push((MODEL.0, MODEL.1, Action::Model));
-        }
-        if open.start == 0 && self.context.side_chats {
-            own.extend(SIDE_CHAT.map(|(name, description)| (name, description, Action::Insert(format!("/{name} ")))));
-        }
-        // Left out: a provider's command named as one of Lithium's own, which does that job through the daemon, and one
-        // named as a skill, which Claude lists as a command too.
-        let hidden: HashSet<String> = own
-            .iter()
-            .map(|(name, ..)| (*name).to_owned())
-            .chain(skills.iter().map(|skill| skill.name.to_lowercase()))
-            .collect();
-        let mut order = 0;
-        for (name, description, action) in own {
-            order += 1;
-            let entry = Entry { label: format!("/{name}"), description: description.to_owned(), action };
-            offer(order, 0, name, entry, command_score(name, description));
-        }
-        if open.start == 0 {
-            for command in commands {
-                if hidden.contains(&command.name.to_lowercase()) || command.name == "compact" && !self.context.compacts
-                {
-                    continue;
-                }
-                order += 1;
-                let description = command.description.clone().or_else(|| command.hint.clone());
-                let description = description.unwrap_or_else(|| "Run provider command".to_owned());
-                let score = command_score(&command.name, &description);
-                let action = if takes_argument(command) {
-                    Action::Insert(format!("/{} ", command.name))
-                } else {
-                    Action::Run(format!("/{}", command.name))
-                };
-                let entry = Entry { label: format!("/{}", command.name), description, action };
-                offer(order, 1, &command.name, entry, score);
-            }
-        }
-        for skill in skills {
-            order += 1;
-            let score = match query.as_str() {
-                "skill" => Some(0),
-                query => {
-                    let named = query.strip_prefix("skill:").unwrap_or(query);
-                    let score = if named.is_empty() { Some(0) } else { skill_score(skill, named) };
-                    score.or_else(|| "skill".starts_with(query).then_some(u32::MAX))
-                }
+        let mut ranked: Vec<(u32, usize, Entry)> = Vec::new();
+        for (order, own) in slash::OWN.iter().filter(|own| own.offered(&self.context, offered)).enumerate() {
+            // By name alone, since enter runs what matches: a provider's name such as `context` must not find
+            // `compact` by its description.
+            let score = match query.is_empty() {
+                true => Some(0),
+                false => matching(own.name, &query, [0, 2, 4, 6], Some(100), &['-', '_', '/']),
             };
-            let action = Action::Insert(format!("${} ", skill.name));
-            let description = skill.description.clone().unwrap_or_default();
-            let entry = Entry { label: format!("/skill:{}", skill.name), description, action };
-            offer(order, 2, &skill.name, entry, score);
+            let action = if own.argument {
+                Action::Insert(format!("/{} ", own.name))
+            } else {
+                Action::Run(format!("/{}", own.name))
+            };
+            let entry = Entry { label: format!("/{}", own.name), description: own.description.to_owned(), action };
+            if let Some(score) = score {
+                ranked.push((score, order, entry));
+            }
         }
-        ranked.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        ranked.sort_by_key(|(score, order, _)| (*score, *order));
         ranked.into_iter().map(|(_, _, entry)| entry).collect()
     }
 
@@ -400,7 +343,7 @@ impl Menu {
             return one_line(app, reason);
         }
         match kind {
-            Some(Kind::Skill) => "No skills found. Try / to browse provider commands.",
+            Some(Kind::Skill) => "No skills found. Try / to browse commands.",
             Some(Kind::Path) => "No matching files or folders.",
             _ => "No matching command.",
         }
@@ -443,7 +386,6 @@ impl Menu {
         }
         let entry = self.entries[self.mark()].clone();
         let (replacement, then) = match entry.action {
-            Action::Model => (String::new(), Then::ChooseModel),
             Action::Insert(replacement) => (replacement, Then::Edit),
             Action::Run(command) if key.matches("enter") => (command, Then::Send),
             Action::Run(command) => (format!("{command} "), Then::Edit),
