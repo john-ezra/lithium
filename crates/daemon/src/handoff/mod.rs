@@ -5,7 +5,7 @@
 //! A side chat is also given a note, T3 Code's too, that says what it is and what the thread beside it has done since.
 
 use crate::thread::ForkPoint;
-use lithium_protocol::{Item, ItemKind, ThreadId};
+use lithium_protocol::{Item, ItemKind, ThreadId, since_cleared};
 
 /// T3 Code's default allowance, 16,000 tokens at four bytes each, which is also its ceiling for history it imports.
 const BUDGET: usize = 64_000;
@@ -16,9 +16,10 @@ const COVERAGE: usize = 1_000;
 /// As T3 Code names them.
 const LISTED_OMITTED: usize = 20;
 
-/// The conversation through the turn the fork was made at.
+/// The conversation through the turn the fork was made at, from where it last started afresh, as T3 Code hands off
+/// only what follows its latest context boundary.
 pub(crate) fn history(point: &ForkPoint) -> String {
-    let said: Vec<HandoffItem> = point.items.iter().filter_map(HandoffItem::of).collect();
+    let said: Vec<HandoffItem> = since_cleared(&point.items).iter().filter_map(HandoffItem::of).collect();
     let mut chosen = vec![false; said.len()];
     let mut room = BUDGET - COVERAGE;
     let mut choose = |at: Option<usize>, chosen: &mut Vec<bool>| {

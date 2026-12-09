@@ -56,8 +56,8 @@ pub trait Agent: Send + 'static {
     }
 
     /// Asked only between turns, and only of an agent that [rewinds](Self::rewinds). The next turn follows on from the
-    /// turn before the one `to` opened, or starts the conversation afresh; the thread keeps its first `kept` turns. On
-    /// an error the conversation is as it was.
+    /// turn before the one `to` opened, or starts the conversation afresh; the conversation keeps its first `kept`
+    /// turns, counted from where it last started afresh. On an error the conversation is as it was.
     fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
         Box::pin(std::future::ready(Err(NotRewound::Cannot(CANNOT_REWIND.to_owned()))))
     }

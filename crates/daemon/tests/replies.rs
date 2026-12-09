@@ -75,10 +75,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::FollowTerminal(_) => 57,
         M::Workspace(_) => 58,
         M::Group(_) => 59,
+        M::Clear(_) => 60,
     }
 }
 
-const KINDS: usize = 60;
+const KINDS: usize = 61;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -179,6 +180,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
         request::Workspace {}.into(),
         request::Group {}.into(),
+        request::Clear { thread }.into(),
     ]
 }
 

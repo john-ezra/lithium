@@ -3,14 +3,14 @@
 
 use super::log::{Log, Shown};
 use super::{INTERRUPT_FIRST, INTERRUPTED, Record};
-use crate::agent::{self, FromUser, TurnFailed, TurnOpener, TurnOutcome};
+use crate::agent::{self, Conversation, FromUser, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Item, ItemId, ItemKind,
-    ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
+    ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage, since_cleared,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -143,7 +143,9 @@ impl TurnState {
         message.and_then(|_| setup_failed()).map(|why| TurnOutcome::Failed(TurnFailed(why)))
     }
 
-    pub(super) fn rewindable(&self, log: &Log, message: ItemId) -> Result<(usize, usize), String> {
+    /// The turns the thread keeps, of them those of the agent's conversation since it last started afresh, and the
+    /// turns it has.
+    pub(super) fn rewindable(&self, log: &Log, message: ItemId) -> Result<(usize, usize, usize), String> {
         if self.running() {
             return Err(INTERRUPT_FIRST.to_owned());
         }
@@ -154,7 +156,9 @@ impl TurnState {
         let users = thread.rewind_points().any(|item| item.id == message);
         let kept = thread.turns.iter().position(|turn| *turn == message).filter(|_| users);
         let kept = kept.ok_or_else(|| "That message did not open a turn of this conversation.".to_owned())?;
-        Ok((kept, thread.turns.len()))
+        let conversed: HashSet<ItemId> = since_cleared(&thread.items).iter().map(|item| item.id).collect();
+        let before = thread.turns.iter().filter(|turn| !conversed.contains(turn)).count();
+        Ok((kept, kept - before, thread.turns.len()))
     }
 
     /// Tells the agent of the tasks that ended since it was last told, as a message that waits. False where none did.
@@ -556,7 +560,7 @@ impl TurnRecord {
         self.0.peek().log.thread().turns.len()
     }
 
-    pub(super) fn rewindable(&self, message: ItemId) -> Result<(usize, usize), String> {
+    pub(super) fn rewindable(&self, message: ItemId) -> Result<(usize, usize, usize), String> {
         let state = self.0.lock();
         state.turn.rewindable(&state.log, message)
     }
@@ -569,5 +573,25 @@ impl TurnRecord {
 
     pub(super) fn reforked(&self) -> Option<Box<dyn agent::Agent>> {
         super::fork::reforked(&self.0)
+    }
+
+    /// An agent of the thread's on a conversation of its own with nothing in it; `None` for one never made again.
+    pub(super) fn fresh(&self) -> Option<Box<dyn agent::Agent>> {
+        Some((self.0.remake.as_ref()?)(Conversation::New))
+    }
+
+    /// Where the thread shows its conversation started afresh. Only once the file has it, since a daemon that came back
+    /// without it would carry the conversation before on. What the agent kept, and where its conversation stood as
+    /// each turn ended, were of that conversation, and go. The error is in words for the user.
+    pub(super) fn cleared(&self) -> Result<At, String> {
+        let state = &mut *self.0.lock();
+        let item = state.log.next_id();
+        if let Err(failure) = state.log.publish_whole(ThreadEvent::Cleared { item, at: None }) {
+            let why = String::from(failure);
+            return Err(format!("This conversation cannot be saved now, so its session was not cleared: {why}."));
+        }
+        state.log.forget_kept();
+        state.turn.marks.clear();
+        Ok(state.log.at())
     }
 }

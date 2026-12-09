@@ -58,6 +58,7 @@ impl ThreadChange {
             | ThreadEvent::Unarchived
             | ThreadEvent::ProjectChanged { .. }
             | ThreadEvent::Woke { .. }
+            | ThreadEvent::Cleared { .. }
             | ThreadEvent::TurnCompleted { .. }
             | ThreadEvent::ItemStarted { .. }
             | ThreadEvent::Asked { .. }

@@ -126,7 +126,7 @@ fn forget(starting: &mut HashMap<SendId, Arc<PendingStart>>, send_id: SendId, un
     }
 }
 
-/// Makes a fork's agent again, as [`Forks::carry_on_from`](crate::thread::Forks::carry_on_from) says, in the fork's folder.
+/// Makes a thread's agent again, as [`Thread::start_with`] says, in the thread's folder.
 fn remaking(constructor: Constructor, folder: &str) -> Remake {
     let folder = PathBuf::from(folder);
     Box::new(move |conversation| constructor(&folder, conversation))
@@ -206,6 +206,7 @@ impl ServedThread {
     fn taken_up(
         mut stored: StoredThread,
         agent: Box<dyn Agent>,
+        remake: Option<Remake>,
         chooses: bool,
         account: Account,
         serving: ThreadServices<'_>,
@@ -223,6 +224,7 @@ impl ServedThread {
             stored,
             store.clone(),
             agent,
+            remake,
             list.clone(),
             account,
             captures,
@@ -276,25 +278,32 @@ impl Daemon {
             let forked = stored.thread.forked_from.as_ref().and_then(|from| {
                 threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.fork().point_of(from))
             });
-            // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked.
+            // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked, until its
+            // conversation is cleared, after which it has none but what it kept since.
+            let cleared = stored.thread.items.iter().any(|item| item.kind == ItemKind::Cleared);
             let conversation = match (stored.kept.clone(), &forked) {
-                (kept, Some(point)) if kept.is_none() || stored.thread.turns.is_empty() => point.conversation(),
+                (kept, Some(point)) if !cleared && (kept.is_none() || stored.thread.turns.is_empty()) => {
+                    point.conversation()
+                }
                 (kept, _) => Conversation::kept(kept),
             };
             // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
-            let agent: Box<dyn Agent> = match stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-                true => Box::new(Relay::default()),
-                false => constructor(Path::new(&stored.thread.folder), conversation),
-            };
+            let (agent, remake): (Box<dyn Agent>, _) =
+                match stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+                    true => (Box::new(Relay::default()), None),
+                    false => {
+                        let remake = remaking(constructor.clone(), &stored.thread.folder);
+                        (remake(conversation), Some(remake))
+                    }
+                };
             let chooses = agents.chooses(&stored.thread.agent);
             let account = accounts.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
             let serving =
                 ThreadServices { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
-            let folder = stored.thread.folder.clone();
-            let served = ServedThread::taken_up(stored, agent, chooses, account, serving, false);
+            let served = ServedThread::taken_up(stored, agent, remake, chooses, account, serving, false);
             if let Some(point) = &forked {
-                served.thread.fork().carry_on_from(point, remaking(constructor.clone(), &folder));
+                served.thread.fork().carry_on_from(point);
             }
             threads.insert(id, served);
         }
@@ -451,7 +460,8 @@ impl Daemon {
         origin.project = Some(project);
         let (store, name) = (self.store.clone(), agent.to_owned());
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
-        let agent = constructor(Path::new(&path), Conversation::New);
+        let remake = remaking(constructor, &path);
+        let agent = remake(Conversation::New);
         let created = tokio::task::spawn_blocking(move || store.create(&name, &path, &origin, send_id)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
@@ -473,7 +483,8 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
+        let served =
+            ServedThread::taken_up(stored, agent, Some(remake), chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
@@ -505,8 +516,8 @@ impl Daemon {
         let (chooses, launching) = (self.agents.chooses(&point.agent), self.agents.launching(&point.agent));
         let (folder, mut origin, _) = self.place(point.folder.clone(), None).await?;
         origin.project = Some(point.project);
-        let agent = constructor(Path::new(&folder), point.conversation());
         let remake = remaking(constructor, &folder);
+        let agent = remake(point.conversation());
         let (store, name, from, first) =
             (self.store.clone(), point.agent.clone(), point.from.clone(), point.first_item());
         let created =
@@ -520,8 +531,8 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), false);
-        served.thread.fork().carry_on_from(&point, remake);
+        let served = ServedThread::taken_up(stored, agent, Some(remake), chooses, account, self.serving(), false);
+        served.thread.fork().carry_on_from(&point);
         if let Some(selection) = point.selection.take() {
             served.thread.select(selection);
         }
@@ -566,8 +577,11 @@ impl Daemon {
         let Some(constructor) = self.agents.constructor(&task.agent) else {
             return Err(format!("this daemon has no agent named \"{}\"", task.agent));
         };
-        self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), Conversation::New))
-            .await
+        let agent = |folder: &str| {
+            let remake = remaking(constructor, folder);
+            (remake(Conversation::New), Some(remake))
+        };
+        self.make_child(parent, task, worktree, prompt, agent).await
     }
 
     pub(crate) async fn start_subagent(
@@ -577,7 +591,7 @@ impl Daemon {
         prompt: String,
         relay: Relay,
     ) -> Result<Arc<Thread>, String> {
-        let made = self.make_child(parent, task, None, prompt, move |_| Box::new(relay)).await?;
+        let made = self.make_child(parent, task, None, prompt, move |_| (Box::new(relay), None)).await?;
         made.ok_or_else(|| "the task was stopped before its child thread started".to_owned())
     }
 
@@ -587,7 +601,7 @@ impl Daemon {
         task: &Task,
         worktree: Option<&NewWorktree>,
         prompt: String,
-        agent: impl FnOnce(&str) -> Box<dyn Agent>,
+        agent: impl FnOnce(&str) -> (Box<dyn Agent>, Option<Remake>),
     ) -> Result<Option<Arc<Thread>>, String> {
         let (chooses, launching) = (self.agents.chooses(&task.agent), self.agents.launching(&task.agent));
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
@@ -600,7 +614,7 @@ impl Daemon {
             self.unplaced(made, String::new()).await;
             return Ok(None);
         }
-        let agent = agent(&folder);
+        let (agent, remake) = agent(&folder);
         let first = ThreadEvent::MessageWaiting {
             item: ItemId(0),
             text: prompt,
@@ -624,7 +638,7 @@ impl Daemon {
         };
         let mut threads = self.lock();
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
+        let served = ServedThread::taken_up(stored, agent, remake, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -811,6 +825,10 @@ impl Daemon {
         let served = threads.get(&id)?;
         served.head.read();
         Some(served.thread.clone())
+    }
+
+    pub(crate) fn clear(&self, id: ThreadId) -> Result<impl Future<Output = Result<At, String>> + use<>, String> {
+        self.thread(id).ok_or_else(|| no_such_thread(id))?.clear()
     }
 
     pub(crate) fn rewind(

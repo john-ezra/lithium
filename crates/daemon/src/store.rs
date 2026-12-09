@@ -819,7 +819,8 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::Questioned { item, .. }
                 | ThreadEvent::Woke { item, .. }
                 | ThreadEvent::MessageWaiting { item, .. }
-                | ThreadEvent::WakeWaiting { item, .. },
+                | ThreadEvent::WakeWaiting { item, .. }
+                | ThreadEvent::Cleared { item, .. },
             ) if item.0 > MAX_ID => {
                 return Err(format!(
                     "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
@@ -833,9 +834,14 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::Questioned { item, .. }
                 | ThreadEvent::Woke { item, .. }
                 | ThreadEvent::MessageWaiting { item, .. }
-                | ThreadEvent::WakeWaiting { item, .. }),
+                | ThreadEvent::WakeWaiting { item, .. }
+                | ThreadEvent::Cleared { item, .. }),
             ) => {
                 next_item = next_item.max(item.0 + 1);
+                // What the agent kept before is of the conversation a clear ended.
+                if let ThreadEvent::Cleared { .. } = event {
+                    kept = None;
+                }
                 thread.apply(event);
             }
             Change::Thread(event) => {

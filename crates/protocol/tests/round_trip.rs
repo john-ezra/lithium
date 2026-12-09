@@ -207,6 +207,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Compaction,
             ItemKind::Todos,
             ItemKind::Setup,
+            ItemKind::Cleared,
         ]
         .into_iter()
         .zip(0..)
@@ -789,6 +790,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Delete(request::Delete { thread, remove_worktree: true }));
     round_trip(&ClientMessage::Rewind(request::Rewind { thread, message: item, files: false }));
     round_trip(&ClientMessage::Rewind(request::Rewind { thread, message: item, files: true }));
+    round_trip(&ClientMessage::Clear(request::Clear { thread }));
     reply_round_trip(Deleted { not_removed: None });
     reply_round_trip(Deleted { not_removed: Some(text.clone()) });
     round_trip(&ClientMessage::Worktree(request::Worktree { thread }));
@@ -829,6 +831,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
         ThreadEvent::Rewound { message: item },
+        ThreadEvent::Cleared { item, at: None },
         ThreadEvent::WaitingMoved { item, before: Some(ItemId(2)) },
         ThreadEvent::WaitingMoved { item, before: None },
         ThreadEvent::Seen { turn: Some(item) },

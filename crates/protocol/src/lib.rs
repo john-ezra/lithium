@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 97;
+pub const PROTOCOL_VERSION: u32 = 98;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +203,7 @@ requests! {
         Answer => (),
         Delete => Deleted,
         Rewind => (),
+        Clear => (),
         Reply => (),
         Seen => (),
         MarkUnread => (),
@@ -951,6 +952,13 @@ pub enum ThreadEvent {
     Rewound {
         message: ItemId,
     },
+    /// The agent's conversation starts afresh, as [`request::Clear`] asks: the [`ItemKind::Cleared`] `item` joins the
+    /// conversation complete, outside any turn, and the context said before is no longer the agent's.
+    Cleared {
+        item: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
     IssueLinked {
         link: IssueLink,
     },
@@ -1042,6 +1050,7 @@ impl ThreadEvent {
             Self::TurnStarted { at, .. }
             | Self::Woke { at, .. }
             | Self::Steered { at, .. }
+            | Self::Cleared { at, .. }
             | Self::ItemStarted { at, .. }
             | Self::Asked { at, .. }
             | Self::Questioned { at, .. }
@@ -2027,12 +2036,21 @@ pub enum ItemKind {
     /// action's name and its input the command. It joins the conversation open, outside any turn, and ends complete
     /// where the command succeeded; its attachments are what the command printed and, where it failed, why.
     Setup,
+    /// Where the agent's conversation started afresh, as [`ThreadEvent::Cleared`] says: the agent knows nothing of the
+    /// items before it. Its text is empty.
+    Cleared,
 }
 
 impl ItemKind {
     pub fn asks_the_user(self) -> bool {
         matches!(self, ItemKind::PermissionRequest | ItemKind::Question)
     }
+}
+
+/// Those of `items` that the agent's conversation holds: all after the last [`ItemKind::Cleared`], or all where none is.
+pub fn since_cleared(items: &[Item]) -> &[Item] {
+    let start = items.iter().rposition(|item| item.kind == ItemKind::Cleared).map_or(0, |at| at + 1);
+    &items[start..]
 }
 
 /// The line a thread is titled by where its first message titles it. Its own opening line is itself.
@@ -2152,6 +2170,10 @@ impl Thread {
                 }
             }
             ThreadEvent::PullRequestFound { found } => self.branch_pull_request = found.as_deref().cloned(),
+            ThreadEvent::Cleared { item, at } => {
+                self.items.push(Item::new(*item, ItemKind::Cleared, String::new(), ItemState::Complete, *at));
+                self.context = None;
+            }
             ThreadEvent::Woke { item, text, at } => {
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
