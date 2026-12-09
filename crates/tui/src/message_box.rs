@@ -642,7 +642,7 @@ mod tests {
             app.type_text(project);
             app.press("enter");
         };
-        app.type_text("/");
+        app.type_text("$");
         app.proxy().send(listing(PROJECT, "alpha")).unwrap();
         settled(&app);
         move_to("elsewhere");
@@ -652,7 +652,7 @@ mod tests {
         app.press("tab");
         let back = settled(&app);
 
-        assert!(elsewhere.contains("/skill:beta") && !elsewhere.contains("alpha"), "{elsewhere}");
+        assert!(elsewhere.contains("beta") && !elsewhere.contains("alpha"), "{elsewhere}");
         assert_eq!(boxed(&back).lines().next().map(str::trim), Some("$alpha"), "{back}");
         let asked: Vec<_> = sent
             .borrow()

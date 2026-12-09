@@ -35,13 +35,15 @@ struct Trigger {
 }
 
 impl Trigger {
-    /// A `/` word that holds another `/` or `\` is a path, and a `$` word that is an amount of money opens nothing.
+    /// A `/` word opens only where it starts the message, and one that holds another `/` or `\` is a path; a `$` word that
+    /// is an amount of money opens nothing.
     fn at(text: &str, cursor: usize) -> Option<Self> {
         let cursor = cursor.min(text.len());
         let space = text[..cursor].char_indices().rev().find(|(_, character)| character.is_whitespace());
         let start = space.map_or(0, |(at, space)| at + space.len_utf8());
         let word = &text[start..cursor];
         let kind = match word.chars().next()? {
+            '/' if !text[..start].trim().is_empty() => return None,
             '/' => {
                 let to = text[cursor..].find(char::is_whitespace).map_or(text.len(), |at| cursor + at);
                 if text[start + 1..to].contains(['/', '\\']) {
@@ -263,54 +265,37 @@ impl Menu {
             _ => &[][..],
         };
         match open.kind {
-            Kind::Command => self.commands_matching(open, offered, skills),
+            Kind::Command => self.commands_matching(open, offered),
             Kind::Skill => skills_matching(skills, &open.query),
             Kind::Path => self.paths(),
         }
     }
 
     /// Lithium's commands are read from the first word of the message sent, so they are offered only there.
-    fn commands_matching(&self, open: &Trigger, offered: Option<&CommandList>, skills: &[Skill]) -> Vec<Entry> {
-        let mut ranked: Vec<(u32, String, Entry)> = Vec::new();
+    /// Lithium's commands act only where they start the message, so the menu opens only there.
+    fn commands_matching(&self, open: &Trigger, offered: Option<&CommandList>) -> Vec<Entry> {
         let query = open.query.trim().trim_start_matches('/').to_lowercase();
-        let mut offer = |order: usize, kind: u8, name: &str, entry: Entry, score: Option<u32>| {
-            if let Some(score) = if query.is_empty() { Some(0) } else { score } {
-                // With nothing typed, entries keep their order.
-                let tie = if query.is_empty() { format!("{order:08}") } else { format!("{kind}\0{name}") };
-                ranked.push((score, tie, entry));
-            }
-        };
-        let mut order = 0;
-        let own = slash::OWN.iter().filter(|own| open.start == 0 && own.offered(&self.context, offered));
-        for own in own {
-            order += 1;
-            let name = matching(own.name, &query, [0, 2, 4, 6], Some(100), &['-', '_', '/']);
-            let description =
-                matching(&own.description.to_lowercase(), &query, [20, 22, 24, 26], None, &[' ', '-', '_', '/']);
+        let mut ranked: Vec<(u32, usize, Entry)> = Vec::new();
+        for (order, own) in slash::OWN.iter().filter(|own| own.offered(&self.context, offered)).enumerate() {
+            let score = if query.is_empty() {
+                Some(0)
+            } else {
+                let name = matching(own.name, &query, [0, 2, 4, 6], Some(100), &['-', '_', '/']);
+                let description =
+                    matching(&own.description.to_lowercase(), &query, [20, 22, 24, 26], None, &[' ', '-', '_', '/']);
+                name.into_iter().chain(description).min()
+            };
             let action = if own.argument {
                 Action::Insert(format!("/{} ", own.name))
             } else {
                 Action::Run(format!("/{}", own.name))
             };
             let entry = Entry { label: format!("/{}", own.name), description: own.description.to_owned(), action };
-            offer(order, 0, own.name, entry, name.into_iter().chain(description).min());
+            if let Some(score) = score {
+                ranked.push((score, order, entry));
+            }
         }
-        for skill in skills {
-            order += 1;
-            let score = match query.as_str() {
-                "skill" => Some(0),
-                query => {
-                    let named = query.strip_prefix("skill:").unwrap_or(query);
-                    let score = if named.is_empty() { Some(0) } else { skill_score(skill, named) };
-                    score.or_else(|| "skill".starts_with(query).then_some(u32::MAX))
-                }
-            };
-            let action = Action::Insert(format!("${} ", skill.name));
-            let description = skill.description.clone().unwrap_or_default();
-            let entry = Entry { label: format!("/skill:{}", skill.name), description, action };
-            offer(order, 1, &skill.name, entry, score);
-        }
-        ranked.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        ranked.sort_by_key(|(score, order, _)| (*score, *order));
         ranked.into_iter().map(|(_, _, entry)| entry).collect()
     }
 

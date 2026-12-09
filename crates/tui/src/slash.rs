@@ -1,5 +1,5 @@
-//! Lithium's own slash commands, which mean the same in every thread whatever its agent. The menu offers them and the
-//! agent's skills, and nothing else the agent lists; a command the agent lists that is neither is not sent.
+//! Lithium's own slash commands, which mean the same in every thread whatever its agent. The `/` menu offers them alone,
+//! and the `$` menu the agent's skills; a command the agent lists that is neither is not sent.
 
 use crate::keys::Command;
 use crate::menu::MenuContext;
