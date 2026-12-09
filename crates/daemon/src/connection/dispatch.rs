@@ -273,17 +273,6 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let rewinding = daemon.rewind(thread, message, files);
                 Replying::read(reply, async move { done_at(rewinding.await.map_err(Failure::refused)) })
             }
-            ClientMessage::Clear(asked) => {
-                let reply = asked.replier(request);
-                // Asked of the thread now, before any later request of the connection's, so that a message sent after
-                // it is answered in the conversation it starts.
-                match daemon.clear(asked.thread) {
-                    Ok(clearing) => {
-                        Replying::read(reply, async move { done_at(clearing.await.map_err(Failure::refused)) })
-                    }
-                    Err(refused) => Replying::Now(reply.reply(done_at(Err(Failure::refused(refused))))),
-                }
-            }
             ClientMessage::Worktree(asked) => {
                 let (reply, removable) = (asked.replier(request), daemon.removable(asked.thread));
                 Replying::read(reply, async move { Ok(removable.await) })

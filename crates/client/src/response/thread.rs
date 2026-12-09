@@ -16,8 +16,6 @@ pub enum ThreadResponse {
     Rewound,
     /// The daemon did not rewind the thread, for this reason, and nothing of it changed.
     NotRewound(String),
-    /// The thread shows its agent's conversation started afresh.
-    Cleared,
     Retitled(RetitleOutcome),
 }
 

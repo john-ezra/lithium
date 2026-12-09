@@ -250,12 +250,6 @@ impl Log {
         self.kept = Some(kept.to_owned());
     }
 
-    /// For the agent alone, never told: what it last kept is of a conversation it no longer has. The file says so with
-    /// the change that ended that conversation.
-    pub(super) fn forget_kept(&mut self) {
-        self.kept = None;
-    }
-
     /// Of the changes told so far, the last of which a follower that follows now has seen.
     pub(super) fn count(&self) -> u64 {
         self.count
