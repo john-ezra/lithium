@@ -12,7 +12,7 @@ use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{ItemId, Since};
+use lithium_client::data::{Item, ItemId, ItemKind, ItemState, Since, Thread, ThreadId};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -20,9 +20,49 @@ use lithium_client::response::git::GitResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use std::iter;
 
 /// Three to write in, inside its border.
 const WRITING_ROWS: u16 = 5;
+
+/// The turns that have ended, each by the item that opened it, oldest first.
+fn ended_turns(thread: &Thread) -> impl Iterator<Item = ItemId> {
+    thread.turns.iter().copied().filter(|turn| Some(*turn) != thread.running_turn)
+}
+
+/// What last may have changed the thread's files, as T3 Code's workspace mutation id: the call that ended last, since
+/// any call may change files without saying which, and the turns ended, since each end makes a checkpoint and a rewind
+/// takes turns away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mutation {
+    call: Option<ItemId>,
+    turns: usize,
+}
+
+impl Mutation {
+    fn of(thread: &Thread) -> Self {
+        let ran = |item: &&Item| matches!(item.kind, ItemKind::ToolCall | ItemKind::Setup);
+        let ended = thread.items.iter().rev().filter(ran).find(|item| item.state != ItemState::Open);
+        Self { call: ended.map(|item| item.id), turns: ended_turns(thread).count() }
+    }
+
+    /// Of the thread, then of each thread at work under it in its folder, a subagent's among them, whose calls change
+    /// the same files. T3 Code waits for a subagent to end, which leaves a long one's edits unseen until then.
+    fn under(model: &Model, at: ThreadAt) -> Option<Vec<(ThreadId, Self)>> {
+        let thread = model.thread(at)?;
+        let under = model.delegated(at).into_iter().filter_map(|child| {
+            let held = model.thread(ThreadAt::new(at.machine, child))?;
+            (held.folder == thread.folder).then(|| (child, Self::of(&held)))
+        });
+        Some(iter::once((at.id, Self::of(&thread))).chain(under).collect())
+    }
+}
+
+struct Asked {
+    ticket: Ticket,
+    /// What shows stays until the answer takes its place.
+    quietly: bool,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChangesRequest {
@@ -48,7 +88,9 @@ pub struct Changes {
     turns: Vec<ItemId>,
     turn: Option<ItemId>,
     /// The latest read.
-    asked: Option<Ticket>,
+    asked: Option<Asked>,
+    /// As the thread and those under it stood when its changes were last asked for.
+    read_at: Option<Vec<(ThreadId, Mutation)>>,
     room: Room,
 }
 
@@ -87,6 +129,7 @@ impl Changes {
             turns: Vec::new(),
             turn: None,
             asked: None,
+            read_at: None,
             room: room.clone(),
         }
     }
@@ -108,6 +151,11 @@ impl Changes {
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
         self.diff.unanswered(app, why);
+    }
+
+    /// While lines are marked or a comment is written the change holds still, so that both stay on their lines.
+    fn holds_still(&self) -> bool {
+        self.writes() || self.diff.marking()
     }
 
     /// Whether a comment is written where it can be seen, which a pane not shown is not.
@@ -312,7 +360,7 @@ impl CompanionPane for Changes {
 
     fn engaged(&mut self, app: &App, around: &mut PaneSurroundings) {
         if let Some(thread) = around.model().shown() {
-            self.read(app, thread, around);
+            self.read(app, thread, false, around);
         }
     }
 
@@ -323,7 +371,7 @@ impl CompanionPane for Changes {
             Some(ChangesRequest::Read) => {
                 let model = around.model();
                 if let Some(thread) = model.shown().filter(|_| model.reachable()) {
-                    self.read(app, thread, around);
+                    self.read(app, thread, false, around);
                 }
             }
             // The thread shown is the one whose changes show.
@@ -355,7 +403,7 @@ impl CompanionPane for Changes {
     fn released(&mut self, around: &mut PaneSurroundings) {
         self.stop_writing();
         if let Some(asked) = self.asked.take() {
-            around.stop_hearing(asked);
+            around.stop_hearing(asked.ticket);
         }
     }
 
@@ -369,34 +417,69 @@ impl CompanionPane for Changes {
 }
 
 impl Feature for Changes {
+    /// As T3 Code reads the changes again once something that may have changed the thread's files has ended. A turn's
+    /// own changes lie between its checkpoints, and so stay as read. One read waits for the last, so that through a run
+    /// of edits each is answered and none overtaken by the next.
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let model = cx.model();
+        let Some(thread) = self.thread.filter(|thread| model.shown() == Some(*thread) && model.reachable()) else {
+            return false;
+        };
+        if self.asked.is_some() || self.turn.is_some() || self.holds_still() {
+            return false;
+        }
+        let now = Mutation::under(&model, thread);
+        if now.is_some() && now != self.read_at {
+            self.read(app, thread, true, cx);
+        }
+        false
+    }
+
     /// Only the latest read's answer is taken.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, _: &mut dyn Context) {
-        if self.asked.take_if(|asked| *asked == ticket).is_none() {
-            return;
-        }
+        let Some(asked) = self.asked.take_if(|asked| asked.ticket == ticket) else { return };
         let said = match answer {
             Answer::Response(Response::Git(GitResponse::Diff(said))) => said,
             Answer::Response(_) => return,
-            Answer::Dropped => return self.unanswered(app, DROPPED),
+            Answer::Dropped => {
+                // What shows stays, and is read again once the link is back.
+                if asked.quietly {
+                    self.read_at = None;
+                }
+                return self.unanswered(app, DROPPED);
+            }
         };
+        if asked.quietly {
+            // Lines marked since it was asked stay under their mark, and the changes are read once they are let go.
+            if self.holds_still() {
+                self.read_at = None;
+                return;
+            }
+            self.diff.read(true);
+        }
         self.diff.answered(app, said.as_ref().map_err(String::as_str));
     }
 }
 
 impl Changes {
-    fn read(&mut self, app: &App, thread: ThreadAt, cx: &mut dyn Context) {
-        let turns = match cx.model().thread(thread) {
-            Some(shown) => shown.turns.iter().copied().filter(|turn| Some(*turn) != shown.running_turn).collect(),
-            None => Vec::new(),
+    /// `quietly` for the changes of the thread shown since it started, read again as they show.
+    fn read(&mut self, app: &App, thread: ThreadAt, quietly: bool, cx: &mut dyn Context) {
+        let model = cx.model();
+        self.read_at = Mutation::under(&model, thread);
+        let turns = model.thread(thread).map(|shown| ended_turns(&shown).collect()).unwrap_or_default();
+        let turn = if quietly {
+            self.turns = turns;
+            None
+        } else {
+            self.reading(thread, turns)
         };
-        let turn = self.reading(thread, turns);
         // The daemon answers only the latest, so an earlier read is no longer waited on.
         if let Some(replaced) = self.asked.take() {
-            cx.stop_hearing(replaced);
+            cx.stop_hearing(replaced.ticket);
         }
-        self.asked = cx.daemons().diff_thread(thread, turn).ok();
-        match self.asked {
-            Some(ticket) => cx.hear(ticket),
+        self.asked = cx.daemons().diff_thread(thread, turn).ok().map(|ticket| Asked { ticket, quietly });
+        match &self.asked {
+            Some(asked) => cx.hear(asked.ticket),
             None => self.unanswered(app, DROPPED),
         }
     }
@@ -585,6 +668,50 @@ mod tests {
         assert!(lost.contains("dropped before it answered"), "{lost}");
         assert_eq!(sent_while_down, 1);
         assert!(matches!(sent.borrow().last(), Some(ClientMessage::Diff(request::Diff { thread: THREAD, .. }))));
+    }
+
+    fn call(item: u64, ended: bool) -> ThreadSaid {
+        use lithium_protocol::{ItemKind, ThreadEvent};
+        let (item, at) = (ItemId(item), None);
+        event(match ended {
+            false => ThreadEvent::ItemStarted { item, kind: ItemKind::ToolCall, text: "Edit notes.txt".to_owned(), at },
+            true => ThreadEvent::ItemCompleted { item, at },
+        })
+    }
+
+    fn with_a_new_file() -> Diff {
+        let mut more = changed();
+        more.files.insert(0, file("a-new-file.txt", Change::Untracked, Some((1, 0)), hunks("@@ -0,0 +1 @@\n+new\n")));
+        more
+    }
+
+    #[test]
+    fn the_changes_follow_the_agents_calls_as_they_end_and_show_until_the_answer_takes_their_place() {
+        let (app, _) = shown(COVERED, 24, Ok(changed()));
+        app.press("tab");
+        app.proxy().send(call(40, false)).unwrap();
+        app.proxy().send(call(40, true)).unwrap();
+        let waiting = settled(&app);
+        let answered = answer(&app, Ok(with_a_new_file()));
+
+        assert!(waiting.contains("› ? notes.txt") && !waiting.contains("Reading"), "{waiting}");
+        assert!(answered.contains("a-new-file.txt") && answered.contains("› ? notes.txt"), "{answered}");
+    }
+
+    #[test]
+    fn lines_marked_keep_the_changes_they_were_marked_in_until_they_are_let_go() {
+        let (app, _) = shown(COVERED, 24, Ok(changed()));
+        app.proxy().send(call(40, false)).unwrap();
+        app.proxy().send(call(40, true)).unwrap();
+        settled(&app);
+        app.press("c");
+        let marked = answer(&app, Ok(with_a_new_file()));
+        app.press("escape");
+        settled(&app);
+        let let_go = answer(&app, Ok(with_a_new_file()));
+
+        assert!(!marked.contains("a-new-file.txt"), "{marked}");
+        assert!(let_go.contains("a-new-file.txt"), "{let_go}");
     }
 
     fn five_thousand_lines(files: usize) -> Diff {
