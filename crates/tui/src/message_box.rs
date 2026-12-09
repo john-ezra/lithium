@@ -13,6 +13,7 @@ use crate::menu::{self, Menu, MenuKeyOutcome, Then};
 use crate::page;
 use crate::panes::Companion;
 use crate::recall::{self, Direction};
+use crate::slash::{self, Does, Typed};
 use crate::theme::{self, Themed};
 use lithium_client::comments::MessageContext;
 use lithium_client::daemons::{Daemons, Ticket};
@@ -294,11 +295,15 @@ impl MessageBox {
 
 impl MessageBox {
     /// What the box holds goes to the thread shown as `how` says, or to the new thread, which starts with it. Where the
-    /// box holds an edit of a waiting message, the edit is saved; where nothing, a queue held is resumed; and where a
-    /// side chat command, a side chat starts.
+    /// box holds an edit of a waiting message, the edit is saved; where nothing, a queue held is resumed; and where one
+    /// of Lithium's commands, or one of the agent's that Lithium refuses, nothing is sent.
     pub fn send(&mut self, how: SendMode, cx: &mut dyn Context) {
+        let text = self.text();
+        if self.take_command(&text, cx) {
+            return;
+        }
         let model = cx.model();
-        let (text, draft) = (self.text(), model.draft());
+        let draft = model.draft();
         let editing = draft.edit.is_some();
         let empty = text.trim().is_empty() && (!draft.carries() || editing);
         let rewinding = model.shown().is_some_and(|shown| model.rewinding(shown));
@@ -324,9 +329,6 @@ impl MessageBox {
         if editing {
             return self.end_edit(EditEnd::Saved, cx);
         }
-        if let Some(rest) = side_command(&text).filter(|_| side_chats(&model)) {
-            return self.side_chat(rest, cx);
-        }
         let steer = thread.and_then(|thread| thread.running_turn).filter(|_| how != SendMode::Queued);
         if send_typed(id, &text, steer, cx) {
             self.message.set_text("");
@@ -337,6 +339,40 @@ impl MessageBox {
                 cx.queue(Ask::NewHere);
             }
         }
+    }
+
+    /// Whether the message starts with a command Lithium takes rather than sends, which it then carries out or refuses.
+    /// A refused command stays in the box, to be put right.
+    fn take_command(&mut self, text: &str, cx: &mut dyn Context) -> bool {
+        let typed = typed(text, &cx.model());
+        if !typed.taken() {
+            return false;
+        }
+        cx.queue(Ask::ClearNotes);
+        match typed {
+            Typed::Sent => {}
+            Typed::Refused(name) => cx.note(format!("Lithium has no /{name} command")),
+            Typed::Unavailable(name) => cx.note(format!("/{name} cannot be used here")),
+            Typed::Carried(Does::Rename, "") => cx.note("Name the thread after /rename".to_owned()),
+            Typed::Carried(Does::Rename, title) => {
+                let Some(thread) = cx.model().shown() else { return true };
+                cx.queue(Ask::Rename { thread, title: title.to_owned() });
+                self.hold(String::new(), cx);
+            }
+            Typed::Carried(Does::Choose(command), rest) => {
+                self.hold(rest.to_owned(), cx);
+                cx.queue(Ask::Run(command));
+            }
+            Typed::Carried(Does::SideChat, rest) => self.side_chat(rest, cx),
+        }
+        true
+    }
+
+    /// The box holds `text` in place of what it held, as though typed.
+    fn hold(&mut self, text: String, cx: &mut dyn Context) {
+        let page = cx.model().page();
+        cx.daemons().type_into(page, text);
+        self.show_draft(cx);
     }
 
     /// The edit of a waiting message the box holds ends as `how` says, and the box holds again what it held before.
@@ -549,13 +585,15 @@ fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let (machine, chooses) = (model.on(), model.selection().is_some());
     if model.shown().is_none() {
         let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
-        return Some(menu::MenuContext { machine, agent, folder, chooses, compacts: false, side_chats: false });
+        let (renames, compacts, side_chats) = (false, false, false);
+        return Some(menu::MenuContext { machine, agent, folder, chooses, renames, compacts, side_chats });
     }
     let thread = model.thread_shown()?;
     let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
     let compacts = at_rest && !thread.items.is_empty();
     let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-    Some(menu::MenuContext { machine, agent, folder, chooses, compacts, side_chats: side_chats(model) })
+    let (renames, side_chats) = (true, side_chats(model));
+    Some(menu::MenuContext { machine, agent, folder, chooses, renames, compacts, side_chats })
 }
 
 /// Whether a side chat can start beside the thread shown.
@@ -568,24 +606,24 @@ fn to_start(model: &Model) -> bool {
     model.shown().is_none() && !model.unsent().starting() && !model.unsent().new_thread().folder.is_empty()
 }
 
-/// What follows `/side` or `/btw`, which ask for a side chat.
-pub fn side_command(text: &str) -> Option<&str> {
-    let rest = text.trim_start().strip_prefix('/')?;
-    let (name, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
-    (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw")).then(|| after.trim())
+/// What the message comes to by its first word, as the page stands and with the agent's commands as last told.
+pub fn typed<'t>(text: &'t str, model: &Model) -> Typed<'t> {
+    let context = menu_context(model);
+    let listed = context.as_ref().and_then(|context| model.commands(&context.folder_at(), context.agent.as_deref()?));
+    slash::typed(text, context.as_ref(), listed)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::screen::StartPage;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, Command, CommandList};
+    use lithium_protocol::{ClientMessage, CommandList, Skill};
 
-    /// The quiet fault is a menu that offers another project's commands, so that choosing one sends the agent a command
-    /// its folder does not have. The new thread moves with the menu open, and back, where the library holds the
+    /// The quiet fault is a menu that offers another project's skills, so that choosing one sends the agent a skill its
+    /// folder does not have. The new thread moves with the menu open, and back, where the library holds the
     /// commands already and nothing is asked again.
     #[test]
-    fn a_menu_open_as_the_new_thread_moves_offers_the_commands_of_where_it_moves_to() {
+    fn a_menu_open_as_the_new_thread_moves_offers_the_skills_of_where_it_moves_to() {
         const ELSEWHERE: &str = "/home/someone/elsewhere";
         let (app, sent) =
             starting(80, 24, StartPage::New { agent: Some("test".to_owned()), folder: PROJECT.to_owned() });
@@ -594,10 +632,10 @@ mod tests {
         let (accounts, remembered, threads) = (Vec::new(), Default::default(), Vec::new());
         app.proxy().send(WholeList { agents, choosing: Vec::new(), accounts, remembered, projects, threads }).unwrap();
         let listing = |folder: &'static str, name: &str| {
-            let commands = vec![Command { name: name.to_owned(), description: None, hint: None }];
+            let skills = vec![Skill { name: name.to_owned(), description: None }];
             let asked =
                 move |asked: &ClientMessage| matches!(asked, ClientMessage::Commands(asked) if asked.folder == folder);
-            replying(asked, Ok(CommandList::Listed { commands, skills: Vec::new() }))
+            replying(asked, Ok(CommandList::Listed { commands: Vec::new(), skills }))
         };
         let move_to = |project: &str| {
             app.press("ctrl+alt+k");
@@ -614,8 +652,8 @@ mod tests {
         app.press("tab");
         let back = settled(&app);
 
-        assert!(elsewhere.contains("/beta") && !elsewhere.contains("/alpha"), "{elsewhere}");
-        assert_eq!(boxed(&back).lines().next().map(str::trim), Some("/alpha"), "{back}");
+        assert!(elsewhere.contains("/skill:beta") && !elsewhere.contains("alpha"), "{elsewhere}");
+        assert_eq!(boxed(&back).lines().next().map(str::trim), Some("$alpha"), "{back}");
         let asked: Vec<_> = sent
             .borrow()
             .iter()

@@ -20,6 +20,7 @@ use crate::child::group::{Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
+use crate::skills;
 use crate::tools::{Bridge, Server, ToolToken};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
@@ -45,7 +46,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use translate::{Configurable, Levels, Step, Translator};
+use translate::{Commands, Configurable, Levels, Step, Translator};
 use write::WriteFailure;
 
 /// Holds what it is handed for as long as it runs.
@@ -86,8 +87,8 @@ struct ModelsFailure {
 
 /// By the folder of the session's thread, and those the last to say offered, for a folder no session has said of yet.
 struct CommandsByFolder {
-    by_folder: HashMap<PathBuf, Vec<lithium_protocol::Command>>,
-    last: Vec<lithium_protocol::Command>,
+    by_folder: HashMap<PathBuf, Commands>,
+    last: Commands,
     changed: broadcast::Sender<PathBuf>,
 }
 
@@ -95,7 +96,13 @@ impl Default for CommandsByFolder {
     fn default() -> Self {
         // Only a folder's latest change counts, so a few unread are as good as many.
         let (changed, _) = broadcast::channel(16);
-        Self { by_folder: HashMap::new(), last: Vec::new(), changed }
+        Self { by_folder: HashMap::new(), last: Commands::default(), changed }
+    }
+}
+
+impl CommandsByFolder {
+    fn of(&self, folder: &Path) -> &Commands {
+        self.by_folder.get(folder).unwrap_or(&self.last)
     }
 }
 
@@ -317,13 +324,14 @@ impl Antigravity {
         Ok(said)
     }
 
-    /// Lists no skills: T3 Code finds them only by reading Antigravity's own files, which Lithium does not.
+    /// Its skills are the prompts a session offers as commands. T3 Code lists none, finding skills only by reading
+    /// Antigravity's own files, which Lithium does not.
     pub fn commander(&self) -> Commander {
         let offered = Arc::clone(&self.offered);
         Arc::new(move |folder| {
             let offered = offered.lock().expect("the commands offered are consistent");
-            let commands = offered.by_folder.get(folder).unwrap_or(&offered.last).clone();
-            Box::pin(std::future::ready(CommandList::Listed { commands, skills: Vec::new() }))
+            let Commands { commands, skills } = offered.of(folder).clone();
+            Box::pin(std::future::ready(CommandList::Listed { commands, skills }))
         })
     }
 
@@ -538,10 +546,21 @@ impl Connection {
         Ok(())
     }
 
+    /// Antigravity runs a prompt it offers, which Lithium offers as a skill, only where the message starts with `/` and
+    /// its name.
+    fn slashed(&self, text: &str) -> String {
+        if !skills::names_skills(text) {
+            return text.to_owned();
+        }
+        let offered = self.offered.lock().expect("the commands offered are consistent");
+        let names = offered.of(&self.folder).skills.iter().map(|skill| skill.name.clone()).collect();
+        skills::slashed(text, &skills::named(text, &names))
+    }
+
     /// `None` if `agy` ends first. The prompt's answer is the model's work, which may take as long as the work does, so
     /// only the user's interrupt ends the wait.
     async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
-        let blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
+        let blocks = attach::prompt(&self.slashed(text), turn.attachments(), self.prompts).await?;
         let prompt = PromptRequest::new(self.session.clone(), blocks);
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
@@ -836,7 +855,8 @@ impl AntigravityAgent {
                             if let Some(message) = turn.steer(message) {
                                 apply(translator.steered(), turn, &mut items, &mut natives, &mut taken).await;
                                 let attached = turn.attached(&message.attachments);
-                                let blocks = attach::prompt(&message.text, &attached, connection.prompts).await?;
+                                let text = connection.slashed(&message.text);
+                                let blocks = attach::prompt(&text, &attached, connection.prompts).await?;
                                 let (id, line) = connection
                                     .calls
                                     .call("session/prompt", PromptRequest::new(connection.session.clone(), blocks));

@@ -1,6 +1,6 @@
 //! Claude Code runs a skill only where `/` and its name start a block of the message's text.
 
-use crate::agent;
+use crate::{agent, skills};
 use lithium_protocol::{Command, CommandList, Skill};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -40,66 +40,16 @@ pub fn listed(commands: Option<Value>, skills: Option<Value>) -> CommandList {
     CommandList::Listed { commands, skills }
 }
 
-/// Only Claude can say whether a name is one of its skills.
-pub fn names_skills(text: &str) -> bool {
-    !mentions(text).is_empty()
-}
-
 pub fn content(text: &str, skills: &HashSet<String>) -> Value {
-    let named: Vec<(usize, usize)> =
-        mentions(text).into_iter().filter(|&(start, end)| skills.contains(&text[start + 1..end])).collect();
+    let named = skills::named(text, skills);
     let Some(&(last_start, last_end)) = named.last() else { return json!(text) };
-    let mut slashed = String::new();
-    let mut from = 0;
-    for &(start, end) in &named {
-        slashed.push_str(&text[from..start]);
-        slashed.push('/');
-        slashed.push_str(&text[start + 1..end]);
-        from = end;
-    }
-    slashed.push_str(&text[from..]);
+    let slashed = skills::slashed(text, &named);
     let command = format!("/{}{}", &text[last_start + 1..last_end], &text[last_end..]);
     let command = json!({"type": "text", "text": command.trim_end()});
     match text[..last_start].trim().is_empty() {
         true => json!([command]),
         false => json!([{"type": "text", "text": slashed.trim_end()}, command]),
     }
-}
-
-fn mentions(text: &str) -> Vec<(usize, usize)> {
-    let mut found = Vec::new();
-    let mut words = text.char_indices().peekable();
-    while let Some((start, character)) = words.next() {
-        if character.is_whitespace() {
-            continue;
-        }
-        let mut end = start + character.len_utf8();
-        while let Some(&(index, next)) = words.peek() {
-            if next.is_whitespace() {
-                break;
-            }
-            end = index + next.len_utf8();
-            words.next();
-        }
-        let Some(name) = text[start..end].strip_prefix('$') else { continue };
-        let named = name.starts_with(|first: char| first.is_ascii_alphanumeric())
-            && name.chars().all(|character| character.is_ascii_alphanumeric() || ":_-".contains(character))
-            && name.chars().any(|character| character.is_ascii_alphabetic());
-        if named && !is_amount(name) {
-            found.push((start, end));
-        }
-    }
-    found
-}
-
-fn is_amount(name: &str) -> bool {
-    let rest = name.trim_start_matches(|character: char| character.is_ascii_digit() || character == '_');
-    name.starts_with(|first: char| first.is_ascii_digit())
-        && (rest.is_empty()
-            || rest.len() == 1 && "kKmMbBtT".contains(rest)
-            || rest.len() > 1
-                && rest.starts_with(['e', 'E'])
-                && rest[1..].chars().all(|character| character.is_ascii_digit()))
 }
 
 #[cfg(test)]

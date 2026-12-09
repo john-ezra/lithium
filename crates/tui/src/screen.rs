@@ -1705,6 +1705,7 @@ impl Screen {
                 Ask::Start { then_new } => self.start_new(app, then_new),
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.page.notes.clear(),
+                Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),

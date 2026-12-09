@@ -9,7 +9,7 @@ use crate::agent::item::{self, Key, Keys, TextBlock};
 use crate::agent::reading::{Each, Fields, Maybe, lenient};
 use lithium_protocol::{
     Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
-    Settings, Todo, TodoState,
+    Settings, Skill, Todo, TodoState,
 };
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
@@ -476,7 +476,7 @@ pub(crate) struct Configurable {
     pub models: Vec<Model>,
     pub model: Option<String>,
     /// Until they are taken.
-    pub commands: Option<Vec<Command>>,
+    pub commands: Option<Commands>,
     pub thinking: Option<ThoughtLevel>,
     /// Shared by every session of the daemon's Antigravity.
     pub levels: Levels,
@@ -778,20 +778,31 @@ struct Choice {
     description: Option<String>,
 }
 
-fn offered(available: Each<AvailableCommand>) -> Vec<Command> {
+/// Those Antigravity carries out itself; every other it offers is a prompt for the model, which is offered as a skill.
+const CARRIED_OUT: [&str; 3] = ["compact", "goal", "schedule"];
+
+/// As a session offers them, its commands and skills apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Commands {
+    pub commands: Vec<Command>,
+    pub skills: Vec<Skill>,
+}
+
+fn offered(available: Each<AvailableCommand>) -> Commands {
     let mut named = HashSet::new();
     let text = |text: Option<String>| text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
-    available
-        .0
-        .into_iter()
-        .filter_map(Maybe::expected)
-        .filter(|command| !command.name.trim().is_empty() && named.insert(command.name.clone()))
-        .map(|command| Command {
-            name: command.name,
-            description: text(command.description),
-            hint: text(command.input.and_then(|input| input.hint)),
-        })
-        .collect()
+    let mut offered = Commands::default();
+    let available = available.0.into_iter().filter_map(Maybe::expected);
+    for command in available.filter(|command| !command.name.trim().is_empty() && named.insert(command.name.clone())) {
+        let description = text(command.description);
+        if CARRIED_OUT.contains(&command.name.as_str()) {
+            let hint = text(command.input.and_then(|input| input.hint));
+            offered.commands.push(Command { name: command.name, description, hint });
+        } else {
+            offered.skills.push(Skill { name: command.name, description });
+        }
+    }
+    offered
 }
 
 #[derive(Deserialize)]

@@ -656,7 +656,7 @@ impl LiveAdapter {
     }
 
     async fn content(&mut self, text: &str) -> Value {
-        if !commands::names_skills(text) {
+        if !crate::skills::names_skills(text) {
             return json!(text);
         }
         let skills = match commands::listed(Some(json!([])), self.listed("skills", &commands::SKILL_FIELDS).await) {

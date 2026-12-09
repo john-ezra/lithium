@@ -2573,6 +2573,10 @@ impl List {
         }
     }
 
+    pub fn rename_thread(&mut self, thread: ThreadAt, title: String, cx: &mut dyn Context) {
+        self.rename(Target::Thread(thread), title, cx);
+    }
+
     fn rename(&mut self, target: Target, title: String, cx: &mut dyn Context) {
         match target {
             Target::Thread(thread) => {
