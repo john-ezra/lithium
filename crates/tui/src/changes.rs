@@ -30,20 +30,21 @@ fn ended_turns(thread: &Thread) -> impl Iterator<Item = ItemId> {
     thread.turns.iter().copied().filter(|turn| Some(*turn) != thread.running_turn)
 }
 
-/// What last may have changed the thread's files, as T3 Code's workspace mutation id: the call that ended last, since
-/// any call may change files without saying which, and the turns ended, since each end makes a checkpoint and a rewind
-/// takes turns away.
+/// What may have changed the thread's files, as T3 Code's workspace mutation id tells it: the calls that have ended,
+/// since any call may change files without saying which, and the turns ended, since each end makes a checkpoint and a
+/// rewind takes turns away. The calls are counted, where T3 Code names the latest begun of those ended, which stays the
+/// same as, of two at once, the one begun first ends last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mutation {
-    call: Option<ItemId>,
+    calls: usize,
     turns: usize,
 }
 
 impl Mutation {
     fn of(thread: &Thread) -> Self {
-        let ran = |item: &&Item| matches!(item.kind, ItemKind::ToolCall | ItemKind::Setup);
-        let ended = thread.items.iter().rev().filter(ran).find(|item| item.state != ItemState::Open);
-        Self { call: ended.map(|item| item.id), turns: ended_turns(thread).count() }
+        let ended =
+            |item: &&Item| matches!(item.kind, ItemKind::ToolCall | ItemKind::Setup) && item.state != ItemState::Open;
+        Self { calls: thread.items.iter().filter(ended).count(), turns: ended_turns(thread).count() }
     }
 
     /// Of the thread, then of each thread at work under it in its folder, a subagent's among them, whose calls change
@@ -689,12 +690,20 @@ mod tests {
     fn the_changes_follow_the_agents_calls_as_they_end_and_show_until_the_answer_takes_their_place() {
         let (app, _) = shown(COVERED, 24, Ok(changed()));
         app.press("tab");
+        // Two at once, and the one begun last ends first.
         app.proxy().send(call(40, false)).unwrap();
-        app.proxy().send(call(40, true)).unwrap();
+        app.proxy().send(call(41, false)).unwrap();
+        app.proxy().send(call(41, true)).unwrap();
         let waiting = settled(&app);
+        let first = asked();
+        answer(&app, Ok(changed()));
+        app.proxy().send(call(40, true)).unwrap();
+        settled(&app);
+        let second = asked();
         let answered = answer(&app, Ok(with_a_new_file()));
 
         assert!(waiting.contains("› ? notes.txt") && !waiting.contains("Reading"), "{waiting}");
+        assert_ne!(first, second);
         assert!(answered.contains("a-new-file.txt") && answered.contains("› ? notes.txt"), "{answered}");
     }
 
