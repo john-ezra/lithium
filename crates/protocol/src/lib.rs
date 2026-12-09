@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 99;
+pub const PROTOCOL_VERSION: u32 = 100;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,7 +203,6 @@ requests! {
         Answer => (),
         Delete => Deleted,
         Rewind => (),
-        Clear => (),
         Reply => (),
         Seen => (),
         MarkUnread => (),
@@ -957,8 +956,9 @@ pub enum ThreadEvent {
     Rewound {
         message: ItemId,
     },
-    /// The agent's conversation starts afresh, as [`request::Clear`] asks: the [`ItemKind::Cleared`] `item` joins the
-    /// conversation complete, outside any turn, and the context and goal said before are no longer the agent's.
+    /// Read from the file of a thread that was cleared: the agent's conversation started afresh here. The
+    /// [`ItemKind::Cleared`] `item` joins the conversation complete, outside any turn, and the context and goal said
+    /// before are no longer the agent's.
     Cleared {
         item: ItemId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1237,7 +1237,7 @@ pub struct Thread {
     /// As the provider last said during a turn. Not kept: unknown after a restart until a turn says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
-    /// As the agent last said it. A new session the thread starts with `/clear` has none.
+    /// As the agent last said it, and none from where its conversation last started afresh until it says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<Goal>,
     /// In words for the user, before the provider has answered anything; `None` once it has, and while no turn runs.

@@ -166,15 +166,10 @@ const INTERRUPTED: &str = "You interrupted this turn.";
 
 const INTERRUPT_FIRST: &str = "Interrupt the current turn before reverting checkpoints.";
 
-/// Carried out between turns by the task that answers the thread's messages, ahead of any message.
-struct BetweenTurns {
-    asked: Between,
+/// Carried out between turns by the task that answers the thread's messages.
+struct RewindRequest {
+    rewind: Rewind,
     said: oneshot::Sender<Result<At, String>>,
-}
-
-enum Between {
-    Rewind(Rewind),
-    Clear,
 }
 
 struct Rewind {
@@ -191,7 +186,7 @@ pub(crate) struct Thread {
     started_by: Option<SendId>,
     record: Arc<Record>,
     waiting: mpsc::UnboundedSender<()>,
-    between: mpsc::UnboundedSender<BetweenTurns>,
+    rewinds: mpsc::UnboundedSender<RewindRequest>,
     /// Held until the thread is deleted; the future returns once nothing the agent started still runs.
     ending: Mutex<Option<(tokio::task::JoinHandle<()>, EndedFuture)>>,
     limits: Mutex<Option<LimitsFollower>>,
@@ -227,19 +222,16 @@ impl Thread {
         list: ListSender,
         account: Account,
     ) -> Self {
-        Self::start_with(stored, store, agent, None, list, account, None, Natives::none(), false)
+        Self::start_with(stored, store, agent, list, account, None, Natives::none(), false)
     }
 
-    /// `remake` makes the thread's agent again, on the conversation given it, as a fork takes its first turn of its own
-    /// and as the thread's conversation is cleared; `None` for an agent never made again, as a subagent's relay. With
-    /// `setting_up`, the project's setup command is about to run, and no message is given to the agent until
+    /// With `setting_up`, the project's setup command is about to run, and no message is given to the agent until
     /// [`Setup::begin`] says whether the agent waits for it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with(
         stored: StoredThread,
         store: Store,
         agent: Box<dyn Agent>,
-        remake: Option<Remake>,
         list: ListSender,
         account: Account,
         checkpoints: Option<Checkpoints>,
@@ -248,7 +240,7 @@ impl Thread {
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
         let native_child = stored.thread.delegated_from.as_ref().is_some_and(|from| from.native);
-        let record = Arc::new(Record { natives, remake, ..Record::open(stored, list) });
+        let record = Arc::new(Record { natives, ..Record::open(stored, list) });
         {
             let state = &mut *record.peek();
             state.setup.cut_short(&mut state.log, setting_up);
@@ -280,16 +272,16 @@ impl Thread {
         // For tasks that ended as the daemon stopped, before the agent was told of them; the answering task below finds
         // the wake.
         tasks::wake_unless_settled(&record);
-        let ((waiting, waits), (between, asked)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let ended = agent.ended(id);
         let answering = Answering { record: turn_record, store, account, checkpoints };
-        let answering = tokio::spawn(answer(answering, agent, waits, asked));
+        let answering = tokio::spawn(answer(answering, agent, waits, rewound));
         Self {
             id,
             started_by,
             record,
             waiting,
-            between,
+            rewinds,
             ending: Mutex::new(Some((answering, ended))),
             limits: Mutex::new(Some(limits)),
         }
@@ -415,26 +407,11 @@ impl Thread {
         if self.turn_running() {
             return Err(INTERRUPT_FIRST.to_owned());
         }
-        self.between_turns(Between::Rewind(Rewind { message, files }))?.await
-    }
-
-    /// Its agent starts a fresh conversation, as T3 Code's `/clear` starts a fresh session, and the thread shows where.
-    /// Refused or taken as it is asked, and not once the task that answers comes to it, so that a message sent after it
-    /// is not refused for waiting and is answered in the conversation it starts. On error, in words for the user, the
-    /// thread and its agent's conversation are as they were.
-    pub fn clear(&self) -> Result<impl Future<Output = Result<At, String>> + use<>, String> {
-        if let Some(refused) = self.record.lock().log.thread().refuses(Action::Clear) {
-            return Err(refused.to_owned());
-        }
-        self.between_turns(Between::Clear)
-    }
-
-    fn between_turns(&self, asked: Between) -> Result<impl Future<Output = Result<At, String>> + use<>, String> {
         let (said, saying) = oneshot::channel();
         // The task that answers ends only with the thread or its store, when nothing more of it changes.
         let gone = || "the daemon is no longer answering this thread".to_owned();
-        self.between.send(BetweenTurns { asked, said }).map_err(|_| gone())?;
-        Ok(async move { saying.await.map_err(|_| gone())? })
+        self.rewinds.send(RewindRequest { rewind: Rewind { message, files }, said }).map_err(|_| gone())?;
+        saying.await.map_err(|_| gone())?
     }
 
     /// What a follower is first shown, for one who only reads it. `None` once the thread is deleted.
@@ -662,7 +639,7 @@ async fn answer(
     answering: Answering,
     mut agent: Box<dyn Agent>,
     mut waits: mpsc::UnboundedReceiver<()>,
-    mut between: mpsc::UnboundedReceiver<BetweenTurns>,
+    mut rewinds: mpsc::UnboundedReceiver<RewindRequest>,
 ) {
     let Answering { record, store, account, checkpoints } = answering;
     let folder = record.0.folder();
@@ -675,19 +652,13 @@ async fn answer(
     // thread has this one from the daemon's start.
     loop {
         let opening = tokio::select! {
-            // A rewind or a clear comes first: a turn begun ahead of a rewind would be rewound with the rest, and a message
-            // sent after a clear would be answered in the conversation the clear ends. Then what the agent started
+            // A rewind comes first, since a turn would otherwise be rewound with the rest; then what the agent started
             // already, since a message it has yet to be given would reach it only in the middle of that turn.
             biased;
-            Some(BetweenTurns { asked, said }) = between.recv() => {
-                let done = match asked {
-                    Between::Rewind(asked) => {
-                        let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
-                        Box::pin(rewind(&record, &account, &mut agent, checkpoints, folder, asked)).await
-                    }
-                    Between::Clear => clear(&record, &mut agent),
-                };
-                let _ = said.send(done);
+            Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
+                let (checkpoints, folder) = (checkpoints.as_ref(), Path::new(&folder));
+                let rewound = rewind(&record, &account, &mut agent, checkpoints, folder, asked);
+                let _ = said.send(Box::pin(rewound).await);
                 continue;
             }
             woke = agent::wake(agent.as_mut()), if listening => match woke {
@@ -803,14 +774,6 @@ async fn rewind(
     Ok(at)
 }
 
-/// The agent before is dropped, which ends whatever of its provider's it still ran.
-fn clear(record: &TurnRecord, agent: &mut Box<dyn Agent>) -> Result<At, String> {
-    let fresh = record.fresh().ok_or_else(|| "This thread's agent cannot start a fresh session.".to_owned())?;
-    let at = record.cleared()?;
-    *agent = fresh;
-    Ok(at)
-}
-
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
 
@@ -889,8 +852,6 @@ struct Record {
     natives: Natives,
     /// A fork's, once it is served.
     forked: OnceLock<ForkSource>,
-    /// As [`Thread::start_with`] says.
-    remake: Option<Remake>,
 }
 
 struct State {
@@ -1111,7 +1072,6 @@ impl Record {
             })),
             natives: Natives::none(),
             forked: OnceLock::new(),
-            remake: None,
         }
     }
 
@@ -1255,6 +1215,7 @@ mod tests {
         let stored = store
             .create_fork("test", "/", &Origin::default(), SendId::new().unwrap(), &point.from, point.first_item())
             .unwrap();
+        let fork = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
         let given = Arc::new(Mutex::new(None));
         let remake: Remake = Box::new({
             let given = given.clone();
@@ -1263,11 +1224,7 @@ mod tests {
                 Box::new(Keeps)
             }
         });
-        let (agent, natives) = (Box::new(Keeps), Natives::none());
-        let account = Account::new(false);
-        let fork =
-            Thread::start_with(stored, store.clone(), agent, Some(remake), unlisted(), account, None, natives, false);
-        fork.fork().carry_on_from(&point);
+        fork.fork().carry_on_from(&point, remake);
 
         exchange(&source, "After the fork").await;
         exchange(&fork, "The fork's own").await;

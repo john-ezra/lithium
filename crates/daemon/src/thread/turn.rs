@@ -3,7 +3,7 @@
 
 use super::log::{Log, Shown};
 use super::{INTERRUPT_FIRST, INTERRUPTED, Record};
-use crate::agent::{self, Conversation, FromUser, TurnFailed, TurnOpener, TurnOutcome};
+use crate::agent::{self, FromUser, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
 use lithium_protocol::{
@@ -585,25 +585,5 @@ impl TurnRecord {
 
     pub(super) fn reforked(&self) -> Option<Box<dyn agent::Agent>> {
         super::fork::reforked(&self.0)
-    }
-
-    /// An agent of the thread's on a conversation of its own with nothing in it; `None` for one never made again.
-    pub(super) fn fresh(&self) -> Option<Box<dyn agent::Agent>> {
-        Some((self.0.remake.as_ref()?)(Conversation::New))
-    }
-
-    /// Where the thread shows its conversation started afresh. Only once the file has it, since a daemon that came back
-    /// without it would carry the conversation before on. What the agent kept, and where its conversation stood as
-    /// each turn ended, were of that conversation, and go. The error is in words for the user.
-    pub(super) fn cleared(&self) -> Result<At, String> {
-        let state = &mut *self.0.lock();
-        let item = state.log.next_id();
-        if let Err(failure) = state.log.publish_whole(ThreadEvent::Cleared { item, at: None }) {
-            let why = String::from(failure);
-            return Err(format!("This conversation cannot be saved now, so its session was not cleared: {why}."));
-        }
-        state.log.forget_kept();
-        state.turn.marks.clear();
-        Ok(state.log.at())
     }
 }

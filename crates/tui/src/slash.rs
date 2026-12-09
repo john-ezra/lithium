@@ -1,5 +1,6 @@
 //! Lithium's own slash commands, which mean the same in every thread whatever its agent. The `/` menu offers them alone,
-//! and the `$` menu the agent's skills; a command the agent lists that is neither is not sent.
+//! and the `$` menu the agent's skills; a command the agent lists that is neither is not sent, and neither is
+//! [`NEVER_SENT`].
 
 use crate::keys::Command;
 use crate::menu::MenuContext;
@@ -13,8 +14,6 @@ pub enum Does {
     Rename,
     /// What follows the name is the side chat's first message.
     SideChat,
-    /// The thread shown starts a fresh session, and what follows the name stays in the box.
-    Clear,
     /// The usage limits of the agent's account show, and what follows the name stays in the box.
     Usage,
     /// The message goes to the thread as typed, and the daemon carries it out through the agent's own goal; with
@@ -43,7 +42,7 @@ impl Own {
     }
 }
 
-pub const OWN: [Own; 10] = [
+pub const OWN: [Own; 9] = [
     Own {
         name: "model",
         description: "Switch response model for this thread",
@@ -87,13 +86,6 @@ pub const OWN: [Own; 10] = [
         offered: |context, _| context.side_chats,
     },
     Own {
-        name: "clear",
-        description: "Start a fresh session; earlier messages stay visible",
-        argument: false,
-        does: Some(Does::Clear),
-        offered: |context, _| context.clears,
-    },
-    Own {
         name: "usage",
         description: "Show this account's usage limits",
         argument: false,
@@ -117,13 +109,17 @@ pub const OWN: [Own; 10] = [
     },
 ];
 
+/// Refused whether or not the agent lists it: Claude Code's `/clear` starts a fresh session while the thread still shows
+/// the conversation before it, and the agent's list may not be known yet when it is typed.
+const NEVER_SENT: [&str; 1] = ["clear"];
+
 /// What a message comes to by its first word.
 pub enum Typed<'t> {
     /// One of Lithium's commands that Lithium carries out, with what follows its name.
     Carried(Does, &'t str),
     /// One of Lithium's commands, by its name, that the page as it stands does not offer.
     Unavailable(&'static str),
-    /// A command the agent lists that is neither Lithium's nor a skill, by the name typed.
+    /// A command the agent lists that is neither Lithium's nor a skill, or one of [`NEVER_SENT`], by the name typed.
     Refused(&'t str),
     /// Words, a skill, or a command the agent carries out.
     Sent,
@@ -136,9 +132,13 @@ impl Typed<'_> {
     }
 }
 
-/// `context` is `None` where the page holds no thread to act on yet. Without the agent's list, nothing is refused.
+/// `context` is `None` where the page holds no thread to act on yet. Without the agent's list, nothing is refused but
+/// [`NEVER_SENT`].
 pub fn typed<'t>(text: &'t str, context: Option<&MenuContext>, listed: Option<&CommandList>) -> Typed<'t> {
     let Some((name, rest)) = command(text) else { return Typed::Sent };
+    if NEVER_SENT.iter().any(|never| never.eq_ignore_ascii_case(name)) {
+        return Typed::Refused(name);
+    }
     if let Some(own) = OWN.iter().find(|own| own.name.eq_ignore_ascii_case(name)) {
         return match own.does {
             None => Typed::Sent,

@@ -17,8 +17,6 @@ pub enum Action {
     Stop,
     /// To one of [`Thread::rewind_points`].
     Rewind,
-    /// Starting the agent's conversation afresh, as [`crate::request::Clear`] does.
-    Clear,
     /// From one of [`Thread::fork_replies`].
     Fork,
     SideChat,
@@ -84,9 +82,7 @@ impl Thread {
             Action::Fork | Action::SideChat if native => {
                 "a subagent's conversation is its provider's own, and cannot be forked"
             }
-            Action::Interrupt | Action::Stop | Action::Rewind | Action::Clear if native => {
-                "This subagent runs as its provider has it."
-            }
+            Action::Interrupt | Action::Stop | Action::Rewind if native => "This subagent runs as its provider has it.",
             Action::Send if archived => "this thread is archived, and takes no message until it is unarchived",
             Action::Interrupt if self.interrupting().is_none() => "No turn runs.",
             Action::Stop if !self.stops_beyond_the_turn() => "Nothing runs but the turn.",
@@ -99,14 +95,6 @@ impl Thread {
             Action::Rewind if self.rewind_points().next().is_none() => {
                 "No message of yours opened a turn in this session."
             }
-            Action::Clear if !matches!(self.state(), ThreadState::Idle | ThreadState::Failed) => {
-                "It is still working. Wait for it to finish, or stop it, before starting a fresh session."
-            }
-            // A held message was written in the conversation a fresh session would end.
-            Action::Clear if !self.waiting.is_empty() => {
-                "It has a queued message. Send it or remove it from the queue before starting a fresh session."
-            }
-            Action::Clear if !self.converses() => "No turn has run in this session yet.",
             Action::Fork if self.fork_replies().next().is_none() => "no reply of the agent's has ended its turn",
             Action::SideChat if self.side_chat_of().is_some() => "a side chat cannot start a side chat of its own",
             Action::Archive if archived => "it is archived already",
@@ -160,11 +148,6 @@ impl Thread {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && self.woken_by(item.id).next().is_none()
         };
         since_cleared(&self.items).iter().filter(users).filter(|item| self.turns.contains(&item.id))
-    }
-
-    /// Whether a turn of its own has started since its agent's conversation last started afresh.
-    fn converses(&self) -> bool {
-        self.turns.last().is_some_and(|last| since_cleared(&self.items).iter().any(|item| item.id == *last))
     }
 
     /// The agent's replies whose turns have ended, those the thread was forked with among them, oldest first.

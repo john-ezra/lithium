@@ -975,7 +975,7 @@ impl Conversation {
                 text.set_text(shown_text(item).into_owned());
             }
             Body::Note(text) => {
-                // As T3 Code marks where `/clear` started a new provider session.
+                // As T3 Code marks where a new provider session started.
                 let words =
                     if item.kind == ItemKind::Cleared { "New session".to_owned() } else { printable(&item.text) };
                 text.set_text(words);

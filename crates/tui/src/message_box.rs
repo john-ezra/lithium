@@ -62,8 +62,8 @@ pub struct MessageBox {
     notes: HashMap<ThreadAt, Vec<String>>,
     /// Folders under it are named from it.
     home: Option<String>,
-    /// What the box asked of the daemon that it says the outcome of.
-    asked: Vec<(Ticket, Asked)>,
+    /// Side chats asked for, each beside the thread it was asked from.
+    side_chats: Vec<(Ticket, ThreadAt)>,
     /// The library's commands, and what the menu wanted of them, as its entries were last worked out from them.
     offered: Option<(Revision, Option<(FolderAt, String)>)>,
     /// Whether it was given rows when last laid out: not while a question stands in its place.
@@ -93,7 +93,7 @@ impl MessageBox {
             recalled: None,
             notes: HashMap::new(),
             home,
-            asked: Vec::new(),
+            side_chats: Vec::new(),
             offered: None,
             given_rows: Cell::new(true),
         }
@@ -366,10 +366,6 @@ impl MessageBox {
                 cx.queue(Ask::Run(command));
             }
             Typed::Carried(Does::SideChat, rest) => self.side_chat(rest, cx),
-            Typed::Carried(Does::Clear, rest) => {
-                self.clear(cx);
-                self.hold(rest.to_owned(), cx);
-            }
             Typed::Carried(Does::Usage, rest) => {
                 self.hold(rest.to_owned(), cx);
                 cx.cover(DialogKind::Usage);
@@ -378,18 +374,6 @@ impl MessageBox {
             Typed::Carried(Does::Goal, _) => return false,
         }
         true
-    }
-
-    /// The thread shown starts a fresh session at once, as the daemon carries out ahead of any message sent after.
-    fn clear(&mut self, cx: &mut dyn Context) {
-        let Some(thread) = cx.model().shown() else { return };
-        match cx.daemons().clear_thread(thread) {
-            Ok(ticket) => {
-                self.asked.push((ticket, Asked::Clear));
-                cx.queue(Ask::Hear(ticket, Some(thread.machine)));
-            }
-            Err(_) => cx.note("Cannot start a fresh session: the daemon cannot be reached.".to_owned()),
-        }
     }
 
     /// The box holds `text` in place of what it held, as though typed.
@@ -419,7 +403,7 @@ impl MessageBox {
         let Some(parent) = model.shown().filter(|_| side_chats(&model)) else { return };
         match cx.daemons().side_chat(parent, text) {
             Ok(Some(ticket)) => {
-                self.asked.push((ticket, Asked::SideChat(parent)));
+                self.side_chats.push((ticket, parent));
                 cx.queue(Ask::Hear(ticket, Some(parent.machine)));
             }
             Ok(None) => return cx.note("Cannot start a side chat: the daemon cannot be reached.".to_owned()),
@@ -562,26 +546,15 @@ impl Feature for MessageBox {
         }
     }
 
-    /// What came of what the box asked: a side chat opens beside the thread it was asked from, where that thread still
-    /// shows, as T3 Code opens one; a refusal is said.
+    /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some(at) = self.asked.iter().position(|(asked, _)| *asked == ticket) else {
+        let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {
                 self.menu.found(ticket, entries);
             }
             return;
         };
-        let parent = match self.asked.remove(at).1 {
-            Asked::SideChat(parent) => parent,
-            Asked::Clear => {
-                let refused = match answer {
-                    Answer::Response(Response::Refused(reason)) => reason,
-                    Answer::Response(_) => return,
-                    Answer::Dropped => DROPPED.to_owned(),
-                };
-                return cx.note(format!("Cannot start a fresh session: {}", shown_reason(app, &refused)));
-            }
-        };
+        let (_, parent) = self.side_chats.remove(at);
         let refused = match answer {
             Answer::Response(Response::Thread(ThreadResponse::Opened(thread))) => {
                 if cx.model().shown() == Some(parent) {
@@ -599,12 +572,6 @@ impl Feature for MessageBox {
             self.show_draft(cx);
         }
     }
-}
-
-enum Asked {
-    /// Beside the thread it was asked from.
-    SideChat(ThreadAt),
-    Clear,
 }
 
 /// What is typed in a thread's box goes to it as the user's message, joining the turn `steer` while it runs, and the
@@ -634,8 +601,7 @@ fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let compacts = at_rest && !thread.items.is_empty();
     let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
     let (renames, side_chats) = (true, side_chats(model));
-    let clears = model.reachable() && model.allows(Action::Clear);
-    Some(menu::MenuContext { agent, folder, renames, compacts, side_chats, clears, ..page })
+    Some(menu::MenuContext { agent, folder, renames, compacts, side_chats, ..page })
 }
 
 /// Whether a side chat can start beside the thread shown.
