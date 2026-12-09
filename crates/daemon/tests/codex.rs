@@ -1433,9 +1433,7 @@ async fn replying(recording: Recording, replies: Vec<Reply>) -> (Thread, Vec<Vec
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
     let item = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
-    for (question, reply) in replies.into_iter().enumerate() {
-        client.send(request::Reply { thread: thread.id, item, question: question as u32, reply }).await;
-    }
+    client.send(request::Reply { thread: thread.id, item, first: 0, replies }).await;
     client.settle(&mut thread).await;
     (thread, played(&given).await)
 }

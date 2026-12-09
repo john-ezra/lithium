@@ -216,8 +216,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Reply(asked) => {
                 let reply = asked.replier(request);
-                let request::Reply { thread, item, question, reply: replied } = asked;
-                let replied = self.with_thread(thread, |thread| thread.reply(item, question, replied));
+                let request::Reply { thread, item, first, replies } = asked;
+                let replied = self.with_thread(thread, |thread| thread.reply(item, first, replies));
                 Replying::Now(reply.reply(done_at(replied)))
             }
             ClientMessage::Seen(asked) => {
