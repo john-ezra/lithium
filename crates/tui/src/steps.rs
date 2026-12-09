@@ -289,7 +289,12 @@ fn continued(from: &Item, held: &[Item]) -> Option<u64> {
 fn is_work(item: &Item) -> bool {
     !matches!(
         item.kind,
-        ItemKind::UserMessage | ItemKind::Wake | ItemKind::Notice | ItemKind::Interruption | ItemKind::Failure
+        ItemKind::UserMessage
+            | ItemKind::Wake
+            | ItemKind::Notice
+            | ItemKind::Interruption
+            | ItemKind::Failure
+            | ItemKind::Cleared
     )
 }
 

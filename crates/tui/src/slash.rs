@@ -13,6 +13,8 @@ pub enum Does {
     Rename,
     /// What follows the name is the side chat's first message.
     SideChat,
+    /// The thread shown starts a fresh session, and what follows the name stays in the box.
+    Clear,
 }
 
 pub struct Own {
@@ -36,7 +38,7 @@ impl Own {
     }
 }
 
-pub const OWN: [Own; 8] = [
+pub const OWN: [Own; 9] = [
     Own {
         name: "model",
         description: "Switch response model for this thread",
@@ -78,6 +80,13 @@ pub const OWN: [Own; 8] = [
         argument: true,
         does: Some(Does::SideChat),
         offered: |context, _| context.side_chats,
+    },
+    Own {
+        name: "clear",
+        description: "Start a fresh session; earlier messages stay visible",
+        argument: false,
+        does: Some(Does::Clear),
+        offered: |context, _| context.clears,
     },
     Own {
         name: "compact",

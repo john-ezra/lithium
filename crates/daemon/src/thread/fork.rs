@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// As T3 Code titles one until its first message does.
 const SIDE_CHAT: &str = "Side chat";
 
-/// Makes a fork's agent, which carries on the conversation given it.
+/// Makes a thread's agent, which carries on the conversation given it.
 pub(crate) type Remake = Box<dyn Fn(Conversation) -> Box<dyn Agent> + Send + Sync>;
 
 /// What a fork shows ahead of its own items, unless it is a side chat, which shows none: those of the thread it was
@@ -19,7 +19,6 @@ pub(crate) type Remake = Box<dyn Fn(Conversation) -> Box<dyn Agent> + Send + Syn
 pub(super) struct ForkSource {
     source: Arc<Record>,
     from: ForkedFrom,
-    remake: Remake,
 }
 
 /// How a fork is asked for.
@@ -73,13 +72,17 @@ impl ForkPoint {
     }
 }
 
-/// Where the turn `turn` opened ends among the thread's items: at the item that opened the next, or at their end.
+/// Where the turn `turn` opened ends among the thread's items: at the item that opened the next, or at their end, or
+/// before either at a clear of the conversation, which is no turn's.
 fn turn_end(thread: &Snapshot, turn: ItemId) -> Option<usize> {
     let at = thread.turns.iter().position(|opening| *opening == turn)?;
-    match thread.turns.get(at + 1) {
-        Some(next) => thread.items.iter().position(|item| item.id == *next),
-        None => Some(thread.items.len()),
-    }
+    let start = thread.items.iter().position(|item| item.id == turn)?;
+    let end = match thread.turns.get(at + 1) {
+        Some(next) => thread.items.iter().position(|item| item.id == *next)?,
+        None => thread.items.len(),
+    };
+    let cleared = thread.items[start..end].iter().position(|item| item.kind == ItemKind::Cleared);
+    Some(cleared.map_or(end, |cleared| start + cleared))
 }
 
 /// The thread a fork shows items of, and the turn it shows them through; `None` for a side chat or no fork.
@@ -98,8 +101,8 @@ pub(super) fn inherited(record: &Record) -> InheritedItems {
 /// For a fork about to take its first turn of its own: an agent that carries on from where the thread it was forked
 /// from stands now; `None` for no fork, and once that thread is gone or no longer has the turn forked at.
 pub(super) fn reforked(record: &Record) -> Option<Box<dyn Agent>> {
-    let ForkSource { source, from, remake } = record.forked.get()?;
-    Some(remake(point(source, from.clone())?.conversation()))
+    let ForkSource { source, from } = record.forked.get()?;
+    Some((record.remake.as_ref()?)(point(source, from.clone())?.conversation()))
 }
 
 /// What it shows, what it was forked with first, through the end of the turn `turn` opened; `None` once it is deleted,
@@ -243,10 +246,9 @@ impl Forks<'_> {
     }
 
     /// Set once, as this fork is served: from then on it shows what it was forked with ahead of its own items, and is
-    /// given an agent `remake` makes from where it carries on from whenever it is about to take its first turn of its
-    /// own.
-    pub(crate) fn carry_on_from(&self, point: &ForkPoint, remake: Remake) {
-        let forked = ForkSource { source: point.source.clone(), from: point.from.clone(), remake };
+    /// given an agent made again from where it carries on from whenever it is about to take its first turn of its own.
+    pub(crate) fn carry_on_from(&self, point: &ForkPoint) {
+        let forked = ForkSource { source: point.source.clone(), from: point.from.clone() };
         let _ = self.0.record.forked.set(forked);
     }
 }

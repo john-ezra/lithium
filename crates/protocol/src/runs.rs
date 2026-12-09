@@ -164,6 +164,7 @@ pub fn item_type(kind: ItemKind) -> &'static str {
         ItemKind::Compaction => "compaction",
         ItemKind::Todos => "todo_list",
         ItemKind::Setup => "setup_script",
+        ItemKind::Cleared => "fresh_session",
     }
 }
 

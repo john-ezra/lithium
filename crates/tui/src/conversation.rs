@@ -926,7 +926,7 @@ impl Conversation {
                 column.add(&line);
                 Body::Question { line, rows }
             }
-            ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction => {
+            ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
@@ -975,7 +975,10 @@ impl Conversation {
                 text.set_text(shown_text(item).into_owned());
             }
             Body::Note(text) => {
-                text.set_text(printable(&item.text));
+                // As T3 Code marks where `/clear` started a new provider session.
+                let words =
+                    if item.kind == ItemKind::Cleared { "New session".to_owned() } else { printable(&item.text) };
+                text.set_text(words);
             }
             Body::Wake(text) => {
                 text.set_text(wake_line(app, thread, item.id).unwrap_or_default());

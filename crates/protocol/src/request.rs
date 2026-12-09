@@ -174,6 +174,14 @@ pub struct Rewind {
     pub files: bool,
 }
 
+/// Starts the thread's agent on a fresh conversation, which knows nothing of the thread's items so far; they stay. Only
+/// where the thread [allows](Thread::allows) it; otherwise it fails, saying why. Answered once done, which a
+/// [`ThreadEvent::Cleared`] tells.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clear {
+    pub thread: ThreadId,
+}
+
 /// Answered with the worktree deleting the thread could remove, or none where it could remove none: the daemon made
 /// none, another thread works in it, or the daemon has no such thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

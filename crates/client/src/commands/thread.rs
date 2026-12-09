@@ -94,6 +94,14 @@ impl Daemons {
         })
     }
 
+    /// Only where the thread allows it, which is answered once the thread shows its agent's conversation started
+    /// afresh. A message sent after it is answered in that conversation.
+    pub fn clear_thread(&self, at: ThreadAt) -> Result<Ticket, NotSent> {
+        self.call(at.machine, request::Clear { thread: at.id }, |_, _, cleared| {
+            Some(response::read(cleared, |()| Response::Thread(ThreadResponse::Cleared)))
+        })
+    }
+
     /// Replaces any title, the user's own included. Answered with [`ThreadResponse::Retitled`] once the thread shows
     /// it, unless the user titles the thread or asks again meanwhile, when nothing is told.
     pub fn regenerate_title(&self, at: ThreadAt) -> Result<Ticket, NotSent> {

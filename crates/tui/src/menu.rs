@@ -110,6 +110,8 @@ pub struct MenuContext {
     pub compacts: bool,
     /// A thread a side chat can be started beside, which `/side` and `/btw` need.
     pub side_chats: bool,
+    /// A thread whose agent's conversation can start afresh, which `/clear` needs.
+    pub clears: bool,
 }
 
 impl MenuContext {

@@ -2,7 +2,7 @@
 //! that the two cannot disagree: a client reads [`Thread::allows`], or for the list [`ThreadSummary::allows`], and
 //! decides nothing of its own.
 
-use crate::{Item, ItemId, ItemKind, ItemState, OrganizeAction, Thread, ThreadState, ThreadSummary};
+use crate::{Item, ItemId, ItemKind, ItemState, OrganizeAction, Thread, ThreadState, ThreadSummary, since_cleared};
 use serde::{Deserialize, Serialize};
 
 /// A request a client may make of a thread, named for the [`crate::ClientMessage`] that makes it.
@@ -17,6 +17,8 @@ pub enum Action {
     Stop,
     /// To one of [`Thread::rewind_points`].
     Rewind,
+    /// Starting the agent's conversation afresh, as [`crate::request::Clear`] does.
+    Clear,
     /// From one of [`Thread::fork_replies`].
     Fork,
     SideChat,
@@ -82,7 +84,9 @@ impl Thread {
             Action::Fork | Action::SideChat if native => {
                 "a subagent's conversation is its provider's own, and cannot be forked"
             }
-            Action::Interrupt | Action::Stop | Action::Rewind if native => "This subagent runs as its provider has it.",
+            Action::Interrupt | Action::Stop | Action::Rewind | Action::Clear if native => {
+                "This subagent runs as its provider has it."
+            }
             Action::Send if archived => "this thread is archived, and takes no message until it is unarchived",
             Action::Interrupt if self.interrupting().is_none() => "No turn runs.",
             Action::Stop if !self.stops_beyond_the_turn() => "Nothing runs but the turn.",
@@ -92,7 +96,13 @@ impl Thread {
             Action::Rewind if self.running_turn.is_some() || self.next_waiting().is_some() => {
                 "Interrupt the current turn before reverting checkpoints."
             }
-            Action::Rewind if self.rewind_points().next().is_none() => "No message of yours opened a turn.",
+            Action::Rewind if self.rewind_points().next().is_none() => {
+                "No message of yours opened a turn in this session."
+            }
+            Action::Clear if !matches!(self.state(), ThreadState::Idle | ThreadState::Failed) => {
+                "It is still working. Wait for it to finish, or stop it, before starting a fresh session."
+            }
+            Action::Clear if !self.converses() => "No turn has run in this session yet.",
             Action::Fork if self.fork_replies().next().is_none() => "no reply of the agent's has ended its turn",
             Action::SideChat if self.side_chat_of().is_some() => "a side chat cannot start a side chat of its own",
             Action::Archive if archived => "it is archived already",
@@ -137,14 +147,20 @@ impl Thread {
         tasks || self.watched().next().is_some() || setup
     }
 
-    /// The user's messages that opened a turn, oldest first: not the daemon's word of ended tasks, nor a child thread's
-    /// task from its parent, going back to which would leave the parent's task with nothing to do.
+    /// The user's messages that opened a turn of the agent's conversation, oldest first: not the daemon's word of ended
+    /// tasks, nor a child thread's task from its parent, going back to which would leave the parent's task with nothing
+    /// to do, nor one from before the conversation last started afresh, which the agent no longer has.
     pub fn rewind_points(&self) -> impl Iterator<Item = &Item> {
         let task = self.parent_task();
         let users = move |item: &&Item| {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && self.woken_by(item.id).next().is_none()
         };
-        self.items.iter().filter(users).filter(|item| self.turns.contains(&item.id))
+        since_cleared(&self.items).iter().filter(users).filter(|item| self.turns.contains(&item.id))
+    }
+
+    /// Whether a turn of its own has started since its agent's conversation last started afresh.
+    fn converses(&self) -> bool {
+        self.turns.last().is_some_and(|last| since_cleared(&self.items).iter().any(|item| item.id == *last))
     }
 
     /// The agent's replies whose turns have ended, those the thread was forked with among them, oldest first.
