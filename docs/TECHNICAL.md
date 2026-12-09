@@ -272,32 +272,44 @@ lithium pair (--switch-off | --switch-on) <name>
 lithium pair --agents
 lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
 lithium pair --revoke <number>
-lithium pair --reachable-by (nobody | code | tailscale)
+lithium pair --kind
+lithium pair --kind (controller | both) [--of <name>]
+lithium pair --reachable-by (code | tailscale)
 ```
 
 Settings' Environments, which Alt+, opens, does all of this from the interface.
 
 Any two machines pair with a code. On one, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
-- `--list` shows each member, where the group dials it, and whether a link stands with it now.
+- `--list` shows each member, its kind, where the group dials it, and whether a link stands with it now.
 - `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
 - `--switch-off <name>` keeps a member in the group but has this machine hold no link to it. Tasks delegated there from this machine are told to stop. The switch is this machine's alone: the member can still link to this machine, until it switches this one off in turn.
 
+### What a machine is for
+
+Each machine of the group has a kind, which says what it is for:
+
+- `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it where an agent link is on. Every machine is `both` until it is set otherwise.
+- `controller`. The machine is sat at and sends work, and takes none. Its daemon listens nowhere, so no machine can pair with it or link to it, and it reaches the others by dialing them. No agent may be delegated to it. In its interface a new thread starts on another machine of the group unless this one is picked, and with no other machine linked it starts here as on any machine.
+
+`lithium pair --kind` shows the kind of every machine, this one as its daemon keeps it and each other member as the group last heard it from that machine. `lithium pair --kind controller` and `lithium pair --kind both` set this machine's at once, with no restart, so no running turn is touched: a machine made a controller stops listening and every link another machine holds to it ends, and one made `both` again listens where it did. `--of <name>` sets a member's by asking that member, which works only while it can be dialed, so a controller is changed only on itself.
+
+A machine keeps its own kind, and tells it to the group as it tells where it listens.
+
 ### How a machine can be reached
 
-Which other machines can reach this one is a setting the daemon keeps, with three values:
+How another machine proves itself when it pairs with this one is a setting the daemon keeps, with two values:
 
-- `nobody`. The daemon listens nowhere, so no machine can pair with it or link to it.
-- `code`. The daemon listens, a machine pairs with it by code, and the members of its group link to it.
+- `code`. A machine pairs with it by code, and the members of its group link to it.
 - `tailscale`. As `code`, and a device signed in to Tailscale as the same user pairs with it with no code.
 
-`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. Once set, it is kept in the state directory and wins on every later start. Until it is set, the daemon goes by `LITHIUM_LISTEN` as it starts: `tailscale` where that names any place, and `nobody` where it names none.
+`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. Once set, it is kept in the state directory and wins on every later start. Until it is set, the daemon goes by `LITHIUM_LISTEN` as it starts: `tailscale` where that names any place, and where it names none the daemon listens nowhere until the setting is made. A machine with nowhere to listen is still `both`, not a controller: it listens as soon as it is given a place. A controller keeps the setting and listens nowhere whatever it says.
 
-`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is set to let machines in listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
+`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is `both` and has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
 
 ### Pairing over Tailscale
 
-`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is set to be reached by `tailscale`.
+`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is `both` and set to be reached by `tailscale`.
 
 What proves that the two machines belong together is Tailscale's word, on each machine, that the other is signed in as the same Tailscale user. That is the price of pairing in one step. Anyone who can add a device to that Tailscale account, and any program running on one of its devices, can pair with these machines and run agents on them as their user. Pairing by code stays for machines that are not on the same tailnet as the same user.
 
@@ -307,11 +319,13 @@ Lithium asks Tailscale through its own command, `tailscale status` and `tailscal
 
 Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another, and it is off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
 
-Each machine keeps its own agent links. `--agents` shows the whole group's as arrows, from the machine whose agents start work to the machine they work on. `--from <name>` sets another member's link by asking that member, as `lithium pair --agents-on hs420 --from "Mac mini"`.
+Each machine keeps its own agent links. `--agents` shows the whole group's as arrows, from the machine whose agents start work to the machine they work on. `--from <name>` sets another member's link by asking that member, as `lithium pair --agents-on Framework --from "Mac mini"`.
+
+No agent link into a controller is in force. Turning one on is refused, one that was on before the machine became a controller shows as off and lets no agent work there, and it is in force again if the machine is made `both`.
 
 ### What pairing keeps
 
-Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, and addresses, and what is this machine's alone about each member, such as its switch and its agent link. `reachable.json` is how this machine can be reached. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
+Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as its switch and its agent link. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine is a controller. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
 
 What members send each other to keep the group alike is that list of machines and nothing else. No thread and no project travels that way.
 
