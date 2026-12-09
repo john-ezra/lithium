@@ -4,7 +4,9 @@
 mod client;
 
 use client::{Client, SocketPath, temp_folder};
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy};
+use lithium_protocol::machines::{
+    MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
+};
 use lithium_protocol::{ItemKind, Writer, decode, encode};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -150,7 +152,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     Member {
         name: name.to_owned(),
         addresses,
-        listens_nowhere: false,
+        kind: MachineKind::Both,
         off: false,
         agent_link: false,
         connected: false,
@@ -215,7 +217,6 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     let (target, caller) = paired(&target_path, &caller_path);
 
     let link = Client::join_on(&caller_path.0, "Mac mini").await;
-    until("heard the caller listens nowhere", || target.member("Framework").listens_nowhere);
     let connected = target.member("Framework");
     drop(link);
     target.stop();
@@ -357,7 +358,7 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
 }
 
 #[tokio::test]
-async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started_again_to_listen() {
+async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_listen() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
@@ -366,11 +367,12 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
     let listen = address.to_string();
     let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
     let caller = Daemon::start_asking(&caller_path, "", Some(&caller_tailscale));
-    let set = |target: &Daemon, by| target.ask(&MachinesRequest::SetReachability { by });
-    let nowhere = MachinesAnswer::Reachability { by: ReachableBy::Nobody, listening: Vec::new() };
+    let made = |target: &Daemon, kind| target.ask(&MachinesRequest::SetKind { machine: None, kind });
+    let (controller, both) = (MachineKind::Controller, MachineKind::Both);
+    let stands = |kind, listening| MachinesAnswer::Reachability { kind, by: Some(ReachableBy::Code), listening };
 
-    let code_only = MachinesAnswer::Reachability { by: ReachableBy::Code, listening: vec![address] };
-    assert_eq!(set(&target, ReachableBy::Code), code_only);
+    let code_only = target.ask(&MachinesRequest::SetReachability { by: ReachableBy::Code });
+    assert_eq!(code_only, stands(both, vec![address]));
     let pair = MachinesRequest::PairTailnet { device: "framework".to_owned(), name: None, port: Some(address.port()) };
     assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
     let nothing = MachinesAnswer::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() };
@@ -380,7 +382,7 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
 
-    assert_eq!(set(&target, ReachableBy::Nobody), nowhere);
+    assert_eq!(made(&target, controller), MachinesAnswer::Kind { machine: None, kind: controller });
     assert_eq!(linked.line().await, None);
     assert!(TcpStream::connect(address).is_err());
     let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
@@ -388,8 +390,39 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
 
     target.stop();
     let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
-    assert_eq!(target.ask(&MachinesRequest::Reachability), nowhere);
+    assert_eq!(target.ask(&MachinesRequest::Reachability), stands(controller, Vec::new()));
     assert!(TcpStream::connect(address).is_err());
+
+    assert_eq!(made(&target, both), MachinesAnswer::Kind { machine: None, kind: both });
+    assert_eq!(target.ask(&MachinesRequest::Reachability), stands(both, vec![address]));
+    let (_, linked) = Client::link(&caller_path.0, "Mac mini").await;
+    assert_eq!(linked, MachinesAnswer::Done);
+}
+
+/// What 0.19.2 and earlier wrote for a machine reachable by nobody: such a machine must never listen, even for the
+/// moment before its kind is read.
+#[test]
+fn a_home_kept_as_reachable_by_nobody_starts_as_a_controller_and_listens_nowhere() {
+    let path = SocketPath::new();
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let machines = path.state().join("machines");
+    std::fs::create_dir_all(&machines).unwrap();
+    let kept = r#"{"format":"lithium-reachable","version":1,"by":"nobody"}"#;
+    std::fs::write(machines.join("reachable.json"), kept).unwrap();
+
+    let daemon = Daemon::start(&path, &address.to_string());
+    let stands = daemon.ask(&MachinesRequest::Reachability);
+    let refused = TcpStream::connect(address).is_err();
+    let log = daemon.stop();
+
+    let controller = MachineKind::Controller;
+    assert!(
+        matches!(&stands, MachinesAnswer::Reachability { kind, listening, .. } if *kind == controller && listening.is_empty()),
+        "{stands:?}"
+    );
+    assert!(refused);
+    assert!(!log.contains("listening for other machines at"), "{log}");
+    assert_eq!(std::fs::read_to_string(machines.join("reachable.json")).unwrap(), kept);
 }
 
 #[tokio::test]

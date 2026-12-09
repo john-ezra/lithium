@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::{Member, ReachableBy};
+use lithium_protocol::machines::{MachineKind, Member, ReachableBy};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
@@ -83,7 +83,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     Member {
         name: name.to_owned(),
         addresses,
-        listens_nowhere: false,
+        kind: MachineKind::Both,
         off: false,
         agent_link: false,
         connected: false,
@@ -192,7 +192,7 @@ async fn the_machines_files_are_the_users_alone() {
 }
 
 #[tokio::test]
-async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
+async fn made_a_controller_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
     let target = Daemon::new();
     let (serve, _served) = mpsc::unbounded_channel();
     let _running =
@@ -209,8 +209,9 @@ async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted
     let mut link = TcpStream::connect(listening[0]).await.unwrap();
     link.write_all(&[LINK]).await.unwrap();
 
-    let nowhere = MachinesAnswer::Reachability { by: ReachableBy::Nobody, listening: Vec::new() };
-    assert_eq!(set(ReachableBy::Nobody).await, nowhere);
+    let controller = MachineKind::Controller;
+    let made = target.ask(MachinesRequest::SetKind { machine: None, kind: controller }).await;
+    assert_eq!(made, MachinesAnswer::Kind { machine: None, kind: controller });
 
     for stream in [&mut pairing, &mut link] {
         // Well within HANDSHAKE_WITHIN, after which an unfinished connection ends however the setting stands.

@@ -1,9 +1,10 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's agent links
-//! are kept by it alone, and are read or set on a member only by asking it.
+//! and its kind are kept by it alone, and are read or set on a member only by asking it.
 
 mod agent_links;
 mod exchange;
 mod files;
+mod kind;
 mod link;
 mod noise;
 mod reachable;
@@ -12,14 +13,15 @@ mod tailnet;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use files::Own;
 pub(crate) use link::{Channel, NoLink, carry};
-pub(crate) use reachable::stored_reachability;
+pub(crate) use reachable::{Standing, stored_reachability};
 
 use crate::tailscale;
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode, REFUSED,
-    SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
+    REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
@@ -73,6 +75,14 @@ pub(crate) struct Machines {
 pub(crate) enum MachinesReply {
     Said(MachinesAnswer),
     Linked(Channel),
+}
+
+/// Whether this machine's agents may start work on a member.
+pub(crate) enum AgentWork {
+    Linked,
+    NotLinked,
+    /// Whatever agent link is kept to it.
+    Controller,
 }
 
 struct Rewritten<T> {
@@ -190,6 +200,10 @@ impl Machines {
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
+            MachinesRequest::SetKind { machine, kind } => match self.set_kind(machine.as_deref(), kind).await {
+                Ok(answer) => return MachinesReply::Said(answer),
+                Err(why) => Err(why),
+            },
             MachinesRequest::Switch { name, on: true } => {
                 self.switch(&name, true).map(|()| MachinesAnswer::Switched { told: 0, not_told: 0 })
             }
@@ -262,8 +276,13 @@ impl Machines {
         Ok(())
     }
 
-    pub(crate) fn agent_link(&self, name: &str) -> Result<Option<bool>, String> {
-        Ok(self.roster()?.member(name).map(|(_, local)| local.agent_link))
+    /// `None` for a machine that is no member.
+    pub(crate) fn agent_work(&self, name: &str) -> Result<Option<AgentWork>, String> {
+        Ok(self.roster()?.member(name).map(|(entry, local)| match (entry.kind(), local.agent_link) {
+            (MachineKind::Controller, _) => AgentWork::Controller,
+            (_, true) => AgentWork::Linked,
+            (_, false) => AgentWork::NotLinked,
+        }))
     }
 
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
@@ -295,9 +314,9 @@ impl Machines {
             .map(|(entry, local)| Member {
                 name: local.name.clone(),
                 addresses: entry.dialed_at(),
-                listens_nowhere: entry.listens_nowhere(),
+                kind: entry.kind(),
                 off: local.off,
-                agent_link: local.agent_link,
+                agent_link: roster::agent_link(entry, local),
                 connected: self.standing(&entry.key),
                 last_connected: local.last_connected,
             })
@@ -340,7 +359,7 @@ impl Machines {
             let before = self.roster()?;
             let mut roster = before.clone();
             let value = change(&mut roster)?;
-            self.take_where_listening(&mut roster)?;
+            self.say_own(&mut roster)?;
             let changed = roster != before;
             if changed {
                 files::write_group(&self.directory, roster.kept()).map_err(said)?;

@@ -5,7 +5,7 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use lithium_protocol::machines::{AgentLinksState, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy};
+use lithium_protocol::machines::{AgentLinksState, MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     Attachment, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project, RemoteChild, RuntimeMode, Selection,
@@ -767,11 +767,11 @@ async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
         let running = bridge.delegate(task.clone()).await;
         assert_eq!(running["isError"], false, "{running}");
     }
-    let reached_by = |by| MachinesRequest::SetReachability { by };
+    let made = |kind| MachinesRequest::SetKind { machine: None, kind };
     let call = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
     let ended = |task| move |thread: &Thread| thread.task(task).is_some_and(|task| task.ended.is_some());
 
-    Client::ask_machines(&far.0, &reached_by(ReachableBy::Nobody)).await;
+    Client::ask_machines(&far.0, &made(MachineKind::Controller)).await;
     let mut read = vec![bridge.ask("tools/call", call("task_cancel", json!({"taskId": 1}))).await.to_string()];
     client.follow_until(&mut thread, ended(1)).await;
     read.push(bridge.ask("tools/call", call("task_status", json!({"taskId": 1}))).await.to_string());
@@ -787,7 +787,7 @@ async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
     }
     let forget = MachinesRequest::Forget { name: "Framework".to_owned() };
     assert_eq!(Client::ask_machines(&far.0, &forget).await, MachinesAnswer::Done);
-    Client::ask_machines(&far.0, &reached_by(ReachableBy::Code)).await;
+    Client::ask_machines(&far.0, &made(MachineKind::Both)).await;
     interrupt(&mut client, &mut thread).await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
 

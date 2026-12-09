@@ -3,7 +3,8 @@
 
 use crate::fit::printable_line;
 use lithium_client::data::{
-    AgentLinksState, MachineAgentLinks, Member, PairingCode, ReachableBy, TailnetDevice, UnknownLinksReason, UnusedCode,
+    AgentLinksState, MachineAgentLinks, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice,
+    UnknownLinksReason, UnusedCode,
 };
 use lithium_client::link::Link;
 use lithium_client::response::Response;
@@ -24,7 +25,9 @@ lithium pair --allow <name>
        lithium pair --agents
        lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
        lithium pair --revoke <number>
-       lithium pair --reachable-by (nobody | code | tailscale)";
+       lithium pair --kind
+       lithium pair --kind (controller | both) [--of <name>]
+       lithium pair --reachable-by (code | tailscale)";
 
 pub const ABOUT: &str = "\
 Paired machines are one group: each member links to each other member, and what one member adds or removes, every
@@ -34,33 +37,39 @@ it joins this machine's group, and this machine knows it as <name> from then on.
 for each address the daemon listens at, which holds the address and the code. On the other machine, lithium pair
 pairs with the daemon at <ip:port> with the code, or at the address of the pairing link with its code, and knows
 that machine as <name>. A member another member added is known here by the name that member gave it, with a number
-after it where another member here has that name. --reachable-by sets which other machines can reach this one, kept
-from then on over what the daemon was started with: nobody, so that its daemon listens nowhere, the group cannot dial
-it, and every link another machine holds to it ends; code, so that another machine pairs with it only with a code,
-and the members of its group link to it; or tailscale, so that your devices on Tailscale pair with it with no code
-too. Until it is set, a daemon listens wherever LITHIUM_LISTEN names, and nowhere if it names nothing. While machines
-can reach it, it listens at the addresses LITHIUM_LISTEN names, or with none named, at this machine's Tailscale
-address, port 7300, and the group dials it at each of those that is a particular address.
+after it where another member here has that name. --kind shows what each machine of the group is for, this machine
+as its daemon keeps it and each other member as the group last heard it from that machine. Given a kind, it sets this
+machine's, or with --of, that member's, which its daemon is asked to set: controller, for a machine that is sat at and
+sends work, so that its daemon listens nowhere, every link another machine holds to it ends, no agent may be delegated
+to it, and a new thread starts on another machine unless this one is picked; or both, which every machine is until set
+otherwise, so that it also takes work from the other machines, and listens again as it did. A controller, which
+nothing can dial, is changed only on itself. --reachable-by sets how another machine pairs with this one, kept from
+then on over what the daemon was started with: code, so that it pairs only with a code; or tailscale, so that your
+devices on Tailscale pair with it with no code too. Until it is set, a daemon listens wherever LITHIUM_LISTEN names,
+taking pairings as tailscale does, and nowhere if it names nothing. While machines can reach it, it listens at the
+addresses LITHIUM_LISTEN names, or with none named, at this machine's Tailscale address, port 7300, and the group
+dials it at each of those that is a particular address.
 --tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
 given one of them, by its name or its address, it adds it to the group with no code, dialing it at port 7300 or the
 --port given. This machine knows it as its own Tailscale names it, unless given <name>, or by the name it knows it by
-already, and it knows this machine as its Tailscale names this one. --list shows each other member, with where the
-group dials it, or, last, that it lets no machine in where nothing here can reach it, whether it is switched off,
-whether its agent link is on, and when a link last stood between it and this machine, then where the group dials this
-machine, then each code not yet used, by its number, with the time it has left, then how this machine can be reached
-and where its daemon listens. --forget removes a member from the group, for every member: each link to it ends, and
+already, and it knows this machine as its Tailscale names this one. --list shows each other member, with its kind,
+where the group dials it, or, last, that it cannot be dialed, whether it is switched off, whether its agent link is
+on, and when a link last stood between it and this machine, then where the group dials this machine, then each code
+not yet used, by its number, with the time it has left, then this machine's kind, how it can be reached, and where
+its daemon listens. --forget removes a member from the group, for every member: each link to it ends, and
 it keeps a group of itself alone. --switch-off keeps a member, by its name, and links nothing here to it: each task
 delegated there from this machine is told to stop, and it says how many, its threads are not shown, and no agent here
 works there, until --switch-on, with nothing paired anew. The switch is this machine's alone: the member can still link
 to this machine, until it switches this one off in turn.
 --agents shows the group's agent links, each that is on as an arrow from the machine whose agents may start work to
 the machine they may start work on: this machine's, and each other member's as that member says when its daemon is
-asked now, or why they are not known. A member that lets no machine in is not asked, and is named only where an
-arrow points at it. --agents-on turns on the agent link to a member, by its name, or to this machine, --here,
-which lets the agents of the machine that keeps it work there: delegate tasks there, read its threads, and ask what
-runs there. It is this machine's own, or, with --from, that member's, which its daemon is asked to turn. A machine
-that comes to be a member has each of its own off. --agents-off turns it off, so that its agents start no more work
-there, and a task delegated there already runs to its end.
+asked now, or why they are not known. A member that cannot be dialed is not asked, and is named only where an arrow
+points at it. No arrow points at a controller, to which no agent link is turned on. --agents-on turns on the agent
+link to a member, by its name, or to this machine, --here, which lets the agents of the machine that keeps it work
+there: delegate tasks there, read its threads, and ask what runs there. It is this machine's own, or, with --from,
+that member's, which its daemon is asked to turn. A machine that comes to be a member has each of its own off.
+--agents-off turns it off, so that its agents start no more work there, and a task delegated there already runs to its
+end.
 --revoke takes back the code of that number, so that no machine can pair with it. An interface already open shows
 each change at once.";
 
@@ -144,6 +153,12 @@ pub enum PairCommand {
         port: Option<u16>,
     },
     SetReachability(ReachableBy),
+    /// Of every machine in the group.
+    Kinds,
+    SetKind {
+        machine: Option<String>,
+        kind: MachineKind,
+    },
 }
 
 impl PairCommand {
@@ -160,6 +175,8 @@ impl PairCommand {
             Self::Tailnet => link.list_tailnet().await,
             Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port).await,
             Self::SetReachability(by) => link.set_reachability(by).await,
+            Self::Kinds => link.list_machines().await,
+            Self::SetKind { machine, kind } => link.set_kind(machine, kind).await,
         }
     }
 
@@ -175,20 +192,49 @@ impl PairCommand {
 
 pub const THIS_MACHINE: &str = "This machine";
 
-/// Follows the member's name.
-pub const LETS_NO_MACHINE_IN: &str = "lets no machine in";
+/// Follows the member's name. As a controller, and a member that never said where it listens.
+pub const CANNOT_BE_DIALED: &str = "cannot be dialed";
 
-/// One switched off here, or dialable but not answering, still counts; one that lets no machine in is only a client
-/// that reaches in.
-pub fn can_reach(member: &Member) -> bool {
-    member.can_be_dialed() && !member.listens_nowhere
+pub fn kind_name(kind: MachineKind) -> &'static str {
+    match kind {
+        MachineKind::Controller => "controller",
+        MachineKind::Both => "both",
+    }
+}
+
+/// What the machine asked to set its kind answered, which is its kind as it then stands.
+pub fn kind_set(machine: Option<&str>, asked: MachineKind, kind: MachineKind) -> Result<String, String> {
+    let name = machine.map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
+    let controller = format!(
+        "{name} is a controller now: its daemon listens nowhere, each link another machine held to it has ended, and \
+         no agent may be delegated to it."
+    );
+    match (kind == asked, kind, machine) {
+        (false, ..) => Err(format!("{name} could not keep the change, and is still {}", a_kind(kind))),
+        (true, MachineKind::Controller, None) => {
+            Ok(format!("{controller} A new thread starts on another machine of its group unless this one is picked."))
+        }
+        (true, MachineKind::Controller, Some(_)) => {
+            Ok(format!("{controller} Its kind is changed from now on only on {name} itself."))
+        }
+        (true, MachineKind::Both, _) => Ok(format!(
+            "{name} is both now: it takes work from the other machines of its group, and listens as it did."
+        )),
+    }
+}
+
+fn a_kind(kind: MachineKind) -> &'static str {
+    match kind {
+        MachineKind::Controller => "a controller",
+        MachineKind::Both => "both",
+    }
 }
 
 /// Follows "not known: ".
 pub fn not_known(why: UnknownLinksReason) -> &'static str {
     match why {
         UnknownLinksReason::SwitchedOff => "switched off here",
-        UnknownLinksReason::CannotBeDialed => "cannot be dialed",
+        UnknownLinksReason::CannotBeDialed => CANNOT_BE_DIALED,
         UnknownLinksReason::NoAnswer => "did not answer",
         UnknownLinksReason::Earlier => "runs an earlier Lithium",
     }
@@ -255,7 +301,7 @@ fn agent_links_listed(machines: &[MachineAgentLinks], in_only: &[String]) -> Str
         }
     }
     for name in in_only.iter().filter(|name| pointed_at.iter().any(|to| to.as_ref() == Some(*name))) {
-        listed += &format!("\n    {}'s links are not known: {LETS_NO_MACHINE_IN}.", printable_line(name));
+        listed += &format!("\n    {}'s links are not known: {CANNOT_BE_DIALED}.", printable_line(name));
     }
     listed
 }
@@ -310,6 +356,11 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<PairCommand, 
         ["--list"] => Ok(PairCommand::List),
         ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
         ["--reachable-by", by] => Ok(PairCommand::SetReachability(reachable_by(by)?)),
+        ["--kind"] => Ok(PairCommand::Kinds),
+        ["--kind", kind] => Ok(PairCommand::SetKind { machine: None, kind: kind_named(kind)? }),
+        ["--kind", kind, "--of", name] => {
+            Ok(PairCommand::SetKind { machine: Some(name.to_owned()), kind: kind_named(kind)? })
+        }
         ["--switch-off", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: false }),
         ["--switch-on", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: true }),
         ["--agents"] => Ok(PairCommand::AgentLinks),
@@ -333,38 +384,53 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<PairCommand, 
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
                   --tailscale, --list, --forget and a name, --switch-off or --switch-on \
                   and a name, --agents, --agents-on or --agents-off and a name or --here, and --from and a name, if \
-                  any, --revoke and a code's number, or --reachable-by and nobody, code, or tailscale"
+                  any, --revoke and a code's number, --kind, and controller or both, and --of and a name, if any, or \
+                  --reachable-by and code or tailscale"
             .to_owned()),
     }
 }
 
 fn reachable_by(word: &str) -> Result<ReachableBy, String> {
     match word {
-        "nobody" => Ok(ReachableBy::Nobody),
         "code" => Ok(ReachableBy::Code),
         "tailscale" => Ok(ReachableBy::Tailscale),
-        _ => Err("lithium pair --reachable-by takes nobody, code, or tailscale".to_owned()),
+        "nobody" => Err("lithium pair --reachable-by takes code or tailscale: a machine no other machine reaches is \
+                         a controller, which lithium pair --kind controller makes it"
+            .to_owned()),
+        _ => Err("lithium pair --reachable-by takes code or tailscale".to_owned()),
     }
 }
 
-pub fn reachability(by: ReachableBy, listening: &[SocketAddr]) -> String {
+fn kind_named(word: &str) -> Result<MachineKind, String> {
+    match word {
+        "controller" => Ok(MachineKind::Controller),
+        "both" => Ok(MachineKind::Both),
+        _ => Err("lithium pair --kind takes controller or both".to_owned()),
+    }
+}
+
+/// `by` is `None` where it was never set and the daemon was started with no place to listen.
+pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[SocketAddr]) -> String {
     let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
     let listens = match addresses.is_empty() {
         true => "Its daemon listens at no address yet.".to_owned(),
         false => format!("Its daemon listens for other machines at {}.", addresses.join(", ")),
     };
-    match by {
-        ReachableBy::Nobody => {
-            "This machine can be reached by no other machine: its daemon listens nowhere.".to_owned()
+    let reached = by.map(|by| match by {
+        ReachableBy::Code => {
+            "by code only: another machine pairs with it with a code, and the members of its group link to it"
         }
-        ReachableBy::Code => format!(
-            "This machine can be reached by code only: another machine pairs with it with a code, and the members \
-             of its group link to it. {listens}"
-        ),
-        ReachableBy::Tailscale => format!(
-            "This machine can be reached by your devices on Tailscale, which pair with it with no code, and by code. \
-             {listens}"
-        ),
+        ReachableBy::Tailscale => "by your devices on Tailscale, which pair with it with no code, and by code",
+    });
+    let controller = "This machine is a controller: its daemon listens nowhere, so no other machine reaches it, and no \
+                      agent may be delegated to it.";
+    match (kind, reached) {
+        (MachineKind::Controller, None) => controller.to_owned(),
+        (MachineKind::Controller, Some(reached)) => format!("{controller} Made both, it can be reached {reached}."),
+        (MachineKind::Both, None) => "This machine is both, and has been given nowhere to listen, so no other machine \
+                                      can reach it yet: lithium pair --reachable-by has it listen."
+            .to_owned(),
+        (MachineKind::Both, Some(reached)) => format!("This machine is both, and can be reached {reached}. {listens}"),
     }
 }
 
@@ -422,8 +488,8 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
             if listening.is_empty() {
                 said += &format!(
                     "On {name}, run lithium pair with the name it is to know this machine by, an address of this \
-                     machine's, and the code.\nThis daemon listens at no address yet: lithium pair --list says how \
-                     this machine can be reached, and lithium pair --reachable-by code has it listen."
+                     machine's, and the code.\nThis daemon listens at no address yet: lithium pair --list says why, \
+                     with this machine's kind and how it can be reached."
                 );
             } else {
                 let links: Vec<_> =
@@ -446,8 +512,28 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
             Ok(switched(&name, on, told, not_told))
         }
         (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, address)),
-        (PairCommand::SetReachability(_), MachinesResponse::Reachability { by, listening }) => {
-            Ok(reachability(by, &listening))
+        (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening }) => {
+            Ok(reachability(kind, by, &listening))
+        }
+        (PairCommand::SetKind { machine: None, kind: asked }, MachinesResponse::Kind { machine: None, kind }) => {
+            let set = kind_set(None, asked, kind)?;
+            match answered(link.read_reachability().await)? {
+                MachinesResponse::Reachability { kind, by, listening } if kind == MachineKind::Both => {
+                    Ok(reachability(kind, by, &listening))
+                }
+                _ => Ok(set),
+            }
+        }
+        (PairCommand::SetKind { machine, kind: asked }, MachinesResponse::Kind { machine: of, kind })
+            if machine == of =>
+        {
+            kind_set(machine.as_deref(), asked, kind)
+        }
+        (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
+            match answered(link.read_reachability().await)? {
+                MachinesResponse::Reachability { kind, .. } => Ok(kinds_listed(kind, &members)),
+                _ => Err(NOT_ASKED.to_owned()),
+            }
         }
         (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
         (PairCommand::AgentLinks, MachinesResponse::AgentLinks(here)) if here.machine.is_none() => {
@@ -455,7 +541,7 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
                 MachinesResponse::Machines { members, .. } => members,
                 _ => return Err(NOT_ASKED.to_owned()),
             };
-            let (reached, in_only): (Vec<Member>, Vec<Member>) = members.into_iter().partition(can_reach);
+            let (reached, in_only): (Vec<Member>, Vec<Member>) = members.into_iter().partition(Member::can_be_dialed);
             let mut machines = vec![here];
             machines.extend(members_agent_links(&reached, path).await?);
             let in_only: Vec<String> = in_only.into_iter().map(|member| member.name).collect();
@@ -466,10 +552,11 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
         }
         (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { by, listening } => {
+                MachinesResponse::Reachability { kind, by, listening } => {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
                     let unused = unused(&codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
-                    Ok(format!("{}\n{unused}{}", listed(&members, &dialed_at), reachability(by, &listening)))
+                    let reached = reachability(kind, by, &listening);
+                    Ok(format!("{}\n{unused}{reached}", listed(&members, &dialed_at)))
                 }
                 _ => Err(NOT_ASKED.to_owned()),
             }
@@ -501,14 +588,27 @@ async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<Mach
     Ok(rows.into_iter().flatten().collect())
 }
 
+fn kinds_listed(here: MachineKind, members: &[Member]) -> String {
+    let mut listed = format!("This machine is {}.", a_kind(here));
+    if !members.is_empty() {
+        listed += "\nThe other machines of its group, each as the group last heard it from that machine:";
+        let names: Vec<String> = members.iter().map(|member| printable_line(&member.name)).collect();
+        let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+        for (name, member) in names.iter().zip(members) {
+            listed += &format!("\n    {name:width$}  {}", kind_name(member.kind));
+        }
+    }
+    listed
+}
+
 fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
-    let rows: Vec<[String; 3]> = members
+    let rows: Vec<[String; 4]> = members
         .iter()
-        .filter(|member| can_reach(member))
-        .chain(members.iter().filter(|member| !can_reach(member)))
+        .filter(|member| member.can_be_dialed())
+        .chain(members.iter().filter(|member| !member.can_be_dialed()))
         .map(|member| {
             let addresses: Vec<String> = member.addresses.iter().map(ToString::to_string).collect();
-            let addresses = if can_reach(member) { addresses.join(", ") } else { LETS_NO_MACHINE_IN.to_owned() };
+            let addresses = if member.can_be_dialed() { addresses.join(", ") } else { CANNOT_BE_DIALED.to_owned() };
             let mut stands = String::new();
             if member.off {
                 stands += "switched off, ";
@@ -519,14 +619,14 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
                 (false, last) => format!("last connected {}", last.map_or_else(|| "never".to_owned(), clock)),
             };
             stands += &format!(", {last}");
-            [printable_line(&member.name), addresses, stands]
+            [printable_line(&member.name), kind_name(member.kind).to_owned(), addresses, stands]
         })
         .collect();
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
-    let (names, addresses) = (width(0), width(1));
+    let (names, kinds, addresses) = (width(0), width(1), width(2));
     let mut listed = "This machine's group holds:".to_owned();
     for row in &rows {
-        let line = format!("    {:names$}  {:addresses$}  {}", row[0], row[1], row[2]);
+        let line = format!("    {:names$}  {:kinds$}  {:addresses$}  {}", row[0], row[1], row[2], row[3]);
         listed += &format!("\n{}", line.trim_end());
     }
     if rows.is_empty() {

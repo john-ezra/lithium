@@ -1,10 +1,12 @@
-//! Each entry has three parts, each with writers of its own, so that no writer takes away what another wrote: its
+//! Each entry has four parts, each with writers of its own, so that no writer takes away what another wrote: its
 //! membership, written by a pairing and a removal; where members found it, written by a pairing that learns where it
-//! is; and where it listens, written by the machine alone. Each part carries a [`stamp`], and [`Roster::merge`] takes
-//! each part where it is the greater, so that members that heard the same entries in any order hold the same roster.
+//! is; and where it listens and its kind, each written by the machine alone. Each part carries a [`stamp`], and
+//! [`Roster::merge`] takes each part where it is the greater, so that members that heard the same entries in any order
+//! hold the same roster.
 
 use super::noise::PublicKey;
 use super::since_epoch;
+use lithium_protocol::machines::MachineKind;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::SystemTime;
@@ -22,6 +24,25 @@ pub(super) struct Entry {
     pub found: Addresses,
     #[serde(default)]
     pub listens: Addresses,
+    #[serde(default)]
+    pub kind: Kind,
+}
+
+/// Of stamp 0 until first written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Kind {
+    pub is: MachineKind,
+    pub stamp: u64,
+}
+
+impl Kind {
+    /// Ties on the stamp go to the controller, so that every member takes the same.
+    fn take(&mut self, theirs: Self) {
+        let ranked = |kind: &Self| (kind.stamp, kind.is == MachineKind::Controller);
+        if ranked(&theirs) > ranked(self) {
+            *self = theirs;
+        }
+    }
 }
 
 /// Of stamp 0 until first written.
@@ -46,15 +67,23 @@ impl Addresses {
 
 impl Entry {
     /// Where members found it comes first.
-    pub fn dialed_at(&self) -> Vec<SocketAddr> {
+    pub fn found_or_listening(&self) -> Vec<SocketAddr> {
         let particular = self.listens.at.iter().filter(|address| !address.ip().is_unspecified());
         let mut dialed = self.found.at.clone();
         dialed.extend(particular.filter(|address| !self.found.at.contains(address)));
         dialed
     }
 
-    pub fn listens_nowhere(&self) -> bool {
-        self.listens.stamp > 0 && self.listens.at.is_empty()
+    /// A machine of an earlier Lithium set to be reached by nobody said only that it listens nowhere, which is what
+    /// a controller was then.
+    pub fn kind(&self) -> MachineKind {
+        let listens_nowhere = self.listens.stamp > 0 && self.listens.at.is_empty();
+        if self.kind.stamp == 0 && listens_nowhere { MachineKind::Controller } else { self.kind.is }
+    }
+
+    /// Empty for a controller, which listens nowhere.
+    pub fn dialed_at(&self) -> Vec<SocketAddr> {
+        if self.kind() == MachineKind::Controller { Vec::new() } else { self.found_or_listening() }
     }
 
     fn take(&mut self, theirs: Self) {
@@ -63,6 +92,7 @@ impl Entry {
         }
         self.found.take(theirs.found);
         self.listens.take(theirs.listens);
+        self.kind.take(theirs.kind);
     }
 }
 
@@ -82,6 +112,11 @@ pub(super) struct Local {
     pub agent_link: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected: Option<u64>,
+}
+
+/// A link kept into a controller is not in force.
+pub(super) fn agent_link(entry: &Entry, local: &Local) -> bool {
+    local.agent_link && entry.kind() != MachineKind::Controller
 }
 
 impl Local {
@@ -187,8 +222,8 @@ impl Roster {
         let at = match self.0.iter().position(|kept| kept.entry.key == key) {
             Some(at) => at,
             None => {
-                let (found, listens) = (Addresses::default(), Addresses::default());
-                let entry = Entry { key, name: String::new(), joining: 0, removed: false, found, listens };
+                let (found, listens, kind) = (Addresses::default(), Addresses::default(), Kind::default());
+                let entry = Entry { key, name: String::new(), joining: 0, removed: false, found, listens, kind };
                 self.0.push(StoredMember { entry, here: None });
                 self.0.len() - 1
             }
@@ -234,6 +269,14 @@ impl Roster {
         }
     }
 
+    pub fn is_kind(&mut self, own: PublicKey, is: MachineKind) {
+        let said = |kind: &Kind| kind.stamp > 0 && kind.is == is;
+        if self.of(&own).is_some_and(|kept| !kept.entry.removed && !said(&kept.entry.kind)) {
+            let entry = self.entry_mut(own);
+            entry.kind = Kind { is, stamp: stamp(entry.kind.stamp) };
+        }
+    }
+
     fn set_local(&mut self, key: PublicKey, local: Option<Local>) {
         if let Some(kept) = self.0.iter_mut().find(|kept| kept.entry.key == key) {
             kept.here = local;
@@ -267,8 +310,8 @@ impl Roster {
     /// For a machine an earlier Lithium kept. Its joining and where it was found are of stamp 1, below every pairing's.
     pub fn keep_before(&mut self, key: PublicKey, addresses: Vec<SocketAddr>, local: Local) {
         let name = self.named_after(&local.name);
-        let (found, listens) = (Addresses { at: addresses, stamp: 1 }, Addresses::default());
-        let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens };
+        let (found, listens, kind) = (Addresses { at: addresses, stamp: 1 }, Addresses::default(), Kind::default());
+        let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens, kind };
         self.0.push(StoredMember { entry, here: Some(Local { name, ..local }) });
     }
 }

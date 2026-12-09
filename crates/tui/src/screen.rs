@@ -224,6 +224,8 @@ pub fn build(
             visited: None,
             page_drawn: Revision::default(),
             relisted: (Machine::HERE, Revision::default()),
+            kind_told: Revision::default(),
+            avoided: None,
             drafts_shown: HashMap::new(),
             history: Vec::new(),
             history_at: 0,
@@ -615,6 +617,10 @@ struct Screen {
     page_drawn: Revision,
     /// Of the page's machine, as the page last saw its daemon list anew.
     relisted: (Machine, Revision),
+    /// Of this machine's kind, as a new thread's place last went by it.
+    kind_told: Revision,
+    /// As this machine's daemon last said its kind: `None` until it has.
+    avoided: Option<Option<Machine>>,
     /// What each box on screen last showed of its draft.
     drafts_shown: HashMap<DraftOf, String>,
     /// `history_at` is where the page is among them; `stepping` is where back or forward goes, until that thread shows.
@@ -1755,6 +1761,10 @@ impl Screen {
         if before.0 == relisted.0 && before != relisted {
             self.ask_head();
         }
+        let kind_told = self.daemons.group_told().1;
+        if mem::replace(&mut self.kind_told, kind_told) != kind_told {
+            self.kind_said(app);
+        }
         self.page_moved(app);
         // What the page and a dialog draw from is more than any one part with a revision of its own, so they draw again
         // whenever anything moved.
@@ -2665,22 +2675,7 @@ impl Screen {
         }
         self.list.forget(app, machine, self.shown_id());
         if self.on == machine {
-            let (listing, machines) = (
-                self.stack().keys() == Layer::Column(Column::Threads),
-                self.stack().dialog() == Some(DialogKind::Machines),
-            );
-            let (named, carried) = match self.new_shown() {
-                Some(new) => (new.named.clone(), new.carried.clone()),
-                None => (None, None),
-            };
-            if self.show_home(app, None, named, carried) {
-                self.find_home(app);
-                if machines {
-                    self.cover(app, DialogKind::Machines);
-                } else if listing {
-                    self.show_list(app);
-                }
-            }
+            self.go_home(app);
         }
         self.daemons.forget(machine);
         self.wanted.take_if(|id| id.machine == machine);
@@ -3812,10 +3807,48 @@ impl Screen {
         left
     }
 
+    /// Leaves the page for the one a new thread opens on, under whichever of the machines and the list covers it.
+    fn go_home(&mut self, app: &App) {
+        let (listing, machines) = (
+            self.stack().keys() == Layer::Column(Column::Threads),
+            self.stack().dialog() == Some(DialogKind::Machines),
+        );
+        let (named, carried) = match self.new_shown() {
+            Some(new) => (new.named.clone(), new.carried.clone()),
+            None => (None, None),
+        };
+        if self.show_home(app, None, named, carried) {
+            self.find_home(app);
+            if machines {
+                self.cover(app, DialogKind::Machines);
+            } else if listing {
+                self.show_list(app);
+            }
+        }
+    }
+
+    /// A new thread not yet written, waiting on the machine that has just come to be the one no thread starts on
+    /// unasked, was put there by the default and not picked, so it goes where one opens now.
+    fn kind_said(&mut self, app: &App) {
+        let avoided = self.daemons.avoided();
+        let newly = self.avoided.replace(avoided).is_some_and(|before| before != avoided);
+        let waits_there = self.new_shown().is_some()
+            && Some(self.on) == avoided
+            && self.page.box_empty(self.daemons.unsent(), self.on);
+        match newly && waits_there {
+            true => self.go_home(app),
+            false => self.find_home(app),
+        }
+    }
+
     fn find_home(&mut self, app: &App) {
         let Some(new) = self.new_shown() else { return };
         let NewThread { named, carried, folder, .. } = &*new;
         if !self.homing || self.stack().covered() || !self.page.box_empty(self.daemons.unsent(), self.on) {
+            return;
+        }
+        // Whether this machine is one a new thread goes to is not known until its daemon has said its kind.
+        if self.daemons.reachability().is_none() {
             return;
         }
         let alone = || {
@@ -3837,9 +3870,10 @@ impl Screen {
         }
     }
 
-    /// The project the user last sent a message in, or else the one most recently at work.
+    /// The project the user last sent a message in, or else the one most recently at work, of those on a machine a
+    /// new thread goes to unasked.
     fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let recent = || self.list.home(besides);
+        let recent = || self.list.home(besides, self.daemons.avoided());
         self.last_used(besides).or_else(recent)
     }
 
@@ -3850,7 +3884,8 @@ impl Screen {
             None => Machine::HERE,
         };
         let project = self.list.read().project_in(machine, &last.folder)?.id;
-        (Some(ProjectAt::new(machine, project)) != besides).then(|| (machine, last.folder.clone()))
+        let taken = Some(ProjectAt::new(machine, project)) != besides && Some(machine) != self.daemons.avoided();
+        taken.then(|| (machine, last.folder.clone()))
     }
 
     fn unlisted(&self) -> bool {
@@ -4501,7 +4536,7 @@ mod tests {
     use crate::testing::*;
     use crate::theme::{LEFT, RIGHT};
     use lithium_protocol::Bytes;
-    use lithium_protocol::machines::Member;
+    use lithium_protocol::machines::{MachineKind, Member};
     use lithium_protocol::request;
     use lithium_protocol::{
         AcceptedAnswers, Answer, ClientMessage, Deleted, Failure, FileEntry, FileMatches, ForkedFrom, Found,
@@ -6878,6 +6913,9 @@ mod tests {
             let (framework, mini) = (machines.named("framework").unwrap(), machines.named("mini").unwrap());
             let lists = [(framework, "/home/someone/app", 9), (mini, "/Users/someone/app", 1)];
             let first = usize::from(last.is_none());
+            app.proxy()
+                .send(GroupUpdate::Reachability { kind: MachineKind::Both, by: None, listening: Vec::new() })
+                .unwrap();
             app.proxy().send(list(None, 0)).unwrap();
             for (machine, folder, active) in [lists[first], lists[1 - first]] {
                 app.proxy().send(FromMachine { machine, said: list(Some(folder), active) }).unwrap();
@@ -6893,6 +6931,39 @@ mod tests {
             });
             let (machine, folder, _) = lists[usize::from(last.is_some())];
             assert_eq!(started, Some((machine, folder.to_owned())), "last used: {last:?}");
+        }
+    }
+
+    /// A controller is where the user sits, not where work runs: a thread started there unasked would run an agent on
+    /// the machine the user set to take no work.
+    #[test]
+    fn a_controller_opens_in_another_machines_project_though_its_own_was_at_work_more_recently() {
+        let list = |folder: &str, active| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = vec![Project { active: Some(active), ..project(folder) }];
+            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
+        };
+        for kind in [MachineKind::Both, MachineKind::Controller] {
+            last_used(None, "/home/someone/app");
+            let (app, machines, sent) = among(100, 24, StartPage::Home { agent: None }, &["mini"], |_| Machine::HERE);
+            let mini = machines.named("mini").unwrap();
+            app.proxy().send(GroupUpdate::Reachability { kind, by: None, listening: Vec::new() }).unwrap();
+            app.proxy().send(list("/home/someone/app", 9)).unwrap();
+            app.proxy().send(FromMachine { machine: mini, said: list("/Users/someone/app", 1) }).unwrap();
+            settled(&app);
+            app.type_text("Hello");
+            app.press("enter");
+            settled(&app);
+
+            let started = sent.borrow().iter().find_map(|(machine, message)| match message {
+                ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
+                _ => None,
+            });
+            let wanted = match kind {
+                MachineKind::Controller => (mini, "/Users/someone/app"),
+                MachineKind::Both => (Machine::HERE, "/home/someone/app"),
+            };
+            assert_eq!(started, Some((wanted.0, wanted.1.to_owned())), "{kind:?}");
         }
     }
 
@@ -7411,7 +7482,7 @@ mod tests {
             let b = Member {
                 name: "B".to_owned(),
                 addresses,
-                listens_nowhere: false,
+                kind: Default::default(),
                 off: false,
                 agent_link: true,
                 connected: true,

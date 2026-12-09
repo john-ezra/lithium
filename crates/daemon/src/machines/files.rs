@@ -4,7 +4,7 @@
 
 use super::noise::{PrivateKey, PublicKey};
 use super::roster::{Local, StoredMember};
-use lithium_protocol::machines::ReachableBy;
+use lithium_protocol::machines::{MachineKind, ReachableBy};
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -42,19 +42,32 @@ struct GroupFile {
 
 /// `None` if it is not there; an error if it is of another format or version.
 fn read<T: DeserializeOwned>(directory: &Path, name: &str, format: &str) -> io::Result<Option<T>> {
+    let Some((version, text)) = read_text(directory, name, format)? else { return Ok(None) };
+    if version != VERSION {
+        return Err(unreadable(
+            name,
+            format!("is not in version {VERSION} of the {format} format, which this lithiumd reads"),
+        ));
+    }
+    decode(&text).map(Some).map_err(|error| unreadable(name, format!("is {error}")))
+}
+
+/// With the version it names. `None` if it is not there; an error if it is of another format.
+fn read_text(directory: &Path, name: &str, format: &str) -> io::Result<Option<(u32, String)>> {
     let bytes = match std::fs::read(directory.join(name)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         bytes => bytes?,
     };
-    let unreadable = |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("machines/{name} {why}"));
-    let text = std::str::from_utf8(&bytes).map_err(|_| unreadable("is not UTF-8 text".to_owned()))?;
-    let identity: Identity = decode(text).map_err(|error| unreadable(format!("is {error}")))?;
-    if identity.format != format || identity.version != VERSION {
-        return Err(unreadable(format!(
-            "is not in version {VERSION} of the {format} format, which this lithiumd reads"
-        )));
+    let text = String::from_utf8(bytes).map_err(|_| unreadable(name, "is not UTF-8 text".to_owned()))?;
+    let identity: Identity = decode(&text).map_err(|error| unreadable(name, format!("is {error}")))?;
+    if identity.format != format {
+        return Err(unreadable(name, format!("is not in the {format} format, which this lithiumd reads")));
     }
-    decode(text).map(Some).map_err(|error| unreadable(format!("is {error}")))
+    Ok(Some((identity.version, text)))
+}
+
+fn unreadable(name: &str, why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("machines/{name} {why}"))
 }
 
 pub(super) fn read_key(directory: &Path) -> io::Result<Option<PrivateKey>> {
@@ -81,19 +94,63 @@ pub(super) fn write_group(directory: &Path, members: &[StoredMember]) -> io::Res
     crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
 
+/// What a machine keeps of itself: its kind, and how a machine proves itself when it pairs with this one, which is
+/// `None` until it is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Own {
+    pub kind: MachineKind,
+    pub by: Option<ReachableBy>,
+}
+
+/// A daemon of a Lithium from before kinds reads version 1 alone, so one put back over this file listens nowhere.
+const REACHABLE_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct ReachableFile {
     format: String,
     version: u32,
-    by: ReachableBy,
+    kind: MachineKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<ReachableBy>,
 }
 
-pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<ReachableBy>> {
-    Ok(read::<ReachableFile>(directory, REACHABLE, "lithium-reachable")?.map(|file| file.by))
+/// As a Lithium from before kinds kept it, when a machine reached by nobody was what a controller is now.
+#[derive(Deserialize)]
+struct ReachableBefore {
+    by: ReachedBefore,
 }
 
-pub(super) fn write_reachable(directory: &Path, by: ReachableBy) -> io::Result<()> {
-    let file = ReachableFile { format: "lithium-reachable".to_owned(), version: VERSION, by };
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReachedBefore {
+    Nobody,
+    Code,
+    Tailscale,
+}
+
+pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
+    let Some((version, text)) = read_text(directory, REACHABLE, "lithium-reachable")? else { return Ok(None) };
+    let read = |error| unreadable(REACHABLE, format!("is {error}"));
+    match version {
+        REACHABLE_VERSION => {
+            let file: ReachableFile = decode(&text).map_err(read)?;
+            Ok(Some(Own { kind: file.kind, by: file.by }))
+        }
+        VERSION => Ok(Some(match decode::<ReachableBefore>(&text).map_err(read)?.by {
+            ReachedBefore::Nobody => Own { kind: MachineKind::Controller, by: None },
+            ReachedBefore::Code => Own { kind: MachineKind::Both, by: Some(ReachableBy::Code) },
+            ReachedBefore::Tailscale => Own { kind: MachineKind::Both, by: Some(ReachableBy::Tailscale) },
+        })),
+        _ => Err(unreadable(
+            REACHABLE,
+            format!("is not in version {REACHABLE_VERSION} of the lithium-reachable format, which this lithiumd reads"),
+        )),
+    }
+}
+
+pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
+    let format = "lithium-reachable".to_owned();
+    let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
 }
 

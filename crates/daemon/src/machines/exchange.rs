@@ -6,7 +6,7 @@ use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Entry, Roster};
 use super::{Machines, lock};
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,6 +32,11 @@ pub(super) enum Request {
     SetAgentLink {
         to: PublicKey,
         on: bool,
+    },
+    /// The target's own, where the caller is a member. Answered with the target's roster once set or refused, which
+    /// says its kind as it then stands.
+    SetKind {
+        kind: MachineKind,
     },
 }
 
@@ -216,7 +221,7 @@ impl Machines {
     }
 
     /// Holds that member as given the present roster only where it answered with that roster whole.
-    fn take(&self, key: PublicKey, members: Vec<Entry>) -> Result<(), String> {
+    pub(super) fn take(&self, key: PublicKey, members: Vec<Entry>) -> Result<(), String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
             roster.merge(members.clone(), &own);
@@ -238,7 +243,7 @@ impl Machines {
         Ok(accepted.map(|(stream, transport, caller)| GroupConnection { stream, transport, caller }))
     }
 
-    pub(super) async fn serve_group(&self, grouped: GroupConnection) {
+    pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
         loop {
             let request =
@@ -248,6 +253,12 @@ impl Machines {
                     Ok(Err(_)) | Err(_) => return,
                 };
             let answered = match request {
+                Some(Request::SetKind { kind }) => {
+                    if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
+                        self.answer_kind(GroupConnection { stream, transport, caller }, kind);
+                    }
+                    return;
+                }
                 Some(Request::Roster { members }) => {
                     self.answer_roster(caller, members).map(|members| Some(Answer::Roster { members }))
                 }
@@ -268,6 +279,23 @@ impl Machines {
                 return;
             }
         }
+    }
+
+    /// Becoming a controller ends the listener the connection came in by, and with it every connection that listener
+    /// has not handed on, so this one is handed to a task of its own, which answers once the kind is set or refused.
+    /// A controller dials no other controller, so the answer may be all the caller ever hears of it.
+    fn answer_kind(self: &Arc<Self>, grouped: GroupConnection, kind: MachineKind) {
+        let GroupConnection { mut stream, mut transport, caller } = grouped;
+        let machines = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = machines.set_own_kind(kind).await {
+                eprintln!("lithiumd: cannot take the kind another member of the group asked for: {error}");
+            }
+            if let Ok(roster) = machines.roster() {
+                let _ = send(&mut stream, &mut transport, &Answer::Roster { members: roster.told_to(&caller) }).await;
+            }
+            let _ = stream.shutdown().await;
+        });
     }
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.

@@ -1,9 +1,9 @@
 use super::streams::Source;
 use super::{Connection, Replying};
 use crate::daemon::{Daemon, no_such_thread};
+use crate::machines::Standing;
 use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
 use crate::thread::{ListChange, ListChanges};
-use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{
     Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent, TerminalNumber,
     ThreadId, Workspace, WorkspaceUpdate,
@@ -136,7 +136,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
 pub(super) struct GroupFeed {
     daemon: Arc<Daemon>,
     machines: watch::Receiver<()>,
-    reachability: watch::Receiver<ReachableBy>,
+    reachability: watch::Receiver<Standing>,
 }
 
 impl GroupFeed {
@@ -165,8 +165,8 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                     Err(_) => continue,
                 },
                 Ok(false) => {
-                    let (by, listening) = self.daemon.machines.reachability();
-                    return Streamed::Item(GroupUpdate::Reachability { by, listening });
+                    let (Standing { kind, by }, listening) = self.daemon.machines.reachability();
+                    return Streamed::Item(GroupUpdate::Reachability { kind, by, listening });
                 }
             }
         }

@@ -878,10 +878,10 @@ impl List {
         Some((one_line(app, group.title()), on))
     }
 
-    /// The machine and folder of the project a new thread goes to by default.
-    pub fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
+    /// The machine and folder of the project a new thread goes to by default, which is none on `avoided`.
+    pub fn home(&self, besides: Option<ProjectAt>, avoided: Option<Machine>) -> Option<(Machine, String)> {
         let list = self.copy.read();
-        let others = list.projects.iter().filter(|(at, _)| Some(**at) != besides);
+        let others = list.projects.iter().filter(|(at, _)| Some(**at) != besides && Some(at.machine) != avoided);
         let first = others.min_by(|(one_at, one), (other_at, other)| {
             comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
         });
@@ -2685,8 +2685,8 @@ impl List {
     }
 
     /// Where a new thread from the row chosen starts: in the project of the thread or project chosen, and with neither,
-    /// in the page's folder.
-    fn starts_in(&self, chosen: Option<Spot>, on: Machine) -> Option<(Machine, String)> {
+    /// in the page's folder. A project several machines have is not taken on `avoided`.
+    fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: Option<Machine>) -> Option<(Machine, String)> {
         match chosen {
             Some(Spot::Thread(id)) => {
                 let list = self.copy.read();
@@ -2696,7 +2696,7 @@ impl List {
             }
             Some(Spot::Project(key)) => {
                 let list = self.copy.read();
-                let (id, project) = self.group(&list, key)?.acts_on(on);
+                let (id, project) = self.group(&list, key)?.starts_on(on, avoided);
                 Some((id.machine, project.folder.clone()))
             }
             Some(Spot::Settled) => None,
@@ -2772,7 +2772,8 @@ impl Feature for List {
             }
             _ if !self.offers(app, command) => {}
             (Command::NewThread, chosen) => {
-                if let Some((machine, folder)) = self.starts_in(chosen, cx.model().on()) {
+                let (on, avoided) = (cx.model().on(), cx.model().avoided());
+                if let Some((machine, folder)) = self.starts_in(chosen, on, avoided) {
                     cx.queue(Ask::New { machine, folder, text: None });
                 }
             }

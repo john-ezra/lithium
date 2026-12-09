@@ -16,8 +16,9 @@ pub(super) const TOOL: Tool = Tool {
     call,
 };
 
-const NOT_LISTED: &str = "Not listed: not linked for agents here yet. The user adds a machine to the group with `lithium \
-                          pair`, and turns on its agent link under Agent links on the machines page.";
+const NOT_LISTED: &str = "Not listed: not linked for agents here yet, or a controller, which takes no work from another \
+                          machine. The user adds a machine to the group with `lithium pair`, and turns on its agent \
+                          link under Agent links on the machines page.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {

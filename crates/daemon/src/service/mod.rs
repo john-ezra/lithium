@@ -10,7 +10,8 @@ mod manager;
 
 pub use login::take_login_environment;
 
-use lithium_protocol::machines::{ReachableBy, SHARED_PORT};
+use crate::machines::Own;
+use lithium_protocol::machines::{MachineKind, ReachableBy, SHARED_PORT};
 use lithium_protocol::started_as;
 use manager::Manager;
 use std::ffi::OsString;
@@ -152,7 +153,7 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
 }
 
 /// Tells the user what the service runs with, so that a setting dropped by leaving it out is seen.
-fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<ReachableBy>, String>) -> String {
+fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
     let given = if settings.is_empty() {
         "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
     } else {
@@ -167,63 +168,60 @@ fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Re
     )
 }
 
-fn reached(named: bool, on_tailnet: bool, stored: Result<Option<ReachableBy>, String>) -> String {
+fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
     let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
     let defaulted =
         "LITHIUM_LISTEN=tailscale is given it since Tailscale is installed here and LITHIUM_LISTEN is not set";
-    let by = match stored {
+    let own = match stored {
         Err(why) => {
-            return format!("It cannot read how this machine is set to be reached, so it listens nowhere: {why}");
+            return format!("It cannot read this machine's kind, so it listens nowhere, as a controller does: {why}");
         }
-        Ok(None) if on_tailnet => {
-            return format!(
+        Ok(own) => own.unwrap_or_default(),
+    };
+    if own.kind == MachineKind::Controller {
+        let controller = "machine is a controller, which wins, so it listens nowhere: lithium pair --kind both changes \
+                          that.";
+        return match (on_tailnet, named) {
+            (true, _) => format!("{defaulted}, but this {controller}"),
+            (false, true) => format!("LITHIUM_LISTEN names where to listen, but this {controller}"),
+            (false, false) => "This machine is a controller, so it listens nowhere: lithium pair --kind both changes \
+                               that."
+                .to_owned(),
+        };
+    }
+    let Some(by) = own.by else {
+        return match (on_tailnet, named) {
+            (true, _) => format!(
                 "{defaulted}: it listens for other machines at {tailnet}. To have it listen elsewhere, install it with \
-                 LITHIUM_LISTEN set; lithium pair --reachable-by sets which machines can reach it, and wins over \
+                 LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs with it, and holds over \
                  LITHIUM_LISTEN once set."
-            );
-        }
-        Ok(None) if named => {
-            return "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by sets which \
-                    machines can reach it, and wins over LITHIUM_LISTEN once set."
-                .to_owned();
-        }
-        Ok(None) => {
-            return "Without LITHIUM_LISTEN, no other machine can reach it; lithium pair --reachable-by sets which \
-                    machines can, and wins over LITHIUM_LISTEN once set."
-                .to_owned();
-        }
-        Ok(Some(by)) => by,
+            ),
+            (false, true) => "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by \
+                              sets how a machine pairs with it, and holds over LITHIUM_LISTEN once set."
+                .to_owned(),
+            (false, false) => "Without LITHIUM_LISTEN, it listens nowhere, so no other machine can reach it; lithium \
+                               pair --reachable-by has it listen, and holds over LITHIUM_LISTEN once set."
+                .to_owned(),
+        };
     };
     let set = match by {
-        ReachableBy::Nobody => "set to be reached by no other machine",
         ReachableBy::Code => "set to be reached by code only",
         ReachableBy::Tailscale => "set to be reached by your devices on Tailscale and by code",
     };
-    match by {
-        ReachableBy::Nobody if on_tailnet => format!(
-            "{defaulted}, but this machine is {set}, which wins, so it listens nowhere: lithium pair --reachable-by \
-             changes that."
-        ),
-        ReachableBy::Nobody if named => format!(
-            "LITHIUM_LISTEN names where to listen, but this machine is {set}, which wins, so it listens nowhere: \
-             lithium pair --reachable-by changes that."
-        ),
-        ReachableBy::Nobody => {
-            format!("This machine is {set}, so it listens nowhere: lithium pair --reachable-by changes that.")
-        }
-        _ if on_tailnet => format!(
+    match (on_tailnet, named) {
+        (true, _) => format!(
             "{defaulted}: this machine is {set}, so it listens for other machines at {tailnet}. lithium pair \
-             --reachable-by changes which machines can reach it."
+             --reachable-by changes how a machine pairs with it."
         ),
-        _ if named => format!(
+        (false, true) => format!(
             "This machine is {set}, so it listens for other machines where LITHIUM_LISTEN names. lithium pair \
-             --reachable-by changes which machines can reach it."
+             --reachable-by changes how a machine pairs with it."
         ),
-        _ if crate::tailscale::installed() => format!(
+        (false, false) if crate::tailscale::installed() => format!(
             "LITHIUM_LISTEN names no place, but this machine is {set}, which wins, so it listens for other machines \
-             at {tailnet}: lithium pair --reachable-by nobody has it listen nowhere."
+             at {tailnet}: lithium pair --kind controller has it listen nowhere."
         ),
-        _ => format!(
+        (false, false) => format!(
             "This machine is {set}, but LITHIUM_LISTEN names no place and Tailscale is not installed here, so it has \
              nowhere to listen, and no other machine can reach it."
         ),

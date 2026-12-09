@@ -19,7 +19,7 @@ impl Machines {
         let roster = self.roster()?;
         let devices = status.devices.into_iter().filter(|device| device.owner == Owner::Own).map(|device| {
             let at = |(entry, _): &(&super::roster::Entry, &super::roster::Local)| {
-                entry.dialed_at().iter().any(|address| device.addresses.contains(&address.ip()))
+                entry.found_or_listening().iter().any(|address| device.addresses.contains(&address.ip()))
             };
             let member = roster.members().find(at).map(|(_, local)| local.name.clone());
             TailnetDevice { name: device.name, addresses: device.addresses, online: device.online, member }
