@@ -3,6 +3,7 @@ use crate::agent::{
     self, Agent, CANNOT_REWIND, EndedFuture, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart,
 };
 use crate::checkpoint::Checkpoints;
+use crate::goal;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use lithium_protocol::{
@@ -351,16 +352,23 @@ impl Thread {
     /// effect.
     pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
         let SentMessage { text, send_id, selection, steer, attachments, unattended } = sent;
-        let (added, at) = {
+        let (added, at, stopping) = {
             let mut state = self.record.lock();
+            let thread = state.log.thread();
+            let command = goal::command(&text).filter(|_| attachments.is_empty());
+            let stops = command.is_some_and(|command| command.stops(thread.goal.as_ref()));
+            let stopping = thread.running_turn.filter(|_| stops);
             let Some(added) = state.wait(text, send_id, selection, attachments, unattended)? else {
                 return Ok(None);
             };
-            (added, state.log.at())
+            (added, state.log.at(), stopping)
         };
         self.wake_answering();
         if let Some(turn) = steer {
             self.send_now(added, turn);
+        }
+        if let Some(turn) = stopping {
+            self.interrupt(turn);
         }
         Ok(Some(at))
     }

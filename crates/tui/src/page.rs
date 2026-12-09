@@ -26,8 +26,8 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
-    Action, GitStanding, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus, Thread,
-    ThreadId, ThreadState,
+    Action, GitStanding, GoalStatus, ItemId, ItemKind, ModelList, OptionValue, PullRequestLink, Selection, TaskStatus,
+    Thread, ThreadId, ThreadState,
 };
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
@@ -49,6 +49,7 @@ pub struct WantedRows {
     pub refusal: u16,
     pub choice: u16,
     pub notice: bool,
+    pub goal: bool,
     pub cue: bool,
     /// At least one.
     pub message: u16,
@@ -80,6 +81,7 @@ pub struct Rows {
     pub choice: u16,
     pub refusal: u16,
     pub notice: u16,
+    pub goal: u16,
     pub cue: u16,
     /// Shown only with at least one line, and then with the [`BOX_ROWS`] around them.
     pub message: u16,
@@ -124,6 +126,7 @@ pub fn share(height: u16, wants: WantedRows) -> Rows {
     rows.choice = left.take(wants.choice);
     rows.refusal = left.take(wants.refusal);
     rows.notice = left.take(u16::from(wants.notice));
+    rows.goal = left.take(u16::from(wants.goal));
     rows.cue = left.take(u16::from(wants.cue));
     if rows.message > 0 {
         rows.message += left.take(wants.message.saturating_sub(1));
@@ -205,6 +208,8 @@ pub struct Page {
     aside_keys: KeysLine,
     others: Text,
     others_row: View,
+    goal: Text,
+    goal_row: View,
     cue: Text,
     cue_row: View,
     composer: View,
@@ -345,6 +350,14 @@ struct Queue {
     held: bool,
 }
 
+/// Which of the foot's lines above the message box have words to show.
+#[derive(Clone, Copy)]
+struct Footing {
+    notice: bool,
+    goal: bool,
+    cue: bool,
+}
+
 const REWINDING: &str = "rewinding conversation";
 
 const RUNS_ALONE: &str = "Runs on its own";
@@ -458,12 +471,15 @@ impl Page {
         let below = View::new(app).visible(false);
         let others = Text::new(app, "").wrap(WrapMode::None);
         let others_row = margins(View::new(app)).child(&others).visible(false);
+        let goal = Text::new(app, "").wrap(WrapMode::None);
+        let goal_row = margins(View::new(app)).child(&goal).visible(false);
         let choice = WorktreeChoice::new(app, &lane, &message);
         let find = FindLine::new(app, &lane);
         let body = View::new(app).column();
         let foot = View::new(app)
             .column()
             .child(&others_row)
+            .child(&goal_row)
             .child(&cue_row)
             .child(&choice.view)
             .child(&composer)
@@ -521,6 +537,8 @@ impl Page {
             aside_keys,
             others,
             others_row,
+            goal,
+            goal_row,
             cue,
             cue_row,
             composer,
@@ -793,7 +811,33 @@ impl Page {
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(margins));
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
-        self.lay_out(app, model, facts, about.as_deref(), notice, cued, session);
+        let goal = self.goal_says(app, width.saturating_sub(margins));
+        let goaled = !goal.is_empty();
+        self.goal.set_text(goal);
+        self.lay_out(app, model, facts, about.as_deref(), Footing { notice, goal: goaled, cue: cued }, session);
+    }
+
+    /// As T3 Code words a goal's state, with what the goal is after it.
+    fn goal_says(&self, app: &App, room: usize) -> Vec<Span<'static>> {
+        let PageContents::Thread(conversation) = &*self.shown else { return Vec::new() };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let Some(goal) = &thread.goal else { return Vec::new() };
+        // A message handed over is worked on before its turn starts, which some agents start only as they first answer.
+        let working = matches!(thread.state(), ThreadState::Working | ThreadState::Asking);
+        let title = match goal.status {
+            GoalStatus::Active if working => "Pursuing goal",
+            GoalStatus::Active => "Goal set",
+            GoalStatus::Paused => "Goal paused",
+            GoalStatus::Blocked => "Goal blocked",
+            GoalStatus::UsageLimited => "Goal hit a usage limit",
+            GoalStatus::BudgetLimited => "Goal reached its token budget",
+            GoalStatus::Complete => "Goal complete",
+        };
+        let theme = app.theme();
+        let title = cut_end(app, title, room);
+        let rest = cut_end(app, &format!(" · {}", one_line(app, &goal.objective)), room - columns(app, &title));
+        vec![title.fg(theme.foreground), rest.fg(theme.muted)]
     }
 
     fn say_session(&self, app: &App, model: &Model, width: usize) -> bool {
@@ -971,17 +1015,16 @@ impl Page {
         (!about.is_empty()).then(|| about.join("\n"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lay_out(
         &self,
         app: &App,
         model: &Model,
         facts: &PageFacts,
         about: Option<&str>,
-        notice: bool,
-        cue: bool,
+        footing: Footing,
         session: bool,
     ) {
+        let Footing { notice, goal, cue } = footing;
         let (width, height) = self.room.size();
         let (on, unsent) = (model.on(), model.unsent());
         let room = usize::from(width).saturating_sub(usize::from(LEFT + RIGHT));
@@ -1005,6 +1048,7 @@ impl Page {
             request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
+            goal,
             cue,
             choice: match conversation {
                 None => u16::from(self.wants_worktree(unsent) && model.offers_worktree()),
@@ -1040,6 +1084,7 @@ impl Page {
         self.body.visible(!covered);
         self.foot.visible(!covered);
         self.others_row.height(given.notice).visible(given.notice > 0);
+        self.goal_row.height(given.goal).visible(given.goal > 0);
         self.cue_row.height(given.cue).visible(given.cue > 0);
         let branch = self.new_shown(unsent).map(|new| new.branch.clone()).unwrap_or_default();
         self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 }, &branch);
@@ -1460,6 +1505,7 @@ mod tests {
             refusal: 3,
             choice: 1,
             notice: true,
+            goal: true,
             cue: true,
             message: 8,
             footer: true,
@@ -1472,7 +1518,7 @@ mod tests {
 
                     let message = if given.message > 0 { given.message + BOX_ROWS + given.footer } else { 0 };
                     let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance];
-                    let below = [given.keys, given.choice, given.refusal, given.notice, given.cue, message];
+                    let below = [given.keys, given.choice, given.refusal, given.notice, given.goal, given.cue, message];
                     let total: u16 = parts.iter().chain(&below).sum();
                     assert!(total <= height, "{height} rows for {wants:?}: {total} given");
                 }

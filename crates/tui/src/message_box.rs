@@ -343,8 +343,8 @@ impl MessageBox {
         }
     }
 
-    /// Whether the message starts with a command Lithium takes rather than sends, which it then carries out or refuses.
-    /// A refused command stays in the box, to be put right.
+    /// Whether the message starts with a command Lithium takes rather than sends, which it then carries out or refuses;
+    /// `/goal` with words after it is sent as typed. A refused command stays in the box, to be put right.
     fn take_command(&mut self, text: &str, cx: &mut dyn Context) -> bool {
         let typed = typed(text, &cx.model());
         if !typed.taken() {
@@ -374,6 +374,8 @@ impl MessageBox {
                 self.hold(rest.to_owned(), cx);
                 cx.cover(DialogKind::Usage);
             }
+            Typed::Carried(Does::Goal, "") => cx.note("Write a goal after /goal".to_owned()),
+            Typed::Carried(Does::Goal, _) => return false,
         }
         true
     }

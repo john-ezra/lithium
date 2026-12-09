@@ -2,7 +2,7 @@
 //! between turns. A subagent run again by a message names, in its own messages, the call that first started it, not the
 //! message's.
 
-use super::translate::{SUBAGENT_TOOL, Step as Translated, Translator};
+use super::translate::{SUBAGENT_TOOL, SYNTHETIC, Step as Translated, Translator};
 use crate::agent::item::{self, Key};
 use crate::agent::reading::lenient;
 use crate::subagents::{NewSubagent, StopSender, Subagent, Subagents};
@@ -18,9 +18,6 @@ const EARLY_MESSAGES: usize = 256;
 
 /// The Agent tool's model for a subagent that is to run on its parent's.
 const INHERIT: &str = "inherit";
-
-/// Claude Code's model on a message it wrote itself, which names no model a subagent runs on.
-const SYNTHETIC: &str = "<synthetic>";
 
 pub(super) struct Natives {
     /// None for an adapter that only answers a question rather than running a thread's session.

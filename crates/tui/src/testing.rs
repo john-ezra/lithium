@@ -152,6 +152,7 @@ pub(crate) fn earlier() -> Thread {
         turn_ends: Default::default(),
         issues: Vec::new(),
         context: None,
+        goal: None,
         starting: None,
         setup_printed: Vec::new(),
         commands: Vec::new(),

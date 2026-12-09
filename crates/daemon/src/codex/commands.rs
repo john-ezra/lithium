@@ -1,7 +1,7 @@
 //! A message names a skill as `$` and its name, as Codex reads one. Codex's `/feedback` is never offered, since it
 //! sends the thread and Codex's logs to OpenAI.
 
-use super::protocol::{Goal, GoalStatus, SkillsListResponse};
+use super::protocol::SkillsListResponse;
 use crate::agent;
 use lithium_protocol::{Command, CommandList, Skill};
 use std::collections::HashSet;
@@ -36,30 +36,6 @@ pub fn compacts(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("/compact")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GoalCommand {
-    Show,
-    Clear,
-    Pause,
-    Resume,
-    Set(String),
-}
-
-pub fn goal(text: &str) -> Option<GoalCommand> {
-    let rest = text.trim().strip_prefix("/goal")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let argument = rest.trim();
-    Some(match argument.to_lowercase().as_str() {
-        "" | "edit" => GoalCommand::Show,
-        "clear" => GoalCommand::Clear,
-        "pause" => GoalCommand::Pause,
-        "resume" => GoalCommand::Resume,
-        _ => GoalCommand::Set(argument.to_owned()),
-    })
-}
-
 pub fn too_long(objective: &str) -> Option<String> {
     let length = objective.chars().count();
     (length > MOST_OBJECTIVE).then(|| {
@@ -69,22 +45,6 @@ pub fn too_long(objective: &str) -> Option<String> {
         )
     })
 }
-
-pub fn describe(goal: Option<&Goal>) -> String {
-    let Some(goal) = goal.filter(|goal| !goal.objective.trim().is_empty()) else { return NO_GOAL.to_owned() };
-    let status = match goal.status {
-        GoalStatus::Active => "active",
-        GoalStatus::Paused => "paused",
-        GoalStatus::Blocked => "blocked",
-        GoalStatus::UsageLimited => "usage limited",
-        GoalStatus::BudgetLimited => "budget limited",
-        GoalStatus::Complete => "complete",
-        GoalStatus::Other => "in a state Lithium does not know",
-    };
-    format!("Goal {status}: {}", goal.objective.trim())
-}
-
-pub const NO_GOAL: &str = "No goal is set.";
 
 /// The objective alone would be echoed back, and asking Codex to start the goal has it try to create one, which it
 /// refuses, as one is set.

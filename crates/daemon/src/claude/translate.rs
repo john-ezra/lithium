@@ -74,6 +74,48 @@ pub enum Step {
     Skipped(SkipReason),
     /// What a call of one of [`TODO_TOOLS`] that ran did to the list, which [`Todos`] keeps.
     Todos(TodoChange),
+    Goal(GoalSaid),
+}
+
+/// What Claude Code says of the session's goal, as the output of `/goal` or as it drops one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GoalSaid {
+    /// It holds this objective as a goal it works toward.
+    Active(String),
+    Nothing,
+    /// Anything else `/goal` said, such as why it refused, in its own words.
+    Other(String),
+}
+
+impl GoalSaid {
+    fn of(output: &str) -> Self {
+        let output = output.trim();
+        if let Some(objective) = output.strip_prefix("Goal set: ") {
+            return Self::Active(objective.trim().to_owned());
+        }
+        if output.starts_with("Goal cleared: ") || output.starts_with("No goal set") {
+            return Self::Nothing;
+        }
+        // As `Goal active: <objective> (3 turns)`, or `(not yet evaluated)`, with the last check on the lines after.
+        let active = output.strip_prefix("Goal active: ").and_then(|rest| rest.lines().next());
+        match active.and_then(|line| line.rfind(" (").map(|at| line[..at].trim())) {
+            Some(objective) => Self::Active(objective.to_owned()),
+            None => Self::Other(output.to_owned()),
+        }
+    }
+}
+
+/// How Claude Code says it dropped the session's goal itself, as on a failure it cannot go on from.
+const GOAL_DROPPED: &str = "Goal cleared after an unrecoverable error";
+
+/// How Claude Code begins what it tells Claude when a Stop hook, its goal's check among them, keeps the turn going.
+const STOP_REFUSED: &str = "Stop hook feedback:";
+
+/// The last of these in a turn says whether Claude Code let it end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Replied,
+    Refused,
 }
 
 impl From<item::Step<Key>> for Step {
@@ -538,6 +580,10 @@ const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
 pub const SUBAGENT_TOOL: &str = "Agent";
 
+/// Claude Code's model on a message it wrote itself, as the output of a command it runs without Claude, which names no
+/// model Claude runs on.
+pub const SYNTHETIC: &str = "<synthetic>";
+
 const DROPPED: &str =
     "Claude did not take the message sent into this turn, so it has not read it. Send it again to have it answered.";
 
@@ -575,6 +621,9 @@ pub struct Translator {
     keys: Keys,
     /// Until Claude Code says how the compaction ended.
     compacting: bool,
+    /// Whether the turn answers `/goal`, whose output is never a reply.
+    goal_command: bool,
+    stop: Option<Stop>,
 }
 
 /// Its whole copy is the message itself, and shows only what the stream did not.
@@ -666,6 +715,17 @@ impl Translator {
         &self.unread
     }
 
+    /// The turn answers `/goal`, so what Claude Code makes of it is what it says of the goal.
+    pub fn answer_goal(&mut self) {
+        self.goal_command = true;
+    }
+
+    /// Whether Claude replied and Claude Code then let the turn end, which while a goal is active is its check finding
+    /// the goal met: one it finds unmet keeps the turn going, and one it gives up on leaves its refusal last.
+    pub fn let_end(&self) -> bool {
+        self.stop == Some(Stop::Replied)
+    }
+
     pub fn interrupted(&self) -> bool {
         self.interrupted
     }
@@ -715,7 +775,7 @@ impl Translator {
                 message: AssistantMessage { model: Some(model), usage: Some(usage), .. },
                 parent_tool_use_id: None,
                 ..
-            } if model != "<synthetic>" => {
+            } if model != SYNTHETIC => {
                 let used = usage.read();
                 if used.input > 0 {
                     steps.push(Step::Used { model: model.clone(), used: used.input + used.output });
@@ -797,8 +857,27 @@ impl Translator {
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
                 steps.push(Step::Background(Background::of(tasks)));
             }
+            Message::System { subtype, content: Some(content), .. }
+                if subtype == "informational" && content.starts_with(GOAL_DROPPED) =>
+            {
+                steps.push(Step::Goal(GoalSaid::Nothing));
+            }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
+            Message::Assistant { message, parent_tool_use_id: None, uuid }
+                if self.goal_command && message.model.as_deref() == Some(SYNTHETIC) =>
+            {
+                let blocks = read(message.content, "block", "an assistant message", &mut steps);
+                let texts = blocks.into_iter().filter_map(|(_, block)| match block {
+                    ContentBlock::Text { text } => Some(text),
+                    _ => None,
+                });
+                steps.push(Step::Goal(GoalSaid::of(&texts.collect::<String>())));
+                steps.extend(uuid.map(Step::Cursor));
+            }
             Message::Assistant { message, parent_tool_use_id: None, uuid } => {
+                if message.model.as_deref() != Some(SYNTHETIC) {
+                    self.stop = Some(Stop::Replied);
+                }
                 self.whole(message, &mut steps);
                 steps.extend(uuid.map(Step::Cursor));
             }
@@ -928,6 +1007,12 @@ impl Translator {
             })
             .collect();
         for (_, block) in read(blocks, "block", "a user message", steps) {
+            if let UserBlock::Text { text } = &block
+                && own.is_none()
+                && text.starts_with(STOP_REFUSED)
+            {
+                self.stop = Some(Stop::Refused);
+            }
             if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
                 if own == Some(tool_use_id.as_str()) {
                     continue;
@@ -1140,6 +1225,9 @@ enum Message {
         /// On a `compact_boundary`.
         #[serde(default, deserialize_with = "lenient")]
         compact_metadata: Option<CompactMetadata>,
+        /// On `informational`.
+        #[serde(default, deserialize_with = "lenient")]
+        content: Option<String>,
     },
     /// Sent as the limits on a claude.ai plan change, one window each.
     RateLimitEvent {
@@ -1594,6 +1682,9 @@ struct CallMeta {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum UserBlock {
+    Text {
+        text: String,
+    },
     ToolResult {
         tool_use_id: String,
         is_error: Option<bool>,

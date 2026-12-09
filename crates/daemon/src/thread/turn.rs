@@ -7,7 +7,7 @@ use crate::agent::{self, Conversation, FromUser, TurnFailed, TurnOpener, TurnOut
 use crate::delegation;
 use crate::subagents::Natives;
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Item, ItemId, ItemKind,
+    AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
     ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage, since_cleared,
 };
 use std::collections::{HashMap, HashSet};
@@ -484,6 +484,18 @@ impl TurnRecord {
 
     pub(crate) fn select(&self, selection: Selection) {
         self.0.select(selection);
+    }
+
+    pub(crate) fn goal(&self) -> Option<Goal> {
+        self.0.peek().log.thread().goal.clone()
+    }
+
+    /// Only a change is written.
+    pub(crate) fn set_goal(&self, goal: Option<Goal>) {
+        let mut state = self.0.peek();
+        if state.log.thread().goal != goal {
+            state.log.publish(ThreadEvent::GoalChanged { goal });
+        }
     }
 
     /// Not recorded in the thread's file: the provider says it again in the next turn.

@@ -16,15 +16,16 @@ use crate::agent::{
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, DeliveryFailure, LineWait, OwedAnswer};
+use crate::goal::{self, Command as GoalCommand};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, ToolToken};
 use ask::{Question, RequestKind, SessionAllowance, UserPrompt};
-use commands::GoalCommand;
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
-    Answer, BackgroundCommand, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId,
+    Answer, BackgroundCommand, Goal, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings,
+    ThreadId,
 };
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
@@ -305,7 +306,8 @@ struct Server {
     model: Option<String>,
     tools: bool,
     next: i64,
-    goal: Option<GoalStatus>,
+    /// As Codex last said it.
+    goal: Option<protocol::Goal>,
     /// They run no more once the app-server is dropped.
     natives: Natives,
     /// They run no more once the app-server is dropped.
@@ -766,8 +768,8 @@ impl CodexAgent {
         let Some(changed) = until_interrupted(turn, goal_calls(&mut server, &command)).await else {
             return Ok(());
         };
-        let reply = match changed {
-            Ok(Changed::Done(reply)) => reply,
+        let notice = match changed {
+            Ok(Changed::Done(notice)) => notice,
             Ok(Changed::Started(text)) => {
                 self.server = Some(server);
                 let begin = text.as_deref().map_or(TurnInput::Resume, TurnInput::Message);
@@ -780,9 +782,10 @@ impl CodexAgent {
                 return Err(failed);
             }
         };
+        tell_goal(turn, server.goal.as_ref());
         self.server = Some(server);
-        match reply {
-            Some(reply) => turn.say(ItemKind::AssistantText, &reply),
+        match notice {
+            Some(notice) => turn.say(ItemKind::Notice, notice),
             None => turn.taken_up(),
         }
         Ok(())
@@ -879,10 +882,25 @@ const REVERTING: &str = "as it was asked to take the conversation back";
 const NOT_RUN_HERE: &str = "the daemon does not know Codex's turns from that message on, as it does not for a turn \
                             before the daemon started";
 
-/// `Done` may carry a reply for the user; `Started` carries the text the turn starts with, if any.
+/// `Done` may carry a notice for the user; `Started` carries the text the turn starts with, if any.
 enum Changed {
-    Done(Option<String>),
+    Done(Option<&'static str>),
     Started(Option<String>),
+}
+
+/// A goal of a status Lithium does not know leaves the thread showing what it did.
+fn tell_goal(turn: &mut Turn, goal: Option<&protocol::Goal>) {
+    let Some(goal) = goal else { return turn.set_goal(None) };
+    let status = match goal.status {
+        GoalStatus::Active => lithium_protocol::GoalStatus::Active,
+        GoalStatus::Paused => lithium_protocol::GoalStatus::Paused,
+        GoalStatus::Blocked => lithium_protocol::GoalStatus::Blocked,
+        GoalStatus::UsageLimited => lithium_protocol::GoalStatus::UsageLimited,
+        GoalStatus::BudgetLimited => lithium_protocol::GoalStatus::BudgetLimited,
+        GoalStatus::Complete => lithium_protocol::GoalStatus::Complete,
+        GoalStatus::Other => return eprintln!("lithiumd: Codex said a goal is in a state Lithium does not know"),
+    };
+    turn.set_goal(Some(Goal { objective: goal.objective.trim().to_owned(), status }));
 }
 
 /// The error's `bool` says whether the app-server is still well.
@@ -899,34 +917,33 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
         CallFailure::Stopped(why) => (false, TurnFailed(why)),
     };
     let current: GoalResponse = server.call(ClientRequest::ThreadGoalGet(thread(server))).await.map_err(failed)?;
-    let current = current.goal.filter(|goal| !goal.objective.trim().is_empty());
-    server.goal = current.as_ref().map(|goal| goal.status);
-    let done = |reply: &str| Ok(Changed::Done(Some(reply.to_owned())));
+    server.goal = current.goal.filter(|goal| !goal.objective.trim().is_empty());
+    let (done, said) = (Ok(Changed::Done(None)), Ok(Changed::Done(Some(goal::NO_GOAL))));
     match command {
-        GoalCommand::Show => done(&commands::describe(current.as_ref())),
+        GoalCommand::Show => done,
         GoalCommand::Clear => {
             let clear = ClientRequest::ThreadGoalClear(thread(server));
             let cleared: GoalClearResponse = server.call(clear).await.map_err(failed)?;
             server.goal = None;
-            if cleared.cleared { Ok(Changed::Done(None)) } else { done(commands::NO_GOAL) }
+            if cleared.cleared { done } else { said }
         }
-        GoalCommand::Pause | GoalCommand::Resume if current.is_none() => done(commands::NO_GOAL),
+        GoalCommand::Pause | GoalCommand::Resume if server.goal.is_none() => said,
         GoalCommand::Pause => {
             let pause = ClientRequest::ThreadGoalSet(set(server, None, GoalStatus::Paused));
             let paused: GoalResponse = server.call(pause).await.map_err(failed)?;
-            server.goal = paused.goal.map(|goal| goal.status);
-            Ok(Changed::Done(None))
+            server.goal = paused.goal;
+            done
         }
         GoalCommand::Resume => Ok(Changed::Started(None)),
         GoalCommand::Set(objective) => {
-            if current.is_some() {
+            if server.goal.is_some() {
                 let clear = ClientRequest::ThreadGoalClear(thread(server));
                 server.call::<GoalClearResponse>(clear).await.map_err(failed)?;
             }
             // Paused until the turn starts, so that Codex starts none of its own first.
             let request = ClientRequest::ThreadGoalSet(set(server, Some(objective.clone()), GoalStatus::Paused));
             let set: GoalResponse = server.call(request).await.map_err(failed)?;
-            server.goal = set.goal.map(|goal| goal.status);
+            server.goal = set.goal;
             Ok(Changed::Started(Some(commands::start_on(objective))))
         }
     }
@@ -1044,7 +1061,7 @@ impl Following<'_> {
             Incoming::Response { id, outcome } if Some(&id) == self.activating.as_ref() => {
                 self.activating = None;
                 match outcome.map(|result| serde_json::from_str::<GoalResponse>(result.get())) {
-                    Ok(Ok(GoalResponse { goal })) => self.server.goal = goal.map(|goal| goal.status),
+                    Ok(Ok(GoalResponse { goal })) => self.hear_goal(goal),
                     _ => eprintln!("lithiumd: Codex did not make a goal active"),
                 }
                 None
@@ -1063,8 +1080,8 @@ impl Following<'_> {
                 message,
             } if ours(&message.about) => {
                 match kind.read(&message) {
-                    Ok(Notification::GoalUpdated(updated)) => self.server.goal = Some(updated.goal.status),
-                    Ok(_) => self.server.goal = None,
+                    Ok(Notification::GoalUpdated(updated)) => self.hear_goal(Some(updated.goal)),
+                    Ok(_) => self.hear_goal(None),
                     Err(error) => eprintln!("lithiumd: skipped what Codex said of a goal, which is {error}"),
                 }
                 // Codex goes on with no goal that is not active.
@@ -1246,15 +1263,21 @@ impl Following<'_> {
 
     /// Codex starts the goal's next turn itself once a turn ends while the goal is active.
     fn goal_goes_on(&self) -> bool {
-        self.server.goal == Some(GoalStatus::Active) || self.activating.is_some()
+        self.server.goal.as_ref().is_some_and(|goal| goal.status == GoalStatus::Active) || self.activating.is_some()
     }
 
     fn pause_goal(&mut self) {
         if self.goal_goes_on() {
             self.activating = None;
             self.server.set_goal(None, GoalStatus::Paused);
-            self.server.goal = Some(GoalStatus::Paused);
+            let paused = self.server.goal.take().map(|goal| protocol::Goal { status: GoalStatus::Paused, ..goal });
+            self.hear_goal(paused);
         }
+    }
+
+    fn hear_goal(&mut self, goal: Option<protocol::Goal>) {
+        self.server.goal = goal.filter(|goal| !goal.objective.trim().is_empty());
+        tell_goal(self.turn, self.server.goal.as_ref());
     }
 
     /// Denies every open request, so that nothing of Codex's waits on one.
@@ -1434,7 +1457,7 @@ impl Agent for CodexAgent {
             self.subagents = Some(turn.subagents());
             self.turns.push((turn.opening(), None));
             let bare = turn.attachments().is_empty();
-            if let Some(command) = commands::goal(text).filter(|_| bare) {
+            if let Some(command) = goal::command(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
             }
             let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
@@ -1490,7 +1513,7 @@ impl Agent for CodexAgent {
                         kind: kind @ (NotificationMethod::GoalUpdated | NotificationMethod::GoalCleared),
                         message,
                     }) => match kind.read(&message) {
-                        Ok(Notification::GoalUpdated(updated)) => server.goal = Some(updated.goal.status),
+                        Ok(Notification::GoalUpdated(updated)) => server.goal = Some(updated.goal),
                         Ok(_) => server.goal = None,
                         Err(_) => eprintln!("lithiumd: skipped what Codex said of a goal between turns"),
                     },
