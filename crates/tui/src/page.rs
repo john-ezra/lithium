@@ -21,7 +21,7 @@ use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::recall::Direction;
 use crate::search::capitalized;
-use crate::shown::{PageContents, Shown};
+use crate::shown::{LeavePermit, PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
@@ -189,8 +189,8 @@ pub struct Page {
     /// What the message box and the rows around it keep to.
     lane: Room,
     /// What shows under the bar: the conversation, or the new thread's question.
-    pub body: View,
-    pub hero: View,
+    body: View,
+    hero: View,
     foot: View,
     bar: View,
     title: Text,
@@ -501,14 +501,7 @@ impl Page {
         aside_keys.clicked_in(&aside);
         let asks_keys = keys_line::NamedKeys::new(clicks);
         asks_keys.clicked_in(&asks);
-        match &shown {
-            PageContents::Thread(conversation) => {
-                body.add(&conversation.borrow().view);
-            }
-            PageContents::New(_) => {
-                body.add(&hero);
-            }
-        }
+        fill(&body, &hero, &shown);
         Self {
             shown: Shown::new(shown),
             message_box,
@@ -550,6 +543,13 @@ impl Page {
             runs_alone,
             unmarked: Unmarked::default(),
         }
+    }
+
+    /// The page shows `shown` in place of what it showed, which it gives back.
+    pub fn show(&mut self, leave: LeavePermit, shown: PageContents) -> PageContents {
+        self.body.clear();
+        fill(&self.body, &self.hero, &shown);
+        self.shown.replace(leave, shown)
     }
 
     /// The commands whose keys the page names for what it shows, which [`PageFacts::keys`] carries.
@@ -1409,6 +1409,13 @@ fn strip_branch(app: &App, model: &Model, new: &NewThread) -> Option<String> {
         return Some(format!("From {from}"));
     }
     Some(model.switching(&new.folder).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
+}
+
+fn fill(body: &View, hero: &View, shown: &PageContents) {
+    match shown {
+        PageContents::Thread(conversation) => body.add(&conversation.borrow().view),
+        PageContents::New(_) => body.add(hero),
+    };
 }
 
 fn around_box(rows: u16) -> (u16, u16) {
