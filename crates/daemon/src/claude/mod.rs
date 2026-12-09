@@ -887,6 +887,14 @@ const WOKEN: &str = "Claude started this turn by itself.";
 const CLEAR_GOAL: &str = "/goal clear";
 
 impl ClaudeAgent {
+    /// A turn Lithium answers itself leaves Claude's conversation where the turn before it left it.
+    fn answered_here(&mut self) {
+        let before = self.turns.iter().rev().nth(1).and_then(|(_, cursor)| cursor.clone());
+        if let Some((_, cursor)) = self.turns.last_mut() {
+            *cursor = before;
+        }
+    }
+
     /// The adapter passes them to the SDK's `query()` untouched. The error is for the user.
     fn options(&self, on: &SessionSettings, tools: Option<&Server>) -> Result<Value, String> {
         let setup = self.claude.launching.now();
@@ -1406,15 +1414,15 @@ impl Agent for ClaudeAgent {
                     self.goal_command = Some(then);
                     CLEAR_GOAL
                 }
-                Some(Plan::Show(goal)) => {
-                    turn.set_goal(goal);
+                Some(answered) => {
+                    match answered {
+                        Plan::Show(goal) => turn.set_goal(goal),
+                        Plan::Say(notice) => turn.say(ItemKind::Notice, notice),
+                        _ => {}
+                    }
+                    self.answered_here();
                     return Ok(());
                 }
-                Some(Plan::Say(notice)) => {
-                    turn.say(ItemKind::Notice, notice);
-                    return Ok(());
-                }
-                Some(Plan::Nothing) => return Ok(()),
             };
             let uuid = message_uuid(turn.thread(), turn.opening());
             let sent = self.sent;
