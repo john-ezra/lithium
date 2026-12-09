@@ -797,6 +797,10 @@ impl MachinesPage {
                     self.linking = Some((from, to));
                     return;
                 }
+                None if self.machines().iter().any(|to| self.cell(&from, to) == Some(false)) => format!(
+                    "{name} has no machine left to link to: every machine it does not link to is a controller, which \
+                     takes no work from another machine."
+                ),
                 None => format!("{name} already links to every other machine."),
             },
         };
