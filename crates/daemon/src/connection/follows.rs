@@ -64,7 +64,6 @@ pub(super) struct WorkspaceFeed {
 impl WorkspaceFeed {
     pub(super) fn of(daemon: Arc<Daemon>) -> Self {
         daemon.read_heads();
-        daemon.accounts().asking().look();
         Self { daemon, changes: None }
     }
 }
@@ -75,6 +74,8 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
             let Some(changes) = &mut self.changes else {
                 let (at, workspace, changes) = whole(&self.daemon).await;
                 self.changes = Some(changes);
+                // Only now, since the limits are asked for only while the workspace is followed.
+                self.daemon.accounts().asking().look();
                 return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
             };
             match changes.numbered().await {
