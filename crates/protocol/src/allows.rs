@@ -102,6 +102,10 @@ impl Thread {
             Action::Clear if !matches!(self.state(), ThreadState::Idle | ThreadState::Failed) => {
                 "It is still working. Wait for it to finish, or stop it, before starting a fresh session."
             }
+            // A held message was written in the conversation a fresh session would end.
+            Action::Clear if !self.waiting.is_empty() => {
+                "It has a queued message. Send it or remove it from the queue before starting a fresh session."
+            }
             Action::Clear if !self.converses() => "No turn has run in this session yet.",
             Action::Fork if self.fork_replies().next().is_none() => "no reply of the agent's has ended its turn",
             Action::SideChat if self.side_chat_of().is_some() => "a side chat cannot start a side chat of its own",
