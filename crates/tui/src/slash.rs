@@ -15,6 +15,8 @@ pub enum Does {
     SideChat,
     /// The thread shown starts a fresh session, and what follows the name stays in the box.
     Clear,
+    /// The usage limits of the agent's account show, and what follows the name stays in the box.
+    Usage,
 }
 
 pub struct Own {
@@ -38,7 +40,7 @@ impl Own {
     }
 }
 
-pub const OWN: [Own; 9] = [
+pub const OWN: [Own; 10] = [
     Own {
         name: "model",
         description: "Switch response model for this thread",
@@ -87,6 +89,13 @@ pub const OWN: [Own; 9] = [
         argument: false,
         does: Some(Does::Clear),
         offered: |context, _| context.clears,
+    },
+    Own {
+        name: "usage",
+        description: "Show this account's usage limits",
+        argument: false,
+        does: Some(Does::Usage),
+        offered: |context, _| context.usage,
     },
     Own {
         name: "compact",

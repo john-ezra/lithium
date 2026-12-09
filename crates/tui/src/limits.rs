@@ -92,6 +92,13 @@ pub fn gauges(limits: &Limits, now: u64, theme: &Theme) -> LimitGauges {
     LimitGauges::Heard { windows: windows.into_iter().map(gauge).collect(), age }
 }
 
+/// `width` columns, the part used in `color` and any use at all showing.
+pub fn meter(width: usize, percent: u8, color: Color, theme: &Theme) -> Vec<Span<'static>> {
+    let used = (width * usize::from(percent.min(100)) + 50) / 100;
+    let used = used.max(usize::from(percent > 0)).min(width);
+    vec!["━".repeat(used).fg(color), "━".repeat(width - used).fg(theme.track)]
+}
+
 pub struct Fill {
     pub used: String,
     /// The window's size, the percent used, and its colour; `None` where the provider gives no size.

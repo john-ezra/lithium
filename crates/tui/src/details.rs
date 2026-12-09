@@ -526,8 +526,6 @@ impl Pen<'_> {
     }
 
     fn meter(&self, percent: u8, color: Color) -> Line {
-        let used = (self.inside * usize::from(percent.min(100)) + 50) / 100;
-        let used = used.max(usize::from(percent > 0)).min(self.inside);
-        vec!["━".repeat(used).fg(color), "━".repeat(self.inside - used).fg(self.theme.track)]
+        limits::meter(self.inside, percent, color, self.theme)
     }
 }

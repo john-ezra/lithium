@@ -22,6 +22,7 @@ use crate::schedules::Schedules;
 use crate::search::Search;
 use crate::settings::{Act, Section, SeparatePage, Settings, SettingsValues};
 use crate::setup::SetupPage;
+use crate::usage::Usage;
 use crate::writer::WriterPage;
 use lithium_client::daemons::{Daemons, WriterOffer};
 use lithium_client::data::{ItemId, Thread};
@@ -48,6 +49,7 @@ pub enum DialogKind {
     /// Shown in the palette's dialog.
     Keys,
     Accounts,
+    Usage,
     Schedules,
     Writer,
     Setup,
@@ -68,7 +70,8 @@ impl DialogKind {
             Self::Fork => Some(Self::Issues),
             Self::Issues => Some(Self::Search),
             Self::Search | Self::Keys => Some(Self::Accounts),
-            Self::Accounts => Some(Self::Schedules),
+            Self::Accounts => Some(Self::Usage),
+            Self::Usage => Some(Self::Schedules),
             Self::Schedules => Some(Self::Writer),
             Self::Writer => Some(Self::Setup),
             Self::Setup => Some(Self::Machines),
@@ -206,6 +209,7 @@ pub struct Dialogs {
     pub agents: Agents,
     pub actions: Actions,
     pub accounts: Accounts,
+    pub usage: Usage,
     pub rewind: Rewind,
     pub fork: Fork,
     pub search: Search,
@@ -244,6 +248,7 @@ impl Dialogs {
         let issues = mounted(layer, Issues::new(app, room, named(), clicks));
         let accounts =
             mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now()), offers.clone()));
+        let usage = mounted(layer, Usage::new(app, room, named()));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
         let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
@@ -256,6 +261,7 @@ impl Dialogs {
             agents,
             actions,
             accounts,
+            usage,
             rewind,
             fork,
             search,
@@ -290,6 +296,7 @@ impl Dialogs {
             DialogKind::Issues => &self.issues,
             DialogKind::Search | DialogKind::Keys => &self.search,
             DialogKind::Accounts => &self.accounts,
+            DialogKind::Usage => &self.usage,
             DialogKind::Schedules => &self.schedules,
             DialogKind::Writer => &self.writer,
             DialogKind::Setup => &self.setup,
@@ -310,6 +317,7 @@ impl Dialogs {
             DialogKind::Issues => &mut self.issues,
             DialogKind::Search | DialogKind::Keys => &mut self.search,
             DialogKind::Accounts => &mut self.accounts,
+            DialogKind::Usage => &mut self.usage,
             DialogKind::Schedules => &mut self.schedules,
             DialogKind::Writer => &mut self.writer,
             DialogKind::Setup => &mut self.setup,

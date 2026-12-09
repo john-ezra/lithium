@@ -2168,6 +2168,10 @@ impl Screen {
     /// Leaves the rest of the page as it is, unless the session row appears or disappears, which changes how the page
     /// shares its rows.
     fn age(&mut self, app: &App) {
+        // Its resets draw nearer and its age grows as the session row's do.
+        if self.stack().dialog() == Some(DialogKind::Usage) {
+            self.marks.over(app);
+        }
         if !self.page_shows() {
             return;
         }
