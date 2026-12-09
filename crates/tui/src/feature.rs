@@ -15,7 +15,7 @@ use crate::links::Target;
 use crate::panes::Companion;
 use lithium_client::daemons::{DaemonOffer, Daemons, Ticket};
 use lithium_client::data::{
-    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread,
+    Action, BranchList, CommandList, GitStanding, ItemId, ModelList, Project, Selection, SendId, Thread, ThreadId,
 };
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
@@ -196,6 +196,11 @@ impl<'a> Model<'a> {
 
     pub fn thread(&self, id: ThreadAt) -> Option<Arc<Thread>> {
         self.daemons.thread(id)
+    }
+
+    /// The threads of the unended tasks under the thread, on its machine.
+    pub fn delegated(&self, id: ThreadAt) -> Vec<ThreadId> {
+        self.daemons.delegated(id)
     }
 
     /// Whether the thread is being rewound, asked from here.
