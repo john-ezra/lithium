@@ -1,12 +1,13 @@
 //! `interface.json` in the state directory holds `threads_column` and `details_column`, in `every_project` whether the
-//! list shows a folder for each project rather than only for those with active threads, in `panes` the panes of each
-//! thread that has companions, under the identifier of the start that made it, and in `last_project` the project the
-//! user last sent a message in. A missing column key means its column shows, and a missing `every_project` means only
-//! projects with active threads are listed. A file that is missing, cannot be read, or is not that shape means both
-//! columns show, only those projects are listed, no thread has panes, and no project was used. A thread's panes that
-//! cannot be read are taken as none, and so is a last project. It is read as the interface starts and not again. A
-//! write changes one key, or one thread's panes, and keeps every other as it was, one the interface does not know among
-//! them, so that of two interfaces each writes what it last changed.
+//! list shows a folder for each project rather than only for those with active threads, in `readable_line_length`
+//! whether a thread keeps to the lane rather than filling its pane, in `panes` the panes of each thread that has
+//! companions, under the identifier of the start that made it, and in `last_project` the project the user last sent a
+//! message in. A missing column key means its column shows, a missing `every_project` means only projects with active
+//! threads are listed, and a missing `readable_line_length` means a thread keeps to the lane. A file that is missing,
+//! cannot be read, or is not that shape means all of those, and that no thread has panes and no project was used. A
+//! thread's panes that cannot be read are taken as none, and so is a last project. It is read as the interface starts
+//! and not again. A write changes one key, or one thread's panes, and keeps every other as it was, one the interface
+//! does not know among them, so that of two interfaces each writes what it last changed.
 
 use crate::frame::Column;
 use crate::panes::{Panes, StoredChild};
@@ -21,12 +22,14 @@ const FILE: &str = "interface.json";
 /// Whatever else is in it is written back as it was.
 #[derive(Serialize, Deserialize)]
 struct InterfaceFile {
-    #[serde(default = "shown")]
+    #[serde(default = "on")]
     threads_column: bool,
-    #[serde(default = "shown")]
+    #[serde(default = "on")]
     details_column: bool,
     #[serde(default)]
     every_project: bool,
+    #[serde(default = "on")]
+    readable_line_length: bool,
     #[serde(default, deserialize_with = "threads", skip_serializing_if = "Map::is_empty")]
     panes: Map<String, Value>,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
@@ -35,7 +38,7 @@ struct InterfaceFile {
     rest: Map<String, Value>,
 }
 
-fn shown() -> bool {
+fn on() -> bool {
     true
 }
 
@@ -66,6 +69,7 @@ impl Default for InterfaceFile {
             threads_column: true,
             details_column: true,
             every_project: false,
+            readable_line_length: true,
             panes: Map::new(),
             last_project: None,
             rest: Map::new(),
@@ -135,6 +139,15 @@ impl Interface {
     pub fn list_every_project(&mut self, every: bool) {
         self.kept.every_project = every;
         self.write(|kept| kept.every_project = every);
+    }
+
+    pub fn keeps_readable(&self) -> bool {
+        self.kept.readable_line_length
+    }
+
+    pub fn keep_readable(&mut self, readable: bool) {
+        self.kept.readable_line_length = readable;
+        self.write(|kept| kept.readable_line_length = readable);
     }
 
     /// A child's pane names the child by the number of its task.

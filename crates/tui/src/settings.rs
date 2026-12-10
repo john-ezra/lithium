@@ -5,7 +5,7 @@ use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, shown_reason};
-use crate::frame::Room;
+use crate::frame::{LANE, Room};
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED, REMOVE_KEYS};
@@ -76,7 +76,7 @@ impl Section {
 
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Theme, alerts, tool calls, and project list",
+            Section::General => "Theme, alerts, tool calls, thread width, and project list",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -104,6 +104,9 @@ impl Section {
                 "activity",
                 "hide",
                 "zen",
+                "width",
+                "readable",
+                "line length",
                 "projects",
                 "empty",
                 "sidebar",
@@ -152,6 +155,7 @@ pub enum Act {
     Theme(theme::ThemeChoice),
     Notify(notify::Mode),
     Visibility(Visibility),
+    Readable(bool),
     EveryProject(bool),
     Accounts,
     Writer,
@@ -165,7 +169,12 @@ pub enum Act {
 impl Act {
     fn does(self) -> &'static str {
         match self {
-            Act::Theme(_) | Act::Notify(_) | Act::Visibility(_) | Act::EveryProject(_) | Act::Mode(_) => "choose",
+            Act::Theme(_)
+            | Act::Notify(_)
+            | Act::Visibility(_)
+            | Act::Readable(_)
+            | Act::EveryProject(_)
+            | Act::Mode(_) => "choose",
             Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) => "open",
             Act::Remove(_) => "remove",
         }
@@ -188,6 +197,7 @@ pub struct SettingsValues {
     pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
     pub visibility: Visibility,
+    pub readable: bool,
     pub every_project: bool,
     pub accounts: Vec<Account>,
     pub writer: Option<Writer>,
@@ -484,6 +494,12 @@ impl Settings {
                         Visibility::Zen => "Shows only final answers",
                     };
                     choice(Act::Visibility(shown), shown.label(), said.to_owned(), held.visibility == shown)
+                }));
+                lines.push(Line::Heading("Thread width".to_owned()));
+                let lane = format!("{LANE} columns. The default");
+                let widths = [(true, "Readable line length", lane), (false, "Full width", "The whole pane".to_owned())];
+                lines.extend(widths.map(|(readable, name, said)| {
+                    choice(Act::Readable(readable), name, said, held.readable == readable)
                 }));
                 lines.push(Line::Heading("Projects in the list".to_owned()));
                 let listings = [(false, "With active threads", "The default"), (true, "Every project", "")];

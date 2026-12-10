@@ -277,9 +277,9 @@ pub fn rules(placed: &[(Pane, Area)], width: u16, height: u16) -> String {
     rows.join("\n")
 }
 
-/// Returns the columns before the lane, and the lane's.
-pub fn lane(page: u16, new: bool) -> (u16, u16) {
-    let lane = if new { page.min(LANE) } else { page };
+/// Returns the columns before the lane, and the lane's. A page that does not keep to the lane has all of its width.
+pub fn lane(page: u16, kept: bool) -> (u16, u16) {
+    let lane = if kept { page.min(LANE) } else { page };
     ((page - lane) / 2, lane)
 }
 
