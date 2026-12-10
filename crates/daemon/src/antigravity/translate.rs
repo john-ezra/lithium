@@ -5,10 +5,10 @@
 use super::attach::Prompts;
 use super::subagents::{self, Launch};
 use crate::agent::ItemInput;
-use crate::agent::item::{self, Key, Keys, TextBlock};
+use crate::agent::item::{self, Key, Keys, TextBlock, image_type};
 use crate::agent::reading::{Each, Fields, Maybe, lenient};
 use lithium_protocol::{
-    Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
+    Bytes, Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
     Settings, Skill, Todo, TodoState,
 };
 use serde::Deserialize;
@@ -17,6 +17,7 @@ use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,6 +296,9 @@ impl Translator {
         for (media_type, content) in std::mem::take(&mut call.content) {
             steps.push(Step::Item(item::Step::Attach { key, media_type, content }));
         }
+        for path in call.images().filter(|_| !failed) {
+            steps.push(Step::Item(item::Step::View { key, path }));
+        }
         steps.push(Step::Item(if failed { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 
@@ -395,7 +399,22 @@ impl Call {
             _ => self.input.as_ref().map(|input| ItemInput::Tool(input.json.clone())),
         }
     }
+
+    /// The images a call read, which Antigravity gives only as where they are. They are told by their names, so that
+    /// the daemon opens no other file an agent reads.
+    fn images(&self) -> impl Iterator<Item = PathBuf> {
+        let named_an_image = |path: &&String| {
+            let extension = Path::new(path).extension().and_then(|extension| extension.to_str());
+            extension
+                .is_some_and(|extension| IMAGE_EXTENSIONS.iter().any(|image| extension.eq_ignore_ascii_case(image)))
+        };
+        let read = self.kind.as_deref() == Some("read");
+        self.paths.iter().filter(move |_| read).filter(named_an_image).map(PathBuf::from)
+    }
 }
+
+/// Of the kinds of image [`image_type`] tells.
+const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// The command a call of `kind` given `input` runs, if it runs one.
 fn runs(kind: Option<&str>, input: &Input) -> Option<String> {
@@ -419,12 +438,19 @@ fn parts(content: Each<ToolContent>, exit: Option<i64>, steps: &mut Vec<Step>) -
         let part = match part {
             Maybe::Expected(ToolContent::Content { content: Block::Text { text } }) => {
                 let text = exit.map_or(text.as_str(), |exit| printed(&text, exit)).to_owned();
-                ("text/plain".to_owned(), text)
+                ("text/plain".to_owned(), text.into_bytes())
             }
             Maybe::Expected(ToolContent::Diff { path, new_text }) => {
-                ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}"))
+                ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}").into_bytes())
             }
-            // A terminal is one Lithium does not offer, and an image or resource is not yet shown.
+            Maybe::Expected(ToolContent::Content { content: Block::Image { data, mime_type } }) => (mime_type, data.0),
+            Maybe::Expected(ToolContent::Content { content: Block::Resource { resource: Embedded { blob } } }) => {
+                match blob.and_then(|blob| Some((image_type(&blob.0)?.to_owned(), blob.0))) {
+                    Some(image) => image,
+                    None => continue,
+                }
+            }
+            // A terminal is one Lithium does not offer.
             Maybe::Expected(ToolContent::Content { content: Block::Other } | ToolContent::Other) => continue,
             Maybe::Unexpected(_) => {
                 let number = number + 1;
@@ -435,7 +461,7 @@ fn parts(content: Each<ToolContent>, exit: Option<i64>, steps: &mut Vec<Step>) -
             }
         };
         if !part.1.is_empty() {
-            parts.push((part.0, part.1.into_bytes()));
+            parts.push(part);
         }
     }
     parts
@@ -979,8 +1005,23 @@ enum Block {
     Text {
         text: String,
     },
+    Image {
+        data: Bytes,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    Resource {
+        resource: Embedded,
+    },
     #[serde(other)]
     Other,
+}
+
+/// A resource's bytes, which may be an image's; one that holds text has none.
+#[derive(Deserialize)]
+struct Embedded {
+    #[serde(default, deserialize_with = "lenient")]
+    blob: Option<Bytes>,
 }
 
 #[derive(Deserialize)]
