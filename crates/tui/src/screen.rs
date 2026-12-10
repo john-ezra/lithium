@@ -141,7 +141,7 @@ pub fn build(
             let copy = daemons.follow(ThreadAt::new(on, opened.thread.id), *opened);
             PageContents::Thread(Conversation::new(
                 app,
-                &room,
+                &lane,
                 copy,
                 true,
                 ChildLocator::new(on, machines.clone(), models.clone()),
@@ -160,7 +160,8 @@ pub fn build(
             PageContents::New(UnstartedThread::default())
         }
     };
-    let page = Page::new(app, shown, room, lane, &clicks, named, home.clone());
+    let mut page = Page::new(app, shown, room, lane, &clicks, named, home.clone());
+    page.keep_readable(interface.keeps_readable());
     if let PageContents::Thread(conversation) = &*page.shown {
         let at = ThreadAt::new(on, conversation.borrow().thread().id);
         page.message_box.show(&daemons.unsent().draft(DraftOf::Thread(at)).shown());
@@ -2239,7 +2240,7 @@ impl Screen {
         // its answer keys act here early.
         let conversation = Conversation::new(
             app,
-            &self.page.room,
+            &self.page.lane,
             thread,
             reachable,
             children,
@@ -2638,6 +2639,11 @@ impl Screen {
                 for conversation in shown.into_iter().chain(children) {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
+            }
+            Act::Readable(readable) => {
+                self.interface.keep_readable(readable);
+                self.page.keep_readable(readable);
+                self.marks.page(app);
             }
             Act::EveryProject(every) => {
                 self.interface.list_every_project(every);
@@ -3707,7 +3713,7 @@ impl Screen {
         let children = self.children_on(machine);
         let conversation = Conversation::new(
             app,
-            &self.page.room,
+            &self.page.lane,
             thread,
             true,
             children,
@@ -4500,6 +4506,7 @@ impl DialogSurroundings for Screen {
             themes: self.look.offered(),
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
+            readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),

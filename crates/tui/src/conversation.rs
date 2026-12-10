@@ -1755,6 +1755,11 @@ impl Conversation {
         self.steps_key(app, key)
     }
 
+    /// Turns of the wheel beside the conversation, positive down.
+    pub fn wheel(&self, by: isize) {
+        self.scroll.scroll_by(0.0, by as f64);
+    }
+
     pub fn scroll_key(&self, key: &KeyEvent) -> bool {
         let rows = f64::from(self.given.conversation);
         if rows == 0.0 {

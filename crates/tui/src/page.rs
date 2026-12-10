@@ -40,6 +40,7 @@ use opentui::style::Span;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,12 +185,16 @@ pub struct Page {
     /// The keys the page names, which the keys view lists too.
     pub named: KeysLine,
     pub view: View,
-    /// The thread's pane, which the conversation fills.
+    /// The thread's pane.
     pub room: Room,
-    /// What the message box and the rows around it keep to.
-    lane: Room,
+    /// What the conversation, the message box, and the rows around them keep to.
+    pub lane: Room,
+    /// Whether a thread keeps to the lane, as a new thread always does.
+    readable: bool,
     /// What shows under the bar: the conversation, or the new thread's question.
     body: View,
+    /// Turns of the wheel beside the lane, which scroll the conversation as those over it do.
+    wheeled: Rc<Cell<isize>>,
     hero: View,
     foot: View,
     bar: View,
@@ -407,7 +412,7 @@ enum PrimaryAction {
 }
 
 impl Page {
-    /// `room` is the thread's pane, which `shown`'s conversation was made in, and `lane` what the box keeps to.
+    /// `room` is the thread's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: &App,
@@ -476,6 +481,12 @@ impl Page {
         let choice = WorktreeChoice::new(app, &lane, &message);
         let find = FindLine::new(app, &lane);
         let body = View::new(app).column();
+        let wheeled = Rc::new(Cell::new(0));
+        let across = View::new(app).child(&body);
+        clicks.wheel(&across, {
+            let wheeled = wheeled.clone();
+            move |by| wheeled.set(wheeled.get() + by)
+        });
         let foot = View::new(app)
             .column()
             .child(&others_row)
@@ -493,7 +504,7 @@ impl Page {
             .child(&session)
             .child(&refusal_row)
             .child(&find.view)
-            .child(&body)
+            .child(&across)
             .child(&foot);
         let named_page = named();
         named_page.clicked_in(&cue);
@@ -512,7 +523,9 @@ impl Page {
             view,
             room,
             lane,
+            readable: false,
             body,
+            wheeled,
             hero,
             foot,
             bar,
@@ -567,11 +580,17 @@ impl Page {
         self.view.grow(0.0).width(width).height(page_height);
     }
 
+    pub fn keep_readable(&mut self, readable: bool) {
+        self.readable = readable;
+        self.fit_lane();
+    }
+
     pub fn fit_lane(&self) {
         let (page, height) = self.room.size();
-        let (before, lane) = frame::lane(page, matches!(*self.shown, PageContents::New(_)));
+        let kept = self.readable || matches!(*self.shown, PageContents::New(_));
+        let (before, lane) = frame::lane(page, kept);
         self.lane.set(lane, height);
-        for view in [&self.find.view, &self.foot, &self.hero] {
+        for view in [&self.find.view, &self.body, &self.foot] {
             view.margin_edge(Edge::Left, before).width(lane);
         }
     }
@@ -1077,9 +1096,11 @@ impl Page {
         self.hero.visible(conversation.is_none() && given.conversation - strip >= HERO_ROWS);
         self.strip.view.height(strip).visible(strip > 0);
         self.below.height(below).visible(below > 0);
+        let wheeled = self.wheeled.replace(0);
         // Covered, the conversation keeps the rows it had, which it has again once it shows.
         if let Some(conversation) = conversation.filter(|_| !covered) {
             conversation.borrow_mut().fit(app, given);
+            conversation.borrow().wheel(wheeled);
         }
         self.body.visible(!covered);
         self.foot.visible(!covered);
