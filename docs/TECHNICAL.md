@@ -273,7 +273,7 @@ lithium pair --agents
 lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
 lithium pair --revoke <number>
 lithium pair --kind
-lithium pair --kind (controller | both) [--of <name>]
+lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
@@ -291,8 +291,9 @@ Each machine of the group has a kind, which says what it is for:
 
 - `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it where an agent link is on. Every machine is `both` until it is set otherwise.
 - `controller`. The machine is sat at and sends work, and takes none. Its daemon listens nowhere, so no machine can pair with it or link to it, and it reaches the others by dialing them. No agent may be delegated to it. In its interface a new thread starts on another machine of the group unless this one is picked, and with no other machine linked it starts here as on any machine.
+- `worker`. The machine takes work and sends none. Its daemon listens as that of a `both` machine does. The agents of every other member may work on it from the moment it is one, with no agent link to turn on, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. No new thread starts on it unless it is picked: an interface opens and starts a thread on another machine where one is linked, the Choose machine key leaves it out, and a project's row neither names it nor starts a thread there while another machine has the project. `lithium --on <machine>`, a thread already there, and a project only it has still reach it. A thread delegated to it shows under the thread that delegated it.
 
-`lithium pair --kind` shows the kind of every machine, this one as its daemon keeps it and each other member as the group last heard it from that machine. `lithium pair --kind controller` and `lithium pair --kind both` set this machine's at once, with no restart, so no running turn is touched: a machine made a controller stops listening and every link another machine holds to it ends, and one made `both` again listens where it did. `--of <name>` sets a member's by asking that member, which works only while it can be dialed, so a controller is changed only on itself.
+`lithium pair --kind` shows the kind of every machine, this one as its daemon keeps it and each other member as the group last heard it from that machine. `lithium pair --kind controller`, `lithium pair --kind worker`, and `lithium pair --kind both` set this machine's at once, with no restart, so no running turn is touched: a machine made a controller stops listening and every link another machine holds to it ends, and one made `both` again listens where it did. `--of <name>` sets a member's by asking that member, which works only while it can be dialed, so a controller is changed only on itself.
 
 A machine keeps its own kind, and tells it to the group as it tells where it listens.
 
@@ -317,11 +318,20 @@ Lithium asks Tailscale through its own command, `tailscale status` and `tailscal
 
 ### Agent links
 
-Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another, and it is off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
+Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another. Between two machines that are `both` it is a switch, off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
 
 Each machine keeps its own agent links. `--agents` shows the whole group's as arrows, from the machine whose agents start work to the machine they work on. `--from <name>` sets another member's link by asking that member, as `lithium pair --agents-on Framework --from "Mac mini"`.
 
-No agent link into a controller is in force. Turning one on is refused, one that was on before the machine became a controller shows as off and lets no agent work there, and it is in force again if the machine is made `both`.
+Where either machine is not `both`, the two kinds decide the link and it is no switch:
+
+| The machine whose agents ask | The other machine | Its agents may work there |
+| --- | --- | --- |
+| `worker` | any | never |
+| `controller` or `both` | `controller` | never |
+| `controller` or `both` | `worker` | always |
+| `controller` or `both` | `both` | as the switch says |
+
+A link the kinds decide shows as they decide it, and turning it on or off is refused. The switch kept for it stays as it was last set, and is in force again once both machines are `both`. An earlier Lithium in the group knows no kinds, so its agents go by its own switches.
 
 ### What pairing keeps
 
