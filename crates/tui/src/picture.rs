@@ -23,7 +23,12 @@ pub fn pictured(attachment: &Attachment) -> Option<ContentHash> {
         }
         Attachment::Inline { .. } => return None,
     };
-    matches!(media_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif").then_some(*sha256)
+    decodes(media_type).then_some(*sha256)
+}
+
+/// Whether OpenTUI decodes images of the kind.
+pub fn decodes(media_type: &str) -> bool {
+    matches!(media_type, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
 }
 
 /// The room a picture takes, in cells.
@@ -33,6 +38,22 @@ pub enum Shape {
     Within { columns: u16, rows: u16 },
     /// All of these, cropped to fill them.
     Filling { columns: u16, rows: u16 },
+    /// As [`Shape::Filling`], in a room too small for its line: empty until the picture has come, and its line in a
+    /// line's room if it cannot be shown.
+    Small { columns: u16, rows: u16 },
+}
+
+impl Shape {
+    /// A square of `rows`, as the terminal's cells are shaped.
+    pub fn square(app: &App, rows: u16) -> Self {
+        let columns = (f64::from(rows) * app.session().cell_aspect()).round() as u16;
+        Shape::Small { columns: columns.max(1), rows }
+    }
+
+    pub fn columns(self) -> u16 {
+        let (Shape::Within { columns, .. } | Shape::Filling { columns, .. } | Shape::Small { columns, .. }) = self;
+        columns
+    }
 }
 
 enum Standing {
@@ -87,8 +108,8 @@ impl Picture {
         self.stand(Standing::Waiting);
     }
 
-    /// Its line for good: in a line's room where the picture would have had its own shape, and else in the room it
-    /// was to fill, which keeps its place among the others.
+    /// Its line for good: in the room it was to fill where that is large enough for a line, which keeps its place
+    /// among the others, and else in a line's room.
     pub fn fail(&self) {
         self.stand(Standing::Failed);
     }
@@ -130,6 +151,14 @@ impl Picture {
             Shape::Filling { columns, rows } => {
                 image.fit(ImageFit::Cover).size(columns, rows);
                 view.size(columns, rows);
+            }
+            Shape::Small { columns, rows } => {
+                image.fit(ImageFit::Cover).size(columns, rows);
+                line.visible(failed);
+                match failed {
+                    true => _ = view.size(Length::Auto, Length::Auto),
+                    false => _ = view.size(columns, rows),
+                }
             }
             Shape::Within { columns, rows } => {
                 if shown {
@@ -225,6 +254,11 @@ impl Pictures {
         })
     }
 
+    /// The pictures have left the view.
+    pub fn remove(&mut self, gone: &[Picture]) {
+        self.placed.retain(|placed| !gone.iter().any(|gone| Rc::ptr_eq(&gone.0, &placed.picture.0)));
+    }
+
     /// The view is drawn afresh: its pictures are placed anew, and those that could not be shown are tried again.
     pub fn clear(&mut self) {
         self.placed.clear();
@@ -309,40 +343,58 @@ const LONE_ROWS: u16 = 12;
 /// Half a lone image's, as T3 Code's grid of several is of rows half as high.
 const TILE_ROWS: u16 = 6;
 
-/// The pictures of one message, laid out as T3 Code lays out a sent message's images: a lone one in its own shape, and
-/// several side by side, each cropped to 4:3, as many to a row as fit.
+/// As T3 Code shows a waiting message's images 2rem square.
+const WAITING_ROWS: u16 = 2;
+
+/// The pictures of one message, laid out as T3 Code lays out a message's images. Those of one sent: a lone one in its
+/// own shape, and several side by side, each cropped to 4:3, as many to a row as fit. Those of one that waits: small
+/// squares side by side, whatever their number.
 pub struct Gallery {
     pub view: View,
     pictures: Vec<Picture>,
+    waits: bool,
 }
 
 impl Gallery {
-    pub fn new(app: &App) -> Self {
+    pub fn sent(app: &App) -> Self {
         let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(2).row_gap(1);
-        Self { view, pictures: Vec::new() }
+        Self { view, pictures: Vec::new(), waits: false }
+    }
+
+    pub fn waiting(app: &App) -> Self {
+        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(1).row_gap(1);
+        Self { view, pictures: Vec::new(), waits: true }
     }
 
     /// One more, of what `pictures` keeps under `sha256`, in `room` columns.
     pub fn add(&mut self, app: &App, pictures: &mut Pictures, sha256: ContentHash, label: &str, room: usize) {
-        let picture = pictures.add(app, sha256, label, shape(app, self.pictures.len() + 1, room));
+        let picture = pictures.add(app, sha256, label, self.shape(app, self.pictures.len() + 1, room));
         self.view.add(picture.view());
         self.pictures.push(picture);
         self.fit(app, room);
     }
 
     pub fn fit(&self, app: &App, room: usize) {
-        let shape = shape(app, self.pictures.len(), room);
+        let shape = self.shape(app, self.pictures.len(), room);
         for picture in &self.pictures {
             picture.reshape(shape);
         }
     }
-}
 
-fn shape(app: &App, pictures: usize, room: usize) -> Shape {
-    let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
-    if pictures < 2 {
-        return Shape::Within { columns: room, rows: LONE_ROWS };
+    /// Its message has left the view that `pictures` are of.
+    pub fn leave(&self, pictures: &mut Pictures) {
+        pictures.remove(&self.pictures);
     }
-    let columns = (f64::from(TILE_ROWS) * app.session().cell_aspect() * 4.0 / 3.0).round() as u16;
-    Shape::Filling { columns: columns.clamp(1, room), rows: TILE_ROWS }
+
+    fn shape(&self, app: &App, pictures: usize, room: usize) -> Shape {
+        let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
+        match (self.waits, pictures) {
+            (true, _) => Shape::square(app, WAITING_ROWS),
+            (false, ..2) => Shape::Within { columns: room, rows: LONE_ROWS },
+            (false, _) => {
+                let columns = (f64::from(TILE_ROWS) * app.session().cell_aspect() * 4.0 / 3.0).round() as u16;
+                Shape::Filling { columns: columns.clamp(1, room), rows: TILE_ROWS }
+            }
+        }
+    }
 }

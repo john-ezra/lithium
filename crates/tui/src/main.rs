@@ -67,6 +67,7 @@ mod testing;
 mod theme;
 mod thread_command;
 mod todos;
+mod tray;
 mod update;
 mod usage;
 mod viewer;

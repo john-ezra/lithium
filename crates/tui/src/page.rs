@@ -23,6 +23,7 @@ use crate::recall::Direction;
 use crate::search::capitalized;
 use crate::shown::{LeavePermit, PageContents, Shown};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
+use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::daemons::Daemons;
 use lithium_client::data::{
@@ -1063,7 +1064,7 @@ impl Page {
         let typed = self.message_box.rows_wanted(app, inside, words);
         let subagent = self.subagent_parent(on).is_some();
         let page = self.draft(unsent, on);
-        let tray = u16::from(!subagent && page.carries() && self.editing().is_none());
+        let tray = if subagent || self.editing().is_some() { 0 } else { Tray::rows_wanted(&page) };
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
         // no key while find is open, so it does not show then.
@@ -1423,9 +1424,7 @@ impl Page {
 
     /// Whether backspace takes the last attachment or context, as the box holds no text.
     fn unattaches(&self, unsent: &Unsent, on: Machine) -> bool {
-        self.draft(unsent, on).carries()
-            && self.message_box.attaching(self.editing().is_some())
-            && self.message_box.text().is_empty()
+        self.message_box.unattaches(&self.draft(unsent, on), self.editing().is_some())
     }
 }
 

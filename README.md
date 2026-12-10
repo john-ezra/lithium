@@ -12,7 +12,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 - Shows what belongs to a thread in panes beside the conversation: its changes, terminals in its folder, its pull request, and the agents working under it.
 - Lets you comment on lines of a thread's changes, and sends the comments to the agent with your next message, each with its file, its lines, and the code it is about.
 - Lets you act on a thread's pull request from its pane: merge it, comment, reply to and resolve review threads, mark it ready or draft, close or reopen it, re-run failed checks, and have the agent watch it. Each goes through your own `gh`, as the agent's tools do.
-- Shows the images you send with a message as pictures in the conversation.
+- Shows the images you attach to a message as pictures, in the message box as you write it and in the conversation once it is sent.
 - Opens the files and web addresses an agent names, by keyboard or with a click on an address: a file in a pane beside the conversation, at the line it names, or in your editor, a pull request in its pane, and any other address in your browser.
 - Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
 - Pairs your machines into one group, so each of them shows and runs the threads of all of them.

@@ -16,8 +16,8 @@ use crate::panes::Companion;
 use crate::recall::{self, Direction};
 use crate::slash::{self, Does, Typed};
 use crate::theme::{self, Themed};
+use crate::tray::Tray;
 use crate::usage;
-use lithium_client::comments::MessageContext;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, ItemId, ThreadState};
 use lithium_client::link::DROPPED;
@@ -28,7 +28,7 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
 use opentui::input::KeyEvent;
-use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
+use opentui::native::{ClipboardOutcome, EditorQuery};
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ pub struct MessageBox {
     /// Frames the box's text, what goes with it, and the rows the page puts below it.
     pub view: View,
     pub message: Textarea,
-    tray: Text,
+    tray: Tray,
     pub menu: Menu,
     menu_rows: Cell<u16>,
     recalled: Option<(ThreadAt, recall::Position)>,
@@ -79,8 +79,8 @@ impl MessageBox {
         below: [&View; 2],
         home: Option<String>,
     ) -> Self {
-        let tray = Text::new(app, "").wrap(WrapMode::None).visible(false);
-        let view = theme::block(app).padding_y(1).child(&tray).child(&message);
+        let tray = Tray::new(app, clicks);
+        let view = theme::block(app).padding_y(1).child(&tray.view).child(&message);
         for row in below {
             view.add(row);
         }
@@ -114,6 +114,11 @@ impl MessageBox {
     /// A waiting message's files stay as they were sent, so none attach while `editing` one.
     pub fn attaching(&self, editing: bool) -> bool {
         self.message.is_focused() && !editing
+    }
+
+    /// Whether backspace takes the last of what `draft` carries, as the box holds no text.
+    pub fn unattaches(&self, draft: &Draft, editing: bool) -> bool {
+        draft.carries() && self.attaching(editing) && self.text().is_empty()
     }
 
     /// Shows `text` where the box holds anything else, which leaves the cursor where it was where it holds that.
@@ -256,22 +261,20 @@ impl MessageBox {
         self.menu.lay_out(app, rows, above);
     }
 
-    /// `rows` for the box's text and its `tray`, and `footer` for the page's rows below them.
+    /// `rows` for the box's text and its `tray`, which shows what `draft` carries where it is given rows, and `footer`
+    /// for the page's rows below them.
     #[expect(clippy::too_many_arguments, reason = "each is a measure of the page's layout or what the box shows")]
     pub fn lay_out(&self, app: &App, draft: &Draft, inside: u16, rows: u16, tray: u16, shows: bool, footer: u16) {
-        // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
-        let tray = if rows > 1 { tray } else { 0 };
-        let files = draft.files.iter().map(attach::upload_label);
-        let contexts = draft.contexts.iter().map(MessageContext::chip);
-        let labels: Vec<String> = files.chain(contexts).map(|label| format!("[{label}]")).collect();
-        self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
+        // The text keeps a row of the box's, and what goes with it shows above it in the rest.
+        let tray = tray.min(rows.saturating_sub(1));
+        let tray = self.tray.show(app, draft, inside, tray, tray > 0 && self.unattaches(draft, false));
         self.message.height(rows - tray).visible(shows);
         self.view.height(rows + page::BOX_ROWS + footer);
         self.given_rows.set(rows > 0);
     }
 
     pub fn apply_theme(&self, theme: &Theme, edge: Color) {
-        self.tray.fg(theme.muted);
+        self.tray.apply_theme(theme);
         self.view.border_color(edge).bg(theme.input_bg);
         self.message.in_theme(theme);
     }
@@ -480,8 +483,8 @@ impl MessageBox {
 }
 
 impl Feature for MessageBox {
-    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
-        self.follow_page(cx) | self.offer_commands(cx.daemons())
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        self.follow_page(cx) | self.offer_commands(cx.daemons()) | self.tray.misfitted(app)
     }
 
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
