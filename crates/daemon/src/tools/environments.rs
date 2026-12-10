@@ -1,6 +1,7 @@
 use super::Caller;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::remote;
+use lithium_protocol::machines::MachineKind;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 
@@ -16,9 +17,9 @@ pub(super) const TOOL: Tool = Tool {
     call,
 };
 
-const NOT_LISTED: &str = "Not listed: not linked for agents here yet, or a controller, which takes no work from another \
-                          machine. The user adds a machine to the group with `lithium pair`, and turns on its agent \
-                          link under Agent links on the machines page.";
+const NOT_LISTED: &str = "Not listed: a machine not linked for agents here yet, or a controller, which takes no work \
+                          from another machine. The user adds a machine to the group with `lithium pair`, and turns on \
+                          its agent link under Agent links on the machines page; a worker is listed without one.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
@@ -50,6 +51,10 @@ fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
             links.push((at, link));
         }
         links.sort_by_key(|(at, _)| *at);
-        Ok(json!({"links": links.into_iter().map(|(_, link)| link).collect::<Vec<_>>(), "notListed": NOT_LISTED}))
+        let not_listed = match machines.reachability().0.kind {
+            MachineKind::Worker => remote::FROM_WORKER,
+            MachineKind::Controller | MachineKind::Both => NOT_LISTED,
+        };
+        Ok(json!({"links": links.into_iter().map(|(_, link)| link).collect::<Vec<_>>(), "notListed": not_listed}))
     })
 }

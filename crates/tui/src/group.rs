@@ -31,11 +31,19 @@ impl<'a> Group<'a> {
         *self.members.iter().find(|(at, _)| at.machine == machine).unwrap_or(&self.members[0])
     }
 
-    /// Where a new thread in the group starts: as [`Self::acts_on`], but on `avoided` only where no other machine has
-    /// the project.
-    pub fn starts_on(&self, machine: Machine, avoided: Option<Machine>) -> (ProjectAt, &'a Project) {
-        let others = || self.members.iter().filter(|(at, _)| Some(at.machine) != avoided);
+    /// Where a new thread in the group starts: as [`Self::acts_on`], but on a machine of `avoided` only where no other
+    /// machine has the project.
+    pub fn starts_on(&self, machine: Machine, avoided: &[Machine]) -> (ProjectAt, &'a Project) {
+        let others = || self.members.iter().filter(|(at, _)| !avoided.contains(&at.machine));
         *others().find(|(at, _)| at.machine == machine).or_else(|| others().next()).unwrap_or(&self.members[0])
+    }
+
+    /// The machines the project is said to live on: each that has it and is no worker, or, where only workers have
+    /// it, those.
+    pub fn lives_on(&self, is_worker: impl Fn(Machine) -> bool) -> Vec<Machine> {
+        let all = || self.members.iter().map(|(at, _)| at.machine);
+        let others: Vec<Machine> = all().filter(|machine| !is_worker(*machine)).collect();
+        if others.is_empty() { all().collect() } else { others }
     }
 
     pub fn spans_machines(&self) -> bool {

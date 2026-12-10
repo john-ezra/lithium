@@ -20,8 +20,8 @@ pub(crate) use reachable::{Standing, stored_reachability};
 use crate::tailscale;
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
-    REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, LinkRule, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
+    PairingCode, REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
@@ -77,12 +77,14 @@ pub(crate) enum MachinesReply {
     Linked(Channel),
 }
 
-/// Whether this machine's agents may start work on a member.
+/// Whether this machine's agents may start work on another machine, as [`LinkRule`] has it.
 pub(crate) enum AgentWork {
     Linked,
     NotLinked,
     /// Whatever agent link is kept to it.
     Controller,
+    /// This machine is a worker, whatever machine is named.
+    FromWorker,
 }
 
 struct Rewritten<T> {
@@ -276,13 +278,18 @@ impl Machines {
         Ok(())
     }
 
-    /// `None` for a machine that is no member.
+    /// `None` for a machine that is no member, unless this machine is a worker.
     pub(crate) fn agent_work(&self, name: &str) -> Result<Option<AgentWork>, String> {
-        Ok(self.roster()?.member(name).map(|(entry, local)| match (entry.kind(), local.agent_link) {
-            (MachineKind::Controller, _) => AgentWork::Controller,
-            (_, true) => AgentWork::Linked,
-            (_, false) => AgentWork::NotLinked,
-        }))
+        let (roster, own) = (self.roster()?, self.reachability().0.kind);
+        let member = roster.member(name);
+        let to = member.map_or(MachineKind::Both, |(entry, _)| entry.kind());
+        Ok(match (own.link_to(to), member.map(|(_, local)| local.agent_link)) {
+            (LinkRule::FromWorker, _) => Some(AgentWork::FromWorker),
+            (_, None) => None,
+            (LinkRule::IntoController, _) => Some(AgentWork::Controller),
+            (LinkRule::IntoWorker, _) | (LinkRule::Switch, Some(true)) => Some(AgentWork::Linked),
+            (LinkRule::Switch, Some(false)) => Some(AgentWork::NotLinked),
+        })
     }
 
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
@@ -308,7 +315,7 @@ impl Machines {
     }
 
     fn list(&self) -> Result<MachinesAnswer, String> {
-        let roster = self.roster()?;
+        let (roster, own) = (self.roster()?, self.reachability().0.kind);
         let members = roster
             .members()
             .map(|(entry, local)| Member {
@@ -316,7 +323,7 @@ impl Machines {
                 addresses: entry.dialed_at(),
                 kind: entry.kind(),
                 off: local.off,
-                agent_link: roster::agent_link(entry, local),
+                agent_link: roster::agent_link(own, entry, local),
                 connected: self.standing(&entry.key),
                 last_connected: local.last_connected,
             })

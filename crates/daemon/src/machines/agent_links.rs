@@ -7,7 +7,7 @@ use super::noise::PublicKey;
 use super::roster::{self, Roster};
 use super::{Machines, NOT_A_MEMBER};
 use lithium_protocol::machines::{
-    AgentLink, AgentLinksState, MachineAgentLinks, MachineKind, MachinesAnswer, UnknownLinksReason,
+    AgentLink, AgentLinksState, LinkRule, MachineAgentLinks, MachineKind, MachinesAnswer, UnknownLinksReason,
 };
 use std::net::SocketAddr;
 
@@ -15,7 +15,7 @@ impl Machines {
     /// `machine` is a member by its name, or this machine where `None`.
     pub(super) async fn agent_links(&self, machine: Option<&str>) -> Result<MachinesAnswer, String> {
         let links = match machine {
-            None => Ok(kept(&self.roster()?)),
+            None => Ok(self.kept()?),
             Some(name) => self.asked(name, &Request::AgentLinks).await?,
         };
         self.row(machine, links)
@@ -37,21 +37,17 @@ impl Machines {
         if from_key == to_key {
             return Err("a machine has no agent link to itself".to_owned());
         }
-        let to_kind = match to {
+        let kind_of = |name: Option<&str>| match name {
             None => self.reachability().0.kind,
             Some(name) => roster.member(name).map_or(MachineKind::Both, |(entry, _)| entry.kind()),
         };
-        if on && to_kind == MachineKind::Controller {
-            let to = to.unwrap_or("this machine");
-            return Err(format!(
-                "{to} is a controller, which takes no work from another machine: no agent may be delegated to it, so \
-                 no agent link into it is turned on"
-            ));
+        if let Some(why) = no_switch((from, kind_of(from)), (to, kind_of(to))) {
+            return Err(why);
         }
         let links = match from {
             None => {
                 self.turn_agent_link(to_key, on)?;
-                Ok(kept(&self.roster()?))
+                Ok(self.kept()?)
             }
             Some(name) => self.asked(name, &Request::SetAgentLink { to: to_key, on }).await?,
         };
@@ -107,11 +103,21 @@ impl Machines {
         }
         if let Some((to, on)) = set
             && let Some(kept) = self.roster()?.of(&to).filter(|kept| kept.here.is_some())
-            && !(on && kept.entry.kind() == MachineKind::Controller)
+            && self.reachability().0.kind.link_to(kept.entry.kind()) == LinkRule::Switch
         {
             self.turn_agent_link(to, on)?;
         }
-        Ok(Some(Answer::AgentLinks { links: kept(&self.roster()?) }))
+        Ok(Some(Answer::AgentLinks { links: self.kept()? }))
+    }
+
+    /// This machine's agent link to each member, as is in force.
+    fn kept(&self) -> Result<Vec<KeptLink>, String> {
+        let (roster, own) = (self.roster()?, self.reachability().0.kind);
+        let link = |(entry, local): (&roster::Entry, &roster::Local)| KeptLink {
+            to: entry.key,
+            on: roster::agent_link(own, entry, local),
+        };
+        Ok(roster.members().map(link).collect())
     }
 
     async fn held_by(
@@ -137,8 +143,26 @@ impl Machines {
     }
 }
 
-fn kept(roster: &Roster) -> Vec<KeptLink> {
-    roster.members().map(|(entry, local)| KeptLink { to: entry.key, on: roster::agent_link(entry, local) }).collect()
+/// Why the agent link from one machine to another is no switch, where their kinds decide it. Each is a member by its
+/// name, or this machine where `None`.
+fn no_switch(from: (Option<&str>, MachineKind), to: (Option<&str>, MachineKind)) -> Option<String> {
+    let name = |machine: Option<&str>| machine.unwrap_or("this machine").to_owned();
+    match from.1.link_to(to.1) {
+        LinkRule::FromWorker => Some(format!(
+            "{} is a worker, whose agents work on no other machine: no agent link out of it is turned on or off",
+            name(from.0)
+        )),
+        LinkRule::IntoController => Some(format!(
+            "{} is a controller, which takes no work from another machine: no agent link into it is turned on or off",
+            name(to.0)
+        )),
+        LinkRule::IntoWorker => Some(format!(
+            "{} is a worker, where the agents of every other machine of its group may work: the agent link into it \
+             is always on, and is not turned on or off",
+            name(to.0)
+        )),
+        LinkRule::Switch => None,
+    }
 }
 
 fn named(roster: &Roster, own: &PublicKey, links: &[KeptLink]) -> Vec<AgentLink> {

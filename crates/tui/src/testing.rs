@@ -10,7 +10,7 @@ use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
 use lithium_client::link::{Disconnected, Heard, Listener, MachinesReply, Opened, Transport};
-use lithium_client::machine::{Machine, Machines};
+use lithium_client::machine::{Linked, Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
 use lithium_protocol::{
@@ -239,7 +239,17 @@ pub(crate) fn among(
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
-    let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()).collect());
+    among_linked(width, height, start, paired.iter().map(|name| Linked::both(name)).collect(), on)
+}
+
+pub(crate) fn among_linked(
+    width: u16,
+    height: u16,
+    start: StartPage,
+    paired: Vec<Linked>,
+    on: impl FnOnce(&Machines) -> Machine,
+) -> (TestApp, Machines, SentTo) {
+    let machines = Machines::new(paired);
     let sent = Rc::new(RefCell::new(Vec::new()));
     let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
         let sent = sent.clone();

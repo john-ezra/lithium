@@ -139,7 +139,7 @@ const BOX_GAP: usize = 3;
 
 const REACHES: [ReachableBy; 2] = [ReachableBy::Code, ReachableBy::Tailscale];
 
-const KINDS: [MachineKind; 2] = [MachineKind::Both, MachineKind::Controller];
+const KINDS: [MachineKind; 3] = [MachineKind::Both, MachineKind::Controller, MachineKind::Worker];
 
 /// The longest label under This machine.
 const LABEL: usize = "Listens for other machines at".len();
@@ -310,8 +310,9 @@ impl MachinesPage {
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
     /// asked of the member as it shows. Every member is asked for its agent links again when one comes, goes, or
-    /// becomes askable or stops being so, since a member may hold a link to the one that came, a name that went may
-    /// come to name another machine, and links not known may now be known.
+    /// becomes askable or stops being so, or changes its kind, since a member may hold a link to the one that came, a
+    /// name that went may come to name another machine, links not known may now be known, and a link a kind decided
+    /// may be a switch again.
     pub fn listed(
         &mut self,
         members: Vec<Member>,
@@ -341,7 +342,7 @@ impl MachinesPage {
         let askable = |members: &[Member]| {
             members
                 .iter()
-                .map(|member| (member.name.clone(), !member.off && member.can_be_dialed()))
+                .map(|member| (member.name.clone(), !member.off && member.can_be_dialed(), member.kind))
                 .collect::<Vec<_>>()
         };
         let changed = self.members.as_deref().map(askable) != Some(askable(&members));
@@ -379,8 +380,8 @@ impl MachinesPage {
         }
     }
 
-    /// Every member is asked for its agent links again when this machine's kind changes, since a link into this
-    /// machine is in force only while it is no controller.
+    /// Every member is asked for its agent links again when this machine's kind changes, since which links into this
+    /// machine are switches follows from it.
     pub fn reached(&mut self, reachable: Reachability, cx: &mut dyn Context) {
         let changed = self.reachable.as_ref().is_some_and(|before| before.kind != reachable.kind);
         self.reachable = Some(reachable);
@@ -675,6 +676,14 @@ impl MachinesPage {
                 }
                 Some(Row::Member(name)) if self.member(&name).is_some() => self.opened = Some((name, Switch::On)),
                 Some(Row::Machines) => self.link_from(self.boxed()),
+                Some(Row::Arrow(from, to)) if self.decided(&from, &to).is_some() => {
+                    let to = to.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
+                    let said = format!(
+                        "{to} is a worker, so this link is always on: the agents of every other machine of its group \
+                         may work there."
+                    );
+                    self.said = Some((said, false));
+                }
                 Some(Row::Arrow(from, to)) if self.cell(&from, &to) == Some(true) => {
                     self.asking = Some((MachinesPrompt::StopAgents(from, to), String::new()));
                 }
@@ -796,6 +805,9 @@ impl MachinesPage {
                 Some(to) => {
                     self.linking = Some((from, to));
                     return;
+                }
+                None if self.kind_of(&from) == Some(MachineKind::Worker) => {
+                    format!("{name} is a worker, whose agents work on no other machine.")
                 }
                 None if self.machines().iter().any(|to| self.cell(&from, to) == Some(false)) => format!(
                     "{name} has no machine left to link to: every machine it does not link to is a controller, which \
@@ -929,11 +941,11 @@ impl MachinesPage {
         machines
     }
 
-    /// A link into a controller is off, whatever the machine that keeps it last said of it.
+    /// A link the two machines' kinds decide is as they decide it, whatever the machine that keeps it last said of it.
     fn agent_links(&self, from: &Option<String>) -> Result<Vec<AgentLink>, Unshown> {
         let mut links = self.links_said(from)?;
         for link in &mut links {
-            link.on &= !self.is_controller(&link.to);
+            link.on = self.decided(from, &link.to).unwrap_or(link.on);
         }
         Ok(links)
     }
@@ -978,18 +990,23 @@ impl MachinesPage {
         arrows
     }
 
-    /// A controller is among none of them, as no agent link into one is turned on.
+    /// The machines `from` could be linked to: those its link to is a switch, and off.
     fn unlinked(&self, from: &Option<String>) -> Vec<Option<String>> {
-        let links = |to: &Option<String>| self.cell(from, to) == Some(false) && !self.is_controller(to);
+        let links = |to: &Option<String>| self.cell(from, to) == Some(false) && self.decided(from, to).is_none();
         self.machines().into_iter().filter(links).collect()
     }
 
-    fn is_controller(&self, machine: &Option<String>) -> bool {
-        let kind = match machine {
+    /// What the kinds of the two machines decide of the agent link from one to the other; `None` where it is a switch,
+    /// or a kind is not known.
+    fn decided(&self, from: &Option<String>, to: &Option<String>) -> Option<bool> {
+        self.kind_of(from)?.link_to(self.kind_of(to)?).decided()
+    }
+
+    fn kind_of(&self, machine: &Option<String>) -> Option<MachineKind> {
+        match machine {
             None => self.reachable.as_ref().map(|reachable| reachable.kind),
             Some(name) => self.member(name).map(|member| member.kind),
-        };
-        kind == Some(MachineKind::Controller)
+        }
     }
 
     fn boxed(&self) -> Option<String> {
@@ -1087,7 +1104,9 @@ impl MachinesPage {
                 }
                 _ => match &self.cursor {
                     Some(Row::Kind) if self.reachable.is_some() => keys.push(Hint::own("enter", "choose")),
-                    Some(Row::Reachable) if self.reachable.as_ref().is_some_and(|said| said.kind.is_both()) => {
+                    Some(Row::Reachable)
+                        if self.reachable.as_ref().is_some_and(|said| said.kind != MachineKind::Controller) =>
+                    {
                         keys.push(Hint::own("enter", "choose"));
                     }
                     Some(Row::Kind | Row::Reachable) => {}
@@ -1100,7 +1119,9 @@ impl MachinesPage {
                         keys.push(Hint::own("←→", "machine"));
                     }
                     Some(Row::Arrow(from, to)) => {
-                        keys.push(Hint::own("enter", "turn off"));
+                        if self.decided(from, to).is_none() {
+                            keys.push(Hint::own("enter", "turn off"));
+                        }
                         if self.unlinked(to).contains(from) {
                             keys.push(Hint::own("b", "link back"));
                         }
@@ -1251,8 +1272,10 @@ impl MachinesPage {
                 let room = lines.inside.saturating_sub(4 + LABEL + 3);
                 let value = match (kind, by) {
                     (MachineKind::Controller, _) => ("No machine, as a controller".to_owned(), muted),
-                    (MachineKind::Both, None) => ("No machine yet: nowhere to listen".to_owned(), muted),
-                    (MachineKind::Both, Some(by)) => match reachable_by(*by) {
+                    (MachineKind::Worker | MachineKind::Both, None) => {
+                        ("No machine yet: nowhere to listen".to_owned(), muted)
+                    }
+                    (MachineKind::Worker | MachineKind::Both, Some(by)) => match reachable_by(*by) {
                         full if columns(app, full) <= room => (full.to_owned(), None),
                         _ => (reachable_by_shortly(*by).to_owned(), None),
                     },
@@ -1553,7 +1576,7 @@ impl MachinesPage {
         if !reached {
             let why = match member.kind {
                 MachineKind::Controller => "is a controller, which listens nowhere",
-                MachineKind::Both => "has not said where it listens",
+                MachineKind::Worker | MachineKind::Both => "has not said where it listens",
             };
             lines.said(
                 &format!(
@@ -1775,6 +1798,7 @@ fn addresses_or(addresses: &[SocketAddr], none: &str) -> String {
 fn kind_title(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Controller => "Controller",
+        MachineKind::Worker => "Worker",
         MachineKind::Both => "Both",
     }
 }
@@ -1782,6 +1806,7 @@ fn kind_title(kind: MachineKind) -> &'static str {
 fn kind_shortly(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Controller => "sends work, takes none",
+        MachineKind::Worker => "takes work, sends none",
         MachineKind::Both => "sends and takes work",
     }
 }
@@ -1791,6 +1816,11 @@ fn kind_means(kind: MachineKind) -> &'static str {
         MachineKind::Controller => {
             "Sat at, and sends work. Its daemon listens nowhere, the links other machines hold to it end, and no agent \
              may be delegated to it. A new thread starts on another machine unless this one is picked."
+        }
+        MachineKind::Worker => {
+            "Takes work, and sends none. The agents of every other machine of its group work on it, with no agent \
+             link to turn on, and its own agents work on no other machine. A new thread starts on it only where it is \
+             picked."
         }
         MachineKind::Both => {
             "Sat at, and takes work too. The other machines of its group link to it and run threads on it, and their \

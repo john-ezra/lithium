@@ -270,7 +270,7 @@ impl<'a> Model<'a> {
     }
 
     /// The machine no new thread starts on unless the user picks it.
-    pub fn avoided(&self) -> Option<Machine> {
+    pub fn avoided(&self) -> Vec<Machine> {
         self.daemons.avoided()
     }
 
