@@ -310,7 +310,7 @@ pub struct GitAct {
     pub act: crate::GitAct,
 }
 
-/// Each run of bytes that is not UTF-8 is read as U+FFFD.
+/// What the daemon keeps under the hash, whole and as it is kept, whether text or a picture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content {
     pub sha256: ContentHash,

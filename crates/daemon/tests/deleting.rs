@@ -254,10 +254,10 @@ fn an_image_two_conversations_show_stays_until_both_are_deleted() {
 }
 
 #[test]
-fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conversation() {
+fn a_file_the_user_attached_is_where_the_agent_is_pointed_is_read_by_its_hash_and_goes_with_its_conversation() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
-    let (thread, kept) = run.block_on(async {
+    let (thread, kept, read) = run.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "reading", &temp_folder()).await;
         let shot = Upload {
             name: "Shot.PNG".to_owned(),
@@ -280,9 +280,13 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conv
             thread.apply(&event);
         }
         let kept = content_files(&path);
+        let read = match &thread.items[0].attachments[..] {
+            [Attachment::File { sha256, .. }] => client.call(request::Content { sha256: *sha256 }).await.ok(),
+            _ => None,
+        };
         let (_, deleted) = delete(&mut client, thread.id).await;
         assert_eq!(deleted, DELETED);
-        (thread, kept)
+        (thread, kept, read)
     });
     run.stop();
 
@@ -291,6 +295,7 @@ fn a_file_the_user_attached_is_where_the_agent_is_pointed_and_goes_with_its_conv
     };
     assert_eq!((name.as_str(), *size), ("Shot.PNG", image().len() as u64));
     assert_eq!(kept, [format!("{sha256}.png")]);
+    assert_eq!(read, Some(Bytes(image())), "the file is not read back by its hash");
     let at = path.state().join("content").join(&kept[0]);
     assert_eq!(thread.items[1].text, format!("Shot.PNG {} true", at.display()), "the agent was pointed elsewhere");
     assert_eq!(content_files(&path), Vec::<String>::new(), "the file outlived its conversation");
