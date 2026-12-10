@@ -269,6 +269,11 @@ impl<'a> Model<'a> {
         if self.standing.starting { None } else { self.daemons.starts_alone(self.on) }
     }
 
+    /// The machine no new thread starts on unless the user picks it.
+    pub fn avoided(&self) -> Option<Machine> {
+        self.daemons.avoided()
+    }
+
     /// Whether the group has machines besides this one.
     pub fn several_machines(&self) -> bool {
         self.daemons.machines().several()

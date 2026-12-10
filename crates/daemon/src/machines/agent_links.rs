@@ -4,9 +4,11 @@
 
 use super::exchange::{Answer, ExchangeFailure, KeptLink, Request};
 use super::noise::PublicKey;
-use super::roster::Roster;
+use super::roster::{self, Roster};
 use super::{Machines, NOT_A_MEMBER};
-use lithium_protocol::machines::{AgentLink, AgentLinksState, MachineAgentLinks, MachinesAnswer, UnknownLinksReason};
+use lithium_protocol::machines::{
+    AgentLink, AgentLinksState, MachineAgentLinks, MachineKind, MachinesAnswer, UnknownLinksReason,
+};
 use std::net::SocketAddr;
 
 impl Machines {
@@ -34,6 +36,17 @@ impl Machines {
         let (from_key, to_key) = (key_of(from)?, key_of(to)?);
         if from_key == to_key {
             return Err("a machine has no agent link to itself".to_owned());
+        }
+        let to_kind = match to {
+            None => self.reachability().0.kind,
+            Some(name) => roster.member(name).map_or(MachineKind::Both, |(entry, _)| entry.kind()),
+        };
+        if on && to_kind == MachineKind::Controller {
+            let to = to.unwrap_or("this machine");
+            return Err(format!(
+                "{to} is a controller, which takes no work from another machine: no agent may be delegated to it, so \
+                 no agent link into it is turned on"
+            ));
         }
         let links = match from {
             None => {
@@ -93,7 +106,8 @@ impl Machines {
             return Ok(None);
         }
         if let Some((to, on)) = set
-            && self.roster()?.is_member(&to)
+            && let Some(kept) = self.roster()?.of(&to).filter(|kept| kept.here.is_some())
+            && !(on && kept.entry.kind() == MachineKind::Controller)
         {
             self.turn_agent_link(to, on)?;
         }
@@ -124,7 +138,7 @@ impl Machines {
 }
 
 fn kept(roster: &Roster) -> Vec<KeptLink> {
-    roster.members().map(|(entry, local)| KeptLink { to: entry.key, on: local.agent_link }).collect()
+    roster.members().map(|(entry, local)| KeptLink { to: entry.key, on: roster::agent_link(entry, local) }).collect()
 }
 
 fn named(roster: &Roster, own: &PublicKey, links: &[KeptLink]) -> Vec<AgentLink> {

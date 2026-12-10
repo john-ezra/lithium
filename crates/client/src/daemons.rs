@@ -23,7 +23,7 @@ use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
-use lithium_protocol::machines::{MachinesRequest, Member, ReachableBy, UnusedCode};
+use lithium_protocol::machines::{MachineKind, MachinesRequest, Member, ReachableBy, UnusedCode};
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, GitStanding,
     ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId, RuntimeMode,
@@ -137,10 +137,12 @@ pub enum NotChanged {
     Removal(String),
 }
 
-/// How this machine's daemon may be reached by the group, and where it listens.
+/// This machine's kind, how a machine pairs with it, and where its daemon listens. `by` is `None` where it was never
+/// set and the daemon was started with no place to listen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reachability {
-    pub by: ReachableBy,
+    pub kind: MachineKind,
+    pub by: Option<ReachableBy>,
     pub listening: Vec<SocketAddr>,
 }
 
@@ -1337,9 +1339,14 @@ impl Daemons {
         self.each.get(&id.machine)?.not_changed.get(&(id.id, item))
     }
 
-    /// How this machine's daemon may be reached by the group, once it has said.
+    /// This machine's kind and how its daemon may be reached by the group, once it has said.
     pub fn reachability(&self) -> Option<&Reachability> {
         self.reachability.as_ref()
+    }
+
+    /// [`Machines::avoided`], which is none until this machine's daemon has said its kind.
+    pub fn avoided(&self) -> Option<Machine> {
+        self.machines.avoided(self.reachability.as_ref()?.kind)
     }
 
     /// The group as this machine's daemon last listed it.
@@ -1663,14 +1670,20 @@ impl Daemons {
     }
 
     /// The machine a thread without a project starts on, of those up that offer one: this one, else `on`, else the
-    /// only one.
+    /// only one. Where this machine is [`Self::avoided`], it is `on`, else the first of the others by name, and this
+    /// one only with no other.
     pub fn starts_alone(&self, on: Machine) -> Option<Machine> {
         let offers = |machine: &Machine| {
             self.up(*machine) && self.offered(*machine).is_some_and(|offered| offered.scratch.is_some())
         };
         let offering: Vec<Machine> = self.machines.all().into_iter().filter(offers).collect();
-        let first = [Machine::HERE, on].into_iter().find(|machine| offering.contains(machine));
-        first.or(if let [only] = offering[..] { Some(only) } else { None })
+        let Some(avoided) = self.avoided() else {
+            let first = [Machine::HERE, on].into_iter().find(|machine| offering.contains(machine));
+            return first.or(if let [only] = offering[..] { Some(only) } else { None });
+        };
+        let others = offering.iter().copied().filter(|machine| *machine != avoided);
+        let other = others.min_by_key(|machine| (*machine != on, self.machines.name(*machine).to_lowercase()));
+        other.or(offering.contains(&avoided).then_some(avoided))
     }
 
     /// Only an agent that takes the user's choice lists its models, and each is asked once.

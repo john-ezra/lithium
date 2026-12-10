@@ -3,7 +3,9 @@
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::roster::Roster;
 use super::{Machines, files, lock, since_epoch};
-use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use lithium_protocol::machines::{
+    HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachineKind, MachinesAnswer, QUIET_FOR, SILENT_FOR,
+};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -202,10 +204,16 @@ impl Machines {
                 )));
             }
             let addresses = entry.dialed_at();
+            if entry.kind() == MachineKind::Controller {
+                return Err(unmade(format!(
+                    "{name} is a controller, which listens nowhere, so nothing links to it. It can still link to \
+                     this machine"
+                )));
+            }
             if addresses.is_empty() {
                 return Err(unmade(format!(
                     "{name} cannot be dialed: the group knows nowhere it listens for other machines. It can still \
-                     link to this machine, and can be dialed once it is set to be reached"
+                     link to this machine, and can be dialed once it listens somewhere"
                 )));
             }
             let (ends, cut) = oneshot::channel();

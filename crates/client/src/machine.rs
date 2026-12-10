@@ -6,7 +6,7 @@
 
 use crate::models::Catalog;
 use crate::revision::Revision;
-use lithium_protocol::machines::Member;
+use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{ProjectId, Task, ThreadId};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -194,5 +194,11 @@ impl Machines {
 
     pub fn several(&self) -> bool {
         self.0.borrow().named.len() > 1
+    }
+
+    /// The machine no new thread starts on unless the user picks it: this one, while it is a controller and links to
+    /// another machine.
+    pub fn avoided(&self, kind: MachineKind) -> Option<Machine> {
+        (kind == MachineKind::Controller && self.several()).then_some(Machine::HERE)
     }
 }

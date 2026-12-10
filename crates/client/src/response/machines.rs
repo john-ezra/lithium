@@ -3,7 +3,7 @@
 
 use super::Response;
 use lithium_protocol::machines::{
-    MachineAgentLinks, MachinesAnswer, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    MachineAgentLinks, MachineKind, MachinesAnswer, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
 };
 use std::net::SocketAddr;
 
@@ -36,9 +36,16 @@ pub enum MachinesResponse {
         name: String,
         address: SocketAddr,
     },
+    /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen.
     Reachability {
-        by: ReachableBy,
+        kind: MachineKind,
+        by: Option<ReachableBy>,
         listening: Vec<SocketAddr>,
+    },
+    /// Of the machine asked to set its own, as it then stands; `None` is this machine.
+    Kind {
+        machine: Option<String>,
+        kind: MachineKind,
     },
     AgentLinks(MachineAgentLinks),
     Done,
@@ -60,7 +67,10 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
         }
         Ok(MachinesAnswer::Tailnet { devices }) => MachinesResponse::Tailnet(devices),
         Ok(MachinesAnswer::Paired { name, address }) => MachinesResponse::Paired { name, address },
-        Ok(MachinesAnswer::Reachability { by, listening }) => MachinesResponse::Reachability { by, listening },
+        Ok(MachinesAnswer::Reachability { kind, by, listening }) => {
+            MachinesResponse::Reachability { kind, by, listening }
+        }
+        Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
         Ok(MachinesAnswer::AgentLinks(row)) => MachinesResponse::AgentLinks(row),
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,
         Ok(MachinesAnswer::Unreachable { reason }) | Err(reason) => MachinesResponse::Unanswered(reason),

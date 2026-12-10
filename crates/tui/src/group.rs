@@ -31,6 +31,13 @@ impl<'a> Group<'a> {
         *self.members.iter().find(|(at, _)| at.machine == machine).unwrap_or(&self.members[0])
     }
 
+    /// Where a new thread in the group starts: as [`Self::acts_on`], but on `avoided` only where no other machine has
+    /// the project.
+    pub fn starts_on(&self, machine: Machine, avoided: Option<Machine>) -> (ProjectAt, &'a Project) {
+        let others = || self.members.iter().filter(|(at, _)| Some(at.machine) != avoided);
+        *others().find(|(at, _)| at.machine == machine).or_else(|| others().next()).unwrap_or(&self.members[0])
+    }
+
     pub fn spans_machines(&self) -> bool {
         self.members.iter().any(|(at, _)| at.machine != self.members[0].0.machine)
     }

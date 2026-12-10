@@ -6,7 +6,8 @@
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off, and this machine's agent link to it, are kept by this
 //! daemon alone and copied to no other machine. A new member's agent link starts off, so that no agent here works on a
-//! machine the user has not let it.
+//! machine the user has not let it. A machine's [`MachineKind`] is its own to write, and every member is told it with
+//! the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -36,7 +37,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 8;
+pub const MACHINES_VERSION: u32 = 9;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,9 +92,15 @@ pub enum MachinesRequest {
     PairTailnet { device: String, name: Option<String>, port: Option<u16> },
     /// Answered with [`MachinesAnswer::Reachability`].
     Reachability,
-    /// Kept across restarts, starting or stopping the listening at once. Answered with [`MachinesAnswer::Reachability`]
-    /// once in force, or with [`MachinesAnswer::Refused`], changing nothing.
+    /// Kept across restarts, and in force at once where this machine listens. Answered with
+    /// [`MachinesAnswer::Reachability`] once kept, or with [`MachinesAnswer::Refused`], changing nothing.
     SetReachability { by: ReachableBy },
+    /// `None` is this machine. Kept by `machine` across restarts, which a member is asked once to set, and which starts
+    /// or stops its listening at once. Answered with [`MachinesAnswer::Kind`] as it then stands; with
+    /// [`MachinesAnswer::Refused`] where `machine` names no member, or one that is not asked: switched off here, an
+    /// earlier Lithium, or one nothing can dial, as a controller, whose kind is set on itself alone; or with
+    /// [`MachinesAnswer::Unreachable`] where it did not answer.
+    SetKind { machine: Option<String>, kind: MachineKind },
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
     /// each of which ends here as cancelled, and every link to it ends. Answered with [`MachinesAnswer::Switched`]
     /// within seconds, whether or not the machine answers.
@@ -104,8 +111,8 @@ pub enum MachinesRequest {
     /// `None` is this machine. Kept by `from`, which a member is asked once to set. Off, the agents of `from` are not
     /// offered `to` and are refused work there, while a task already delegated there goes on to its end. Answered with
     /// the row of `from` as it then stands, which for a member that did not answer cannot say whether it set the link;
-    /// or with [`MachinesAnswer::Refused`] where either names no member, the two are one machine, or `from` holds no
-    /// member `to`.
+    /// or with [`MachinesAnswer::Refused`] where either names no member, the two are one machine, `from` holds no
+    /// member `to`, or the link is to be on and `to` is a controller.
     SetAgentLink { from: Option<String>, to: Option<String>, on: bool },
     /// Answered with [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the code is used, revoked, run
     /// out, or unknown.
@@ -143,9 +150,17 @@ pub enum MachinesAnswer {
         name: String,
         address: SocketAddr,
     },
+    /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen: it
+    /// then listens nowhere, though it is no controller. For a controller it is what holds once it is one no longer.
     Reachability {
-        by: ReachableBy,
+        kind: MachineKind,
+        by: Option<ReachableBy>,
         listening: Vec<SocketAddr>,
+    },
+    /// `None` is this machine.
+    Kind {
+        machine: Option<String>,
+        kind: MachineKind,
     },
     AgentLinks(MachineAgentLinks),
     Done,
@@ -159,11 +174,28 @@ pub enum MachinesAnswer {
     },
 }
 
+/// What a machine of the group is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineKind {
+    /// Sat at, and sends work. Its daemon listens nowhere, a link another machine held to it ends, no agent link into
+    /// it is on, and a new thread starts on it only where the user picks it.
+    Controller,
+    /// What a machine is until it is set otherwise.
+    #[default]
+    Both,
+}
+
+impl MachineKind {
+    pub fn is_both(&self) -> bool {
+        *self == Self::Both
+    }
+}
+
+/// How a machine proves itself when it pairs with this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReachableBy {
-    /// The daemon listens nowhere, a link another machine held to it ends, and the group's dials of it are refused.
-    Nobody,
     /// A pairing over Tailscale with no code is closed unanswered.
     Code,
     /// Also a device of this machine's own Tailscale user, with no code.
@@ -174,15 +206,15 @@ pub enum ReachableBy {
 pub struct Member {
     /// No other member has it here.
     pub name: String,
-    /// Empty where it cannot be dialed.
+    /// Empty where it cannot be dialed, as a controller cannot.
     pub addresses: Vec<SocketAddr>,
-    /// Set while it can be reached by nobody; a dial of it is refused.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub listens_nowhere: bool,
+    /// As the group last heard it from the machine.
+    #[serde(default, skip_serializing_if = "MachineKind::is_both")]
+    pub kind: MachineKind,
     /// Here alone: a member still, linked to by nothing of this machine's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// Whether this machine's agents may work there.
+    /// Whether this machine's agents may work there, which they never may on a controller.
     pub agent_link: bool,
     /// Whether a link stands now, either way.
     pub connected: bool,

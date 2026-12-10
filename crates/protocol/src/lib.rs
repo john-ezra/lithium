@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 100;
+pub const PROTOCOL_VERSION: u32 = 101;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,8 +468,13 @@ pub enum GroupUpdate {
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
     Machines { members: Vec<machines::Member>, dialed_at: Vec<std::net::SocketAddr>, codes: Vec<machines::UnusedCode> },
-    /// Whenever it is set or the daemon listens at another address.
-    Reachability { by: machines::ReachableBy, listening: Vec<std::net::SocketAddr> },
+    /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
+    /// as [`machines::MachinesAnswer::Reachability`] gives it.
+    Reachability {
+        kind: machines::MachineKind,
+        by: Option<machines::ReachableBy>,
+        listening: Vec<std::net::SocketAddr>,
+    },
 }
 
 impl Sourced for ScheduleList {

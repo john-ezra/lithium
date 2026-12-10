@@ -5,7 +5,7 @@
 use super::{DelegationRequest, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
-use crate::machines::{Machines, NoLink, carry};
+use crate::machines::{AgentWork, Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
@@ -75,12 +75,20 @@ impl ReachFailure {
 }
 
 pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
-    match machines.agent_link(machine) {
-        Ok(Some(false)) => return Err(ReachFailure { reason: not_linked(machine), lasting: true }),
-        Ok(_) => {}
+    match machines.agent_work(machine) {
+        Ok(Some(AgentWork::NotLinked)) => return Err(ReachFailure { reason: not_linked(machine), lasting: true }),
+        Ok(Some(AgentWork::Controller)) => return Err(ReachFailure { reason: controller(machine), lasting: true }),
+        Ok(Some(AgentWork::Linked) | None) => {}
         Err(reason) => return Err(ReachFailure { reason, lasting: false }),
     }
     connect(machines, machine).await
+}
+
+fn controller(machine: &str) -> String {
+    format!(
+        "{machine} is a controller: the user sits at it and sends work from it, and it takes none from another \
+         machine, so no agent may be delegated to it. environment_links lists the machines agents here may work on."
+    )
 }
 
 fn not_linked(machine: &str) -> String {

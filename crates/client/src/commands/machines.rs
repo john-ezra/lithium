@@ -8,7 +8,7 @@ use crate::link::{Link, answered_otherwise};
 use crate::machine;
 use crate::response::Response;
 use crate::response::machines::{self, MachinesResponse};
-use lithium_protocol::machines::{MachinesRequest, PairingCode, ReachableBy};
+use lithium_protocol::machines::{MachineKind, MachinesRequest, PairingCode, ReachableBy};
 use std::io;
 use std::net::SocketAddr;
 
@@ -53,15 +53,21 @@ impl Daemons {
         self.ask_group(MachinesRequest::PairTailnet { device, name, port })
     }
 
-    /// Who can reach this machine, and where it listens.
+    /// This machine's kind, how a machine pairs with it, and where it listens.
     pub fn read_reachability(&self) -> Ticket {
         self.ask_group(MachinesRequest::Reachability)
     }
 
-    /// Kept across restarts, starting or stopping the listening at once. Answered once in force, or refused, changing
+    /// Kept across restarts, and in force at once where this machine listens. Answered once kept, or refused, changing
     /// nothing.
     pub fn set_reachability(&self, by: ReachableBy) -> Ticket {
         self.ask_group(MachinesRequest::SetReachability { by })
+    }
+
+    /// `None` is this machine. Kept by `machine`, which a member is asked once to set, starting or stopping its
+    /// listening at once. Answered with its kind as it then stands, or refused where it is not asked.
+    pub fn set_kind(&self, machine: Option<String>, kind: MachineKind) -> Ticket {
+        self.ask_group(MachinesRequest::SetKind { machine, kind })
     }
 
     /// Here alone, and kept across restarts. Off, the machine is told to stop each task this machine delegated there,
@@ -114,6 +120,15 @@ impl Link {
         }
     }
 
+    /// This machine's kind, as its daemon keeps it.
+    pub async fn own_kind(&mut self) -> io::Result<MachineKind> {
+        match self.read_reachability().await {
+            Response::Machines(MachinesResponse::Reachability { kind, .. }) => Ok(kind),
+            Response::Machines(MachinesResponse::Unanswered(reason)) => Err(io::Error::other(reason)),
+            _ => Err(answered_otherwise()),
+        }
+    }
+
     pub async fn forget_machine(&mut self, name: String) -> Response {
         self.ask_group(MachinesRequest::Forget { name }).await
     }
@@ -136,6 +151,10 @@ impl Link {
 
     pub async fn set_reachability(&mut self, by: ReachableBy) -> Response {
         self.ask_group(MachinesRequest::SetReachability { by }).await
+    }
+
+    pub async fn set_kind(&mut self, machine: Option<String>, kind: MachineKind) -> Response {
+        self.ask_group(MachinesRequest::SetKind { machine, kind }).await
     }
 
     pub async fn switch_machine(&mut self, name: String, on: bool) -> Response {
