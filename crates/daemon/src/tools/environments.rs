@@ -1,6 +1,7 @@
 use super::Caller;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::remote;
+use crate::machines::agent_work;
 use lithium_protocol::machines::MachineKind;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
@@ -17,15 +18,15 @@ pub(super) const TOOL: Tool = Tool {
     call,
 };
 
-const NOT_LISTED: &str = "Not listed: a machine not linked for agents here yet, or a controller, which takes no work \
-                          from another machine. The user adds a machine to the group with `lithium pair`, and turns on \
-                          its agent link under Agent links on the machines page; a worker is listed without one.";
+const NOT_LISTED: &str = "Not listed: a controller, which takes no work from another machine, and a machine that is \
+                          not in this machine's group yet, which the user adds with `lithium pair`.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let machines = caller.daemon.machines.clone();
+        let own = machines.reachability().0.kind;
         let reaches: Vec<_> = match machines.members() {
-            Ok(members) => members.into_iter().filter(|member| member.agent_link).collect(),
+            Ok(members) => members.into_iter().filter(|member| agent_work(own, member.kind).is_ok()).collect(),
             Err(reason) => return Err(Failure { code: "orchestration_error", message: reason }),
         };
         // Each asked at once, so that a machine away holds up no other.
@@ -51,7 +52,7 @@ fn call(caller: Caller, _arguments: Map<String, Value>) -> CallFuture {
             links.push((at, link));
         }
         links.sort_by_key(|(at, _)| *at);
-        let not_listed = match machines.reachability().0.kind {
+        let not_listed = match own {
             MachineKind::Worker => remote::FROM_WORKER,
             MachineKind::Controller | MachineKind::Both => NOT_LISTED,
         };

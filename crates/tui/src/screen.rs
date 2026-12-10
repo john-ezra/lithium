@@ -7496,7 +7496,6 @@ mod tests {
                 addresses,
                 kind: Default::default(),
                 off: false,
-                agent_link: true,
                 connected: true,
                 last_connected: None,
             };

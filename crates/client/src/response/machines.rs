@@ -3,7 +3,7 @@
 
 use super::Response;
 use lithium_protocol::machines::{
-    MachineAgentLinks, MachineKind, MachinesAnswer, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    MachineKind, MachinesAnswer, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
 };
 use std::net::SocketAddr;
 
@@ -47,7 +47,6 @@ pub enum MachinesResponse {
         machine: Option<String>,
         kind: MachineKind,
     },
-    AgentLinks(MachineAgentLinks),
     Done,
     /// Nothing answered, which may change: this machine's daemon could not be reached, the connection ended before it
     /// answered, or the machine it asked did not answer. In words for the user.
@@ -71,7 +70,6 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
             MachinesResponse::Reachability { kind, by, listening }
         }
         Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
-        Ok(MachinesAnswer::AgentLinks(row)) => MachinesResponse::AgentLinks(row),
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,
         Ok(MachinesAnswer::Unreachable { reason }) | Err(reason) => MachinesResponse::Unanswered(reason),
     };

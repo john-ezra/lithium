@@ -154,7 +154,6 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
         addresses,
         kind: MachineKind::Both,
         off: false,
-        agent_link: false,
         connected: false,
         last_connected: None,
     }

@@ -109,20 +109,13 @@ pub(super) struct Local {
     pub name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    pub agent_link: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected: Option<u64>,
 }
 
-/// Whether the agents of the machine of kind `own` that holds the member may work on it: the switch kept for it only
-/// where the two kinds leave the link to one.
-pub(super) fn agent_link(own: MachineKind, entry: &Entry, local: &Local) -> bool {
-    own.link_to(entry.kind()).decided().unwrap_or(local.agent_link)
-}
-
 impl Local {
     fn new(name: String) -> Self {
-        Self { name, off: false, agent_link: false, last_connected: None }
+        Self { name, off: false, last_connected: None }
     }
 }
 

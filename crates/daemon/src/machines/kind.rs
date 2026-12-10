@@ -1,9 +1,27 @@
 //! A machine's kind is its own to keep. A member's is set only by asking that member, and what the group says of it is
-//! what that machine last told.
+//! what that machine last told. The kinds of two machines alone decide whether the agents of one may work on the other.
 
 use super::exchange::{Answer, ExchangeFailure, Request};
 use super::{Machines, NOT_A_MEMBER};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer};
+
+/// Why the agents of one machine may not work on another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoAgentWork {
+    /// A worker sends no work, whatever machine is named.
+    FromWorker,
+    IntoController,
+}
+
+/// Whether the agents of a machine of kind `own` may work on one of kind `there`: are offered it, delegate a task
+/// there, and read a thread there.
+pub(crate) fn agent_work(own: MachineKind, there: MachineKind) -> Result<(), NoAgentWork> {
+    match (own, there) {
+        (MachineKind::Worker, _) => Err(NoAgentWork::FromWorker),
+        (_, MachineKind::Controller) => Err(NoAgentWork::IntoController),
+        (_, MachineKind::Worker | MachineKind::Both) => Ok(()),
+    }
+}
 
 impl Machines {
     /// `machine` is a member by its name, or this machine where `None`.
@@ -41,7 +59,7 @@ impl Machines {
             Ok(Answer::Unknown) | Err(ExchangeFailure::NotTaken) => {
                 Err(format!("{name} runs an earlier Lithium, which has no kinds"))
             }
-            Ok(_) | Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => Ok(MachinesAnswer::Unreachable {
+            Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => Ok(MachinesAnswer::Unreachable {
                 reason: format!("{name} did not answer, so whether it took the kind is not known: ask it again"),
             }),
         }

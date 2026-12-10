@@ -1,7 +1,6 @@
-//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's agent links
-//! and its kind are kept by it alone, and are read or set on a member only by asking it.
+//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
+//! by it alone, and is set on a member only by asking it.
 
-mod agent_links;
 mod exchange;
 mod files;
 mod kind;
@@ -14,14 +13,15 @@ mod tailnet;
 mod tests;
 
 pub(crate) use files::Own;
+pub(crate) use kind::{NoAgentWork, agent_work};
 pub(crate) use link::{Channel, NoLink, carry};
 pub(crate) use reachable::{Standing, stored_reachability};
 
 use crate::tailscale;
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, LinkRule, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
-    PairingCode, REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
+    REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
@@ -75,16 +75,6 @@ pub(crate) struct Machines {
 pub(crate) enum MachinesReply {
     Said(MachinesAnswer),
     Linked(Channel),
-}
-
-/// Whether this machine's agents may start work on another machine, as [`LinkRule`] has it.
-pub(crate) enum AgentWork {
-    Linked,
-    NotLinked,
-    /// Whatever agent link is kept to it.
-    Controller,
-    /// This machine is a worker, whatever machine is named.
-    FromWorker,
 }
 
 struct Rewritten<T> {
@@ -220,10 +210,6 @@ impl Machines {
                     Err(why) => Err(why),
                 }
             }
-            MachinesRequest::AgentLinks { machine } => self.agent_links(machine.as_deref()).await,
-            MachinesRequest::SetAgentLink { from, to, on } => {
-                self.set_agent_link(from.as_deref(), to.as_deref(), on).await
-            }
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -278,18 +264,11 @@ impl Machines {
         Ok(())
     }
 
-    /// `None` for a machine that is no member, unless this machine is a worker.
-    pub(crate) fn agent_work(&self, name: &str) -> Result<Option<AgentWork>, String> {
-        let (roster, own) = (self.roster()?, self.reachability().0.kind);
-        let member = roster.member(name);
-        let to = member.map_or(MachineKind::Both, |(entry, _)| entry.kind());
-        Ok(match (own.link_to(to), member.map(|(_, local)| local.agent_link)) {
-            (LinkRule::FromWorker, _) => Some(AgentWork::FromWorker),
-            (_, None) => None,
-            (LinkRule::IntoController, _) => Some(AgentWork::Controller),
-            (LinkRule::IntoWorker, _) | (LinkRule::Switch, Some(true)) => Some(AgentWork::Linked),
-            (LinkRule::Switch, Some(false)) => Some(AgentWork::NotLinked),
-        })
+    /// Whether this machine's agents may work on the machine of that name. One that is no member is taken as both, so
+    /// that it is refused here only where this machine is a worker.
+    pub(crate) fn agent_work(&self, name: &str) -> Result<Result<(), NoAgentWork>, String> {
+        let there = self.roster()?.member(name).map_or(MachineKind::Both, |(entry, _)| entry.kind());
+        Ok(agent_work(self.reachability().0.kind, there))
     }
 
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
@@ -315,7 +294,7 @@ impl Machines {
     }
 
     fn list(&self) -> Result<MachinesAnswer, String> {
-        let (roster, own) = (self.roster()?, self.reachability().0.kind);
+        let roster = self.roster()?;
         let members = roster
             .members()
             .map(|(entry, local)| Member {
@@ -323,7 +302,6 @@ impl Machines {
                 addresses: entry.dialed_at(),
                 kind: entry.kind(),
                 off: local.off,
-                agent_link: roster::agent_link(own, entry, local),
                 connected: self.standing(&entry.key),
                 last_connected: local.last_connected,
             })

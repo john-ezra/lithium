@@ -1,11 +1,11 @@
-//! An agent works on another machine only where this machine's agent link to it is on, and [`reach`] is the one way an
-//! agent's call comes to a machine. A task delegated there before the link went off is this daemon's own work, so
+//! An agent works on another machine only where the two machines' kinds let it, and [`reach`] is the one way an
+//! agent's call comes to a machine. A task delegated there before a kind changed is this daemon's own work, so
 //! following and stopping it reach the machine all the same.
 
 use super::{DelegationRequest, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
-use crate::machines::{AgentWork, Machines, NoLink, carry};
+use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
@@ -75,14 +75,13 @@ impl ReachFailure {
 }
 
 pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
-    match machines.agent_work(machine) {
-        Ok(Some(AgentWork::NotLinked)) => return Err(ReachFailure { reason: not_linked(machine), lasting: true }),
-        Ok(Some(AgentWork::Controller)) => return Err(ReachFailure { reason: controller(machine), lasting: true }),
-        Ok(Some(AgentWork::FromWorker)) => return Err(ReachFailure { reason: FROM_WORKER.to_owned(), lasting: true }),
-        Ok(Some(AgentWork::Linked) | None) => {}
+    let reason = match machines.agent_work(machine) {
+        Ok(Ok(())) => return connect(machines, machine).await,
+        Ok(Err(NoAgentWork::FromWorker)) => FROM_WORKER.to_owned(),
+        Ok(Err(NoAgentWork::IntoController)) => controller(machine),
         Err(reason) => return Err(ReachFailure { reason, lasting: false }),
-    }
-    connect(machines, machine).await
+    };
+    Err(ReachFailure { reason, lasting: true })
 }
 
 pub(crate) const FROM_WORKER: &str = "This machine is a worker: it takes work from the other machines of its group and \
@@ -96,14 +95,7 @@ fn controller(machine: &str) -> String {
     )
 }
 
-fn not_linked(machine: &str) -> String {
-    format!(
-        "This machine is not linked to {machine} for its agents, so no agent here works there: the user turns it \
-         on under Agent links on the machines page. environment_links lists the machines agents here may work on."
-    )
-}
-
-/// Whatever the agent link says; an agent's call goes through [`reach`].
+/// Whatever the kinds say; an agent's call goes through [`reach`].
 async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon, ReachFailure> {
     let unlinked = |none: NoLink| ReachFailure { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
