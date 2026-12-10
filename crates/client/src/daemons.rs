@@ -1160,15 +1160,17 @@ impl Daemons {
         self.list.read().projects.get(&at).cloned()
     }
 
-    /// Whether any machine has a project besides the one it keeps threads without a project in.
+    /// Whether any machine has a project besides the one it keeps threads without a project in. A checkout is none.
     pub fn any_project(&self) -> bool {
         let list = self.list.read();
-        list.projects.iter().any(|(at, project)| self.grouping.key_of(*at, &project.folder) != GroupKey::NoProject)
+        let projects = list.projects.iter().filter(|(_, project)| !project.checkout);
+        projects.into_iter().any(|(at, project)| self.grouping.key_of(*at, &project.folder) != GroupKey::NoProject)
     }
 
-    /// Where the new thread on `machine` could run instead: each machine with a project of the same repository, or,
-    /// out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s own
-    /// among them, this machine first and the rest by name. A worker is among them only as `machine`.
+    /// Where the new thread on `machine` could run instead: each machine that keeps the same repository as a project,
+    /// or, out of any project, each machine up that keeps threads without one; each with its folder there, `machine`'s
+    /// own among them, this machine first and the rest by name. A worker is among them only as `machine`, and a
+    /// checkout never.
     pub fn run_on(&self, machine: Machine) -> Vec<FolderAt> {
         let folder = self.unsent.new_thread().folder.clone();
         if folder.is_empty() {
@@ -1189,14 +1191,14 @@ impl Daemons {
     }
 
     /// The folder of each machine's project in the group of the one in `folder` on `machine`, the first of each by
-    /// where it is.
+    /// where it is. A checkout is no project.
     fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
         let list = self.list.read();
         let found = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
         let Some((&at, _)) = found else { return Vec::new() };
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
-            .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
+            .filter(|(at, project)| !project.checkout && self.grouping.key_of(**at, &project.folder) == key)
             .map(|(at, project)| (*at, project))
             .collect();
         members.sort_unstable_by_key(|(at, _)| *at);

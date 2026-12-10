@@ -1,15 +1,22 @@
+//! The folders this daemon keeps, each with the record of a project: its name, its defaults, and its actions. A folder
+//! is listed as a project, or as a checkout, which shows and takes nothing of that record. The record stays in the file
+//! all the while, so a folder listed as a project again has what it had.
+//!
 //! What a later daemon adds to a project's record, this version passes over, and a member this one lacks it reads as
 //! not said.
 
 use crate::git::Git;
+use crate::machines::Standing;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
+use lithium_protocol::machines::MachineKind;
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 /// A daemon refuses a file of another version, which it would misread.
 const VERSION: u32 = 1;
@@ -18,6 +25,8 @@ pub(crate) struct Projects {
     path: PathBuf,
     held: Mutex<ProjectsFile>,
     list: ListSender,
+    /// This machine's kind, as it stands: a worker has no projects, so every folder of one is a checkout.
+    standing: watch::Receiver<Standing>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -33,7 +42,7 @@ struct ProjectsFile {
 impl Projects {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
     /// holds.
-    pub(crate) fn open(path: PathBuf, list: ListSender) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
         let held = match std::fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() }
@@ -53,19 +62,62 @@ impl Projects {
                 held
             }
         };
-        Ok(Self { path, held: Mutex::new(held), list })
+        Ok(Self { path, held: Mutex::new(held), list, standing })
+    }
+
+    fn of_a_worker(&self) -> bool {
+        self.standing.borrow().kind == MachineKind::Worker
+    }
+
+    /// As it is listed and acted on: a checkout shows nothing of the record its folder is kept with.
+    fn listed_as(&self, kept: &Project) -> Project {
+        if !self.of_a_worker() {
+            return kept.clone();
+        }
+        Project {
+            id: kept.id,
+            title: title_of(&kept.folder),
+            folder: kept.folder.clone(),
+            added: kept.added,
+            active: kept.active,
+            defaults: Defaults::default(),
+            actions: Vec::new(),
+            checkout: true,
+        }
+    }
+
+    /// Where the project is in `held`, or why nothing of it can be set: `what` names what was to be.
+    fn settable(&self, held: &ProjectsFile, id: ProjectId, what: &str) -> Result<usize, String> {
+        let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
+        if self.of_a_worker() {
+            return Err(format!(
+                "{} is a checkout on this machine, which keeps nothing of its project: {what} is set on the \
+                 project's home, the machine that keeps the project",
+                held.projects[at].folder
+            ));
+        }
+        Ok(at)
+    }
+
+    /// Each folder listed anew, as this machine has come to be a worker or stopped being one.
+    pub(crate) fn relist(&self) {
+        let held = self.lock();
+        for kept in &held.projects {
+            self.list.send(ListChange::Project(self.listed_as(kept)));
+        }
     }
 
     /// `then` is called while no project can change, so that each change is either in the projects returned or told
     /// after them.
     pub(crate) fn listed<T>(&self, then: impl FnOnce() -> T) -> (Vec<Project>, T) {
         let held = self.lock();
-        let projects = held.projects.clone();
+        let projects = held.projects.iter().map(|kept| self.listed_as(kept)).collect();
         (projects, then())
     }
 
     pub(crate) fn get(&self, id: ProjectId) -> Option<Project> {
-        self.lock().projects.iter().find(|project| project.id == id).cloned()
+        let held = self.lock();
+        held.projects.iter().find(|project| project.id == id).map(|kept| self.listed_as(kept))
     }
 
     /// Each of `folders` must be absolute, with its links resolved. The file keeps a new project before it is told of,
@@ -94,12 +146,13 @@ impl Projects {
                     active: None,
                     defaults: Defaults::default(),
                     actions: Vec::new(),
+                    checkout: false,
                 };
                 next += 1;
                 made.push(project.clone());
                 project
             });
-            found.push(project);
+            found.push(self.listed_as(&project));
         }
         if made.is_empty() {
             return Ok((found, self.list.count()));
@@ -112,7 +165,7 @@ impl Projects {
             held.projects.truncate(before.1);
             return Err(error);
         }
-        let listed = made.into_iter().map(|project| self.list.send(ListChange::Project(project))).max();
+        let listed = made.iter().map(|project| self.list.send(ListChange::Project(self.listed_as(project)))).max();
         Ok((found, listed.expect("a project was made")))
     }
 
@@ -136,9 +189,7 @@ impl Projects {
                 return Err("a project's name cannot be empty".to_owned());
             }
             let mut held = projects.lock();
-            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-                return Err(no_such_project(id));
-            };
+            let at = projects.settable(&held, id, "a project's name")?;
             let was = std::mem::replace(&mut held.projects[at].title, title.to_owned());
             if let Err(error) = projects.write(&held) {
                 held.projects[at].title = was;
@@ -152,9 +203,7 @@ impl Projects {
     pub(crate) async fn set_defaults(self: &Arc<Self>, id: ProjectId, defaults: Defaults) -> Result<u64, String> {
         self.off("setting the project's defaults", move |projects| {
             let mut held = projects.lock();
-            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-                return Err(no_such_project(id));
-            };
+            let at = projects.settable(&held, id, "what a project's new threads start on")?;
             let was = std::mem::replace(&mut held.projects[at].defaults, defaults);
             if let Err(error) = projects.write(&held) {
                 held.projects[at].defaults = was;
@@ -180,9 +229,7 @@ impl Projects {
                 return Err("an action's command cannot be empty".to_owned());
             }
             let mut held = projects.lock();
-            let Some(at) = held.projects.iter().position(|project| project.id == id) else {
-                return Err(no_such_project(id));
-            };
+            let at = projects.settable(&held, id, "a project's actions")?;
             let was = std::mem::replace(&mut held.projects[at].actions, actions);
             if let Err(error) = projects.write(&held) {
                 held.projects[at].actions = was;
@@ -211,11 +258,11 @@ impl Projects {
     /// The list's number of the change, unless there is no such project.
     pub(crate) fn touch(&self, id: ProjectId) -> Option<u64> {
         let mut held = self.lock();
-        let project = held.projects.iter_mut().find(|project| project.id == id)?;
-        project.active = Some(now().max(project.active.unwrap_or(0)));
-        let project = project.clone();
+        let at = held.projects.iter().position(|project| project.id == id)?;
+        let kept = &mut held.projects[at];
+        kept.active = Some(now().max(kept.active.unwrap_or(0)));
         let _ = self.write(&held);
-        Some(self.list.send(ListChange::Project(project)))
+        Some(self.list.send(ListChange::Project(self.listed_as(&held.projects[at]))))
     }
 
     pub(crate) async fn remove(self: &Arc<Self>, id: ProjectId) -> Result<u64, String> {
@@ -331,10 +378,11 @@ mod tests {
         std::fs::write(&path, earlier).unwrap();
         let list = ListSender::new(4);
 
-        let projects = Projects::open(path.clone(), list.clone()).unwrap();
+        let standing = watch::channel(Standing::default()).1;
+        let projects = Projects::open(path.clone(), list.clone(), standing.clone()).unwrap();
         let loaded = projects.get(ProjectId(2)).unwrap();
         projects.touch(ProjectId(2));
-        let reopened = Projects::open(path, list).unwrap().get(ProjectId(2)).unwrap();
+        let reopened = Projects::open(path, list, standing).unwrap().get(ProjectId(2)).unwrap();
 
         assert_eq!((loaded.title.as_str(), loaded.added, loaded.active), ("site", None, None));
         assert!(reopened.active.is_some_and(|active| active > 0), "{reopened:?}");

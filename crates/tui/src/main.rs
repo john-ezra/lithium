@@ -111,7 +111,8 @@ given, a new thread in it, the daemon adding the project if it has none, and mak
 daemon has, with its threads, and those of every other member of this machine's group, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
 member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its
-absolute path, and without <folder> the new thread is in the project <machine> has had most recently at work.";
+absolute path, and without <folder> the new thread is in the project <machine> has had most recently at work. A worker
+keeps no projects, so a folder there is a checkout, and the new thread is in its project, on the machine that keeps it.";
 
 fn usage() -> String {
     let (machines, threads, update) = (machines::SYNOPSIS, thread_command::SYNOPSIS, update::SYNOPSIS);
