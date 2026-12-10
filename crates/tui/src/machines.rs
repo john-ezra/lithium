@@ -69,7 +69,7 @@ the machine they may start work on: this machine's, and each other member's as t
 asked now, or why they are not known. A member that cannot be dialed is not asked, and is named only where an arrow
 points at it. Where the kinds of two machines decide the link between them it is no switch, and is not turned on or
 off: no arrow points at a controller or out of a worker, and one points at a worker from every other machine that is
-not a worker. What was last set for such a link is kept, and holds again once both machines are both. --agents-on
+not a worker. What was last set for such a link is kept, and holds again once the kinds leave it a switch. --agents-on
 turns on the agent link to a member, by its name, or to this machine, --here, which lets the agents of the machine
 that keeps it work there: delegate tasks there, read its threads, and ask what runs there. It is this machine's own,
 or, with --from, that member's, which its daemon is asked to turn. A machine that comes to be a member has each of its

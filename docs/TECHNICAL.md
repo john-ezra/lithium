@@ -306,11 +306,11 @@ How another machine proves itself when it pairs with this one is a setting the d
 
 `lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. Once set, it is kept in the state directory and wins on every later start. Until it is set, the daemon goes by `LITHIUM_LISTEN` as it starts: `tailscale` where that names any place, and where it names none the daemon listens nowhere until the setting is made. A machine with nowhere to listen is still `both`, not a controller: it listens as soon as it is given a place. A controller keeps the setting and listens nowhere whatever it says.
 
-`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is `both` and has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
+`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is not a controller's and has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
 
 ### Pairing over Tailscale
 
-`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is `both` and set to be reached by `tailscale`.
+`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is not a controller and is set to be reached by `tailscale`.
 
 What proves that the two machines belong together is Tailscale's word, on each machine, that the other is signed in as the same Tailscale user. That is the price of pairing in one step. Anyone who can add a device to that Tailscale account, and any program running on one of its devices, can pair with these machines and run agents on them as their user. Pairing by code stays for machines that are not on the same tailnet as the same user.
 
@@ -318,11 +318,11 @@ Lithium asks Tailscale through its own command, `tailscale status` and `tailscal
 
 ### Agent links
 
-Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another. Between two machines that are `both` it is a switch, off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
+Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another. Into a machine that is `both`, from one that is not a worker, it is a switch, off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
 
 Each machine keeps its own agent links. `--agents` shows the whole group's as arrows, from the machine whose agents start work to the machine they work on. `--from <name>` sets another member's link by asking that member, as `lithium pair --agents-on Framework --from "Mac mini"`.
 
-Where either machine is not `both`, the two kinds decide the link and it is no switch:
+Everywhere else the two kinds decide the link and it is no switch:
 
 | The machine whose agents ask | The other machine | Its agents may work there |
 | --- | --- | --- |
@@ -331,7 +331,7 @@ Where either machine is not `both`, the two kinds decide the link and it is no s
 | `controller` or `both` | `worker` | always |
 | `controller` or `both` | `both` | as the switch says |
 
-A link the kinds decide shows as they decide it, and turning it on or off is refused. The switch kept for it stays as it was last set, and is in force again once both machines are `both`. An earlier Lithium in the group knows no kinds, so its agents go by its own switches.
+A link the kinds decide shows as they decide it, and turning it on or off is refused. The switch kept for it stays as it was last set, and is in force again once the kinds leave the link to it. An earlier Lithium in the group knows no kinds, so its agents go by its own switches.
 
 ### What pairing keeps
 
