@@ -285,15 +285,25 @@ pub fn lane(page: u16, kept: bool) -> (u16, u16) {
 
 /// Every view that draws in the same place holds the same room, which the screen sets as it shares the terminal out.
 #[derive(Clone, Debug, Default)]
-pub struct Room(Rc<Cell<(u16, u16)>>);
+pub struct Room(Rc<Cell<(u16, u16)>>, Rc<Cell<bool>>);
 
 impl Room {
     pub fn new(width: u16, height: u16) -> Self {
-        Self(Rc::new(Cell::new((width, height))))
+        Self(Rc::new(Cell::new((width, height))), Rc::default())
     }
 
     pub fn size(&self) -> (u16, u16) {
         self.0.get()
+    }
+
+    /// Whether the room is painted in the surface's color, as a lane narrower than its page is, so that what a view
+    /// sets apart in that color has to be set apart further.
+    pub fn filled(&self) -> bool {
+        self.1.get()
+    }
+
+    pub fn fill(&self, filled: bool) {
+        self.1.set(filled);
     }
 
     pub fn width(&self) -> u16 {

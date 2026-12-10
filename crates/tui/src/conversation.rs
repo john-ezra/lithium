@@ -142,7 +142,9 @@ pub struct Conversation {
     showing: bool,
     given: page::Rows,
     room: Room,
+    /// The room as the conversation was last drawn in it.
     width: u16,
+    filled: bool,
     asking: Option<OpenRequest>,
     /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<DelegatedRequest>,
@@ -258,6 +260,7 @@ impl Conversation {
                 showing: false,
                 given: page::Rows::default(),
                 width: room.width(),
+                filled: room.filled(),
                 room: room.clone(),
                 asking: None,
                 delegated: Vec::new(),
@@ -410,7 +413,7 @@ impl Conversation {
             }
             RequestKind::Question(call) => {
                 let (_, questions) = unanswered(&item)?;
-                let theme = app.theme();
+                let theme = self.theme(app);
                 let heading = question_heading(app, call, questions, self.asker(asking).as_deref(), room, &theme);
                 let question = call.question(questions);
                 let line = question_line_rows(app, room, heading.is_empty(), question);
@@ -441,7 +444,9 @@ impl Conversation {
     }
 
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
-        if self.width != self.room.width() {
+        if self.filled != self.room.filled() {
+            self.retheme(app);
+        } else if self.width != self.room.width() {
             self.refit(app);
         }
         let was = self.in_view();
@@ -480,7 +485,7 @@ impl Conversation {
 
     /// In one pass over the thread, since a thread may hold thousands of items.
     fn refit(&mut self, app: &App) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         self.width = self.room.width();
         let thread = &self.thread.read();
         let mut drawing = Drawing {
@@ -527,6 +532,7 @@ impl Conversation {
     fn draw_afresh(&mut self, app: &App) {
         self.drawn_at = self.thread.revision();
         self.width = self.room.width();
+        self.filled = self.room.filled();
         self.column.clear();
         self.steps.afresh();
         self.items.clear();
@@ -553,13 +559,18 @@ impl Conversation {
         self.once_laid_out(app, Self::place_band);
     }
 
+    /// The page's colors, as they fall on the conversation's room.
+    fn theme(&self, app: &App) -> Theme {
+        theme::in_room(app.theme(), &self.room)
+    }
+
     pub fn retheme(&mut self, app: &App) {
         let top = self.scroll.scroll_position().1;
         let found = self.finding.take().map(|finding| {
             let sought = finding.marking.borrow().sought.iter().collect::<String>();
             (sought, finding.at)
         });
-        theme::scrollbars(&self.scroll, &app.theme());
+        theme::scrollbars(&self.scroll, &self.theme(app));
         self.draw_afresh(app);
         self.scroll.scroll_to(0.0, top);
         if let Some((sought, at)) = found
@@ -608,7 +619,7 @@ impl Conversation {
     }
 
     fn add_new(&mut self, app: &App) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let copy = self.thread.clone();
         let thread = copy.read();
         let waiting = &thread.waiting;
@@ -628,7 +639,7 @@ impl Conversation {
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic();
-            let view = said(app, muted).child(&text);
+            let view = said(app, &theme, muted).child(&text);
             for attachment in &message.attachments {
                 view.add(&Text::new(app, attachment_text(attachment)).fg(muted));
             }
@@ -680,7 +691,7 @@ impl Conversation {
     }
 
     fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
         let tasks: Vec<(u32, Option<ItemId>)> =
             self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
@@ -737,7 +748,7 @@ impl Conversation {
     }
 
     fn draw_card(&self, app: &App, id: u32) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let thread = self.thread.read();
         let (Some(card), Some(task)) = (self.cards.get(&id), thread.task(id)) else { return };
         card.view.visible(!self.card_folded(id));
@@ -801,7 +812,7 @@ impl Conversation {
         if !live {
             return;
         }
-        let theme = app.theme();
+        let theme = self.theme(app);
         let room = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
         let said = steps::live_answer(thread).map(|said| one_line(app, &said));
         let rows = said.map(|said| wrapped_within(app, &said, room, THOUGHT_ROWS)).unwrap_or_default();
@@ -811,7 +822,7 @@ impl Conversation {
     }
 
     fn draw_group(&self, app: &App, at: usize) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let (Some(group), theme) = (self.groups.get(at), &theme) else { return };
         let thread = self.thread.read();
         let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| thread.task(*id)).collect();
@@ -857,7 +868,7 @@ impl Conversation {
     }
 
     fn way_to_show(&self, app: &App, item: &Item) -> ItemDisplay {
-        let theme = app.theme();
+        let theme = self.theme(app);
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
             && let Some(ItemDisplay::Own { body: Body::Step(step), .. }) = self.items.get(&call)
             && step.thought.is_none()
@@ -865,7 +876,7 @@ impl Conversation {
             return ItemDisplay::Through(call);
         }
         let column = match item.kind {
-            ItemKind::UserMessage if !self.thread.read().is_wake(item.id) => said(app, theme.accent),
+            ItemKind::UserMessage if !self.thread.read().is_wake(item.id) => said(app, &theme, theme.accent),
             _ => View::new(app).column().padding_edge(Edge::Left, INDENT),
         };
         let body = match item.kind {
@@ -964,7 +975,7 @@ impl Conversation {
     }
 
     fn draw_item(&mut self, app: &App, id: ItemId) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let (thread, theme, room) = (&self.thread.read(), &theme, self.step_room(id));
         let Some(item) = item(thread, id) else { return };
         let Some(ItemDisplay::Own { column, body, attached }) = self.items.get_mut(&id) else { return };
@@ -1228,7 +1239,7 @@ impl Conversation {
     }
 
     fn draw_fold(&self, app: &App, under: ItemId) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let (Some(line), theme) = (self.fold_lines.get(&under), &theme) else { return };
         let chosen = self.marked == Some(Mark::Fold(under));
         line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
@@ -1305,7 +1316,7 @@ impl Conversation {
     }
 
     fn draw_run(&self, app: &App, head: ItemId) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let (Some(line), theme) = (self.run_lines.get(&head), &theme) else { return };
         let thread = self.thread.read();
         let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| item_at(&thread, &self.at, *step)).collect();
@@ -1443,7 +1454,7 @@ impl Conversation {
     }
 
     fn draw_panel(&self, app: &App) {
-        let theme = app.theme();
+        let theme = self.theme(app);
         let (panel, theme, rows) = (&self.panel, &theme, self.given);
         let Some((asking, item)) = self.asking_item().filter(|_| rows.line > 0) else {
             panel.view.visible(false);
@@ -1524,7 +1535,7 @@ impl Conversation {
     /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
     /// row is for.
     fn draw_own(&self, app: &App, room: usize, question: &Question, call: &Call, mark: Option<usize>, shows: bool) {
-        let (panel, theme) = (&self.panel, app.theme());
+        let (panel, theme) = (&self.panel, self.theme(app));
         panel.own.visible(shows);
         let at = question.choices.len();
         let marked = mark == Some(at);
@@ -1989,7 +2000,7 @@ impl Conversation {
         }
         let top = markdown.rect().screen_y - column.rect().screen_y + above;
         let band = self.band.position(Edge::Top, top as u16).height(rows as u16);
-        band.bg(app.theme().highlight_bg).visible(true);
+        band.bg(self.theme(app).highlight_bg).visible(true);
     }
 
     fn open_or_close(&mut self, app: &App, mark: Mark) -> Did {
@@ -2220,7 +2231,7 @@ impl Conversation {
         let Some((found, chosen)) = &mut self.links else { return };
         let was = std::mem::replace(chosen, at);
         let (was, place) = (found[was].place.clone(), found[at].place.clone());
-        let theme = app.theme();
+        let theme = self.theme(app);
         let look = Style::new().fg(theme.highlight_fg).bg(theme.highlight_bg);
         self.linking.borrow_mut().choose(Some(place.clone()), look);
         self.draw_link(&was);
@@ -2285,7 +2296,7 @@ impl Conversation {
     /// until it is asked again. Code blocks are not searched, since they are drawn without a way to mark what they
     /// hold.
     pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
-        let theme = app.theme();
+        let theme = self.theme(app);
         self.stop_find();
         let sought = find::sought(query);
         if sought.is_empty() {
@@ -3735,8 +3746,8 @@ pub fn said_colors(theme: &Theme) -> MarkdownColors {
     MarkdownColors { code: theme.success, ..MarkdownColors::from_theme(theme) }
 }
 
-fn said(app: &App, color: Color) -> View {
-    theme::block(app).border_color(color).bg(app.theme().surface).padding_y(1)
+fn said(app: &App, theme: &Theme, color: Color) -> View {
+    theme::block(app).border_color(color).bg(theme.surface).padding_y(1)
 }
 
 fn quote(app: &App, color: Color, child: &impl Widget) -> View {
