@@ -387,17 +387,59 @@ impl Conversation {
         self.conversation_room().saturating_sub(usize::from(INDENT - 1))
     }
 
+    /// Under a step or a run's line, as far in as what a step shows under its own.
+    fn returned_room(&self) -> usize {
+        self.conversation_room().saturating_sub(GLANCE_INDENT.into())
+    }
+
     /// In the room there is now, and by the shape of the terminal's cells as it is now known.
     fn fit_pictures(&mut self, app: &App) {
         self.cells = app.session().cell_aspect();
-        let room = self.picture_room();
-        let own = self.items.values().filter_map(|shown| match shown {
-            ItemDisplay::Own { gallery, .. } => gallery.as_ref(),
-            _ => None,
-        });
-        for gallery in own.chain(self.waiting_messages.iter().filter_map(|row| row.gallery.as_ref())) {
-            gallery.fit(app, room);
+        let (sent, returned) = (self.picture_room(), self.returned_room());
+        for shown in self.items.values() {
+            if let ItemDisplay::Own { body, gallery: Some(gallery), .. } = shown {
+                gallery.fit(app, if let Body::Step(_) = body { returned } else { sent });
+            }
         }
+        for gallery in self.waiting_messages.iter().filter_map(|row| row.gallery.as_ref()) {
+            gallery.fit(app, sent);
+        }
+    }
+
+    /// The pictures the step's calls returned, under it: a step alone shows its own, and the step that leads a run
+    /// those of every call the run gathers, each once, whether the run is open or closed, as T3 Code shows a group's
+    /// in a row under the group. A step gathered under another shows none.
+    fn hang_pictures(&mut self, app: &App, step: ItemId) {
+        if !matches!(self.items.get(&step), Some(ItemDisplay::Own { body: Body::Step(_), .. })) {
+            return;
+        }
+        let thread = self.thread.read();
+        let led = match (self.gathered.get(&step), self.run_lines.get(&step)) {
+            (Some(_), Some(line)) => line.run.steps.as_slice(),
+            (Some(_), None) => &[],
+            (None, _) => std::slice::from_ref(&step),
+        };
+        let returned =
+            led.iter().filter_map(|step| item_at(&thread, &self.at, *step)).flat_map(|item| &item.attachments);
+        let mut wanted: Vec<(ContentHash, String)> = Vec::new();
+        for attachment in returned {
+            if let Some(sha256) = picture::pictured(attachment)
+                && !wanted.iter().any(|(held, _)| *held == sha256)
+            {
+                wanted.push((sha256, attachment_text(attachment)));
+            }
+        }
+        let room = self.returned_room();
+        let Some(ItemDisplay::Own { column, gallery, .. }) = self.items.get_mut(&step) else { return };
+        if gallery.is_none() && wanted.is_empty() {
+            return;
+        }
+        let gallery = gallery.get_or_insert_with(|| {
+            let gallery = Gallery::returned(app);
+            column.add(&gallery.view.padding_edge(Edge::Left, GLANCE_INDENT));
+            gallery
+        });
+        gallery.show(app, &mut self.pictures, &wanted, room);
     }
 
     /// Asks the thread's daemon for each picture drawn that it has yet to be asked for.
@@ -664,14 +706,15 @@ impl Conversation {
         let copy = self.thread.clone();
         let thread = copy.read();
         let waiting = &thread.waiting;
+        let picture_room = self.picture_room();
         let pictures = &mut self.pictures;
-        let mut leave = |row: &WaitingRow| {
+        let mut leave = |row: &mut WaitingRow| {
             row.view.detach();
-            if let Some(gallery) = &row.gallery {
-                gallery.leave(pictures);
+            if let Some(gallery) = &mut row.gallery {
+                gallery.show(app, pictures, &[], picture_room);
             }
         };
-        self.waiting_messages.retain(|row| {
+        self.waiting_messages.retain_mut(|row| {
             let waits = waiting.iter().any(|message| message.id == row.id);
             if !waits {
                 leave(row);
@@ -680,10 +723,10 @@ impl Conversation {
         });
         let in_place = self.waiting_messages.iter().zip(waiting).take_while(|(row, message)| row.id == message.id);
         let in_place = in_place.count();
-        for row in self.waiting_messages.drain(in_place..) {
-            leave(&row);
+        for mut row in self.waiting_messages.drain(in_place..) {
+            leave(&mut row);
         }
-        let (muted, picture_room) = (theme.muted, self.picture_room());
+        let muted = theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic();
@@ -1024,9 +1067,11 @@ impl Conversation {
             _ => id,
         };
         self.draw_item(app, id);
-        if let Some(&head) = self.gathered.get(&id) {
+        let head = self.gathered.get(&id).copied();
+        if let Some(head) = head {
             self.draw_run(app, head);
         }
+        self.hang_pictures(app, head.unwrap_or(id));
     }
 
     fn step_room(&self, id: ItemId) -> usize {
@@ -1326,6 +1371,8 @@ impl Conversation {
         let (same, kept) = unchanged(&self.runs, &runs);
         let gone: Vec<Run> = self.runs.drain(same..self.runs.len() - kept).collect();
         let changed = same..runs.len() - kept;
+        let regathered: Vec<ItemId> =
+            gone.iter().chain(&runs[changed.clone()]).flat_map(|run| &run.steps).copied().collect();
         // A step absent here is new, or was no step before.
         let mut led_before: HashMap<ItemId, ItemId> = HashMap::new();
         for step in gone.iter().flat_map(|run| &run.steps) {
@@ -1375,13 +1422,17 @@ impl Conversation {
                 continue;
             };
             if std::mem::replace(&mut step.away, false) {
-                column.add(&step.view);
+                // Above the pictures under it.
+                column.insert(0, &step.view);
                 redrawn.push(*id);
             }
         }
         self.runs = runs;
         for id in redrawn {
             self.draw_item(app, id);
+        }
+        for step in regathered {
+            self.hang_pictures(app, step);
         }
         let heads: Vec<ItemId> = self.runs[changed].iter().filter(|run| run.gathered()).map(Run::head).collect();
         for head in heads {
@@ -3383,8 +3434,8 @@ fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
 }
 
 enum ItemDisplay {
-    /// Its attachments show under it, as many as `attached`, unless its body glances at them: those that are pictures
-    /// in `gallery`, made with the first of them.
+    /// Its attachments show under it, as many as `attached`, unless its body is a step or glances at them: those that
+    /// are pictures in `gallery`, made with the first of them. A step's gallery holds the pictures its calls returned.
     Own { column: View, body: Body, attached: usize, gallery: Option<Gallery> },
     /// In that call's place while it waits for an answer; once it has ended, not at all, since what became of the call
     /// says how it was answered.
@@ -4677,6 +4728,7 @@ mod tests {
             input(6, "file_path: a.txt"),
             ThreadEvent::Answered { item: item(6), answer: Answer::Allow, at: None },
             input(5, "wrote a.txt"),
+            ThreadEvent::AttachmentAdded { item: item(5), attachment: stored("image/png", 48_200, None) },
             ThreadEvent::ItemCompleted { item: item(5), at: None },
             ThreadEvent::ItemStarted {
                 item: item(7),
