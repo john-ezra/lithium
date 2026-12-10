@@ -269,8 +269,6 @@ lithium pair --tailscale [<device> [<name>] [--port <port>]]
 lithium pair --list
 lithium pair --forget <name>
 lithium pair (--switch-off | --switch-on) <name>
-lithium pair --agents
-lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
 lithium pair --revoke <number>
 lithium pair --kind
 lithium pair --kind (controller | worker | both) [--of <name>]
@@ -289,9 +287,9 @@ Any two machines pair with a code. On one, `lithium pair --allow <name>` prints 
 
 Each machine of the group has a kind, which says what it is for:
 
-- `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it where an agent link is on. Every machine is `both` until it is set otherwise.
+- `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it. Every machine is `both` until it is set otherwise.
 - `controller`. The machine is sat at and sends work, and takes none. Its daemon listens nowhere, so no machine can pair with it or link to it, and it reaches the others by dialing them. No agent may be delegated to it. In its interface a new thread starts on another machine of the group unless this one is picked, and with no other machine linked it starts here as on any machine.
-- `worker`. The machine takes work and sends none. Its daemon listens as that of a `both` machine does. The agents of every other member may work on it from the moment it is one, with no agent link to turn on, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. No new thread starts on it unless it is picked: an interface opens and starts a thread on another machine where one is linked, the Choose machine key leaves it out, and a project's row neither names it nor starts a thread there while another machine has the project. `lithium --on <machine>`, a thread already there, and a project only it has still reach it. A thread delegated to it shows under the thread that delegated it.
+- `worker`. The machine takes work and sends none. Its daemon listens as that of a `both` machine does. The agents of every other member may work on it from the moment it is one, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. No new thread starts on it unless it is picked: an interface opens and starts a thread on another machine where one is linked, the Choose machine key leaves it out, and a project's row neither names it nor starts a thread there while another machine has the project. `lithium --on <machine>`, a thread already there, and a project only it has still reach it. A thread delegated to it shows under the thread that delegated it.
 
 `lithium pair --kind` shows the kind of every machine, this one as its daemon keeps it and each other member as the group last heard it from that machine. `lithium pair --kind controller`, `lithium pair --kind worker`, and `lithium pair --kind both` set this machine's at once, with no restart, so no running turn is touched: a machine made a controller stops listening and every link another machine holds to it ends, and one made `both` again listens where it did. `--of <name>` sets a member's by asking that member, which works only while it can be dialed, so a controller is changed only on itself.
 
@@ -316,26 +314,21 @@ What proves that the two machines belong together is Tailscale's word, on each m
 
 Lithium asks Tailscale through its own command, `tailscale status` and `tailscale whois`, and only to list devices, to pair, and to find the address to listen at. It reads none of Tailscale's files.
 
-### Agent links
+### Where agents may work
 
-Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another. Into a machine that is `both`, from one that is not a worker, it is a switch, off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
-
-Each machine keeps its own agent links. `--agents` shows the whole group's as arrows, from the machine whose agents start work to the machine they work on. `--from <name>` sets another member's link by asking that member, as `lithium pair --agents-on Framework --from "Mac mini"`.
-
-Everywhere else the two kinds decide the link and it is no switch:
+Showing a member's threads is one thing. Letting a machine's agents work on another, delegating tasks to it and reading its threads, is another, and the kinds of the two machines alone decide it. There is nothing to switch on:
 
 | The machine whose agents ask | The other machine | Its agents may work there |
 | --- | --- | --- |
 | `worker` | any | never |
 | `controller` or `both` | `controller` | never |
-| `controller` or `both` | `worker` | always |
-| `controller` or `both` | `both` | as the switch says |
+| `controller` or `both` | `worker` or `both` | always |
 
-A link the kinds decide shows as they decide it, and turning it on or off is refused. The switch kept for it stays as it was last set, and is in force again once the kinds leave the link to it. An earlier Lithium in the group knows no kinds, so its agents go by its own switches.
+A task already delegated runs to its end whatever kind is set afterwards.
 
 ### What pairing keeps
 
-Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as its switch and its agent link. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine is a controller. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
+Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine is a controller. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
 
 What members send each other to keep the group alike is that list of machines and nothing else. No thread and no project travels that way.
 
