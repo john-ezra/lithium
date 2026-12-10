@@ -649,7 +649,8 @@ struct Screen {
     removal_asked: bool,
     /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
-    /// How many times taller than wide the terminal's cells are, as last looked at.
+    /// How many times taller than wide the terminal's cells were when the views last caught up, each fitting its
+    /// pictures by it.
     cells: f64,
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
     this: Weak<RefCell<Screen>>,
@@ -1757,6 +1758,7 @@ impl Screen {
 
     /// Each view draws again what moved of what it draws from.
     fn views_catch_up(&mut self, app: &App) {
+        self.cells = app.session().cell_aspect();
         self.show_children(app);
         self.show_drafts(app);
         for instance in self.instances() {
@@ -2179,8 +2181,7 @@ impl Screen {
         }
         // The terminal says how large its cells are a moment after the interface starts and after each resize, and
         // OpenTUI tells nobody that it has.
-        let cells = app.session().cell_aspect();
-        if mem::replace(&mut self.cells, cells) != cells {
+        if app.session().cell_aspect() != self.cells {
             self.marks.refresh(app);
         }
     }
