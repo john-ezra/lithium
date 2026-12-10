@@ -581,8 +581,7 @@ fn here_of(around: &dyn DialogSurroundings) -> (Option<ThreadId>, Vec<IssueLink>
     let project = project.map(|project| project.id);
     let project = project.or_else(|| list.read().project_in(on, &folder).map(|project| project.id));
     let on_machine = list.on(on);
-    let project = project.and_then(|id| on_machine.project(id));
-    let project = project.map(|project| (project.id, project.title.clone()));
+    let project = project.and_then(|id| Some((id, on_machine.project_title(id)?)));
     let thread = around.thread();
     let linked = thread.as_ref().map(|thread| thread.issues.clone()).unwrap_or_default();
     (thread.map(|thread| thread.id), linked, project)

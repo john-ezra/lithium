@@ -7,7 +7,7 @@ use crate::git::{CreatedWorktree, Git};
 use crate::git_actions::ActionContext;
 use crate::head::Heads;
 use crate::linear::{self, Linear};
-use crate::machines::Machines;
+use crate::machines::{Machines, Standing};
 use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project, resolve_folder};
 use crate::remembered::Remembered;
@@ -20,6 +20,7 @@ use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMessage, Thread};
 use crate::writer::Writer;
+use lithium_protocol::machines::MachineKind;
 use lithium_protocol::{
     At, DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction,
     ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId, ThreadNotLoaded,
@@ -240,7 +241,9 @@ impl Daemon {
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let list = ListSender::new(LIST_BACKLOG);
-        let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
+        let machines = Arc::new(Machines::new(store.machines().to_owned()));
+        let projects =
+            Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
         let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents, list.clone())?;
         agents.follow_commands(&list);
         let schedules = Schedules::open(store.schedules().to_owned())?;
@@ -303,7 +306,7 @@ impl Daemon {
             threads.insert(id, served);
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &ServedThread| served.thread.clone()).collect();
-        let machines = Arc::new(Machines::new(store.machines().to_owned()));
+        tokio::spawn(relist_as_kind_changes(projects.clone(), machines.follow_reachability()));
         let listing = |agent: String| -> ListFuture { Box::pin(agents.models(agent)) };
         crate::delegation::resume(&store, &machines, &loaded, &listing);
         let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT).to_owned();
@@ -1065,6 +1068,18 @@ impl Daemon {
     fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<PendingStart>>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
+    }
+}
+
+/// A folder is a project or a checkout by this machine's kind, so each is told anew as it comes to be a worker or
+/// stops being one.
+async fn relist_as_kind_changes(projects: Arc<Projects>, mut standing: watch::Receiver<Standing>) {
+    let mut worker = standing.borrow_and_update().kind == MachineKind::Worker;
+    while standing.changed().await.is_ok() {
+        let now = standing.borrow_and_update().kind == MachineKind::Worker;
+        if std::mem::replace(&mut worker, now) != now {
+            projects.relist();
+        }
     }
 }
 
