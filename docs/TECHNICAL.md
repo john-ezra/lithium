@@ -197,7 +197,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Go forward | `navigation.forward` | Alt+= | The page and the list |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
 | New thread | `chat.new` | N | The list |
-| New thread | `chat.newLocal` | Alt+N | A thread's page |
+| New thread | `chat.newLocal` | Alt+N | A thread's page, and the panes beside it but the terminal |
 | New thread without a project | `chat.newWithoutProject` | Ctrl+Alt+N | Anywhere but the terminal |
 | Thread actions | `thread.actions` | . | The list, on a thread |
 | Thread actions | `thread.actionsCurrent` | Alt+. | A thread's page |
