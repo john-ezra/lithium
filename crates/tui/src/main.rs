@@ -311,6 +311,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     };
     let (paired, kind) = runtime.block_on(group(&path))?;
     let machines = Machines::new(paired);
+    machines.here_is(kind);
     let started_on = match &on {
         Some(name) => machines
             .named(name)
@@ -329,7 +330,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             }
         }
         Request::Home { agent } => {
-            let avoided = machines.avoided(kind).is_some();
+            let avoided = machines.avoided().contains(&Machine::HERE);
             home_page(agent, &interface, avoided, || Ok(runtime.block_on(link.list())?.0))?
         }
         Request::Start { agent, folder } => {
@@ -364,7 +365,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 }
 
 /// The machines this one links to, in the order the interface lists them, and this machine's kind.
-async fn group(path: &Path) -> io::Result<(Vec<String>, MachineKind)> {
+async fn group(path: &Path) -> io::Result<(Vec<lithium_client::machine::Linked>, MachineKind)> {
     let mut link = Link::connect_for_machines(path).await?;
     Ok((link.linked_machines().await?, link.own_kind().await?))
 }

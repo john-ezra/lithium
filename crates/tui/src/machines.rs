@@ -26,7 +26,7 @@ lithium pair --allow <name>
        lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
        lithium pair --revoke <number>
        lithium pair --kind
-       lithium pair --kind (controller | both) [--of <name>]
+       lithium pair --kind (controller | worker | both) [--of <name>]
        lithium pair --reachable-by (code | tailscale)";
 
 pub const ABOUT: &str = "\
@@ -41,14 +41,17 @@ after it where another member here has that name. --kind shows what each machine
 as its daemon keeps it and each other member as the group last heard it from that machine. Given a kind, it sets this
 machine's, or with --of, that member's, which its daemon is asked to set: controller, for a machine that is sat at and
 sends work, so that its daemon listens nowhere, every link another machine holds to it ends, no agent may be delegated
-to it, and a new thread starts on another machine unless this one is picked; or both, which every machine is until set
-otherwise, so that it also takes work from the other machines, and listens again as it did. A controller, which
-nothing can dial, is changed only on itself. --reachable-by sets how another machine pairs with this one, kept from
-then on over what the daemon was started with: code, so that it pairs only with a code; or tailscale, so that your
-devices on Tailscale pair with it with no code too. Until it is set, a daemon listens wherever LITHIUM_LISTEN names,
-taking pairings as tailscale does, and nowhere if it names nothing. While machines can reach it, it listens at the
-addresses LITHIUM_LISTEN names, or with none named, at this machine's Tailscale address, port 7300, and the group
-dials it at each of those that is a particular address.
+to it, and a new thread starts on another machine unless this one is picked; worker, for a machine that takes work and
+sends none, so that the agents of every other machine of the group may work on it with no agent link to turn on, its
+own agents work on no other machine, a new thread starts on it only where it is picked, and it is left out where the
+machines a thread could run on are listed; or both, which every machine is until set otherwise, so that it sends and
+takes work, and listens again as it did. A controller, which nothing can dial, is changed only on itself.
+--reachable-by sets how another machine pairs with this one, kept from then on over what the daemon was started with:
+code, so that it pairs only with a code; or tailscale, so that your devices on Tailscale pair with it with no code
+too. Until it is set, a daemon listens wherever LITHIUM_LISTEN names, taking pairings as tailscale does, and nowhere
+if it names nothing. While machines can reach it, it listens at the addresses LITHIUM_LISTEN names, or with none
+named, at this machine's Tailscale address, port 7300, and the group dials it at each of those that is a particular
+address.
 --tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
 given one of them, by its name or its address, it adds it to the group with no code, dialing it at port 7300 or the
 --port given. This machine knows it as its own Tailscale names it, unless given <name>, or by the name it knows it by
@@ -64,10 +67,13 @@ to this machine, until it switches this one off in turn.
 --agents shows the group's agent links, each that is on as an arrow from the machine whose agents may start work to
 the machine they may start work on: this machine's, and each other member's as that member says when its daemon is
 asked now, or why they are not known. A member that cannot be dialed is not asked, and is named only where an arrow
-points at it. No arrow points at a controller, to which no agent link is turned on. --agents-on turns on the agent
-link to a member, by its name, or to this machine, --here, which lets the agents of the machine that keeps it work
-there: delegate tasks there, read its threads, and ask what runs there. It is this machine's own, or, with --from,
-that member's, which its daemon is asked to turn. A machine that comes to be a member has each of its own off.
+points at it. Where the kinds of two machines decide the link between them it is no switch, and is not turned on or
+off: no arrow points at a controller or out of a worker, and one points at a worker from every other machine that is
+not a worker. What was last set for such a link is kept, and holds again once both machines are both. --agents-on
+turns on the agent link to a member, by its name, or to this machine, --here, which lets the agents of the machine
+that keeps it work there: delegate tasks there, read its threads, and ask what runs there. It is this machine's own,
+or, with --from, that member's, which its daemon is asked to turn. A machine that comes to be a member has each of its
+own off.
 --agents-off turns it off, so that its agents start no more work there, and a task delegated there already runs to its
 end.
 --revoke takes back the code of that number, so that no machine can pair with it. An interface already open shows
@@ -198,6 +204,7 @@ pub const CANNOT_BE_DIALED: &str = "cannot be dialed";
 pub fn kind_name(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Controller => "controller",
+        MachineKind::Worker => "worker",
         MachineKind::Both => "both",
     }
 }
@@ -217,8 +224,14 @@ pub fn kind_set(machine: Option<&str>, asked: MachineKind, kind: MachineKind) ->
         (true, MachineKind::Controller, Some(_)) => {
             Ok(format!("{controller} Its kind is changed from now on only on {name} itself."))
         }
+        (true, MachineKind::Worker, _) => Ok(format!(
+            "{name} is a worker now: the agents of every other machine of its group may work on it, with no agent \
+             link to turn on, its own agents work on no other machine, and a new thread starts on it only where it \
+             is picked."
+        )),
         (true, MachineKind::Both, _) => Ok(format!(
-            "{name} is both now: it takes work from the other machines of its group, and listens as it did."
+            "{name} is both now: it sends and takes work, and listens as it did. Each agent link into it and out of \
+             it is a switch again, as it was last set."
         )),
     }
 }
@@ -226,6 +239,7 @@ pub fn kind_set(machine: Option<&str>, asked: MachineKind, kind: MachineKind) ->
 fn a_kind(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Controller => "a controller",
+        MachineKind::Worker => "a worker",
         MachineKind::Both => "both",
     }
 }
@@ -384,8 +398,8 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<PairCommand, 
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
                   --tailscale, --list, --forget and a name, --switch-off or --switch-on \
                   and a name, --agents, --agents-on or --agents-off and a name or --here, and --from and a name, if \
-                  any, --revoke and a code's number, --kind, and controller or both, and --of and a name, if any, or \
-                  --reachable-by and code or tailscale"
+                  any, --revoke and a code's number, --kind, and controller, worker, or both, and --of and a name, if \
+                  any, or --reachable-by and code or tailscale"
             .to_owned()),
     }
 }
@@ -404,8 +418,9 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
 fn kind_named(word: &str) -> Result<MachineKind, String> {
     match word {
         "controller" => Ok(MachineKind::Controller),
+        "worker" => Ok(MachineKind::Worker),
         "both" => Ok(MachineKind::Both),
-        _ => Err("lithium pair --kind takes controller or both".to_owned()),
+        _ => Err("lithium pair --kind takes controller, worker, or both".to_owned()),
     }
 }
 
@@ -427,10 +442,14 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
     match (kind, reached) {
         (MachineKind::Controller, None) => controller.to_owned(),
         (MachineKind::Controller, Some(reached)) => format!("{controller} Made both, it can be reached {reached}."),
-        (MachineKind::Both, None) => "This machine is both, and has been given nowhere to listen, so no other machine \
-                                      can reach it yet: lithium pair --reachable-by has it listen."
-            .to_owned(),
-        (MachineKind::Both, Some(reached)) => format!("This machine is both, and can be reached {reached}. {listens}"),
+        (MachineKind::Worker | MachineKind::Both, None) => format!(
+            "This machine is {}, and has been given nowhere to listen, so no other machine can reach it yet: lithium \
+             pair --reachable-by has it listen.",
+            a_kind(kind)
+        ),
+        (MachineKind::Worker | MachineKind::Both, Some(reached)) => {
+            format!("This machine is {}, and can be reached {reached}. {listens}", a_kind(kind))
+        }
     }
 }
 
@@ -518,8 +537,8 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
         (PairCommand::SetKind { machine: None, kind: asked }, MachinesResponse::Kind { machine: None, kind }) => {
             let set = kind_set(None, asked, kind)?;
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening } if kind == MachineKind::Both => {
-                    Ok(reachability(kind, by, &listening))
+                MachinesResponse::Reachability { kind, by, listening } if kind != MachineKind::Controller => {
+                    Ok(format!("{set}\n{}", reachability(kind, by, &listening)))
                 }
                 _ => Ok(set),
             }

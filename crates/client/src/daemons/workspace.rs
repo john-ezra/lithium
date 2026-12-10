@@ -131,6 +131,7 @@ impl Daemons {
                 self.group_told.0.bump();
             }
             GroupUpdate::Reachability { kind, by, listening } => {
+                self.machines.here_is(kind);
                 self.reachability = Some(Reachability { kind, by, listening });
                 self.group_told.1.bump();
             }

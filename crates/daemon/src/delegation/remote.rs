@@ -78,11 +78,16 @@ pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<Rem
     match machines.agent_work(machine) {
         Ok(Some(AgentWork::NotLinked)) => return Err(ReachFailure { reason: not_linked(machine), lasting: true }),
         Ok(Some(AgentWork::Controller)) => return Err(ReachFailure { reason: controller(machine), lasting: true }),
+        Ok(Some(AgentWork::FromWorker)) => return Err(ReachFailure { reason: FROM_WORKER.to_owned(), lasting: true }),
         Ok(Some(AgentWork::Linked) | None) => {}
         Err(reason) => return Err(ReachFailure { reason, lasting: false }),
     }
     connect(machines, machine).await
 }
+
+pub(crate) const FROM_WORKER: &str = "This machine is a worker: it takes work from the other machines of its group and \
+                                      sends none, so no agent here is offered another machine, delegates a task to \
+                                      one, or reads a thread on one.";
 
 fn controller(machine: &str) -> String {
     format!(

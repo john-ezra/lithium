@@ -686,6 +686,57 @@ async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_whi
     assert_eq!(off, ((Some(false), Some(false)), (Some(false), Some(false))));
 }
 
+/// A worker's kind alone decides who works where: one that waited on a switch would take none of the work it is set
+/// up for, and one whose agents still reached a machine they were once let work on would send work from a machine set
+/// to send none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_works_on_a_worker_with_no_agent_link_on_and_a_workers_own_agent_is_refused_another_machine() {
+    let (here, far) = (SocketPath::new(), SocketPath::new());
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    // Both listen, so that the worker's agent is refused by its kind and not for want of somewhere to dial.
+    let (agents_here, _claude) = agents(&here, Duration::from_millis(5));
+    client::start_daemon_listening(&here, agents_here, loopback);
+    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
+    let (code, far_at) = code_from(&far, "Framework").await;
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, code };
+    assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
+    let added = async |path: &SocketPath| {
+        let project = Client::join(&path.0).await.call(request::AddProject { folder: temp_folder() }).await;
+        project.expect("no project").0
+    };
+    let (project_here, project_there) = (added(&here).await, added(&far).await);
+    let task = |machine: &str, project: u64| json!({"task": "Say hello.", "target": {"environmentId": machine, "projectId": project, "agent": "test"}});
+    let offered = async |bridge: &mut Bridged| {
+        let answer = bridge.ask("tools/call", json!({"name": "environment_links", "arguments": {}})).await;
+        let links = answer["result"]["structuredContent"]["links"].as_array().cloned().unwrap_or_default();
+        links.iter().map(|link| link["environmentId"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+    };
+    let (_client, _thread) = sent(&here.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&here).await);
+    bridge.initialize().await;
+    let (_client_there, _thread_there) = sent(&far.0, HOLD).await;
+    let mut from_far = Bridged::start(&server(&far).await);
+    from_far.initialize().await;
+    // The far machine's own switch is on and stays on, so that only its kind keeps its agents in.
+    let out = MachinesRequest::SetAgentLink { from: None, to: Some("Framework".to_owned()), on: true };
+    let turned = Client::ask_machines(&far.0, &out).await;
+    assert!(matches!(turned, MachinesAnswer::AgentLinks { .. }), "{turned:?}");
+    let sent_out = until("the far machine's agent worked here while it was both", async || {
+        Some(from_far.delegate(task("Framework", project_here)).await).filter(|answer| answer["isError"] == false)
+    })
+    .await;
+
+    let made = MachinesRequest::SetKind { machine: Some("Mac mini".to_owned()), kind: MachineKind::Worker };
+    let kind = Client::ask_machines(&here.0, &made).await;
+    let taken = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
+    let kept_in = (offered(&mut from_far).await, from_far.delegate(task("Framework", project_here)).await);
+
+    assert_eq!(sent_out["isError"], false, "{sent_out}");
+    assert_eq!(kind, MachinesAnswer::Kind { machine: Some("Mac mini".to_owned()), kind: MachineKind::Worker });
+    assert_eq!((taken.0, &taken.1["isError"]), (vec!["Mac mini".to_owned()], &json!(false)), "{}", taken.1);
+    assert_eq!((kept_in.0, &kept_in.1["isError"]), (Vec::<String>::new(), &json!(true)), "{}", kept_in.1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refuses_another_until_it_is_on() {
     let (path, far) = (SocketPath::new(), SocketPath::new());

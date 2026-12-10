@@ -6,8 +6,8 @@
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off, and this machine's agent link to it, are kept by this
 //! daemon alone and copied to no other machine. A new member's agent link starts off, so that no agent here works on a
-//! machine the user has not let it. A machine's [`MachineKind`] is its own to write, and every member is told it with
-//! the group.
+//! machine the user has not let it, and is in force only where [`LinkRule`] leaves it to the switch. A machine's
+//! [`MachineKind`] is its own to write, and every member is told it with the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -112,7 +112,7 @@ pub enum MachinesRequest {
     /// offered `to` and are refused work there, while a task already delegated there goes on to its end. Answered with
     /// the row of `from` as it then stands, which for a member that did not answer cannot say whether it set the link;
     /// or with [`MachinesAnswer::Refused`] where either names no member, the two are one machine, `from` holds no
-    /// member `to`, or the link is to be on and `to` is a controller.
+    /// member `to`, or the two machines' kinds decide the link, as [`LinkRule`] has it.
     SetAgentLink { from: Option<String>, to: Option<String>, on: bool },
     /// Answered with [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the code is used, revoked, run
     /// out, or unknown.
@@ -178,9 +178,12 @@ pub enum MachinesAnswer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineKind {
-    /// Sat at, and sends work. Its daemon listens nowhere, a link another machine held to it ends, no agent link into
-    /// it is on, and a new thread starts on it only where the user picks it.
+    /// Sat at, and sends work. Its daemon listens nowhere, a link another machine held to it ends, and a new thread
+    /// starts on it only where the user picks it.
     Controller,
+    /// Takes work, and sends none. Its daemon listens as that of [`Self::Both`] does, a new thread starts on it only
+    /// where the user picks it, and it is not offered where a client lists the machines a thread could run on.
+    Worker,
     /// What a machine is until it is set otherwise.
     #[default]
     Both,
@@ -189,6 +192,42 @@ pub enum MachineKind {
 impl MachineKind {
     pub fn is_both(&self) -> bool {
         *self == Self::Both
+    }
+
+    /// What this machine's kind and that of `to` make of the agent link from this one to it.
+    pub fn link_to(self, to: Self) -> LinkRule {
+        match (self, to) {
+            (Self::Worker, _) => LinkRule::FromWorker,
+            (_, Self::Controller) => LinkRule::IntoController,
+            (_, Self::Worker) => LinkRule::IntoWorker,
+            (_, Self::Both) => LinkRule::Switch,
+        }
+    }
+}
+
+/// Whether the agents of one machine may work on another: offered it, and let delegate a task there and read a thread
+/// there. Where the two machines' kinds decide it, the switch the first machine keeps for the link stays as it was
+/// last set, is not in force, and cannot be turned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkRule {
+    /// Never: a worker's agents work on no other machine.
+    FromWorker,
+    /// Never: a controller takes no work.
+    IntoController,
+    /// Always: a worker takes the work of every other member's agents.
+    IntoWorker,
+    /// As the machine whose agents ask keeps it, off for a new member.
+    Switch,
+}
+
+impl LinkRule {
+    /// `None` where the link is a switch.
+    pub fn decided(self) -> Option<bool> {
+        match self {
+            Self::FromWorker | Self::IntoController => Some(false),
+            Self::IntoWorker => Some(true),
+            Self::Switch => None,
+        }
     }
 }
 
@@ -214,7 +253,7 @@ pub struct Member {
     /// Here alone: a member still, linked to by nothing of this machine's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// Whether this machine's agents may work there, which they never may on a controller.
+    /// Whether this machine's agents may work there, as [`LinkRule`] has it.
     pub agent_link: bool,
     /// Whether a link stands now, either way.
     pub connected: bool,

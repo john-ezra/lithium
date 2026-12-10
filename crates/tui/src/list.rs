@@ -835,15 +835,17 @@ impl List {
     }
 
     /// A row for each group, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
-    /// every machine's projects, whether or not the list shows their folder. Each acts on its project on `machine`
-    /// where it has one.
+    /// every machine's projects, whether or not the list shows their folder. Each acts on its project where a new
+    /// thread of it starts from `machine`, as [`Group::starts_on`] has it.
     pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<PickableProject> {
         let current = current.and_then(|at| self.key_of(at));
+        let avoided = self.machines.avoided();
         let pick = |group: Group| {
-            let (at, project) = group.acts_on(machine);
+            let (at, project) = group.starts_on(machine, &avoided);
+            let lives_on = group.lives_on(|machine| self.machines.is_worker(machine));
             let mut elsewhere: Vec<String> =
-                group.members().iter().filter_map(|(at, _)| self.machines.paired_name(at.machine)).collect();
-            let (remote, here) = (elsewhere.len(), group.members().len());
+                lives_on.iter().filter_map(|machine| self.machines.paired_name(*machine)).collect();
+            let (remote, here) = (elsewhere.len(), lives_on.len());
             elsewhere.sort_by_cached_key(|name| name.to_lowercase());
             elsewhere.dedup();
             let on = match () {
@@ -878,10 +880,10 @@ impl List {
         Some((one_line(app, group.title()), on))
     }
 
-    /// The machine and folder of the project a new thread goes to by default, which is none on `avoided`.
-    pub fn home(&self, besides: Option<ProjectAt>, avoided: Option<Machine>) -> Option<(Machine, String)> {
+    /// The machine and folder of the project a new thread goes to by default, which is none on a machine of `avoided`.
+    pub fn home(&self, besides: Option<ProjectAt>, avoided: &[Machine]) -> Option<(Machine, String)> {
         let list = self.copy.read();
-        let others = list.projects.iter().filter(|(at, _)| Some(**at) != besides && Some(at.machine) != avoided);
+        let others = list.projects.iter().filter(|(at, _)| Some(**at) != besides && !avoided.contains(&at.machine));
         let first = others.min_by(|(one_at, one), (other_at, other)| {
             comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
         });
@@ -1970,7 +1972,8 @@ impl List {
                 Row::Project(group) => {
                     let removing = group.members().iter().any(|(at, _)| model.removing(*at));
                     let removing = if removing { "  removing" } else { "" };
-                    let machines = group.members().iter().map(|(at, _)| self.machines.paired_name(at.machine));
+                    let lives_on = group.lives_on(|machine| self.machines.is_worker(machine));
+                    let machines = lives_on.into_iter().map(|machine| self.machines.paired_name(machine));
                     let machines: Option<Vec<String>> = machines.map(|name| Some(one_line(app, &name?))).collect();
                     let on = machines.map(|machines| format!("  on {}", machines.join(", ")));
                     let on = on.filter(|on| across >= TITLE_LEAST + columns(app, removing) + columns(app, on));
@@ -2685,8 +2688,8 @@ impl List {
     }
 
     /// Where a new thread from the row chosen starts: in the project of the thread or project chosen, and with neither,
-    /// in the page's folder. A project several machines have is not taken on `avoided`.
-    fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: Option<Machine>) -> Option<(Machine, String)> {
+    /// in the page's folder. A project several machines have is not taken on a machine of `avoided`.
+    fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
         match chosen {
             Some(Spot::Thread(id)) => {
                 let list = self.copy.read();
@@ -2773,7 +2776,7 @@ impl Feature for List {
             _ if !self.offers(app, command) => {}
             (Command::NewThread, chosen) => {
                 let (on, avoided) = (cx.model().on(), cx.model().avoided());
-                if let Some((machine, folder)) = self.starts_in(chosen, on, avoided) {
+                if let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) {
                     cx.queue(Ask::New { machine, folder, text: None });
                 }
             }

@@ -618,7 +618,7 @@ struct Screen {
     relisted: (Machine, Revision),
     /// The machine no new thread starts on unasked, as a new thread's place last went by it: `None` while this
     /// machine's daemon has not said its kind.
-    avoided: Option<Option<Machine>>,
+    avoided: Option<Vec<Machine>>,
     /// What each box on screen last showed of its draft.
     drafts_shown: HashMap<DraftOf, String>,
     /// `history_at` is where the page is among them; `stepping` is where back or forward goes, until that thread shows.
@@ -3823,11 +3823,11 @@ impl Screen {
     /// asked for or settled knowing it.
     fn follow_avoided(&mut self, app: &App) {
         let avoided = self.daemons.reachability().map(|_| self.daemons.avoided());
-        let before = mem::replace(&mut self.avoided, avoided);
-        if before == avoided {
+        if self.avoided == avoided {
             return;
         }
-        let came = before.is_some() && avoided == Some(Some(self.on));
+        let before = mem::replace(&mut self.avoided, avoided);
+        let came = before.is_some_and(|before| !before.contains(&self.on)) && self.avoids(self.on);
         if came && self.new_shown().is_some() && self.page.box_empty(self.daemons.unsent(), self.on) {
             self.homing = true;
         }
@@ -3849,7 +3849,7 @@ impl Screen {
             Some((machine, self.offered(machine)?.scratch.clone()?))
         };
         // A page in a folder leaves it for no thread without a project, unless no thread starts on its machine unasked.
-        let placed = !folder.is_empty() && Some(self.on) != self.daemons.avoided();
+        let placed = !folder.is_empty() && !self.avoids(self.on);
         // Which project was at work most recently is not known until every machine has listed its own.
         let home = match self.unlisted() {
             true => self.last_used(None),
@@ -3868,7 +3868,7 @@ impl Screen {
     /// The project the user last sent a message in, or else the one most recently at work, of those on a machine a
     /// new thread goes to unasked.
     fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
-        let recent = || self.list.home(besides, self.daemons.avoided());
+        let recent = || self.list.home(besides, &self.daemons.avoided());
         self.last_used(besides).or_else(recent)
     }
 
@@ -3879,8 +3879,12 @@ impl Screen {
             None => Machine::HERE,
         };
         let project = self.list.read().project_in(machine, &last.folder)?.id;
-        let taken = Some(ProjectAt::new(machine, project)) != besides && Some(machine) != self.daemons.avoided();
+        let taken = Some(ProjectAt::new(machine, project)) != besides && !self.avoids(machine);
         taken.then(|| (machine, last.folder.clone()))
+    }
+
+    fn avoids(&self, machine: Machine) -> bool {
+        self.daemons.avoided().contains(&machine)
     }
 
     fn unlisted(&self) -> bool {
@@ -4530,6 +4534,7 @@ mod tests {
     use crate::testing::WholeList;
     use crate::testing::*;
     use crate::theme::{LEFT, RIGHT};
+    use lithium_client::machine::Linked;
     use lithium_protocol::Bytes;
     use lithium_protocol::machines::{MachineKind, Member};
     use lithium_protocol::request;
@@ -6929,26 +6934,37 @@ mod tests {
         }
     }
 
-    /// A controller is where the user sits, not where work runs: a thread started there unasked would run an agent on
-    /// the machine the user set to take no work, and starting `lithium` asks for no machine.
+    /// A controller is where the user sits and a worker takes only what agents send it: a thread started on either
+    /// unasked would run an agent on a machine the user set to start none, and starting `lithium` asks for no machine.
     #[test]
-    fn lithium_started_on_a_controller_opens_in_another_machines_project_though_its_own_was_used_last() {
+    fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_worker_was_used_last() {
         let list = |folder: &str, active| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = vec![Project { active: Some(active), ..project(folder) }];
             WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
         };
-        for kind in [MachineKind::Both, MachineKind::Controller] {
+        let (here, there) = ("/home/someone/app", "/Users/someone/app");
+        let both = MachineKind::Both;
+        for (kind, mini_is, last_on_mini) in [
+            (both, both, false),
+            (MachineKind::Controller, both, false),
+            (MachineKind::Worker, both, false),
+            (both, MachineKind::Worker, true),
+        ] {
+            let last = if last_on_mini { (Some("mini"), there) } else { (None, here) };
             let mut kept = Interface::kept_nowhere();
-            kept.use_project(LastProject { machine: None, folder: "/home/someone/app".to_owned() });
-            let avoided = Machines::new(vec!["mini".to_owned()]).avoided(kind).is_some();
-            let start = crate::home_page(None, &kept, avoided, || Ok(vec![project("/home/someone/app")])).unwrap();
-            last_used(None, "/home/someone/app");
-            let (app, machines, sent) = among(100, 24, start, &["mini"], |_| Machine::HERE);
+            kept.use_project(LastProject { machine: last.0.map(str::to_owned), folder: last.1.to_owned() });
+            let linked = vec![Linked { name: "mini".to_owned(), kind: mini_is }];
+            let group = Machines::new(linked.clone());
+            group.here_is(kind);
+            let avoided = group.avoided().contains(&Machine::HERE);
+            let start = crate::home_page(None, &kept, avoided, || Ok(vec![project(here)])).unwrap();
+            last_used(last.0, last.1);
+            let (app, machines, sent) = among_linked(100, 24, start, linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
             app.proxy().send(GroupUpdate::Reachability { kind, by: None, listening: Vec::new() }).unwrap();
-            app.proxy().send(list("/home/someone/app", 9)).unwrap();
-            app.proxy().send(FromMachine { machine: mini, said: list("/Users/someone/app", 1) }).unwrap();
+            app.proxy().send(list(here, 9)).unwrap();
+            app.proxy().send(FromMachine { machine: mini, said: list(there, 1) }).unwrap();
             settled(&app);
             app.type_text("Hello");
             app.press("enter");
@@ -6958,11 +6974,8 @@ mod tests {
                 ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
                 _ => None,
             });
-            let wanted = match kind {
-                MachineKind::Controller => (mini, "/Users/someone/app"),
-                MachineKind::Both => (Machine::HERE, "/home/someone/app"),
-            };
-            assert_eq!(started, Some((wanted.0, wanted.1.to_owned())), "{kind:?}");
+            let wanted = if kind == both { (Machine::HERE, here) } else { (mini, there) };
+            assert_eq!(started, Some((wanted.0, wanted.1.to_owned())), "{kind:?}, with mini {mini_is:?}");
         }
     }
 
