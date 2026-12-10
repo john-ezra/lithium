@@ -1302,9 +1302,26 @@ pub enum ThreadItem {
         id: String,
         query: String,
     },
+    /// Codex has read the image at the path, which is absolute, and shown it to the model.
     ImageView {
         id: String,
         path: String,
+    },
+    /// An image Codex makes. It starts with none, and ends holding the image in Base64 unless it failed, or Codex kept
+    /// the image elsewhere and names it by an id Lithium does not read.
+    #[serde(rename_all = "camelCase")]
+    ImageGeneration {
+        id: String,
+        /// `in_progress`, `completed`, or `failed`, which the schema leaves open.
+        status: String,
+        /// What it was asked to draw, once it ends.
+        #[serde(default)]
+        revised_prompt: Option<String>,
+        #[serde(default)]
+        result: Option<String>,
+        /// Where Codex wrote the image.
+        #[serde(default)]
+        saved_path: Option<String>,
     },
     ContextCompaction {
         id: String,
@@ -1447,14 +1464,9 @@ pub struct FileChange {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct McpResult {
-    /// The schema leaves the blocks open; Lithium keeps their text.
+    /// The schema leaves the blocks open; Lithium keeps their text and their images, which are the Model Context
+    /// Protocol's `{"type": "image", "data": <Base64>, "mimeType": ...}`.
     pub content: Vec<serde_json::Value>,
-}
-
-impl McpResult {
-    pub fn texts(&self) -> impl Iterator<Item = &str> {
-        self.content.iter().filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str())
-    }
 }
 
 /// Definitions `v2/AgentMessageDeltaNotification` and `v2/ReasoningSummaryTextDeltaNotification`.
@@ -2250,6 +2262,13 @@ mod tests {
             ThreadItem::Reasoning { id: "item".to_owned(), summary: vec!["Thinking".to_owned()] },
             ThreadItem::WebSearch { id: "item".to_owned(), query: "rust".to_owned() },
             ThreadItem::ImageView { id: "item".to_owned(), path: "/work/a.png".to_owned() },
+            ThreadItem::ImageGeneration {
+                id: "item".to_owned(),
+                status: "completed".to_owned(),
+                revised_prompt: Some("A red square".to_owned()),
+                result: Some("iVBORw0KGgo=".to_owned()),
+                saved_path: Some("/work/generated_images/a.png".to_owned()),
+            },
             ThreadItem::ContextCompaction { id: "item".to_owned() },
         ];
         for kind in [ActivityKind::Started, ActivityKind::Interrupted, ActivityKind::Completed] {
