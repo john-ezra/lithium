@@ -12,8 +12,8 @@ pub const DETAILS: u16 = 40;
 
 pub const PAGE_LEAST: u16 = 80;
 
-/// The terminal's classic width.
-pub const LANE: u16 = 80;
+/// Wider than the terminal's classic 80 columns, so that inside its margins a line of a reply holds over 90 characters.
+pub const LANE: u16 = 100;
 
 pub const THREAD_LEAST: u16 = 45;
 
