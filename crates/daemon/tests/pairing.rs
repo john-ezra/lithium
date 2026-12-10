@@ -7,7 +7,7 @@ use client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
     MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
 };
-use lithium_protocol::{ItemKind, Writer, decode, encode};
+use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -396,6 +396,54 @@ async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_
     assert_eq!(target.ask(&MachinesRequest::Reachability), stands(both, vec![address]));
     let (_, linked) = Client::link(&caller_path.0, "Mac mini").await;
     assert_eq!(linked, MachinesAnswer::Done);
+}
+
+/// A worker that still listed a folder as a project would show its copy of the name and settings beside the project's
+/// own, and take changes that nothing shows. What the folder held must be there when the machine is no longer a worker,
+/// since the user typed it and nothing else keeps it.
+#[tokio::test]
+async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_again_with_what_they_held() {
+    let path = SocketPath::new();
+    let daemon = Daemon::start(&path, "127.0.0.1:0");
+    let made = |kind| daemon.ask(&MachinesRequest::SetKind { machine: None, kind });
+    // Answered once the daemon listens at its socket.
+    daemon.ask(&MachinesRequest::Reachability);
+    let mut client = Client::join(&path.0).await;
+    let folder = temp_folder();
+    let project = client.call(request::AddProject { folder: folder.clone() }).await.unwrap();
+    let setup = ProjectAction {
+        id: "setup".to_owned(),
+        name: "Setup".to_owned(),
+        command: "true".to_owned(),
+        run_on_worktree_create: true,
+        agent_waits: false,
+    };
+    let defaults = Defaults { model: None, mode: Some(RuntimeMode::ApprovalRequired) };
+    client.call(request::RenameProject { project, title: "Atlas".to_owned() }).await.unwrap();
+    client.call(request::SetProjectDefaults { project, defaults: defaults.clone() }).await.unwrap();
+    client.call(request::SetProjectActions { project, actions: vec![setup.clone()] }).await.unwrap();
+    let held = Client::project(&path.0, project).await;
+
+    assert_eq!(made(MachineKind::Worker), MachinesAnswer::Kind { machine: None, kind: MachineKind::Worker });
+    let as_worker = Client::project(&path.0, project).await;
+    let refused = [
+        client.call(request::RenameProject { project, title: "Other".to_owned() }).await,
+        client.call(request::SetProjectDefaults { project, defaults: Defaults::default() }).await,
+        client.call(request::SetProjectActions { project, actions: Vec::new() }).await,
+    ];
+    assert_eq!(made(MachineKind::Both), MachinesAnswer::Kind { machine: None, kind: MachineKind::Both });
+    let again = Client::project(&path.0, project).await;
+
+    let name = folder.rsplit('/').next().unwrap().to_owned();
+    let bare =
+        Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
+    assert_eq!(as_worker, bare);
+    for refusal in refused {
+        let reason = refusal.expect_err("a checkout took a project's setting").message;
+        assert!(reason.contains("is a checkout") && reason.contains("home"), "{reason}");
+    }
+    assert_eq!((held.title.as_str(), &held.defaults, &held.actions), ("Atlas", &defaults, &vec![setup]));
+    assert_eq!(again, held);
 }
 
 /// What 0.19.2 and earlier wrote for a machine reachable by nobody: such a machine must never listen, even for the

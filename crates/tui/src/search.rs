@@ -416,8 +416,8 @@ impl Search {
                     Some(Head::Branch(branch)) => Some(branch.as_str()),
                     _ => None,
                 };
-                let project = list.project(summary.project).map(|project| project.title.as_str());
-                let matched = score_thread(&query, &summary.title, branch, project, typos)?;
+                let project = list.project_title(summary.project);
+                let matched = score_thread(&query, &summary.title, branch, project.as_deref(), typos)?;
                 let group = if Some(found.thread) == self.shown { 0.0 } else { matched.quality };
                 let rank = Rank { quality: matched.quality, group, strong: matched.strong, whole: matched.whole_words };
                 Some((Choice::Thread(found.thread, found.hint.clone()), rank))
@@ -573,7 +573,7 @@ impl Search {
             Choice::Message(found) => found.thread,
         };
         let Some(summary) = list.summary(thread) else { return Vec::new() };
-        let project = list.project(summary.project).map(|project| one_line(app, &project.title)).unwrap_or_default();
+        let project = list.project_title(summary.project).map(|title| one_line(app, &title)).unwrap_or_default();
         let branch = branch_shown(app, summary.head.as_ref(), summary.worktree);
         let line = || {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);

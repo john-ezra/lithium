@@ -365,7 +365,7 @@ pub struct AcceptedAnswers {
 }
 
 /// What a daemon lists and offers, as it stands, which [`WorkspaceUpdate::Snapshot`] carries. Threads and projects come
-/// in increasing order of id. The first of `agents` is the one a start naming none uses; `choosing` names those that
+/// in increasing order of id, and `projects` holds each folder the daemon keeps, its checkouts among them. The first of `agents` is the one a start naming none uses; `choosing` names those that
 /// take the user's choice of what they run on; `remembered` holds, by agent name, the choices remembered for each it
 /// remembers anything of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,11 +510,11 @@ pub struct UncommittedCounts {
     pub untracked: u64,
 }
 
-/// No two projects of a daemon have one folder.
+/// A folder a daemon keeps, as a project or as a checkout. No two of a daemon have one folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
-    /// At first the last name in its folder's path.
+    /// At first the last name in its folder's path, which is all a checkout's ever is.
     pub title: String,
     /// Absolute, on the daemon's machine, with every link resolved.
     pub folder: String,
@@ -530,6 +530,12 @@ pub struct Project {
     /// In the order the user put them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ProjectAction>,
+    /// The folder is a checkout: a place the work of a project runs, whose one record another machine keeps. It
+    /// carries nothing of that project, so it has no defaults and no actions, and its daemon refuses to set them or
+    /// its title. It is listed among the projects so that a client or daemon of before checkouts still finds the
+    /// folder and the threads in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkout: bool,
 }
 
 /// A command the user keeps with a project, run in a thread's folder. As T3 Code's project scripts, of which Lithium so

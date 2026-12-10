@@ -384,7 +384,8 @@ pub struct ResizeTerminal {
 
 /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with its
 /// parents, and a path to anything but a folder is refused. A folder a project has already, links resolved, adds
-/// nothing. Answered with the id of the new project or the one that has the folder.
+/// nothing. Answered with the id of the new project or the one that has the folder. A worker, which has no projects,
+/// keeps the folder as a checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddProject {
     pub folder: String,
@@ -400,7 +401,7 @@ pub struct Browse {
     pub from: Option<String>,
 }
 
-/// `title` is trimmed and must not be empty.
+/// `title` is trimmed and must not be empty. Refused for a checkout, which has no name of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenameProject {
     pub project: ProjectId,
@@ -434,14 +435,14 @@ pub struct Linear {
     pub ask: LinearAsk,
 }
 
-/// Overrides, for the project's new threads, the daemon's defaults and what it remembers.
+/// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Refused for a checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetProjectDefaults {
     pub project: ProjectId,
     pub defaults: Defaults,
 }
 
-/// In place of the project's actions.
+/// In place of the project's actions. Refused for a checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetProjectActions {
     pub project: ProjectId,

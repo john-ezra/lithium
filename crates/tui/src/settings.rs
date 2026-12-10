@@ -81,7 +81,7 @@ impl Section {
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
             Section::ScheduledTasks => "Prompts that run on a schedule",
-            Section::Projects => "Defaults and setup command of each project",
+            Section::Projects => "Each project's defaults, setup, and checkouts",
             Section::SourceControl => "Linear",
             Section::Environments => "Machines linked with this one",
             Section::Archive => "Archived threads",
@@ -202,8 +202,22 @@ pub struct SettingsValues {
     pub accounts: Vec<Account>,
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
-    /// Each with its name as the list shows it.
-    pub projects: Vec<(ProjectAt, String, Project)>,
+    pub projects: Vec<ProjectHeld>,
+}
+
+/// A project as its settings show it: once, by its home, with its checkouts beside it.
+pub struct ProjectHeld {
+    /// As the list names it.
+    pub name: String,
+    /// `None` for checkouts with no project to be seen, which have nothing to set.
+    pub home: Option<(ProjectAt, Project)>,
+    pub checkouts: Vec<CheckoutHeld>,
+}
+
+pub struct CheckoutHeld {
+    pub at: ProjectAt,
+    pub machine: String,
+    pub folder: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,15 +538,20 @@ impl Settings {
                 if held.projects.is_empty() {
                     lines.push(Line::Said("No projects yet.".to_owned()));
                 }
-                for (at, name, project) in &held.projects {
+                for ProjectHeld { name, home, checkouts } in &held.projects {
                     lines.push(Line::Heading(name.clone()));
-                    let starts_on = starts_on(app, held, at.machine, &project.defaults);
-                    lines.push(choice(Act::Project(*at), "New threads", starts_on, false));
-                    let setup =
-                        project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
-                    lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
-                    let removes = "Deletes its entry and its threads, not its files".to_owned();
-                    lines.push(choice(Act::Remove(*at), "Remove project", removes, false));
+                    if let Some((at, project)) = home {
+                        let starts_on = starts_on(app, held, at.machine, &project.defaults);
+                        lines.push(choice(Act::Project(*at), "New threads", starts_on, false));
+                        let setup =
+                            project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
+                        lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
+                        let removes = "Deletes its entry and its threads, not its files".to_owned();
+                        lines.push(choice(Act::Remove(*at), "Remove project", removes, false));
+                    }
+                    lines.extend(checkouts.iter().map(|CheckoutHeld { at, machine, folder }| {
+                        choice(Act::Remove(*at), &format!("Checkout on {machine}"), folder.clone(), false)
+                    }));
                 }
             }
             // Sections shown in a view apart never open here.

@@ -966,7 +966,7 @@ pub(crate) fn project(folder: &str) -> Project {
     let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
     let defaults = Default::default();
     let (id, folder, actions) = (project_of(folder), folder.to_owned(), Vec::new());
-    Project { id, title, folder, added: None, active: None, defaults, actions }
+    Project { id, title, folder, added: None, active: None, defaults, actions, checkout: false }
 }
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
