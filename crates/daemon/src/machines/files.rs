@@ -162,13 +162,6 @@ struct Reached {
     key: PublicKey,
     #[serde(default)]
     off: bool,
-    /// Absent where it was kept before agent links were, which reads as on, so that agents keep what they could do.
-    #[serde(default = "kept_before")]
-    agent_link: bool,
-}
-
-fn kept_before() -> bool {
-    true
 }
 
 /// Read only from `allowed.json`, which a Lithium from before the group kept.
@@ -195,11 +188,11 @@ fn read_before(directory: &Path) -> io::Result<Vec<StoredMember>> {
     for reached in reached {
         let also = allowed.iter().position(|allowed| allowed.key == reached.key).map(|at| allowed.remove(at));
         let last_connected = also.and_then(|allowed| allowed.last_connected);
-        let local = Local { name: reached.name, off: reached.off, agent_link: reached.agent_link, last_connected };
+        let local = Local { name: reached.name, off: reached.off, last_connected };
         roster.keep_before(reached.key, reached.addresses, local);
     }
     for allowed in allowed {
-        let local = Local { name: allowed.name, off: false, agent_link: false, last_connected: allowed.last_connected };
+        let local = Local { name: allowed.name, off: false, last_connected: allowed.last_connected };
         roster.keep_before(allowed.key, Vec::new(), local);
     }
     Ok(roster.into_kept())

@@ -28,7 +28,7 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
   - says a worktree thread starts from the commit the project's folder is at, in place of T3 Code's sentences on choosing its base, which Lithium's `thread_launch` cannot;
   - leaves out `t3_thread_organize`, `t3_thread_handoff`, `t3_environment_link`, `request_secret` and its sudo steps, `t3_mcp_server_update`, and mentioning a thread by its `link`, none of which Lithium has;
   - says which of Lithium's tools take a linked machine's `environmentId`, where T3 Code's all do;
-  - says an unlinked machine is paired with `lithium pair` and its agent link turned on from the machines page, in place of linking it from the chat or in T3 Code's settings.
+  - says an unlinked machine is paired with `lithium pair`, in place of linking it from the chat or in T3 Code's settings.
 - The third section, on visuals and preview, is left out: Lithium has none of its tools.
 - The `<runtime_info>` line names no model to Antigravity, where T3 Code's names the one the session runs on: the session's prompt is set as the session opens, and the user may change the model after.
 - Of what T3 Code tells Agent Client Protocol agents alone, in the block it puts around the user's message, none is kept:

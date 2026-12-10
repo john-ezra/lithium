@@ -5,7 +5,7 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use lithium_protocol::machines::{AgentLinksState, MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
+use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     Attachment, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project, RemoteChild, RuntimeMode, Selection,
@@ -581,17 +581,6 @@ async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Proje
 }
 
 async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
-    let reached = paired_with(path, far, listen).await;
-    let turned = Client::ask_machines(&path.0, &agent_link(true)).await;
-    assert!(matches!(turned, MachinesAnswer::AgentLinks { .. }), "{turned:?}");
-    reached
-}
-
-fn agent_link(on: bool) -> MachinesRequest {
-    MachinesRequest::SetAgentLink { from: None, to: Some("Mac mini".to_owned()), on }
-}
-
-async fn paired_with(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
     client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
     let allow = MachinesRequest::Allow { name: "Framework".to_owned() };
@@ -618,79 +607,11 @@ async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
     .await
 }
 
+/// The kinds of two machines alone decide where an agent works: a machine that waited on something switched on would
+/// take none of the work it is in the group for, and an agent that reached out of a worker or into a controller would
+/// work where the user set that none does.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_which_any_member_can_turn() {
-    let (here, far, third) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
-    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    // The machine whose agents work listens too, so that the third can dial it, as it can the far one.
-    let (agents_here, _claude) = agents(&here, Duration::from_millis(5));
-    client::start_daemon_listening(&here, agents_here, loopback);
-    client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
-    let (code, far_at) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, code };
-    assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
-    client::start_daemon(&third, agents(&third, Duration::from_millis(5)).0);
-    let (code, here_at) = code_from(&here, "Desk").await;
-    let pair = MachinesRequest::Pair { name: "Framework".to_owned(), address: here_at, code };
-    assert_eq!(Client::ask_machines(&third.0, &pair).await, MachinesAnswer::Done);
-    let names = async |path: &SocketPath| match Client::ask_machines(&path.0, &MachinesRequest::List).await {
-        MachinesAnswer::Machines { members, .. } => members.into_iter().map(|member| member.name).collect::<Vec<_>>(),
-        other => panic!("no list: {other:?}"),
-    };
-    until("learned of the far machine from the group", async || (names(&third).await.len() == 2).then_some(())).await;
-    let mut there = Client::join(&far.0).await;
-    let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
-    let (_client, _thread) = sent(&here.0, HOLD).await;
-    let mut bridge = Bridged::start(&server(&here).await);
-    bridge.initialize().await;
-    let target = json!({"environmentId": "Mac mini", "projectId": project.0, "agent": "test"});
-    let task = json!({"task": "Say hello.", "target": target});
-    let call = json!({"name": "environment_links", "arguments": {}});
-    let listed = |answer: Value| {
-        let links = answer["result"]["structuredContent"]["links"].as_array().cloned().unwrap_or_default();
-        links.iter().map(|link| link["environmentId"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
-    };
-    // The third knows the far machine by the name the machine whose agents work gave it.
-    let turn =
-        |on| MachinesRequest::SetAgentLink { from: Some("Framework".to_owned()), to: Some("Mac mini".to_owned()), on };
-    let held = async || {
-        let asked = MachinesRequest::AgentLinks { machine: Some("Framework".to_owned()) };
-        let row = match Client::ask_machines(&third.0, &asked).await {
-            MachinesAnswer::AgentLinks(row) => row,
-            other => panic!("no agent links: {other:?}"),
-        };
-        let AgentLinksState::Known { links } = row.held else { panic!("not known: {row:?}") };
-        let said = |to: Option<&str>| links.iter().find(|link| link.to.as_deref() == to).map(|link| link.on);
-        let kept = match Client::ask_machines(&here.0, &MachinesRequest::List).await {
-            MachinesAnswer::Machines { members, .. } => members,
-            other => panic!("no list: {other:?}"),
-        };
-        let keeps = |name: &str| kept.iter().find(|member| member.name == name).map(|member| member.agent_link);
-        ((said(Some("Mac mini")), said(None)), (keeps("Mac mini"), keeps("Desk")))
-    };
-
-    let unlinked = (listed(bridge.ask("tools/call", call.clone()).await), bridge.delegate(task.clone()).await);
-    let turned_on = Client::ask_machines(&third.0, &turn(true)).await;
-    let linked = (listed(bridge.ask("tools/call", call.clone()).await), bridge.delegate(task.clone()).await);
-    let on = held().await;
-    let turned_off = Client::ask_machines(&third.0, &turn(false)).await;
-    let refused = bridge.delegate(task).await;
-    let off = held().await;
-
-    assert_eq!((unlinked.0, &unlinked.1["isError"]), (Vec::<String>::new(), &json!(true)), "{}", unlinked.1);
-    assert!(matches!(turned_on, MachinesAnswer::AgentLinks { .. }), "{turned_on:?}");
-    assert_eq!((linked.0, &linked.1["isError"]), (vec!["Mac mini".to_owned()], &json!(false)), "{}", linked.1);
-    assert_eq!(on, ((Some(true), Some(false)), (Some(true), Some(false))));
-    assert!(matches!(turned_off, MachinesAnswer::AgentLinks { .. }), "{turned_off:?}");
-    assert_eq!(refused["isError"], true, "{refused}");
-    assert_eq!(off, ((Some(false), Some(false)), (Some(false), Some(false))));
-}
-
-/// A worker's kind alone decides who works where: one that waited on a switch would take none of the work it is set
-/// up for, and one whose agents still reached a machine they were once let work on would send work from a machine set
-/// to send none.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_agent_works_on_a_worker_with_no_agent_link_on_and_a_workers_own_agent_is_refused_another_machine() {
+async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_of_a_worker_and_into_a_controller() {
     let (here, far) = (SocketPath::new(), SocketPath::new());
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
     // Both listen, so that the worker's agent is refused by its kind and not for want of somewhere to dial.
@@ -717,24 +638,32 @@ async fn an_agent_works_on_a_worker_with_no_agent_link_on_and_a_workers_own_agen
     let (_client_there, _thread_there) = sent(&far.0, HOLD).await;
     let mut from_far = Bridged::start(&server(&far).await);
     from_far.initialize().await;
-    // The far machine's own switch is on and stays on, so that only its kind keeps its agents in.
-    let out = MachinesRequest::SetAgentLink { from: None, to: Some("Framework".to_owned()), on: true };
-    let turned = Client::ask_machines(&far.0, &out).await;
-    assert!(matches!(turned, MachinesAnswer::AgentLinks { .. }), "{turned:?}");
+    let made = async |kind| {
+        let made = MachinesRequest::SetKind { machine: Some("Mac mini".to_owned()), kind };
+        Client::ask_machines(&here.0, &made).await
+    };
+    let is = |kind| MachinesAnswer::Kind { machine: Some("Mac mini".to_owned()), kind };
+
+    // The far machine dials this one once it has heard where this one listens.
     let sent_out = until("the far machine's agent worked here while it was both", async || {
         Some(from_far.delegate(task("Framework", project_here)).await).filter(|answer| answer["isError"] == false)
     })
     .await;
+    let into_both = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
+    let worker = made(MachineKind::Worker).await;
+    let into_worker = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
+    let out_of_worker = (offered(&mut from_far).await, from_far.delegate(task("Framework", project_here)).await);
+    let controller = made(MachineKind::Controller).await;
+    let into_controller = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
 
-    let made = MachinesRequest::SetKind { machine: Some("Mac mini".to_owned()), kind: MachineKind::Worker };
-    let kind = Client::ask_machines(&here.0, &made).await;
-    let taken = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
-    let kept_in = (offered(&mut from_far).await, from_far.delegate(task("Framework", project_here)).await);
-
+    let (there, nowhere) = (vec!["Mac mini".to_owned()], Vec::<String>::new());
     assert_eq!(sent_out["isError"], false, "{sent_out}");
-    assert_eq!(kind, MachinesAnswer::Kind { machine: Some("Mac mini".to_owned()), kind: MachineKind::Worker });
-    assert_eq!((taken.0, &taken.1["isError"]), (vec!["Mac mini".to_owned()], &json!(false)), "{}", taken.1);
-    assert_eq!((kept_in.0, &kept_in.1["isError"]), (Vec::<String>::new(), &json!(true)), "{}", kept_in.1);
+    assert_eq!((&into_both.0, &into_both.1["isError"]), (&there, &json!(false)), "{}", into_both.1);
+    assert_eq!(worker, is(MachineKind::Worker));
+    assert_eq!((&into_worker.0, &into_worker.1["isError"]), (&there, &json!(false)), "{}", into_worker.1);
+    assert_eq!((&out_of_worker.0, &out_of_worker.1["isError"]), (&nowhere, &json!(true)), "{}", out_of_worker.1);
+    assert_eq!(controller, is(MachineKind::Controller));
+    assert_eq!((&into_controller.0, &into_controller.1["isError"]), (&nowhere, &json!(true)), "{}", into_controller.1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

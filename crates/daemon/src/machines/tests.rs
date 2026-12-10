@@ -85,7 +85,6 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
         addresses,
         kind: MachineKind::Both,
         off: false,
-        agent_link: false,
         connected: false,
         last_connected: None,
     }
@@ -111,7 +110,7 @@ async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
 }
 
 #[tokio::test]
-async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_switches_and_agent_links_kept() {
+async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_and_switches_kept() {
     let daemon = Daemon::new();
     let directory = &daemon.machines.directory;
     let (mini, desk, laptop) = ("07".repeat(32), "08".repeat(32), "09".repeat(32));
@@ -125,17 +124,11 @@ async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_switches_an
     std::fs::write(directory.join(files::ALLOWED), &allowed).unwrap();
 
     let members = daemon.list().await;
-    let off = MachinesRequest::SetAgentLink { from: None, to: Some("hs420".to_owned()), on: false };
-    let turned = said_of(&daemon.machines, off).await;
-    assert!(matches!(turned, MachinesAnswer::AgentLinks { .. }), "{turned:?}");
-    let kept = daemon.list().await;
 
     let at = |address: &str| address.parse::<SocketAddr>().unwrap();
     let mini = Member { off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
-    let desk =
-        Member { agent_link: true, last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
-    assert_eq!(members, [mini.clone(), desk.clone(), member("Framework", &[])]);
-    assert_eq!(kept, [mini, Member { agent_link: false, ..desk }, member("Framework", &[])]);
+    let desk = Member { last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
+    assert_eq!(members, [mini, desk, member("Framework", &[])]);
     let read = |name| std::fs::read_to_string(directory.join(name)).unwrap();
     assert_eq!((read(files::REACHES), read(files::ALLOWED)), (reaches, allowed));
 }

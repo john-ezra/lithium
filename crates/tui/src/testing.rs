@@ -652,13 +652,7 @@ impl Transport for Sent {
 
     fn reconnected(&mut self, _: Machine) {}
 
-    fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
-        ASKED.with_borrow_mut(|all| all.push((request, asked)));
-    }
-}
-
-pub(crate) fn machines_asked() -> Vec<(u64, MachinesRequest)> {
-    ASKED.with_borrow_mut(std::mem::take)
+    fn ask_machines(&mut self, _: u64, _: MachinesRequest) {}
 }
 
 /// The next item of the stream the request sent under `stream` opened, numbered one more than the last a test sent of
@@ -698,7 +692,6 @@ thread_local! {
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, RequestId)>> = const { RefCell::new(Vec::new()) };
     static FOLLOWINGS: RefCell<Vec<RequestId>> = const { RefCell::new(Vec::new()) };
     /// Of each stream a test sent items of, the number of the last. Kept as another app is built, as no two apps have a

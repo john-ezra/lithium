@@ -24,20 +24,10 @@ use tokio::task::JoinSet;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
     /// The target takes it, answering with its own.
-    Roster {
-        members: Vec<Entry>,
-    },
-    AgentLinks,
-    /// Where the target holds that member; answered with its agent links then.
-    SetAgentLink {
-        to: PublicKey,
-        on: bool,
-    },
+    Roster { members: Vec<Entry> },
     /// The target's own, where the caller is a member. Answered with the target's roster once set or refused, which
     /// says its kind as it then stands.
-    SetKind {
-        kind: MachineKind,
-    },
+    SetKind { kind: MachineKind },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,18 +36,8 @@ pub(super) enum Answer {
     Roster {
         members: Vec<Entry>,
     },
-    AgentLinks {
-        links: Vec<KeptLink>,
-    },
     /// The answer to a request of a `type` this daemon does not know.
     Unknown,
-}
-
-/// Whether the agents of the machine that keeps it may start work on the member whose key is `to`.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct KeptLink {
-    pub to: PublicKey,
-    pub on: bool,
 }
 
 pub(super) enum ExchangeFailure {
@@ -260,16 +240,12 @@ impl Machines {
                     return;
                 }
                 Some(Request::Roster { members }) => {
-                    self.answer_roster(caller, members).map(|members| Some(Answer::Roster { members }))
+                    self.answer_roster(caller, members).map(|members| Answer::Roster { members })
                 }
-                Some(Request::AgentLinks) => self.answer_agent_links(caller, None),
-                Some(Request::SetAgentLink { to, on }) => self.answer_agent_links(caller, Some((to, on))),
-                None => Ok(Some(Answer::Unknown)),
+                None => Ok(Answer::Unknown),
             };
             let answer = match answered {
-                Ok(Some(answer)) => answer,
-                // Asked by a machine removed, which is told nothing of agent links.
-                Ok(None) => return,
+                Ok(answer) => answer,
                 Err(error) => {
                     eprintln!("lithiumd: cannot keep what another member of the group sent: {error}");
                     return;

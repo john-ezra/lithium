@@ -77,20 +77,6 @@ impl Daemons {
         self.ask_group(MachinesRequest::Switch { name, on })
     }
 
-    /// `None` is this machine. A member is asked once, now, where it is switched on here and can be dialed. Refused
-    /// where `machine` names no member.
-    pub fn read_agent_links(&self, machine: Option<String>) -> Ticket {
-        self.ask_group(MachinesRequest::AgentLinks { machine })
-    }
-
-    /// `None` is this machine. Kept by `from`, which a member is asked once to set. Off, the agents of `from` are not
-    /// offered `to` and are refused work there, while a task already delegated there goes on to its end. Answered with
-    /// the links of `from` as they then stand, which for a member that did not answer cannot say whether it set the
-    /// link; or refused where either names no member, the two are one machine, or `from` holds no member `to`.
-    pub fn set_agent_link(&self, from: Option<String>, to: Option<String>, on: bool) -> Ticket {
-        self.ask_group(MachinesRequest::SetAgentLink { from, to, on })
-    }
-
     /// Refused where the code is used, revoked, run out, or unknown.
     pub fn revoke_pairing_code(&self, code: u64) -> Ticket {
         self.ask_group(MachinesRequest::Revoke { code })
@@ -159,14 +145,6 @@ impl Link {
 
     pub async fn switch_machine(&mut self, name: String, on: bool) -> Response {
         self.ask_group(MachinesRequest::Switch { name, on }).await
-    }
-
-    pub async fn read_agent_links(&mut self, machine: Option<String>) -> Response {
-        self.ask_group(MachinesRequest::AgentLinks { machine }).await
-    }
-
-    pub async fn set_agent_link(&mut self, from: Option<String>, to: Option<String>, on: bool) -> Response {
-        self.ask_group(MachinesRequest::SetAgentLink { from, to, on }).await
     }
 
     pub async fn revoke_pairing_code(&mut self, code: u64) -> Response {

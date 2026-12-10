@@ -2,10 +2,7 @@
 //! app may name is decided in one place; the daemons' requests, messages, events, framing, and version are not among
 //! it, nor what only finds the daemon on this machine.
 
-pub use lithium_protocol::machines::{
-    AgentLink, AgentLinksState, MachineAgentLinks, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice,
-    UnknownLinksReason, UnusedCode,
-};
+pub use lithium_protocol::machines::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 pub use lithium_protocol::{
     Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,

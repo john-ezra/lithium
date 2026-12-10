@@ -4,10 +4,8 @@
 //!
 //! Membership runs both ways: every member reaches and allows every other, on the word of the member that added it.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
-//! daemons only keys cross. Whether a member is switched off, and this machine's agent link to it, are kept by this
-//! daemon alone and copied to no other machine. A new member's agent link starts off, so that no agent here works on a
-//! machine the user has not let it, and is in force only where [`LinkRule`] leaves it to the switch. A machine's
-//! [`MachineKind`] is its own to write, and every member is told it with the group.
+//! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
+//! machine. A machine's [`MachineKind`] is its own to write, and every member is told it with the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -37,7 +35,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 9;
+pub const MACHINES_VERSION: u32 = 10;
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,15 +103,6 @@ pub enum MachinesRequest {
     /// each of which ends here as cancelled, and every link to it ends. Answered with [`MachinesAnswer::Switched`]
     /// within seconds, whether or not the machine answers.
     Switch { name: String, on: bool },
-    /// `None` is this machine. A member is asked once, now, where it is switched on here and can be dialed. Answered
-    /// with [`MachinesAnswer::AgentLinks`], or with [`MachinesAnswer::Refused`] where `machine` names no member.
-    AgentLinks { machine: Option<String> },
-    /// `None` is this machine. Kept by `from`, which a member is asked once to set. Off, the agents of `from` are not
-    /// offered `to` and are refused work there, while a task already delegated there goes on to its end. Answered with
-    /// the row of `from` as it then stands, which for a member that did not answer cannot say whether it set the link;
-    /// or with [`MachinesAnswer::Refused`] where either names no member, the two are one machine, `from` holds no
-    /// member `to`, or the two machines' kinds decide the link, as [`LinkRule`] has it.
-    SetAgentLink { from: Option<String>, to: Option<String>, on: bool },
     /// Answered with [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the code is used, revoked, run
     /// out, or unknown.
     Revoke { code: u64 },
@@ -162,7 +151,6 @@ pub enum MachinesAnswer {
         machine: Option<String>,
         kind: MachineKind,
     },
-    AgentLinks(MachineAgentLinks),
     Done,
     /// In words for the user.
     Refused {
@@ -174,7 +162,8 @@ pub enum MachinesAnswer {
     },
 }
 
-/// What a machine of the group is for.
+/// What a machine of the group is for. The kinds of two machines alone decide whether the agents of one may work on the
+/// other: never out of a worker or into a controller, and always otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineKind {
@@ -192,42 +181,6 @@ pub enum MachineKind {
 impl MachineKind {
     pub fn is_both(&self) -> bool {
         *self == Self::Both
-    }
-
-    /// What this machine's kind and that of `to` make of the agent link from this one to it.
-    pub fn link_to(self, to: Self) -> LinkRule {
-        match (self, to) {
-            (Self::Worker, _) => LinkRule::FromWorker,
-            (_, Self::Controller) => LinkRule::IntoController,
-            (_, Self::Worker) => LinkRule::IntoWorker,
-            (_, Self::Both) => LinkRule::Switch,
-        }
-    }
-}
-
-/// Whether the agents of one machine may work on another: offered it, and let delegate a task there and read a thread
-/// there. Where the two machines' kinds decide it, the switch the first machine keeps for the link stays as it was
-/// last set, is not in force, and cannot be turned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkRule {
-    /// Never: a worker's agents work on no other machine.
-    FromWorker,
-    /// Never: a controller takes no work.
-    IntoController,
-    /// Always: a worker takes the work of every other member's agents.
-    IntoWorker,
-    /// As the machine whose agents ask keeps it, off for a new member.
-    Switch,
-}
-
-impl LinkRule {
-    /// `None` where the link is a switch.
-    pub fn decided(self) -> Option<bool> {
-        match self {
-            Self::FromWorker | Self::IntoController => Some(false),
-            Self::IntoWorker => Some(true),
-            Self::Switch => None,
-        }
     }
 }
 
@@ -253,8 +206,6 @@ pub struct Member {
     /// Here alone: a member still, linked to by nothing of this machine's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// Whether this machine's agents may work there, as [`LinkRule`] has it.
-    pub agent_link: bool,
     /// Whether a link stands now, either way.
     pub connected: bool,
     /// Seconds since the Unix epoch. Kept on this machine alone.
@@ -266,43 +217,6 @@ impl Member {
     pub fn can_be_dialed(&self) -> bool {
         !self.addresses.is_empty()
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MachineAgentLinks {
-    /// `None` is this machine.
-    pub machine: Option<String>,
-    #[serde(flatten)]
-    pub held: AgentLinksState,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "held", rename_all = "snake_case")]
-pub enum AgentLinksState {
-    /// Its link to each of its members that this daemon knows too, this machine first.
-    Known {
-        links: Vec<AgentLink>,
-    },
-    NotKnown {
-        why: UnknownLinksReason,
-    },
-}
-
-/// `to` is a member by this daemon's name for it, or this machine where `None`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentLink {
-    pub to: Option<String>,
-    pub on: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnknownLinksReason {
-    SwitchedOff,
-    CannotBeDialed,
-    NoAnswer,
-    /// It knows no such request, or closed unanswered, as a daemon of an earlier Lithium does.
-    Earlier,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
