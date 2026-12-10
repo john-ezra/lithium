@@ -365,9 +365,9 @@ pub struct AcceptedAnswers {
 }
 
 /// What a daemon lists and offers, as it stands, which [`WorkspaceUpdate::Snapshot`] carries. Threads and projects come
-/// in increasing order of id, and `projects` holds each folder the daemon keeps, its checkouts among them. The first of `agents` is the one a start naming none uses; `choosing` names those that
-/// take the user's choice of what they run on; `remembered` holds, by agent name, the choices remembered for each it
-/// remembers anything of.
+/// in increasing order of id, and `projects` holds each folder the daemon keeps, its checkouts among them. The first
+/// of `agents` is the one a start naming none uses; `choosing` names those that take the user's choice of what they
+/// run on; `remembered` holds, by agent name, the choices remembered for each it remembers anything of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub agents: Vec<String>,
