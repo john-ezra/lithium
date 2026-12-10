@@ -1,6 +1,7 @@
 //! The theme can change while the interface runs, so views read it from [`App::theme`], and code's colors from
 //! [`syntax`], where they draw, and keep no copy of either.
 
+use crate::frame::Room;
 use opentui::prelude::*;
 use opentui::syntax::SyntaxTheme;
 use opentui::term::TerminalPalette;
@@ -329,6 +330,15 @@ fn luminance(color: Color) -> f32 {
         if step <= 0.040_45 { step / 12.92 } else { ((step + 0.055) / 1.055).powf(2.4) }
     };
     0.2126 * light(color.r) + 0.7152 * light(color.g) + 0.0722 * light(color.b)
+}
+
+/// The colors of a view in a room painted in the surface's color: what the page sets apart in that color is set apart
+/// from the room by the next step.
+pub fn in_room(theme: Theme, room: &Room) -> Theme {
+    match room.filled() {
+        true => Theme { surface: mixed(painted(&theme).background, theme.foreground, RAISED), ..theme },
+        false => theme,
+    }
 }
 
 pub fn mixed(from: Color, to: Color, by: f32) -> Color {

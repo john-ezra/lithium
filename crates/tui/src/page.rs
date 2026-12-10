@@ -590,8 +590,14 @@ impl Page {
         let kept = self.readable || matches!(*self.shown, PageContents::New(_));
         let (before, lane) = frame::lane(page, kept);
         self.lane.set(lane, height);
+        // Filled, the lane takes a column more on the left, so that the message box's bar is as far from its edge as
+        // the box's right side is. It is filled only where that leaves a column of the page between it and whatever is
+        // beside the page, which may be filled in the same color.
+        let filled = before > 1;
+        self.lane.fill(filled);
+        let edge = u16::from(filled);
         for view in [&self.find.view, &self.body, &self.foot] {
-            view.margin_edge(Edge::Left, before).width(lane);
+            view.margin_edge(Edge::Left, before - edge).padding_edge(Edge::Left, edge).width(lane + edge);
         }
     }
 
@@ -1170,6 +1176,10 @@ impl Page {
         self.refusal.fg(theme.error);
         self.others.fg(theme.warning);
         self.message_box.apply_theme(&theme, box_edge(&theme, lit));
+        let lane = if self.lane.filled() { theme.surface } else { Color::TRANSPARENT };
+        for view in [&self.find.view, &self.body, &self.foot] {
+            view.bg(lane);
+        }
     }
 
     /// Hears a key offered to one of its layers, acting through its features as each is lent.

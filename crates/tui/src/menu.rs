@@ -4,7 +4,7 @@ use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::slash;
-use crate::theme::{BAR, LEFT, RIGHT};
+use crate::theme::{self, BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{CommandList, FileEntry, Skill};
@@ -415,8 +415,8 @@ impl Menu {
     }
 
     pub fn lay_out(&self, app: &App, rows: u16, above: u16) {
-        let theme = app.theme();
-        dialog::fill(app, &self.view);
+        let theme = theme::in_room(app.theme(), &self.room);
+        dialog::fill(&theme, &self.view);
         self.view.clear();
         self.view.position(Edge::Bottom, above).height(rows + AROUND).visible(rows > 0);
         if rows == 0 {
