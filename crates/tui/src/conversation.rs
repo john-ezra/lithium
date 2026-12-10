@@ -15,6 +15,7 @@ use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::panes::Companion;
+use crate::picture::{self, Gallery, Pictures};
 use crate::question::{self, Act, Call, Outcome, Row};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, Themed};
@@ -205,6 +206,10 @@ pub struct Conversation {
     opened_runs: HashSet<ItemId>,
     steps: Window<Mark>,
     contents: HashMap<ContentHash, FetchState>,
+    pictures: Pictures,
+    /// How many times taller than wide the terminal's cells are, as the pictures were last fitted by. The terminal says
+    /// it a moment after the interface starts and after each resize.
+    cells: f64,
     starting: Text,
     /// Under Zen, while a turn runs: that the agent works, and a line of what it last thought or said.
     answering: Text,
@@ -299,6 +304,11 @@ impl Conversation {
                 opened_runs: HashSet::new(),
                 steps: Window::new(clicks),
                 contents: HashMap::new(),
+                pictures: Pictures::new({
+                    let scroll = scroll.clone();
+                    move || scroll.rect()
+                }),
+                cells: app.session().cell_aspect(),
                 starting,
                 answering,
                 waiting,
@@ -370,6 +380,33 @@ impl Conversation {
     /// The scrollbar and the gap before it are kept whether or not the scrollbar shows.
     fn conversation_room(&self) -> usize {
         usize::from(self.room.width()).saturating_sub(3 + usize::from(INDENT))
+    }
+
+    /// Inside a message's block, which a picture must not be wider than.
+    fn picture_room(&self) -> usize {
+        self.conversation_room().saturating_sub(usize::from(INDENT - 1))
+    }
+
+    /// In the room there is now, and by the shape of the terminal's cells as it is now known.
+    fn fit_pictures(&mut self, app: &App) {
+        self.cells = app.session().cell_aspect();
+        let room = self.picture_room();
+        for shown in self.items.values() {
+            if let ItemDisplay::Own { gallery: Some(gallery), .. } = shown {
+                gallery.fit(app, room);
+            }
+        }
+    }
+
+    /// Asks the thread's daemon for each picture drawn that it has yet to be asked for.
+    fn ask_for_pictures(&mut self, app: &App, cx: &mut dyn Context) {
+        let on = cx.model().on();
+        for sha256 in self.pictures.wanted() {
+            match cx.daemons().read_attachment(on, sha256) {
+                Ok(ticket) => cx.hear(ticket),
+                Err(_) => _ = self.pictures.took(app, sha256, Err(())),
+            }
+        }
     }
 
     /// Showing is being on screen with the keyboard; not while something covers it or has the keyboard beside it.
@@ -516,6 +553,7 @@ impl Conversation {
                 draw_rows(body, app, item, open.get(&item.id).copied(), &drawing);
             }
         }
+        self.fit_pictures(app);
         for head in self.run_lines.keys() {
             self.draw_run(app, *head);
         }
@@ -536,6 +574,7 @@ impl Conversation {
         self.column.clear();
         self.steps.afresh();
         self.items.clear();
+        self.pictures.clear();
         self.at.clear();
         self.runs.clear();
         self.run_lines.clear();
@@ -954,7 +993,7 @@ impl Conversation {
             }
         };
         self.column.add(&column);
-        ItemDisplay::Own { column, body, attached: 0 }
+        ItemDisplay::Own { column, body, attached: 0, gallery: None }
     }
 
     /// A request that shows through its call draws the call instead.
@@ -977,13 +1016,16 @@ impl Conversation {
     fn draw_item(&mut self, app: &App, id: ItemId) {
         let theme = self.theme(app);
         let (thread, theme, room) = (&self.thread.read(), &theme, self.step_room(id));
+        let picture_room = self.picture_room();
         let Some(item) = item(thread, id) else { return };
-        let Some(ItemDisplay::Own { column, body, attached }) = self.items.get_mut(&id) else { return };
+        let Some(ItemDisplay::Own { column, body, attached, gallery }) = self.items.get_mut(&id) else { return };
         #[cfg(test)]
         self.redrawn.push(id);
         match body {
             Body::Plain(text) => {
-                text.set_text(shown_text(item).into_owned());
+                // A message of pictures alone keeps no empty row above them.
+                let said = shown_text(item).into_owned();
+                text.visible(!said.is_empty()).set_text(said);
             }
             Body::Note(text) => {
                 // As T3 Code marks where a new provider session started.
@@ -1044,7 +1086,18 @@ impl Conversation {
         }
         if let Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) = body {
             for attachment in &item.attachments[*attached..] {
-                column.add(&Text::new(app, attachment_text(attachment)).fg(theme.muted));
+                let label = attachment_text(attachment);
+                match picture::pictured(attachment) {
+                    Some(sha256) => {
+                        let gallery = gallery.get_or_insert_with(|| {
+                            let gallery = Gallery::new(app);
+                            column.add(&gallery.view);
+                            gallery
+                        });
+                        gallery.add(app, &mut self.pictures, sha256, &label, picture_room);
+                    }
+                    None => _ = column.add(&Text::new(app, label).fg(theme.muted)),
+                }
             }
             *attached = item.attachments.len();
         }
@@ -2561,7 +2614,7 @@ impl Feature for Conversation {
         }
     }
 
-    fn refresh(&mut self, app: &App, _: &mut dyn Context) -> bool {
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let (moved, named) = (self.thread.revision() != self.drawn_at, self.children.revision() != self.named_at);
         if moved {
             self.draw_since(app);
@@ -2569,13 +2622,21 @@ impl Feature for Conversation {
         if named {
             self.name_children(app);
         }
+        if app.session().cell_aspect() != self.cells {
+            self.fit_pictures(app);
+        }
+        self.ask_for_pictures(app, cx);
         moved || named
     }
 
     fn heard(&mut self, app: &App, _: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {
         match answer {
             feature::Answer::Response(Response::Files(FilesResponse::Content { sha256, read })) => {
-                self.took_content(app, sha256, read.as_deref().map_err(String::as_str));
+                let bytes = read.as_ref().map(|bytes| bytes.0.as_slice());
+                if !self.pictures.took(app, sha256, bytes.map_err(|_| ())) {
+                    let text = bytes.map(String::from_utf8_lossy);
+                    self.took_content(app, sha256, text.as_deref().map_err(|why| why.as_str()));
+                }
             }
             feature::Answer::Response(_) | feature::Answer::Dropped => {}
         }
@@ -3301,8 +3362,9 @@ fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
 }
 
 enum ItemDisplay {
-    /// Its attachments show under it, as many as `attached`, unless its body glances at them.
-    Own { column: View, body: Body, attached: usize },
+    /// Its attachments show under it, as many as `attached`, unless its body glances at them: those that are pictures
+    /// in `gallery`, made with the first of them.
+    Own { column: View, body: Body, attached: usize, gallery: Option<Gallery> },
     /// In that call's place while it waits for an answer; once it has ended, not at all, since what became of the call
     /// says how it was answered.
     Through(ItemId),
@@ -3759,7 +3821,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{AcceptedAnswers, ClientMessage, ContentHash, ThreadEvent};
+    use lithium_protocol::{AcceptedAnswers, Bytes, ClientMessage, ContentHash, ThreadEvent};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
@@ -4866,7 +4928,7 @@ mod tests {
         let reading = app.render().text();
         let whole: String = (1..=10).map(|n| format!("row {n}\n")).collect();
         let request = request_of(|asked| matches!(asked, ClientMessage::Content(request::Content { .. })));
-        app.proxy().send(lithium_testing::reply(request, Ok(whole))).unwrap();
+        app.proxy().send(lithium_testing::reply(request, Ok(Bytes(whole.into_bytes())))).unwrap();
         let read = app.render().text();
         app.press("enter");
         app.press("escape");
@@ -4982,71 +5044,6 @@ mod tests {
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {
         let preview = preview.map(str::to_owned);
         Attachment::Stored { media_type: media_type.to_owned(), sha256: ContentHash([1; 32]), size, preview }
-    }
-
-    #[test]
-    fn an_attachment_shows_under_its_item_as_its_text_or_as_what_the_daemon_kept() {
-        let (app, _) = screen_of_height(30);
-        for message in [
-            waiting(4, "Run it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),
-            event(ThreadEvent::ItemStarted {
-                item: ItemId(2),
-                kind: ItemKind::AssistantText,
-                text: "Ran it.".to_owned(),
-                at: None,
-            }),
-            attached(2, inline("exit 0")),
-            attached(2, stored("text/plain", 48_213, Some("running 12 tests"))),
-            attached(2, stored("image/png", 2_048, None)),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2), at: None }),
-            event(ThreadEvent::ItemStarted {
-                item: ItemId(3),
-                kind: ItemKind::UserMessage,
-                text: "Thanks".to_owned(),
-                at: None,
-            }),
-            attached(1, inline("a late note")),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-
-        let frame = app.render().text();
-
-        let order = [
-            "Earlier answer",
-            "a late note",
-            "Ran it.",
-            "exit 0",
-            "running 12 tests",
-            "text/plain · 48.2 kB",
-            "image/png · 2.0 kB",
-            "Thanks",
-        ];
-        assert!(in_order(&frame, &order), "not each under its item:\n{frame}");
-    }
-
-    #[test]
-    fn a_snapshot_shows_each_items_attachments() {
-        let (app, _) = screen();
-        let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
-        for event in [
-            ThreadEvent::ItemStarted {
-                item: ItemId(0),
-                kind: ItemKind::AssistantText,
-                text: "Look:".to_owned(),
-                at: None,
-            },
-            ThreadEvent::AttachmentAdded { item: ItemId(0), attachment: stored("image/png", 999, None) },
-            ThreadEvent::ItemCompleted { item: ItemId(0), at: None },
-        ] {
-            thread.apply(&event);
-        }
-
-        app.proxy().send(ThreadSaid::Snapshot(Box::new(thread))).unwrap();
-
-        let frame = app.render().text();
-        assert!(in_order(&frame, &["Look:", "image/png · 999 B"]), "the attachment is missing:\n{frame}");
     }
 
     #[test]

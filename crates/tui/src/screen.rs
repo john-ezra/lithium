@@ -32,6 +32,7 @@ use crate::notify::{Notifications, WatchedThread};
 use crate::opener;
 use crate::page::{Around, Asking, Keyed, Page, PageFacts, Part};
 use crate::panes::{Axis, Companion, Pane, PaneDirection, Panes, StoredChild};
+use crate::picture;
 use crate::pull_request::{self, PullRequestId};
 use crate::search::{self, KeysOrigin};
 use crate::settings::{self, Act, SeparatePage};
@@ -241,6 +242,7 @@ pub fn build(
             queued: Vec::new(),
             removal_asked: false,
             turn: 0,
+            cells: app.session().cell_aspect(),
         })
     });
     // So that the page the screen starts on is the first that back can go to.
@@ -356,6 +358,10 @@ pub fn build(
             screen.marks.page(cx.app());
             screen.marks.panes(cx.app());
         }
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, picture::Wanted: &picture::Wanted| screen.borrow_mut().marks.refresh(cx.app())
     });
     app.on_message({
         let screen = screen.clone();
@@ -643,6 +649,9 @@ struct Screen {
     removal_asked: bool,
     /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
+    /// How many times taller than wide the terminal's cells were when the views last caught up, each fitting its
+    /// pictures by it.
+    cells: f64,
     /// For what a widget made after the screen tells it, as a side chat's message box tells what is typed.
     this: Weak<RefCell<Screen>>,
     marks: Marks,
@@ -1749,6 +1758,7 @@ impl Screen {
 
     /// Each view draws again what moved of what it draws from.
     fn views_catch_up(&mut self, app: &App) {
+        self.cells = app.session().cell_aspect();
         self.show_children(app);
         self.show_drafts(app);
         for instance in self.instances() {
@@ -2171,6 +2181,11 @@ impl Screen {
         }
         if self.details.spins() && self.page_shows() && self.say_details(app) != self.detailed.get() {
             self.marks.page(app);
+        }
+        // The terminal says how large its cells are a moment after the interface starts and after each resize, and
+        // OpenTUI tells nobody that it has.
+        if app.session().cell_aspect() != self.cells {
+            self.marks.refresh(app);
         }
     }
 

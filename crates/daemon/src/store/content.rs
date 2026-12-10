@@ -106,7 +106,19 @@ impl Content {
 
     /// Blocks on the disk.
     pub(super) fn read(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
-        std::fs::read(self.directory.join(hash.to_string()))
+        let name = hash.to_string();
+        match std::fs::read(self.directory.join(&name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            read => return read,
+        }
+        // A file the user attached keeps its name's extension, which the hash alone does not say.
+        for entry in std::fs::read_dir(&self.directory)? {
+            let path = entry?.path();
+            if path.file_stem().and_then(|stem| stem.to_str()) == Some(&name) {
+                return std::fs::read(path);
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
     }
 
     /// Blocks on the disk.
