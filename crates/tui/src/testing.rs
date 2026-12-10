@@ -788,7 +788,7 @@ pub(crate) fn mark(app: &TestApp, name: &str) {
 }
 
 pub(crate) fn dropped() -> Disconnected {
-    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }
+    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true, untried: false }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> ThreadSaid {

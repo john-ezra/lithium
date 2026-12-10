@@ -2847,14 +2847,14 @@ impl List {
 
     /// A folder just added whose repository another machine keeps as a project is made a checkout of that project,
     /// not a second project, once every machine that is reachable has listed its projects and said which repository
-    /// each is of. Until then nothing says whether another keeps it.
+    /// each is of. Until then nothing says whether another keeps it. A machine is waited for too while no attempt to
+    /// reach it has ended, as none has while the interface starts, since it may be the one that keeps the project.
     fn settle_added(&mut self, app: &App, cx: &mut dyn Context) {
         let Some(added) = self.added else { return };
         let (model, list) = (cx.model(), self.copy.read());
         let said = |machine: &Machine| list.listed.contains(machine) && !self.grouping.awaits(*machine);
-        if !list.projects.contains_key(&added)
-            || self.machines.all().iter().any(|machine| model.up(*machine) && !said(machine))
-        {
+        let unsaid = |machine: &Machine| model.untried(*machine) || (model.up(*machine) && !said(machine));
+        if !list.projects.contains_key(&added) || self.machines.all().iter().any(unsaid) {
             return;
         }
         self.added = None;
@@ -3170,6 +3170,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
+    use lithium_client::link::Disconnected;
     use lithium_client::machine::Linked;
     use lithium_protocol::request;
     use lithium_protocol::{
@@ -3615,58 +3616,87 @@ mod tests {
     }
 
     /// A second project of a repository that already has a home would show the project twice, each with settings of
-    /// its own. And a project a machine had already must stay one when its folder is added again: made a checkout, its
-    /// name and settings would go out of use with nothing said.
+    /// its own, and with nothing said where that home has yet to be reached, as it is while `lithium <folder>` starts.
+    /// And a project a machine had already must stay one when its folder is added again: made a checkout, its name and
+    /// settings would go out of use with nothing said.
     #[test]
     fn a_folder_added_is_a_checkout_where_another_machine_keeps_its_repository_and_one_had_already_stays_a_project() {
         let (here, there) = ("/home/someone/atlas", "/Users/someone/atlas");
-        let adding = |had: bool| {
-            let (app, machines, sent) =
-                among_linked(100, 34, thread_page(earlier()), vec![Linked::both("mini")], |_| Machine::HERE);
+        let list = |projects: Vec<Project>| WholeList {
+            agents: vec!["test".to_owned()],
+            choosing: Vec::new(),
+            accounts: Vec::new(),
+            remembered: Default::default(),
+            projects,
+            threads: Vec::new(),
+        };
+        let atlas = |folder: &str| Project { title: "Atlas".to_owned(), ..project(folder) };
+        let of_one_repository = |app: &TestApp, mini: Machine| {
+            for (machine, request) in repositories_asked() {
+                let folder = if machine == mini { there } else { here };
+                let repository = Some("github.com/someone/atlas".to_owned());
+                let projects = vec![ProjectRepository { project: project_of(folder), repository }];
+                let said = lithium_testing::reply(request, Ok(projects));
+                app.proxy().send(FromMachine { machine, said }).unwrap();
+            }
+        };
+        let add = |app: &TestApp, on: Machine, folder: &str| {
+            app.type_text(folder);
+            app.press("enter");
+            let listed = WorkspaceUpdate::ProjectListed { project: project(folder) };
+            app.proxy().send(FromMachine { machine: on, said: listed }).unwrap();
+            let added = replying(|asked| matches!(asked, ClientMessage::AddProject(_)), Ok(project_of(folder)));
+            app.proxy().send(FromMachine { machine: on, said: added }).unwrap();
+            settled(app);
+        };
+        let made = |sent: &SentTo| {
+            let made = |(_, sent): &(Machine, ClientMessage)| matches!(sent, ClientMessage::MakeProjectCheckout(_));
+            sent.borrow().iter().filter(|sent| made(sent)).cloned().collect::<Vec<_>>()
+        };
+        let linked = || among_linked(100, 34, thread_page(earlier()), vec![Linked::both("mini")], |_| Machine::HERE);
+        let adding_there = |had: bool| {
+            let (app, machines, sent) = linked();
             let mini = machines.named("mini").unwrap();
-            let list = |projects: Vec<Project>| WholeList {
-                agents: vec!["test".to_owned()],
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-                remembered: Default::default(),
-                projects,
-                threads: Vec::new(),
-            };
-            app.proxy().send(list(vec![Project { title: "Atlas".to_owned(), ..project(here) }])).unwrap();
+            app.proxy().send(list(vec![atlas(here)])).unwrap();
             let far = if had { vec![project(there)] } else { Vec::new() };
             app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
-            let of_one_repository = || {
-                for (machine, request) in repositories_asked() {
-                    let folder = if machine == mini { there } else { here };
-                    let repository = Some("github.com/someone/atlas".to_owned());
-                    let projects = vec![ProjectRepository { project: project_of(folder), repository }];
-                    let said = lithium_testing::reply(request, Ok(projects));
-                    app.proxy().send(FromMachine { machine, said }).unwrap();
-                }
-            };
             settled(&app);
-            of_one_repository();
+            of_one_repository(&app, mini);
             app.press("alt+l");
             app.press("a");
             mark(&app, "mini");
             app.press("enter");
-            app.type_text(there);
-            app.press("enter");
-            let listed = WorkspaceUpdate::ProjectListed { project: project(there) };
-            app.proxy().send(FromMachine { machine: mini, said: listed }).unwrap();
-            let added = replying(|asked| matches!(asked, ClientMessage::AddProject(_)), Ok(project_of(there)));
-            app.proxy().send(FromMachine { machine: mini, said: added }).unwrap();
+            add(&app, mini, there);
+            of_one_repository(&app, mini);
             settled(&app);
-            of_one_repository();
+            (mini, made(&sent))
+        };
+        let adding_here_before_the_home_is_reached = || {
+            let (app, machines, sent) = linked();
+            let mini = machines.named("mini").unwrap();
+            let yet = Disconnected { untried: true, ..dropped() };
+            app.proxy().send(FromMachine { machine: mini, said: yet }).unwrap();
+            app.proxy().send(list(Vec::new())).unwrap();
             settled(&app);
-            let made = |(_, sent): &(Machine, ClientMessage)| matches!(sent, ClientMessage::MakeProjectCheckout(_));
-            let made = sent.borrow().iter().filter(|sent| made(sent)).cloned().collect::<Vec<_>>();
-            (mini, made)
+            app.press("alt+l");
+            app.press("a");
+            add(&app, Machine::HERE, here);
+            of_one_repository(&app, mini);
+            settled(&app);
+            app.proxy().send(FromMachine { machine: mini, said: Reconnected }).unwrap();
+            app.proxy().send(FromMachine { machine: mini, said: list(vec![atlas(there)]) }).unwrap();
+            settled(&app);
+            of_one_repository(&app, mini);
+            settled(&app);
+            made(&sent)
         };
 
-        let (mini, added) = adding(false);
-        let checkout = request::MakeProjectCheckout { project: project_of(there) };
-        assert_eq!(added, [(mini, ClientMessage::MakeProjectCheckout(checkout))]);
-        assert_eq!(adding(true).1, []);
+        let (mini, added) = adding_there(false);
+        let checkout = |folder: &str| {
+            ClientMessage::MakeProjectCheckout(request::MakeProjectCheckout { project: project_of(folder) })
+        };
+        assert_eq!(added, [(mini, checkout(there))]);
+        assert_eq!(adding_there(true).1, []);
+        assert_eq!(adding_here_before_the_home_is_reached(), [(Machine::HERE, checkout(here))]);
     }
 }

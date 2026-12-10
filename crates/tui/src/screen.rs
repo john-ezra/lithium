@@ -5494,7 +5494,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(dropped()).unwrap();
         let reason = "the daemon speaks protocol 99, and this lithium speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false }).unwrap();
+        app.proxy().send(Disconnected { reason, retrying: false, ..dropped() }).unwrap();
         let frame = settled(&app);
 
         assert!(boxed(&frame).contains("Asked as it dropped"), "{frame}");

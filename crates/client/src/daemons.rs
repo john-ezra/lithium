@@ -903,7 +903,8 @@ impl Daemons {
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
-        let disconnected = Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false };
+        let disconnected =
+            Disconnected { reason: format!("this machine no longer reaches {name}"), retrying: false, untried: false };
         let dropped = self.disconnected(machine, disconnected.clone());
         self.list.change(|list| list.forget(machine));
         Gone { machine, disconnected, dropped }
@@ -1617,6 +1618,11 @@ impl Daemons {
 
     pub fn up(&self, machine: Machine) -> bool {
         self.each.get(&machine).is_none_or(|daemon| daemon.down.is_none())
+    }
+
+    /// Whether no attempt to reach the machine has ended yet: it may be reachable, and has had no chance to say so.
+    pub fn untried(&self, machine: Machine) -> bool {
+        self.each.get(&machine).is_some_and(|daemon| daemon.down.as_ref().is_some_and(|down| down.untried))
     }
 
     pub fn down(&self, machine: Machine) -> Option<Disconnected> {
