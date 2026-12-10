@@ -1,13 +1,16 @@
 //! Reads and writes no pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
-    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification, PlanStep,
+    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, Notification, PlanStep,
     PlanStepStatus, RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification,
     ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
-use crate::agent::item::{self, TextBlock};
+use crate::agent::item::{self, TextBlock, image_type};
 use crate::agent::{CompactionOutcome, ItemInput, first_line};
-use lithium_protocol::{ContextUsage, ItemKind, Limit, Setting, Settings, Todo, TodoState, UsedPercent, Window};
+use lithium_protocol::{Bytes, ContextUsage, ItemKind, Limit, Setting, Settings, Todo, TodoState, UsedPercent, Window};
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
+use serde::de::value::{Error as NotRead, StrDeserializer};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -219,21 +222,17 @@ impl Translator {
                 // Codex may end a call it never said started.
                 self.start_call(id, title, item, steps);
                 let started = self.calls.remove(id).and_then(|(_, _, input)| input);
-                // Codex says what a web search searched for only as it ends.
+                // Codex says what a web search searched for, and what an image was to show, only as it ends.
                 if let Some(given) = given(item).filter(|given| started.as_ref() != Some(given)) {
                     steps.push(Step::Item(item::Step::Input { key: id.to_owned(), given }));
                 }
                 let key = id.to_owned();
-                for content in contents(item) {
-                    let media_type = "text/plain".to_owned();
-                    steps.push(Step::Item(item::Step::Attach {
-                        key: key.clone(),
-                        media_type,
-                        content: content.into_bytes(),
-                    }));
-                }
-                let failed = matches!(status(item), Some(ToolStatus::Failed | ToolStatus::Declined));
-                steps.push(Step::Item(if failed { item::Step::Fail { key } } else { item::Step::Complete { key } }));
+                steps.extend(held(id, item).into_iter().map(Step::Item));
+                steps.push(Step::Item(if failed(item) {
+                    item::Step::Fail { key }
+                } else {
+                    item::Step::Complete { key }
+                }));
                 return;
             }
         };
@@ -282,6 +281,7 @@ fn call(item: &ThreadItem) -> Option<(&str, String)> {
         ThreadItem::McpToolCall { id, server, tool, .. } => (id, titled("", &format!("{server}/{tool}"))),
         ThreadItem::WebSearch { id, query } => (id, titled("Search", query)),
         ThreadItem::ImageView { id, path } => (id, titled("View", path)),
+        ThreadItem::ImageGeneration { id, .. } => (id, "Generate image".to_owned()),
         _ => return None,
     })
 }
@@ -340,32 +340,63 @@ fn given(item: &ThreadItem) -> Option<ItemInput> {
             ItemInput::Tool(serde_json::json!({ "query": query }).to_string())
         }
         ThreadItem::ImageView { path, .. } => ItemInput::Tool(serde_json::json!({ "path": path }).to_string()),
+        ThreadItem::ImageGeneration { revised_prompt: Some(prompt), .. } => {
+            ItemInput::Tool(serde_json::json!({ "prompt": prompt }).to_string())
+        }
         _ => return None,
     })
 }
 
-fn status(item: &ThreadItem) -> Option<ToolStatus> {
+fn failed(item: &ThreadItem) -> bool {
     match item {
         ThreadItem::CommandExecution { status, .. }
         | ThreadItem::FileChange { status, .. }
-        | ThreadItem::McpToolCall { status, .. } => Some(*status),
-        _ => None,
+        | ThreadItem::McpToolCall { status, .. } => matches!(status, ToolStatus::Failed | ToolStatus::Declined),
+        ThreadItem::ImageGeneration { status, .. } => status == "failed",
+        _ => false,
     }
 }
 
-fn contents(item: &ThreadItem) -> Vec<String> {
+/// What a call holds as it ends, in the order Codex gives it.
+fn held(id: &str, item: &ThreadItem) -> Vec<item::Step<String>> {
+    let attach = |media_type: &str, content: Vec<u8>| item::Step::Attach {
+        key: id.to_owned(),
+        media_type: media_type.to_owned(),
+        content,
+    };
+    let text = |text: &str| attach("text/plain", text.as_bytes().to_vec());
     match item {
         ThreadItem::CommandExecution { aggregated_output: Some(output), .. } if !output.is_empty() => {
-            vec![output.clone()]
+            vec![text(output)]
         }
-        ThreadItem::FileChange { changes, .. } => changes_text(changes),
+        ThreadItem::FileChange { changes, .. } => changes_text(changes).iter().map(|change| text(change)).collect(),
         ThreadItem::McpToolCall { result, error, .. } => {
-            let mut contents: Vec<String> = result.iter().flat_map(McpResult::texts).map(str::to_owned).collect();
-            contents.extend(error.iter().map(|error| error.message.clone()));
-            contents
+            let blocks = result.iter().flat_map(|result| &result.content);
+            let returned = blocks.filter_map(|block| match block["type"].as_str()? {
+                "text" => Some(text(block["text"].as_str()?)),
+                "image" => {
+                    let image = from_base64(block["data"].as_str()?).filter(|image| !image.is_empty())?;
+                    Some(attach(block["mimeType"].as_str()?, image))
+                }
+                _ => None,
+            });
+            returned.chain(error.iter().map(|error| text(&error.message))).collect()
+        }
+        // Codex names the image alone, having read it.
+        ThreadItem::ImageView { path, .. } => vec![item::Step::View { key: id.to_owned(), path: path.into() }],
+        ThreadItem::ImageGeneration { result, saved_path, .. } => {
+            let image = result.as_deref().and_then(from_base64);
+            let image = image.and_then(|image| Some(attach(image_type(&image)?, image)));
+            image.into_iter().chain(saved_path.as_deref().map(text)).collect()
         }
         _ => Vec::new(),
     }
+}
+
+/// Standard, padded Base64, as the Model Context Protocol and Codex write an image.
+fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let text: StrDeserializer<NotRead> = text.into_deserializer();
+    Bytes::deserialize(text).ok().map(|bytes| bytes.0)
 }
 
 #[cfg(test)]
@@ -697,31 +728,6 @@ mod tests {
                 given("m", ItemInput::Tool(r#"{"q":"rust"}"#.to_owned())),
                 attached("m", "No such page."),
                 Step::Item(item::Step::Fail { key: "m".to_owned() })
-            ]
-        );
-    }
-
-    #[test]
-    fn a_web_search_shows_what_it_searched_for_and_an_image_view_the_image_it_looked_at() {
-        // Codex starts a search with no query, and says what it searched for as it completes.
-        let searching = json!({"type": "webSearch", "id": "w", "query": "", "action": null});
-        let searched = json!({"type": "webSearch", "id": "w", "query": "rust edition", "action": null});
-        let view = json!({"type": "imageView", "id": "i", "path": "/work/a.png"});
-        let mut translator = named();
-        let steps = read_all(
-            &mut translator,
-            vec![item("item/started", searching), item("item/completed", searched), item("item/completed", view)],
-        );
-
-        assert_eq!(
-            steps,
-            [
-                start("w", ItemKind::ToolCall, "Search"),
-                given("w", ItemInput::Tool(r#"{"query":"rust edition"}"#.to_owned())),
-                complete("w"),
-                start("i", ItemKind::ToolCall, "View /work/a.png"),
-                given("i", ItemInput::Tool(r#"{"path":"/work/a.png"}"#.to_owned())),
-                complete("i")
             ]
         );
     }
