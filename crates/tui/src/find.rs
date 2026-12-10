@@ -1,7 +1,7 @@
 use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
-use crate::theme::{BAR, RIGHT, Themed, mixed};
+use crate::theme::{BAR, RIGHT, Themed, in_room, mixed};
 use lithium_client::data::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -185,7 +185,7 @@ impl FindLine {
 
     /// Numbered from one.
     pub fn show_count(&self, app: &App, found: Option<(usize, usize)>) {
-        let theme = app.theme();
+        let theme = in_room(app.theme(), &self.room);
         let (said, color) = match found {
             None => (String::new(), theme.muted),
             Some((_, 0)) => (" 0/0".to_owned(), theme.error),
@@ -196,9 +196,10 @@ impl FindLine {
 
     /// Given fewer than [`ROWS`], it keeps its line and gives up the rows clear around it.
     pub fn lay_out(&self, app: &App, rows: u16) {
-        dialog::fill(app, &self.panel);
-        self.says.fg(app.theme().muted);
-        self.input.in_theme(&app.theme());
+        let theme = in_room(app.theme(), &self.room);
+        dialog::fill(&theme, &self.panel);
+        self.says.fg(theme.muted);
+        self.input.in_theme(&theme);
         let width = WIDTH.min(self.room.width().saturating_sub(BAR + RIGHT));
         let room = usize::from(width.saturating_sub(2 * SIDES));
         let count = self.count.text();
