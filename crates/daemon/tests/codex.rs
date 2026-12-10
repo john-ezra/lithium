@@ -398,6 +398,48 @@ async fn a_recorded_turn_shows_the_command_codex_ran_holding_what_it_wrote_betwe
     assert!(text.starts_with("\u{1b}[32mstream line 2") && text.ends_with("progress 100%\n"), "{text:?}");
 }
 
+/// Lithium's recording of codex-cli 0.175.0. Codex gives the image a tool server returned whole, and of the image it
+/// viewed only the path, where the replay puts an image of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_turn_keeps_the_image_a_tool_returned_and_the_image_codex_viewed() {
+    let path = SocketPath::new();
+    let viewed = path.0.with_file_name("shape.png");
+    let image = b"\x89PNG\r\n\x1a\n what the replay put there";
+    std::fs::write(&viewed, image).unwrap();
+    let mut recording = Recording::read("lithium/images_returned_and_viewed.ndjson");
+    for line in recording.processes.iter_mut().flatten().flat_map(|exchange| &mut exchange.written) {
+        *line = line.replace("/tmp/codex-replay/work/shape.png", viewed.to_str().unwrap());
+    }
+    let prompts = recording.prompts();
+
+    let (thread, _) = recording.replay_at(&path, &[prompts[0].as_str()]).await;
+
+    let view = format!("View {}", viewed.display());
+    assert_eq!(
+        conversation(&thread)[2..4],
+        [(ToolCall, "probe/snapshot", false), (ToolCall, view.as_str(), false)],
+        "{thread:#?}"
+    );
+    let kept = |attachment: &Attachment| match attachment {
+        Attachment::Stored { media_type, sha256, .. } => {
+            (media_type.clone(), std::fs::read(path.state().join("content").join(sha256.to_string())).unwrap())
+        }
+        other => panic!("not kept in a file: {other:?}"),
+    };
+    let [Attachment::Inline { text, .. }, returned] = &thread.items[2].attachments[..] else {
+        panic!("the call does not hold what the tool returned: {:#?}", thread.items[2]);
+    };
+    let (media_type, returned) = kept(returned);
+    // The image the tool server returned, a red square of 32 pixels a side with a blue quarter.
+    let (signature, end) = (&returned[..8], &returned[returned.len() - 8..]);
+    assert_eq!((text.as_str(), media_type.as_str(), returned.len()), ("A snapshot.", "image/png", 103));
+    assert_eq!((signature, end), (&b"\x89PNG\r\n\x1a\n"[..], &b"IEND\xaeB`\x82"[..]));
+    let [looked_at] = &thread.items[3].attachments[..] else {
+        panic!("the call does not hold the image Codex viewed: {:#?}", thread.items[3]);
+    };
+    assert_eq!(kept(looked_at), ("image/png".to_owned(), image.to_vec()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conversation() {
     let recording = Recording::read("t3code/provider_thread_resume/codex_transcript.ndjson");

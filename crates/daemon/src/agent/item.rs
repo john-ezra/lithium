@@ -5,6 +5,7 @@ use super::{ItemInput, OpenItem, Turn};
 use lithium_protocol::ItemKind;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::path::PathBuf;
 
 /// Items are named by the provider's keys for them.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +29,12 @@ pub enum Step<K> {
         media_type: String,
         content: Vec<u8>,
     },
+    /// Attaches the image at `path`, for a provider that says only where an image the agent looked at is. A path that
+    /// is not absolute, cannot be read, or holds no image attaches nothing.
+    View {
+        key: K,
+        path: PathBuf,
+    },
     Complete {
         key: K,
     },
@@ -43,6 +50,7 @@ impl<K> Step<K> {
             Self::Append { key, text } => Step::Append { key: rekey(key), text },
             Self::Input { key, given } => Step::Input { key: rekey(key), given },
             Self::Attach { key, media_type, content } => Step::Attach { key: rekey(key), media_type, content },
+            Self::View { key, path } => Step::View { key: rekey(key), path },
             Self::Complete { key } => Step::Complete { key: rekey(key) },
             Self::Fail { key } => Step::Fail { key: rekey(key) },
         }
@@ -91,13 +99,10 @@ impl<K: Eq + Hash> Open<K> {
                     turn.give_input(item, given).await;
                 }
             }
-            Step::Attach { key, media_type, content } => {
-                if let Some(item) = self.items.get(&key)
-                    && let Err(error) = turn.attach(item, &media_type, content).await
-                {
-                    // Short text stays in the conversation, which keeping it there cannot fail.
-                    let missing = format!("The daemon could not keep this {media_type}: {error}");
-                    let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+            Step::Attach { key, media_type, content } => self.attach(turn, &key, &media_type, content).await,
+            Step::View { key, path } => {
+                if let Some((media_type, image)) = image_at(path).await {
+                    self.attach(turn, &key, media_type, image).await;
                 }
             }
             Step::Complete { key } => {
@@ -113,6 +118,16 @@ impl<K: Eq + Hash> Open<K> {
         }
     }
 
+    async fn attach(&self, turn: &mut Turn, key: &K, media_type: &str, content: Vec<u8>) {
+        if let Some(item) = self.items.get(key)
+            && let Err(error) = turn.attach(item, media_type, content).await
+        {
+            // Short text stays in the conversation, which keeping it there cannot fail.
+            let missing = format!("The daemon could not keep this {media_type}: {error}");
+            let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
+        }
+    }
+
     pub fn get(&self, key: &K) -> Option<&OpenItem> {
         self.items.get(key)
     }
@@ -120,6 +135,25 @@ impl<K: Eq + Hash> Open<K> {
     /// For an item started otherwise, as a request put to the user is, that the provider's steps end.
     pub fn insert(&mut self, key: K, item: OpenItem) {
         self.items.insert(key, item);
+    }
+}
+
+async fn image_at(path: PathBuf) -> Option<(&'static str, Vec<u8>)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let image = tokio::task::spawn_blocking(move || std::fs::read(path)).await.ok()?.ok()?;
+    Some((image_type(&image)?, image))
+}
+
+/// The media type of an image of a kind every provider's model can be shown, told by how its bytes begin.
+pub fn image_type(image: &[u8]) -> Option<&'static str> {
+    match image {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
     }
 }
 
