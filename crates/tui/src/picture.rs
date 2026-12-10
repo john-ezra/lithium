@@ -101,10 +101,12 @@ impl Picture {
         self.place();
     }
 
+    /// A picture that is hidden keeps the place it last had.
     pub fn in_sight(&self, sight: &Rect) -> bool {
         let rect = self.0.view.rect();
         let (top, bottom) = (rect.screen_y, rect.screen_y + f64::from(rect.height));
-        rect.height > 0.0 && top < sight.screen_y + f64::from(sight.height) && bottom > sight.screen_y
+        let placed = rect.height > 0.0 && top < sight.screen_y + f64::from(sight.height) && bottom > sight.screen_y;
+        placed && self.0.view.is_shown()
     }
 
     fn stand(&self, standing: Standing) {
@@ -225,6 +227,11 @@ impl Pictures {
         })
     }
 
+    /// `picture`, which [`Pictures::add`] gave, is no longer in the view.
+    pub fn forget(&mut self, picture: &Picture) {
+        self.placed.retain(|placed| !Rc::ptr_eq(&placed.picture.0, &picture.0));
+    }
+
     /// The view is drawn afresh: its pictures are placed anew, and those that could not be shown are tried again.
     pub fn clear(&mut self) {
         self.placed.clear();
@@ -303,46 +310,94 @@ impl Pictures {
     }
 }
 
-/// As T3 Code keeps a lone image 12rem high.
-const LONE_ROWS: u16 = 12;
-
-/// Half a lone image's, as T3 Code's grid of several is of rows half as high.
-const TILE_ROWS: u16 = 6;
-
-/// The pictures of one message, laid out as T3 Code lays out a sent message's images: a lone one in its own shape, and
-/// several side by side, each cropped to 4:3, as many to a row as fit.
-pub struct Gallery {
-    pub view: View,
-    pictures: Vec<Picture>,
+/// How a gallery lays its pictures out.
+#[derive(Clone, Copy)]
+enum Hung {
+    Sent,
+    Returned,
 }
 
-impl Gallery {
-    pub fn new(app: &App) -> Self {
-        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(2).row_gap(1);
-        Self { view, pictures: Vec::new() }
-    }
+/// As T3 Code keeps a lone image of a sent message within 12rem.
+const SENT_ROWS: u16 = 12;
 
-    /// One more, of what `pictures` keeps under `sha256`, in `room` columns.
-    pub fn add(&mut self, app: &App, pictures: &mut Pictures, sha256: ContentHash, label: &str, room: usize) {
-        let picture = pictures.add(app, sha256, label, shape(app, self.pictures.len() + 1, room));
-        self.view.add(picture.view());
-        self.pictures.push(picture);
-        self.fit(app, room);
-    }
+/// As T3 Code keeps an image a tool call returned within 10rem.
+const RETURNED_ROWS: u16 = 10;
 
-    pub fn fit(&self, app: &App, room: usize) {
-        let shape = shape(app, self.pictures.len(), room);
-        for picture in &self.pictures {
-            picture.reshape(shape);
+impl Hung {
+    /// Several are each half as high as a lone one: a sent message's as T3 Code's grid of them is, and those tool
+    /// calls returned so that a run of calls that returned many stays short.
+    fn shape(self, app: &App, pictures: usize, room: usize) -> Shape {
+        let columns = u16::try_from(room).unwrap_or(u16::MAX).max(1);
+        match (self, pictures < 2) {
+            (Hung::Sent, true) => Shape::Within { columns, rows: SENT_ROWS },
+            (Hung::Sent, false) => {
+                let rows = SENT_ROWS / 2;
+                let wide = (f64::from(rows) * app.session().cell_aspect() * 4.0 / 3.0).round() as u16;
+                Shape::Filling { columns: wide.clamp(1, columns), rows }
+            }
+            (Hung::Returned, true) => Shape::Within { columns, rows: RETURNED_ROWS },
+            (Hung::Returned, false) => Shape::Within { columns, rows: RETURNED_ROWS / 2 },
         }
     }
 }
 
-fn shape(app: &App, pictures: usize, room: usize) -> Shape {
-    let room = u16::try_from(room).unwrap_or(u16::MAX).max(1);
-    if pictures < 2 {
-        return Shape::Within { columns: room, rows: LONE_ROWS };
+/// Pictures laid out together, side by side, as many to a row as fit.
+pub struct Gallery {
+    pub view: View,
+    hung: Hung,
+    pictures: Vec<(ContentHash, Picture)>,
+}
+
+impl Gallery {
+    /// As T3 Code lays out a sent message's images: a lone one in its own shape, and several each cropped to 4:3.
+    pub fn sent(app: &App) -> Self {
+        Self::new(app, Hung::Sent)
     }
-    let columns = (f64::from(TILE_ROWS) * app.session().cell_aspect() * 4.0 / 3.0).round() as u16;
-    Shape::Filling { columns: columns.clamp(1, room), rows: TILE_ROWS }
+
+    /// As T3 Code lays out the images an agent's tool calls returned: each in its own shape.
+    pub fn returned(app: &App) -> Self {
+        Self::new(app, Hung::Returned)
+    }
+
+    fn new(app: &App, hung: Hung) -> Self {
+        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(2).row_gap(1);
+        Self { view, hung, pictures: Vec::new() }
+    }
+
+    /// One more, of what `pictures` keeps under `sha256`, in `room` columns.
+    pub fn add(&mut self, app: &App, pictures: &mut Pictures, sha256: ContentHash, label: &str, room: usize) {
+        self.hang(app, pictures, sha256, label, room);
+        self.fit(app, room);
+    }
+
+    /// Exactly those of `wanted`, in its order, each with its line of text. Those it holds that are still wanted, from
+    /// its first on, stay as they are.
+    pub fn show(&mut self, app: &App, pictures: &mut Pictures, wanted: &[(ContentHash, String)], room: usize) {
+        let held = self.pictures.iter().map(|(sha256, _)| sha256);
+        let kept = held.zip(wanted).take_while(|(held, (wanted, _))| *held == wanted).count();
+        if kept == self.pictures.len() && kept == wanted.len() {
+            return;
+        }
+        for (_, picture) in self.pictures.drain(kept..) {
+            pictures.forget(&picture);
+            picture.view().detach();
+        }
+        for (sha256, label) in &wanted[kept..] {
+            self.hang(app, pictures, *sha256, label, room);
+        }
+        self.fit(app, room);
+    }
+
+    fn hang(&mut self, app: &App, pictures: &mut Pictures, sha256: ContentHash, label: &str, room: usize) {
+        let picture = pictures.add(app, sha256, label, self.hung.shape(app, self.pictures.len() + 1, room));
+        self.view.add(picture.view());
+        self.pictures.push((sha256, picture));
+    }
+
+    pub fn fit(&self, app: &App, room: usize) {
+        let shape = self.hung.shape(app, self.pictures.len(), room);
+        for (_, picture) in &self.pictures {
+            picture.reshape(shape);
+        }
+    }
 }
