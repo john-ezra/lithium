@@ -3,7 +3,7 @@ mod client;
 use ItemState::{Complete, Failed};
 use client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, Attachment, Choice, ClientMessage, Ended, Hello, Item, ItemId, ItemKind,
+    AcceptedAnswers, Action, Answer, Attachment, Bytes, Choice, ClientMessage, Ended, Hello, Item, ItemId, ItemKind,
     ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent, ThreadId,
     ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
 };
@@ -1014,7 +1014,7 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_kept_once_an
         client.call(request::Content { sha256 }).await
     });
     let text = "turn 1 output\n".repeat(1_000);
-    assert_eq!(read, Ok(text), "the output is not read back whole");
+    assert_eq!(read, Ok(Bytes(text.into_bytes())), "the output is not read back whole");
 }
 
 /// Starts a turn by itself each time `bell` rings, as Claude does when a background task of its own finishes.

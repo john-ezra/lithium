@@ -10,8 +10,8 @@ pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId, Thread,
-    ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
+    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
+    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -628,12 +628,12 @@ impl Store {
         self.0.content.path(attachment)
     }
 
-    /// What it keeps of `hash`, as text for the user. The error is for the user.
-    pub(crate) fn text_of(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
+    /// What it keeps of `hash`. The error is for the user.
+    pub(crate) fn content_of(&self, hash: ContentHash) -> impl Future<Output = Result<Bytes, String>> + Send + 'static {
         let store = self.clone();
         async move {
             match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
-                Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(Ok(bytes)) => Ok(Bytes(bytes)),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
                 Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
                 Err(_) => Err("the daemon failed in reading it".to_owned()),

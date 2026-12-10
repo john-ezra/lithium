@@ -45,6 +45,7 @@ mod notify;
 mod opener;
 mod page;
 mod panes;
+mod picture;
 mod projects;
 mod pull_request;
 mod question;

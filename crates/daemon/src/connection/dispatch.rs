@@ -286,7 +286,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::read(reply, async move { Ok(models.await) })
             }
             ClientMessage::Content(asked) => {
-                let (reply, content) = (asked.replier(request), daemon.store().text_of(asked.sha256));
+                let (reply, content) = (asked.replier(request), daemon.store().content_of(asked.sha256));
                 Replying::read(reply, async move { content.await.map_err(Failure::not_found) })
             }
             ClientMessage::Commands(asked) => {
