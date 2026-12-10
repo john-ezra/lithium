@@ -444,6 +444,8 @@ pub(crate) fn refusing(reason: impl Into<String>) -> Replying {
                 | Asked::RenameProject(_)
                 | Asked::SetProjectDefaults(_)
                 | Asked::SetProjectActions(_)
+                | Asked::MakeProjectHome(_)
+                | Asked::MakeProjectCheckout(_)
                 | Asked::RemoveProject(_)
                 | Asked::Organize(_)
                 | Asked::ProjectFromThread(_)
