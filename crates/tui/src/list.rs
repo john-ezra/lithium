@@ -15,6 +15,7 @@ use crate::keys::{Command, CommandPlace, Hint, KeyResolution, Keys, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::not_loaded;
+use crate::settings::{CheckoutHeld, ProjectHeld};
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, Ticket};
@@ -282,6 +283,14 @@ pub const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answe
 const REMOVES_THREADS: &str = "Those threads are deleted from Lithium. Provider sessions are kept.";
 const REMOVES: &[&str] =
     &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
+const REMOVES_CHECKOUT: &[&str] =
+    &["This removes only the checkout's entry, not the files on disk or the project.", "This action cannot be undone."];
+
+pub const NO_START_IN_CHECKOUT: &str =
+    "No thread starts in a checkout, which only takes the work agents delegate to its machine. Choose a project.";
+
+const NO_NAME_OF_ITS_OWN: &str =
+    "A checkout has no name of its own: it takes its project's, where a machine that keeps the project is linked.";
 
 const CONFIRM_KEYS: &[Hint] = &[Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
 const WORKTREE_KEYS: &[Hint] = &[
@@ -451,9 +460,18 @@ impl OnMachine<'_> {
         self.copy.projects.get(&ProjectAt::new(self.machine, id))
     }
 
+    /// The name of the project the folder is or is a checkout of, as its home has it.
+    pub fn project_title(&self, id: ProjectId) -> Option<String> {
+        let at = ProjectAt::new(self.machine, id);
+        let key = self.list.grouping.key_of(at, &self.copy.projects.get(&at)?.folder);
+        Some(self.list.group(&self.copy, key)?.title().to_owned())
+    }
+
+    /// The machine's projects, which a checkout is not.
     pub fn projects(&self) -> Vec<Project> {
         let machine = self.machine;
-        let own = self.copy.projects.iter().filter(move |(at, _)| at.machine == machine).map(|(_, project)| project);
+        let own = self.copy.projects.iter().filter(move |(at, kept)| at.machine == machine && !kept.checkout);
+        let own = own.map(|(_, project)| project);
         projects_in_order(own).into_iter().cloned().collect()
     }
 
@@ -834,31 +852,21 @@ impl List {
         group::group(&list.projects, &self.grouping, key)
     }
 
-    /// A row for each group, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
+    /// A row for each project, in the list's order but with `current`'s first, as T3 Code's project pickers list them:
     /// every machine's projects, whether or not the list shows their folder. Each acts on its project where a new
-    /// thread of it starts from `machine`, as [`Group::starts_on`] has it.
+    /// thread of it starts from `machine`, as [`Group::starts_on`] has it, so checkouts with no project to be seen
+    /// are not among them.
     pub fn pickable(&self, machine: Machine, current: Option<ProjectAt>) -> Vec<PickableProject> {
         let current = current.and_then(|at| self.key_of(at));
         let avoided = self.machines.avoided();
         let pick = |group: Group| {
-            let (at, project) = group.starts_on(machine, &avoided);
-            let lives_on = group.lives_on(|machine| self.machines.is_worker(machine));
-            let mut elsewhere: Vec<String> =
-                lives_on.iter().filter_map(|machine| self.machines.paired_name(*machine)).collect();
-            let (remote, here) = (elsewhere.len(), lives_on.len());
-            elsewhere.sort_by_cached_key(|name| name.to_lowercase());
-            elsewhere.dedup();
-            let on = match () {
-                () if elsewhere.is_empty() => String::new(),
-                () if remote < here => format!("also on {}", elsewhere.join(", ")),
-                () => format!("on {}", elsewhere.join(", ")),
-            };
-            let (title, folder) = (group.title().to_owned(), project.folder.clone());
-            let names = group.members().iter().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
-            PickableProject { key: group.key, at, title, folder, on, names: names.collect() }
+            let (at, project) = group.starts_on(machine, &avoided)?;
+            let (title, folder, on) = (group.title().to_owned(), project.folder.clone(), self.placed(&group));
+            let names = group.members().flat_map(|(_, member)| [member.title.clone(), member.folder.clone()]);
+            Some(PickableProject { key: group.key, at, title, folder, on, names: names.collect() })
         };
         let list = self.copy.read();
-        let mut pickable: Vec<PickableProject> = self.groups(&list).into_iter().map(pick).collect();
+        let mut pickable: Vec<PickableProject> = self.groups(&list).into_iter().filter_map(pick).collect();
         if let Some(at) = pickable.iter().position(|pickable| Some(pickable.key) == current) {
             let current = pickable.remove(at);
             pickable.insert(0, current);
@@ -870,20 +878,98 @@ impl List {
         group::groups(&list.projects, &self.grouping)
     }
 
+    /// Which machine a group is on, by the one rule that says it wherever a project is named: nothing where its home
+    /// is this machine, `on` its home where that is another, and `also on` where this machine and another each keep
+    /// it as a project. Checkouts with no project to be seen always say theirs.
+    fn placed(&self, group: &Group) -> String {
+        let named = |folders: &[(ProjectAt, &Project)], this_too: bool| {
+            let elsewhere = folders.iter().filter(|(at, _)| this_too || at.machine != Machine::HERE);
+            let mut names: Vec<String> = elsewhere.map(|(at, _)| self.machines.name(at.machine)).collect();
+            names.sort_by_cached_key(|name| name.to_lowercase());
+            names.dedup();
+            names.join(", ")
+        };
+        let homes = group.homes();
+        let here = homes.iter().any(|(at, _)| at.machine == Machine::HERE);
+        match named(homes, false) {
+            _ if homes.is_empty() && group.key != GroupKey::NoProject => {
+                format!("checkout on {}", named(group.checkouts(), true))
+            }
+            elsewhere if elsewhere.is_empty() => String::new(),
+            elsewhere if here => format!("also on {elsewhere}"),
+            elsewhere => format!("on {elsewhere}"),
+        }
+    }
+
+    /// The name of the project `id` is, or is a checkout of, and its machine by the rule of [`Self::placed`]: said
+    /// unless it is this machine's project.
     pub fn project_named(&self, app: &App, id: ProjectAt) -> Option<(String, String)> {
         let list = self.copy.read();
-        let group = self.group(&list, self.key_of(id)?)?;
-        let on = match group.members().len() {
-            1 => String::new(),
-            _ => format!(" on {}", one_line(app, &self.machines.name(id.machine))),
+        let (group, kept) = (self.group(&list, self.key_of(id)?)?, list.projects.get(&id)?);
+        let on = match id.machine != Machine::HERE || kept.checkout {
+            true => format!(" on {}", one_line(app, &self.machines.name(id.machine))),
+            false => String::new(),
         };
-        Some((one_line(app, group.title()), on))
+        let title = match kept.checkout || group.key == GroupKey::NoProject {
+            true => group.title(),
+            false => &kept.title,
+        };
+        Some((one_line(app, title), on))
+    }
+
+    /// Each project once, by its home, with the checkouts of its repository beside it, in the list's order. Where
+    /// machines that are sat at each keep the repository as a project, each is one, and the checkouts go with the
+    /// first. Checkouts with no project to be seen come under their folder's name.
+    pub fn in_settings(&self, app: &App) -> Vec<ProjectHeld> {
+        let list = self.copy.read();
+        let mut held = Vec::new();
+        for group in self.groups(&list) {
+            let checkout = |(at, kept): &(ProjectAt, &Project)| CheckoutHeld {
+                at: *at,
+                machine: one_line(app, &self.machines.name(at.machine)),
+                folder: one_line(app, &folder_as_shown(&kept.folder, self.home.as_deref())),
+            };
+            let mut checkouts: Vec<CheckoutHeld> = group.checkouts().iter().map(checkout).collect();
+            if group.homes().is_empty() {
+                held.push(ProjectHeld { name: one_line(app, group.title()), home: None, checkouts });
+                continue;
+            }
+            for (at, project) in group.homes() {
+                let (title, on) = self.project_named(app, *at).unwrap_or_default();
+                let home = Some((*at, (*project).clone()));
+                held.push(ProjectHeld {
+                    name: format!("{title}{on}"),
+                    home,
+                    checkouts: std::mem::take(&mut checkouts),
+                });
+            }
+        }
+        held
+    }
+
+    /// Where a new thread asked for in `folder` on `machine` starts instead, where that folder is a checkout: on its
+    /// project's home, as [`Group::starts_on`] has it. `None` for any other folder, and for a checkout with no
+    /// project to be seen.
+    pub fn home_of_checkout(&self, machine: Machine, folder: &str, avoided: &[Machine]) -> Option<(Machine, String)> {
+        let list = self.copy.read();
+        let (at, _) =
+            list.projects.iter().find(|(at, kept)| at.machine == machine && kept.folder == folder && kept.checkout)?;
+        let (home, project) = self.group(&list, self.key_of(*at)?)?.starts_on(machine, avoided)?;
+        Some((home.machine, project.folder.clone()))
+    }
+
+    /// Whether `folder` on `machine` is a checkout, in which no thread starts but a delegated one.
+    pub fn is_checkout(&self, machine: Machine, folder: &str) -> bool {
+        self.copy.read().project_in(machine, folder).is_some_and(|kept| kept.checkout)
     }
 
     /// The machine and folder of the project a new thread goes to by default, which is none on a machine of `avoided`.
     pub fn home(&self, besides: Option<ProjectAt>, avoided: &[Machine]) -> Option<(Machine, String)> {
         let list = self.copy.read();
-        let others = list.projects.iter().filter(|(at, _)| Some(**at) != besides && !avoided.contains(&at.machine));
+        let others = list
+            .projects
+            .iter()
+            .filter(|(at, project)| Some(**at) != besides && !avoided.contains(&at.machine) && !project.checkout);
         let first = others.min_by(|(one_at, one), (other_at, other)| {
             comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
         });
@@ -905,8 +991,7 @@ impl List {
         let group = self.group(&list, self.key_of(id)?)?;
         let family = self.family();
         let open = list.threads.iter().filter(|(at, thread)| {
-            let member =
-                group.members().iter().any(|(project, _)| *project == ProjectAt::new(at.machine, thread.project));
+            let member = group.members().any(|(project, _)| project == ProjectAt::new(at.machine, thread.project));
             member && family.parent(**at).is_none() && thread.place.archived.is_none() && thread.place.settled.is_none()
         });
         let last = open.max_by_key(|(at, thread)| (thread.active, at.machine == id.machine, at.id.0));
@@ -961,7 +1046,7 @@ impl List {
     /// The project whose row is chosen, on the page's machine where it has one there.
     pub fn chosen_project(&self) -> Option<ProjectAt> {
         let Spot::Project(key) = self.cursor? else { return None };
-        Some(self.group(&self.copy.read(), key)?.acts_on(self.page.machine).0)
+        Some(self.group(&self.copy.read(), key)?.acts_on(self.page.machine)?.0)
     }
 
     pub fn shows_archive(&self) -> bool {
@@ -1061,7 +1146,10 @@ impl List {
     /// As a removal is said.
     pub fn named(&self, app: &App, id: ProjectAt) -> String {
         let (title, on) = self.project_named(app, id).unwrap_or_default();
-        format!("“{title}”{on}")
+        match self.copy.read().projects.get(&id).is_some_and(|kept| kept.checkout) {
+            true => format!("the checkout of “{title}”{on}"),
+            false => format!("“{title}”{on}"),
+        }
     }
 
     /// Of a project this client asked to remove, by [`List::named`].
@@ -1819,11 +1907,15 @@ impl List {
             1 => format!("”{on} and delete its 1 thread?"),
             count => format!("”{on} and delete its {count} threads?"),
         };
-        let question = question(app, "Remove project “", &title, &after, inside)?;
+        let (asks, removes) = match project.checkout {
+            true => ("Remove the checkout of “", REMOVES_CHECKOUT),
+            false => ("Remove project “", REMOVES),
+        };
+        let question = question(app, asks, &title, &after, inside)?;
         let folder = one_line(app, &folder_as_shown(&project.folder, self.home.as_deref()));
         let path = format!("Path: {}", cut_start(app, &folder, inside.saturating_sub(columns(app, "Path: "))));
         let mut says = vec![(path, muted)];
-        let said = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(REMOVES.iter().copied());
+        let said = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(removes.iter().copied());
         says.extend(said.flat_map(|said| colored(app, said, inside, muted)));
         Some(ConfirmQuestion { question, says })
     }
@@ -1970,12 +2062,10 @@ impl List {
             view.add(&mark);
             match row {
                 Row::Project(group) => {
-                    let removing = group.members().iter().any(|(at, _)| model.removing(*at));
+                    let removing = group.members().any(|(at, _)| model.removing(at));
                     let removing = if removing { "  removing" } else { "" };
-                    let lives_on = group.lives_on(|machine| self.machines.is_worker(machine));
-                    let machines = lives_on.into_iter().map(|machine| self.machines.paired_name(machine));
-                    let machines: Option<Vec<String>> = machines.map(|name| Some(one_line(app, &name?))).collect();
-                    let on = machines.map(|machines| format!("  on {}", machines.join(", ")));
+                    let on = Some(self.placed(group)).filter(|on| !on.is_empty());
+                    let on = on.map(|on| format!("  {}", one_line(app, &on)));
                     let on = on.filter(|on| across >= TITLE_LEAST + columns(app, removing) + columns(app, on));
                     let on = on.unwrap_or_default();
                     let room = across.saturating_sub(columns(app, removing) + columns(app, &on));
@@ -2486,7 +2576,7 @@ fn rows<'a>(
     for group in group::groups(projects, grouping) {
         let (among, title) = (group.spans_machines(), group.title());
         let in_folder = |(machine, thread)| Row::Thread { machine, thread, among, project: None };
-        let own = group.members().iter().filter_map(|(at, _)| under.remove(at));
+        let own = group.members().filter_map(|(at, _)| under.remove(&at));
         let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
         if archive {
             if !threads.is_empty() {
@@ -2507,7 +2597,7 @@ fn rows<'a>(
                 _ => active.push((machine, thread)),
             }
         }
-        let drafted = group.members().iter().any(|(at, _)| Some(*at) == drafting);
+        let drafted = group.members().any(|(at, _)| Some(at) == drafting);
         if active.is_empty() && !drafted && !view.every_project {
             continue;
         }
@@ -2688,7 +2778,8 @@ impl List {
     }
 
     /// Where a new thread from the row chosen starts: in the project of the thread or project chosen, and with neither,
-    /// in the page's folder. A project several machines have is not taken on a machine of `avoided`.
+    /// in the page's folder. A project several machines have is not taken on a machine of `avoided`. The page takes
+    /// one asked for in a checkout to its project's home.
     fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
         match chosen {
             Some(Spot::Thread(id)) => {
@@ -2699,7 +2790,9 @@ impl List {
             }
             Some(Spot::Project(key)) => {
                 let list = self.copy.read();
-                let (id, project) = self.group(&list, key)?.starts_on(on, avoided);
+                let group = self.group(&list, key)?;
+                // Checkouts with no project to be seen have nowhere to start one, which whoever asked then says.
+                let (id, project) = group.starts_on(on, avoided).or_else(|| group.checkouts().first().copied())?;
                 Some((id.machine, project.folder.clone()))
             }
             Some(Spot::Settled) => None,
@@ -2776,8 +2869,12 @@ impl Feature for List {
             _ if !self.offers(app, command) => {}
             (Command::NewThread, chosen) => {
                 let (on, avoided) = (cx.model().on(), cx.model().avoided());
-                if let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) {
-                    cx.queue(Ask::New { machine, folder, text: None });
+                let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) else { return };
+                let homeless =
+                    self.is_checkout(machine, &folder) && self.home_of_checkout(machine, &folder, &avoided).is_none();
+                match homeless {
+                    true => self.tell(NO_START_IN_CHECKOUT.to_owned()),
+                    false => cx.queue(Ask::New { machine, folder, text: None }),
                 }
             }
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
@@ -2787,15 +2884,18 @@ impl Feature for List {
             },
             (Command::Rename, Some(Spot::Project(key))) => {
                 let list = self.copy.read();
-                let Some((id, project)) = self.group(&list, key).map(|group| group.acts_on(cx.model().on())) else {
-                    return;
+                let Some(group) = self.group(&list, key) else { return };
+                let Some((id, project)) = group.acts_on(cx.model().on()) else {
+                    return self.tell(NO_NAME_OF_ITS_OWN.to_owned());
                 };
                 let title = project.title.clone();
                 self.ask(ListPrompt::Name(Target::Project(id)), &title);
             }
             (Command::Delete, Some(Spot::Project(key))) => {
                 let list = self.copy.read();
-                let Some((id, _)) = self.group(&list, key).map(|group| group.acts_on(cx.model().on())) else {
+                let Some(group) = self.group(&list, key) else { return };
+                let Some((id, _)) = group.acts_on(cx.model().on()).or_else(|| group.checkouts().first().copied())
+                else {
                     return;
                 };
                 self.ask_delete(app, Target::Project(id), cx);
@@ -2859,8 +2959,13 @@ impl Feature for List {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, &reason)));
             }
             (Awaiting::AddProject(_), Answer::Response(Response::Project(ProjectResponse::Made(project)))) => {
-                if cx.model().has_keys() {
-                    cx.queue(Ask::Enter(ProjectAt::new(machine, project)));
+                let project = ProjectAt::new(machine, project);
+                if cx.model().project(project).is_some_and(|kept| kept.checkout) {
+                    let on = one_line(app, &self.machines.name(machine));
+                    self.choose_project(project);
+                    self.say(format!("Added as a checkout: {on} is a worker, which keeps no projects."));
+                } else if cx.model().has_keys() {
+                    cx.queue(Ask::Enter(project));
                 }
             }
             (Awaiting::AddProject(folder), Answer::Response(Response::Refused(reason))) => {

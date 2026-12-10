@@ -188,6 +188,7 @@ fn holding(project: ProjectId) -> Workspace {
         active: None,
         defaults: Default::default(),
         actions: Vec::new(),
+        checkout: false,
     };
     Workspace {
         agents: Vec::new(),
