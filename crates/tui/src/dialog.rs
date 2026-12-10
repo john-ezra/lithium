@@ -35,8 +35,8 @@ pub fn panel(app: &App) -> View {
     View::new(app).column().padding_y(1)
 }
 
-pub fn fill(app: &App, panel: &View) {
-    panel.bg(app.theme().surface);
+pub fn fill(theme: &Theme, panel: &View) {
+    panel.bg(theme.surface);
 }
 
 pub fn popup(app: &App) -> View {
@@ -81,7 +81,7 @@ impl Layer {
     /// Fills the panel here so that its fill is in the theme in force, since it is fitted each time the screen is drawn
     /// again.
     pub fn fit(&self, app: &App, width: u16, height: u16) {
-        fill(app, &self.panel);
+        fill(&app.theme(), &self.panel);
         let panel = self.width.min(width.saturating_sub(2 * MARGIN));
         let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
         self.panel.width(panel);
