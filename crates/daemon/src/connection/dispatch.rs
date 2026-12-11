@@ -353,6 +353,15 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let read = crate::viewer::read(thread.folder(), path, daemon.store().home().userdata());
                 Replying::read(reply, async move { read.await.map_err(Failure::failed) })
             }
+            ClientMessage::Picture(asked) => {
+                let reply = asked.replier(request);
+                let request::Picture { thread: id, path } = asked;
+                let Some(thread) = daemon.thread(id) else {
+                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                };
+                let read = crate::viewer::picture(thread.folder(), path, daemon.store().home().userdata());
+                Replying::read(reply, async move { read.await.map_err(Failure::failed) })
+            }
             ClientMessage::Diff(asked) => {
                 let reply = asked.replier(request);
                 let request::Diff { thread: id, turn } = asked;

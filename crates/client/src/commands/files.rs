@@ -1,4 +1,4 @@
-//! A folder's files, a file's text, and an attachment's content.
+//! A folder's files, a file's text, a picture a reply names, and an attachment's content.
 
 use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{FolderAt, Machine, ThreadAt};
@@ -21,6 +21,14 @@ impl Daemons {
     pub fn read_file(&self, at: ThreadAt, path: String) -> Result<Ticket, NotSent> {
         self.call(at.machine, request::File { thread: at.id, path }, |_, _, read| {
             Some(Response::Files(FilesResponse::File(read.map_err(|failure| failure.message))))
+        })
+    }
+
+    /// An image a reply of the thread names, as the thread's daemon reads it when asked: anywhere the user's account can
+    /// read but the daemon's own state. `path` is absolute on the thread's machine, or from the thread's folder.
+    pub fn read_picture(&self, at: ThreadAt, path: String) -> Result<Ticket, NotSent> {
+        self.call(at.machine, request::Picture { thread: at.id, path }, |_, _, read| {
+            Some(Response::Files(FilesResponse::Picture(read.map_err(|failure| failure.message))))
         })
     }
 
