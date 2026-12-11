@@ -206,13 +206,22 @@ impl Moves {
         let choice = &mut self.under_way[at];
         let asked = choice.asked.iter().position(|(asked, _)| *asked == ticket)?;
         let (_, on) = choice.asked.remove(asked);
-        let refused = match answer {
-            Answer::Response(Response::Project(ProjectResponse::Changed)) => None,
-            Answer::Response(Response::Refused(reason)) => Some(shown_reason(app, &reason)),
-            Answer::Dropped => Some(shown_reason(app, DROPPED)),
+        let (refused, dropped) = match answer {
+            Answer::Response(Response::Project(ProjectResponse::Changed)) => (None, false),
+            Answer::Response(Response::Refused(reason)) => (Some(shown_reason(app, &reason)), false),
+            Answer::Dropped => (Some(shown_reason(app, DROPPED)), true),
             _ => return Some(None),
         };
         match (choice.made, refused) {
+            // The machine chosen may have kept the record before its link dropped, so only a refusal says it did not.
+            (false, Some(reason)) if dropped => {
+                let Move { plan, to, .. } = self.under_way.remove(at);
+                let title = plan.title;
+                return Some(Some(format!(
+                    "Not known whether {to} keeps “{title}” now: {reason}. No other machine was changed. Where it \
+                     shows on more than one machine, choose its home again."
+                )));
+            }
             (false, Some(reason)) => {
                 self.under_way.remove(at);
                 return Some(Some(format!("Not chosen, and nothing was changed: {reason}")));
