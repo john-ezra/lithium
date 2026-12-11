@@ -1,50 +1,120 @@
-//! The code blocks of a reply, which OpenTUI's Markdown draws without naming them.
+//! What Lithium reads of a reply's Markdown apart from OpenTUI, which draws it: its code blocks, which OpenTUI draws
+//! without naming them, and its images, which OpenTUI draws as their alt text.
 
+use crate::links;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 
 /// OpenTUI's Markdown follows CommonMark with GitHub's tables, strikethrough, and task lists, so the same text read
 /// with those has the same blocks at its top, in the same order, which is the order of its `block_rows`.
 const READ_AS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
+/// The language of the code block that stands in a reply as drawn where pictures hang. Its code is which of the
+/// reply's galleries, counted from nought. A reply that writes such a block itself has it drawn as that gallery.
+pub const PICTURES: &str = "lithium-pictures";
+
 pub struct CodeBlock {
-    /// Which of the reply's top-level blocks it is.
+    /// Which of the top-level blocks it is, of the reply as drawn.
     pub block: usize,
     /// Without the line break that ends its last line, as T3 Code copies it.
     pub code: String,
 }
 
-/// Only those at the reply's top: one in a list or a quote has rows inside that block's, which OpenTUI does not give.
-pub fn code_blocks(markdown: &str) -> Vec<CodeBlock> {
-    let (mut found, mut depth, mut blocks) = (Vec::new(), 0usize, 0usize);
+/// An image a reply holds that names a file the interface shows as a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// As [`links::picture_path`] reads the image's address.
+    pub path: String,
+    pub alt: String,
+}
+
+pub struct Reply<'a> {
+    /// What OpenTUI's Markdown is given: the reply, with a code block of [`PICTURES`] after each block at its top that
+    /// holds images, since a code block is the one thing OpenTUI's Markdown lets another draw. A paragraph of nothing
+    /// but images is left out, as its pictures say all of it.
+    pub drawn: Cow<'a, str>,
+    /// Only those at the reply's top: one in a list or a quote has rows inside that block's, which OpenTUI does not
+    /// give.
+    pub code_blocks: Vec<CodeBlock>,
+    /// The images of each block that holds any, in the order the blocks come.
+    pub galleries: Vec<Vec<Image>>,
+}
+
+/// A reply still being written reads as what it holds so far: an image counts once its address has closed.
+pub fn read(markdown: &str) -> Reply<'_> {
+    let (mut code_blocks, mut galleries) = (Vec::new(), Vec::new());
+    let (mut drawn, mut copied) = (String::new(), 0);
+    let (mut depth, mut blocks) = (0usize, 0usize);
     let mut code: Option<String> = None;
-    for event in Parser::new_ext(markdown, READ_AS) {
+    // Of the block at the top being read: its images, and whether it is a paragraph of nothing else.
+    let (mut images, mut alone) = (Vec::new(), false);
+    // Of the image being read: how deep in images, its address, and its alt text.
+    let (mut within, mut address, mut alt) = (0usize, String::new(), String::new());
+    for (event, range) in Parser::new_ext(markdown, READ_AS).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 if depth == 0 {
                     blocks += 1;
+                    alone = matches!(tag, Tag::Paragraph);
                     if let Tag::CodeBlock(_) = tag {
                         code = Some(String::new());
                     }
+                } else if let Tag::Image { dest_url, .. } = &tag {
+                    if within == 0 {
+                        (address, alt) = (dest_url.to_string(), String::new());
+                    }
+                    within += 1;
+                } else if within == 0 {
+                    alone = false;
                 }
                 depth += 1;
             }
             Event::End(end) => {
                 depth -= 1;
-                if let (0, TagEnd::CodeBlock, Some(mut whole)) = (depth, end, code.take()) {
+                if let TagEnd::Image = end {
+                    within -= 1;
+                    if within == 0 {
+                        match links::picture_path(&address) {
+                            Some(path) => images.push(Image { path, alt: std::mem::take(&mut alt) }),
+                            None => alone = false,
+                        }
+                    }
+                }
+                if depth > 0 {
+                    continue;
+                }
+                if let (TagEnd::CodeBlock, Some(mut whole)) = (end, code.take()) {
                     if whole.ends_with('\n') {
                         whole.pop();
                     }
-                    found.push(CodeBlock { block: blocks - 1, code: whole });
+                    code_blocks.push(CodeBlock { block: blocks - 1, code: whole });
+                }
+                if !images.is_empty() {
+                    let kept = if alone { range.start } else { range.end };
+                    drawn.push_str(&markdown[copied..kept]);
+                    drawn.push_str(&format!("\n\n```{PICTURES}\n{}\n```\n\n", galleries.len()));
+                    copied = range.end;
+                    blocks += usize::from(!alone);
+                    galleries.push(std::mem::take(&mut images));
                 }
             }
-            Event::Text(text) if depth == 1 => {
-                if let Some(code) = &mut code {
+            Event::Text(text) if within > 0 => alt.push_str(&text),
+            Event::Code(text) if within > 0 => alt.push_str(&text),
+            Event::SoftBreak | Event::HardBreak if within > 0 => alt.push(' '),
+            Event::Text(text) => {
+                if let (1, Some(code)) = (depth, &mut code) {
                     code.push_str(&text);
                 }
+                alone &= text.trim().is_empty();
             }
+            Event::SoftBreak | Event::HardBreak => {}
             Event::Rule if depth == 0 => blocks += 1,
-            _ => {}
+            _ => alone &= within > 0,
         }
     }
-    found
+    let drawn = match galleries.is_empty() {
+        true => Cow::Borrowed(markdown),
+        false => Cow::Owned(drawn + &markdown[copied..]),
+    };
+    Reply { drawn, code_blocks, galleries }
 }

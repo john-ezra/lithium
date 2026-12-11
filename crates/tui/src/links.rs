@@ -176,6 +176,42 @@ pub fn address(url: &str) -> Option<Target> {
     })
 }
 
+/// The kinds of image the interface draws, by the end of a file's name.
+const PICTURED: [&str; 6] = ["png", "jpg", "jpeg", "jfif", "webp", "gif"];
+
+/// The file a Markdown image's address names, absolute or from the thread's folder, as T3 Code's
+/// `classifyMarkdownImageSource` reads one. None for what is no file on the thread's machine, a web address above all;
+/// for one under `~/` or with a scheme of its own, which T3 Code refuses; and for a file whose name is of no kind the
+/// interface draws, which T3 Code shows as a link.
+pub fn picture_path(address: &str) -> Option<String> {
+    let address = address.trim_matches([' ', '\t', '\r', '\n']);
+    if address.is_empty() || address.starts_with(['#', '?']) || address.starts_with("//") {
+        return None;
+    }
+    let path = if address.get(.."file:".len()).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+        match file_link(&address["file:".len()..])? {
+            Target::File { path, .. } => path,
+            Target::PullRequest { .. } | Target::Web(_) => return None,
+        }
+    } else {
+        let path = decoded(address.split(['?', '#']).next().unwrap_or_default());
+        if !path.starts_with('/') && (path.starts_with("~/") || schemed(&path)) {
+            return None;
+        }
+        path
+    };
+    let (_, kind) = path.rsplit('/').next()?.rsplit_once('.')?;
+    PICTURED.contains(&kind.to_ascii_lowercase().as_str()).then_some(path)
+}
+
+/// Whether it opens with a scheme, as `https:` and `data:` do.
+fn schemed(path: &str) -> bool {
+    let Some((scheme, _)) = path.split_once(':') else { return false };
+    let mut characters = scheme.chars();
+    characters.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|character| character.is_ascii_alphanumeric() || "+.-".contains(character))
+}
+
 /// `file://localhost/path`, or with no host; one naming another host is that host's.
 fn file_link(rest: &str) -> Option<Target> {
     let (rest, hash) = rest.split_once('#').unwrap_or((rest, ""));
@@ -196,11 +232,7 @@ fn file_link(rest: &str) -> Option<Target> {
 
 /// A scheme names no file here: `mailto:`, an editor's own, and the like. `name.rs:12` has none.
 fn other_scheme(link: &str) -> bool {
-    let Some((scheme, rest)) = link.split_once(':') else { return false };
-    let mut characters = scheme.chars();
-    let named = characters.next().is_some_and(|first| first.is_ascii_alphabetic())
-        && characters.all(|character| character.is_ascii_alphanumeric() || "+.-".contains(character));
-    named && (rest.starts_with("//") || !position_only(rest))
+    schemed(link) && link.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//") || !position_only(rest))
 }
 
 /// A code span that reads as a path, as T3 Code's `inlineCodeFilePathCandidate` reads one.
