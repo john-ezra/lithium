@@ -655,7 +655,7 @@ impl Conversation {
         self.column.clear();
         self.steps.afresh();
         self.items.clear();
-        self.pictures.clear();
+        self.pictures.clear(app);
         self.at.clear();
         self.runs.clear();
         self.run_lines.clear();
