@@ -19,7 +19,7 @@ Antigravity is handed it otherwise than in T3 Code. T3 Code has `agy` add only t
 
 T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" and "T3" made "Lithium" and each tool named as Lithium names it, without the `t3_` prefix. The rest was changed as follows.
 
-- The `<runtime_info>` line leaves out its two sentences on embedding images, video, and audio and on linking files for T3 Code's files viewer: Lithium's interface shows an image by its alt text alone and has no files viewer.
+- The `<runtime_info>` line says images can be embedded where T3 Code's says images, video, and audio: Lithium's interface shows no video and plays no audio. It leaves out the sentence on linking every other file for T3 Code's files viewer.
 - The pull request block says to use the pull request tools "not gh", leaving out "or cafe", a tool Lithium does not know.
 - T3 Code's agent feedback line and its list of a thread's other folders are left out: Lithium has no feedback tool and no thread of several folders.
 - The first orchestration section says settings go in `runtimeMode` and `interactionMode`, beside `target`, where T3 Code's go in `target.options`, as Lithium's `delegate_task` takes them.
