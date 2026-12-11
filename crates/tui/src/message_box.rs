@@ -262,13 +262,29 @@ impl MessageBox {
     }
 
     /// `rows` for the box's text and its `tray`, which shows what `draft` carries where it is given rows, and `footer`
-    /// for the page's rows below them.
+    /// for the page's rows below them. With `keyboard`, the box has the keyboard from here on.
     #[expect(clippy::too_many_arguments, reason = "each is a measure of the page's layout or what the box shows")]
-    pub fn lay_out(&self, app: &App, draft: &Draft, inside: u16, rows: u16, tray: u16, shows: bool, footer: u16) {
+    pub fn lay_out(
+        &self,
+        app: &App,
+        draft: &Draft,
+        inside: u16,
+        rows: u16,
+        tray: u16,
+        shows: bool,
+        keyboard: bool,
+        footer: u16,
+    ) {
+        self.message.visible(shows);
+        // A hidden widget loses the keyboard, so the box is given it again, and before the tray marks what backspace
+        // takes, which it takes only while the box has the keyboard.
+        if keyboard && !self.message.is_focused() {
+            self.message.focus();
+        }
         // The text keeps a row of the box's, and what goes with it shows above it in the rest.
         let tray = tray.min(rows.saturating_sub(1));
         let tray = self.tray.show(app, draft, inside, tray, tray > 0 && self.unattaches(draft, false));
-        self.message.height(rows - tray).visible(shows);
+        self.message.height(rows - tray);
         self.view.height(rows + page::BOX_ROWS + footer);
         self.given_rows.set(rows > 0);
     }

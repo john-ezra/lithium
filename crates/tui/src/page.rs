@@ -1121,18 +1121,15 @@ impl Page {
         let over = height.saturating_sub(given.bar + composer + strip + below);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
         self.message_box.lay_out_menu(app, menu, composer + strip + below);
-        let shows = !subagent && !unplaced;
-        self.message_box.lay_out(app, &page, inside, given.message, tray, shows, given.footer);
         self.subagent_bar.visible(subagent);
         self.footer.view.height(given.footer).visible(given.footer > 0);
+        // Shown before the message box is laid out, which takes the keyboard only where it shows.
         self.composer.visible(given.message > 0 && !unplaced);
-        // A hidden widget loses the keyboard, so the message box is given it again whenever it should have it.
+        let shows = !subagent && !unplaced;
         let naming = self.choice.has_keyboard();
-        let takes = !naming && !subagent && !unplaced;
         let keys = matches!(facts.keyed, Keyed::Here) && !self.find.is_open();
-        if given.message > 0 && keys && !self.message_box.is_focused() && takes {
-            self.message_box.focus();
-        }
+        let keyboard = given.message > 0 && keys && !naming && shows;
+        self.message_box.lay_out(app, &page, inside, given.message, tray, shows, keyboard, given.footer);
         if let Some(conversation) = conversation.filter(|_| keys) {
             conversation.borrow().keep_keyboard();
         }
