@@ -27,7 +27,8 @@ impl Guidance<'_> {
         let harness = single_line(self.harness);
         let runtime = format!(
             "<runtime_info>In case you're asked: you are running in Lithium through the {harness} harness{model}{effort}. \
-             No need to mention this otherwise.</runtime_info>"
+             No need to mention this otherwise. You can embed images using Markdown image syntax with absolute file \
+             paths.</runtime_info>"
         );
         match self.tools {
             Tools::Absent => runtime,

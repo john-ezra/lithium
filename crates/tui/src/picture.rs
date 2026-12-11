@@ -1,8 +1,8 @@
-//! An attachment drawn as its picture, with its line of text in its place until the picture has come and for good when
-//! it cannot be shown. A [`Picture`] is the widget alone, for whoever has the image in hand; [`Pictures`] are those of
-//! one view that scrolls, whose bytes a daemon keeps.
+//! An image drawn as its picture, with its line of text in its place until the picture has come and for good when it
+//! cannot be shown. A [`Picture`] is the widget alone, for whoever has the image in hand; [`Pictures`] are those of
+//! one view that scrolls, whose bytes a daemon gives.
 
-use lithium_client::data::{Attachment, ContentHash};
+use lithium_client::data::{Attachment, ContentHash, ItemId};
 use opentui::app::AnimationTick;
 use opentui::layout::Rect;
 use opentui::native::{Image, ImageFit};
@@ -15,15 +15,25 @@ use std::rc::Rc;
 /// Sent once a picture that is drawn wants its bytes, so that whoever holds it asks for them.
 pub struct Wanted;
 
-/// The hash the attachment's picture is kept under, where it is of a kind OpenTUI decodes.
-pub fn pictured(attachment: &Attachment) -> Option<ContentHash> {
+/// Where a picture's bytes are.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// What a daemon keeps under the hash.
+    Kept(ContentHash),
+    /// The file a reply names, which the thread's daemon reads when asked. It is the reply's own: a later reply that
+    /// names the same file reads it again, since the agent may have made the file anew in between.
+    File { reply: ItemId, path: String },
+}
+
+/// Where the attachment's picture is kept, where it is of a kind OpenTUI decodes.
+pub fn pictured(attachment: &Attachment) -> Option<Source> {
     let (media_type, sha256) = match attachment {
         Attachment::Stored { media_type, sha256, .. } | Attachment::File { media_type, sha256, .. } => {
             (media_type, sha256)
         }
         Attachment::Inline { .. } => return None,
     };
-    decodes(media_type).then_some(*sha256)
+    decodes(media_type).then_some(Source::Kept(*sha256))
 }
 
 /// Whether OpenTUI decodes images of the kind.
@@ -189,7 +199,7 @@ const MOST_HELD: u64 = 128 * 1024 * 1024;
 const NOTICED: f64 = 20.0;
 
 struct Placed {
-    sha256: ContentHash,
+    source: Source,
     picture: Picture,
     /// While it waits to be drawn, and so to be asked for.
     waiting: Option<AnimationTick>,
@@ -210,12 +220,12 @@ pub struct Pictures {
     /// Where the view scrolls, as last laid out.
     sight: Rc<dyn Fn() -> Rect>,
     placed: Vec<Placed>,
-    held: HashMap<ContentHash, Held>,
-    asked: HashSet<ContentHash>,
+    held: HashMap<Source, Held>,
+    asked: HashSet<Source>,
     /// Those that cannot be shown, until the view is drawn afresh.
-    failed: HashSet<ContentHash>,
+    failed: HashSet<Source>,
     /// Told by each waiting picture as it is drawn.
-    drawn: Rc<RefCell<HashSet<ContentHash>>>,
+    drawn: Rc<RefCell<HashSet<Source>>>,
     clock: u64,
 }
 
@@ -232,25 +242,28 @@ impl Pictures {
         }
     }
 
-    /// A picture of what is kept under `sha256`, for its caller to place in the view.
-    pub fn add(&mut self, app: &App, sha256: ContentHash, label: &str, shape: Shape) -> Picture {
+    /// A picture of what is at `source`, for its caller to place in the view.
+    pub fn add(&mut self, app: &App, source: Source, label: &str, shape: Shape) -> Picture {
         let picture = Picture::new(app, label, shape);
         let mut waiting = None;
-        match self.held.get(&sha256) {
+        match self.held.get(&source) {
             Some(held) => picture.show(&held.image),
-            None if self.failed.contains(&sha256) => picture.fail(),
-            None => waiting = Some(self.wait(app, &picture, sha256)),
+            None if self.failed.contains(&source) => picture.fail(),
+            None => waiting = Some(self.wait(app, &picture, &source)),
         }
-        self.placed.push(Placed { sha256, picture: picture.clone(), waiting });
+        self.placed.push(Placed { source, picture: picture.clone(), waiting });
         picture
     }
 
     /// OpenTUI counts a widget as drawn when its tick begins, wherever it is, so where it is says whether it was.
-    fn wait(&self, app: &App, picture: &Picture, sha256: ContentHash) -> AnimationTick {
+    fn wait(&self, app: &App, picture: &Picture, source: &Source) -> AnimationTick {
         let (drawn, sight, proxy) = (self.drawn.clone(), self.sight.clone(), app.proxy());
-        let waiting = picture.clone();
+        let (waiting, source) = (picture.clone(), source.clone());
         picture.view().on_animation_tick(NOTICED, move |_, _| {
-            if waiting.in_sight(&sight()) && drawn.borrow_mut().insert(sha256) {
+            if waiting.in_sight(&sight())
+                && !drawn.borrow().contains(&source)
+                && drawn.borrow_mut().insert(source.clone())
+            {
                 let _ = proxy.send(Wanted);
             }
         })
@@ -270,15 +283,15 @@ impl Pictures {
     }
 
     /// The pictures drawn whose bytes are to be asked for, each said once.
-    pub fn wanted(&mut self) -> Vec<ContentHash> {
-        let drawn: Vec<ContentHash> = self.drawn.borrow_mut().drain().collect();
-        let wanted: Vec<ContentHash> = drawn
+    pub fn wanted(&mut self) -> Vec<Source> {
+        let drawn: Vec<Source> = self.drawn.borrow_mut().drain().collect();
+        let wanted: Vec<Source> = drawn
             .into_iter()
-            .filter(|sha256| !self.held.contains_key(sha256) && !self.failed.contains(sha256))
-            .filter(|sha256| self.asked.insert(*sha256))
+            .filter(|source| !self.held.contains_key(source) && !self.failed.contains(source))
+            .filter(|source| self.asked.insert(source.clone()))
             .collect();
         for placed in &mut self.placed {
-            if self.asked.contains(&placed.sha256) {
+            if self.asked.contains(&placed.source) {
                 placed.waiting = None;
             }
         }
@@ -286,24 +299,24 @@ impl Pictures {
     }
 
     /// What the daemon answered of a picture asked for. Says whether it was asked for here.
-    pub fn took(&mut self, app: &App, sha256: ContentHash, read: Result<&[u8], ()>) -> bool {
-        if !self.asked.remove(&sha256) {
+    pub fn took(&mut self, app: &App, source: &Source, read: Result<&[u8], ()>) -> bool {
+        if !self.asked.remove(source) {
             return false;
         }
         let image = read.and_then(|bytes| Image::decode(app.session().context(), bytes).map_err(|_| ()));
         let sized = image.and_then(|image| Ok((image.info().map_err(|_| ())?, image)));
         match sized {
             Ok((info, image)) => {
-                for placed in self.placed.iter().filter(|placed| placed.sha256 == sha256) {
+                for placed in self.placed.iter().filter(|placed| placed.source == *source) {
                     placed.picture.show(&image);
                 }
                 let bytes = u64::from(info.width) * u64::from(info.height) * 4;
-                self.held.insert(sha256, Held { image, bytes, seen: self.clock });
+                self.held.insert(source.clone(), Held { image, bytes, seen: self.clock });
                 self.let_go(app);
             }
             Err(()) => {
-                self.failed.insert(sha256);
-                for placed in self.placed.iter_mut().filter(|placed| placed.sha256 == sha256) {
+                self.failed.insert(source.clone());
+                for placed in self.placed.iter_mut().filter(|placed| placed.source == *source) {
                     placed.waiting = None;
                     placed.picture.fail();
                 }
@@ -315,24 +328,26 @@ impl Pictures {
     fn let_go(&mut self, app: &App) {
         self.clock += 1;
         let sight = (self.sight)();
-        let in_sight: HashSet<ContentHash> =
-            (self.placed.iter()).filter(|placed| placed.picture.in_sight(&sight)).map(|placed| placed.sha256).collect();
-        for sha256 in &in_sight {
-            if let Some(held) = self.held.get_mut(sha256) {
+        let in_sight: HashSet<Source> = (self.placed.iter())
+            .filter(|placed| placed.picture.in_sight(&sight))
+            .map(|placed| placed.source.clone())
+            .collect();
+        for source in &in_sight {
+            if let Some(held) = self.held.get_mut(source) {
                 held.seen = self.clock;
             }
         }
         while self.held.values().map(|held| held.bytes).sum::<u64>() > MOST_HELD {
             let longest_ago = (self.held.iter())
-                .filter(|(sha256, _)| !in_sight.contains(sha256))
+                .filter(|(source, _)| !in_sight.contains(source))
                 .min_by_key(|(_, held)| held.seen)
-                .map(|(sha256, _)| *sha256);
-            let Some(sha256) = longest_ago else { return };
-            self.held.remove(&sha256);
+                .map(|(source, _)| source.clone());
+            let Some(source) = longest_ago else { return };
+            self.held.remove(&source);
             for at in 0..self.placed.len() {
-                if self.placed[at].sha256 == sha256 {
+                if self.placed[at].source == source {
                     self.placed[at].picture.release();
-                    self.placed[at].waiting = Some(self.wait(app, &self.placed[at].picture, sha256));
+                    self.placed[at].waiting = Some(self.wait(app, &self.placed[at].picture, &source));
                 }
             }
         }
@@ -345,6 +360,7 @@ enum Hung {
     Sent,
     Returned,
     Waiting,
+    Said,
 }
 
 /// As T3 Code keeps a lone image of a sent message within 12rem.
@@ -356,10 +372,13 @@ const RETURNED_ROWS: u16 = 10;
 /// As T3 Code shows a waiting message's images 2rem square.
 const WAITING_ROWS: u16 = 2;
 
+/// As T3 Code keeps an image in a reply within 30rem.
+const SAID_ROWS: u16 = 30;
+
 impl Hung {
     /// Several are each half as high as a lone one: a sent message's as T3 Code's grid of them is, and those tool
     /// calls returned so that a run of calls that returned many stays short. A waiting message's are small squares,
-    /// whatever their number.
+    /// and a reply's each as large as a lone one, as T3 Code keeps them, whatever their number.
     fn shape(self, app: &App, pictures: usize, room: usize) -> Shape {
         let columns = u16::try_from(room).unwrap_or(u16::MAX).max(1);
         match (self, pictures < 2) {
@@ -372,13 +391,14 @@ impl Hung {
             (Hung::Returned, true) => Shape::Within { columns, rows: RETURNED_ROWS },
             (Hung::Returned, false) => Shape::Within { columns, rows: RETURNED_ROWS / 2 },
             (Hung::Waiting, _) => Shape::square(app, WAITING_ROWS),
+            (Hung::Said, _) => Shape::Within { columns, rows: SAID_ROWS },
         }
     }
 
     /// The columns between two side by side.
     fn gap(self) -> u16 {
         match self {
-            Hung::Sent | Hung::Returned => 2,
+            Hung::Sent | Hung::Returned | Hung::Said => 2,
             Hung::Waiting => 1,
         }
     }
@@ -388,7 +408,7 @@ impl Hung {
 pub struct Gallery {
     pub view: View,
     hung: Hung,
-    pictures: Vec<(ContentHash, Picture)>,
+    pictures: Vec<(Source, Picture)>,
 }
 
 impl Gallery {
@@ -407,21 +427,26 @@ impl Gallery {
         Self::new(app, Hung::Waiting)
     }
 
+    /// As T3 Code lays out the images a reply holds: each in its own shape.
+    pub fn said(app: &App) -> Self {
+        Self::new(app, Hung::Said)
+    }
+
     fn new(app: &App, hung: Hung) -> Self {
         let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(hung.gap()).row_gap(1);
         Self { view, hung, pictures: Vec::new() }
     }
 
-    /// One more, of what `pictures` keeps under `sha256`, in `room` columns.
-    pub fn add(&mut self, app: &App, pictures: &mut Pictures, sha256: ContentHash, label: &str, room: usize) {
-        self.hang(app, pictures, sha256, label, room);
+    /// One more, of what is at `source`, in `room` columns.
+    pub fn add(&mut self, app: &App, pictures: &mut Pictures, source: Source, label: &str, room: usize) {
+        self.hang(app, pictures, source, label, room);
         self.fit(app, room);
     }
 
     /// Exactly those of `wanted`, in its order, each with its line of text. Those it holds that are still wanted, from
     /// its first on, stay as they are.
-    pub fn show(&mut self, app: &App, pictures: &mut Pictures, wanted: &[(ContentHash, String)], room: usize) {
-        let held = self.pictures.iter().map(|(sha256, _)| sha256);
+    pub fn show(&mut self, app: &App, pictures: &mut Pictures, wanted: &[(Source, String)], room: usize) {
+        let held = self.pictures.iter().map(|(source, _)| source);
         let kept = held.zip(wanted).take_while(|(held, (wanted, _))| *held == wanted).count();
         if kept == self.pictures.len() && kept == wanted.len() {
             return;
@@ -430,16 +455,16 @@ impl Gallery {
             pictures.forget(&picture);
             picture.view().detach();
         }
-        for (sha256, label) in &wanted[kept..] {
-            self.hang(app, pictures, *sha256, label, room);
+        for (source, label) in &wanted[kept..] {
+            self.hang(app, pictures, source.clone(), label, room);
         }
         self.fit(app, room);
     }
 
-    fn hang(&mut self, app: &App, pictures: &mut Pictures, sha256: ContentHash, label: &str, room: usize) {
-        let picture = pictures.add(app, sha256, label, self.hung.shape(app, self.pictures.len() + 1, room));
+    fn hang(&mut self, app: &App, pictures: &mut Pictures, source: Source, label: &str, room: usize) {
+        let picture = pictures.add(app, source.clone(), label, self.hung.shape(app, self.pictures.len() + 1, room));
         self.view.add(picture.view());
-        self.pictures.push((sha256, picture));
+        self.pictures.push((source, picture));
     }
 
     pub fn fit(&self, app: &App, room: usize) {

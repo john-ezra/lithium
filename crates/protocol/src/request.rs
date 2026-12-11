@@ -325,6 +325,15 @@ pub struct File {
     pub path: String,
 }
 
+/// An image a thread's reply names, whole, as T3 Code's server gives a reply its media file: anywhere the user's
+/// account can read but the daemon's own state, and only where the file read is, by its name, a PNG, a JPEG, a WebP,
+/// or a GIF. `path` is absolute on the daemon's machine, or from the thread's folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    pub thread: ThreadId,
+    pub path: String,
+}
+
 /// Follows the thread's terminal of that number while it runs, or starts one at `size`, failing where no shell
 /// starts. Opens a stream of its screen and then each change, which completes once the terminal ends. Opening or
 /// following ends this connection's earlier following of the same terminal as left, and while the connection follows

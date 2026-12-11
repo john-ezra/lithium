@@ -3,7 +3,7 @@
 //! rather than act on it.
 
 use crate::agents::elapsed;
-use crate::blocks::code_blocks;
+use crate::blocks;
 use crate::click::{Clicks, RowClick};
 use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
@@ -15,7 +15,7 @@ use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::{self, Line, NamedKeys};
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::panes::Companion;
-use crate::picture::{self, Gallery, Pictures};
+use crate::picture::{self, Gallery, Pictures, Source};
 use crate::question::{self, Act, Call, Outcome, Row};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, Themed};
@@ -207,6 +207,8 @@ pub struct Conversation {
     steps: Window<Mark>,
     contents: HashMap<ContentHash, FetchState>,
     pictures: Pictures,
+    /// The pictures of replies whose files the thread's daemon was asked to read, by the asking.
+    reading: HashMap<Ticket, Source>,
     /// How many times taller than wide the terminal's cells are, as the pictures were last fitted by. The terminal says
     /// it a moment after the interface starts and after each resize.
     cells: f64,
@@ -308,6 +310,7 @@ impl Conversation {
                     let scroll = scroll.clone();
                     move || scroll.rect()
                 }),
+                reading: HashMap::new(),
                 cells: app.session().cell_aspect(),
                 starting,
                 answering,
@@ -395,10 +398,14 @@ impl Conversation {
     /// In the room there is now, and by the shape of the terminal's cells as it is now known.
     fn fit_pictures(&mut self, app: &App) {
         self.cells = app.session().cell_aspect();
-        let (sent, returned) = (self.picture_room(), self.returned_room());
+        let (sent, returned, said) = (self.picture_room(), self.returned_room(), self.conversation_room());
         for shown in self.items.values() {
-            if let ItemDisplay::Own { body, gallery: Some(gallery), .. } = shown {
+            let ItemDisplay::Own { body, gallery, .. } = shown else { continue };
+            if let Some(gallery) = gallery {
                 gallery.fit(app, if let Body::Step(_) = body { returned } else { sent });
+            }
+            if let Body::Markdown(_, reply) = body {
+                reply.galleries.iter().for_each(|gallery| gallery.fit(app, said));
             }
         }
         for gallery in self.waiting_messages.iter().filter_map(|row| row.gallery.as_ref()) {
@@ -421,12 +428,12 @@ impl Conversation {
         };
         let returned =
             led.iter().filter_map(|step| item_at(&thread, &self.at, *step)).flat_map(|item| &item.attachments);
-        let mut wanted: Vec<(ContentHash, String)> = Vec::new();
+        let mut wanted: Vec<(Source, String)> = Vec::new();
         for attachment in returned {
-            if let Some(sha256) = picture::pictured(attachment)
-                && !wanted.iter().any(|(held, _)| *held == sha256)
+            if let Some(kept) = picture::pictured(attachment)
+                && !wanted.iter().any(|(held, _)| *held == kept)
             {
-                wanted.push((sha256, attachment_text(attachment)));
+                wanted.push((kept, attachment_text(attachment)));
             }
         }
         let room = self.returned_room();
@@ -444,11 +451,20 @@ impl Conversation {
 
     /// Asks the thread's daemon for each picture drawn that it has yet to be asked for.
     fn ask_for_pictures(&mut self, app: &App, cx: &mut dyn Context) {
-        let on = cx.model().on();
-        for sha256 in self.pictures.wanted() {
-            match cx.daemons().read_attachment(on, sha256) {
-                Ok(ticket) => cx.hear(ticket),
-                Err(_) => _ = self.pictures.took(app, sha256, Err(())),
+        let at = ThreadAt::new(cx.model().on(), self.thread.read().id);
+        for source in self.pictures.wanted() {
+            let asked = match &source {
+                Source::Kept(sha256) => cx.daemons().read_attachment(at.machine, *sha256),
+                Source::File { path, .. } => cx.daemons().read_picture(at, path.clone()),
+            };
+            match asked {
+                Ok(ticket) => {
+                    cx.hear(ticket);
+                    if let Source::File { .. } = source {
+                        self.reading.insert(ticket, source);
+                    }
+                }
+                Err(_) => _ = self.pictures.took(app, &source, Err(())),
             }
         }
     }
@@ -735,13 +751,13 @@ impl Conversation {
             for attachment in &message.attachments {
                 let line = attachment_text(attachment);
                 match picture::pictured(attachment) {
-                    Some(sha256) => {
+                    Some(kept) => {
                         let gallery = gallery.get_or_insert_with(|| {
                             let gallery = Gallery::waiting(app);
                             view.add(&gallery.view);
                             gallery
                         });
-                        gallery.add(app, &mut self.pictures, sha256, &line, picture_room);
+                        gallery.add(app, &mut self.pictures, kept, &line, picture_room);
                     }
                     None => _ = view.add(&Text::new(app, line).fg(muted)),
                 }
@@ -1003,8 +1019,18 @@ impl Conversation {
                 let markdown = Markdown::new(app).syntax_theme(theme::syntax());
                 markdown.colors(said_colors(&theme));
                 self.hook_links(&markdown, item.id);
+                let said = Said::default();
+                let places = said.places.clone();
+                // OpenTUI lets go of the widget of a block that is gone only after it has asked for the widget of the
+                // block in its place, so a gallery given for both would be let go of. Each asking is given a holder
+                // of its own, which the gallery moves into, but for the block that still has the gallery's holder.
+                markdown.code_block_renderer(blocks::PICTURES, move |block| {
+                    let gallery = places.borrow().get(block.code.trim().parse::<usize>().ok()?)?.clone();
+                    let held = block.previous.filter(|held| gallery.parent().as_ref() == Some(*held)).cloned();
+                    Some(held.unwrap_or_else(|| View::new(block.app).child(&gallery).as_any()))
+                });
                 column.add(&markdown);
-                Body::Markdown(markdown, 0)
+                Body::Markdown(markdown, said)
             }
             ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => {
                 let view = View::new(app).column();
@@ -1105,14 +1131,17 @@ impl Conversation {
             Body::Failure(text) => {
                 text.set_text(format!("Turn failed: {}", printable(&item.text)));
             }
-            Body::Markdown(markdown, held) => {
-                if let Some(new) = item.text.get(*held..).filter(|new| !new.is_empty()) {
-                    markdown.append(new);
+            Body::Markdown(markdown, reply) => {
+                let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));
+                if let Some(read) = &read {
+                    reply.hang(app, &mut self.pictures, id, &read.galleries, room);
+                    markdown.set_markdown(&*read.drawn);
+                    reply.held = item.text.len();
                 }
-                *held = item.text.len();
                 markdown.streaming(item.state == ItemState::Open);
                 if item.state != ItemState::Open && !item.text.trim().is_empty() && !self.codes.contains_key(&id) {
-                    let blocks: Vec<usize> = code_blocks(&item.text).iter().map(|code| code.block).collect();
+                    let read = read.unwrap_or_else(|| blocks::read(&item.text));
+                    let blocks: Vec<usize> = read.code_blocks.iter().map(|code| code.block).collect();
                     let marks = iter::once(Mark::Message(id)).chain((0..blocks.len()).map(|at| Mark::Code(id, at)));
                     let (markdown, under) = (markdown.clone(), blocks.clone());
                     self.steps.text(column, marks, move |y| {
@@ -1154,13 +1183,13 @@ impl Conversation {
             for attachment in &item.attachments[*attached..] {
                 let label = attachment_text(attachment);
                 match picture::pictured(attachment) {
-                    Some(sha256) => {
+                    Some(kept) => {
                         let gallery = gallery.get_or_insert_with(|| {
                             let gallery = Gallery::sent(app);
                             column.add(&gallery.view);
                             gallery
                         });
-                        gallery.add(app, &mut self.pictures, sha256, &label, picture_room);
+                        gallery.add(app, &mut self.pictures, kept, &label, picture_room);
                     }
                     None => _ = column.add(&Text::new(app, label).fg(theme.muted)),
                 }
@@ -2207,7 +2236,8 @@ impl Conversation {
         let text = match mark {
             Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
             Mark::Code(id, at) => {
-                item(&self.thread.read(), id).and_then(|item| Some(code_blocks(&item.text).into_iter().nth(at)?.code))
+                let read = item(&self.thread.read(), id).map(|item| blocks::read(&item.text).code_blocks);
+                read.and_then(|codes| Some(codes.into_iter().nth(at)?.code))
             }
             _ => None,
         };
@@ -2701,11 +2731,20 @@ impl Feature for Conversation {
         moved || named
     }
 
-    fn heard(&mut self, app: &App, _: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: feature::Answer, _: &mut dyn Context) {
+        // Dropped unanswered, the file is one that cannot be shown.
+        if let Some(reading) = self.reading.remove(&ticket) {
+            let bytes = match &answer {
+                feature::Answer::Response(Response::Files(FilesResponse::Picture(Ok(bytes)))) => Ok(bytes.0.as_slice()),
+                feature::Answer::Response(_) | feature::Answer::Dropped => Err(()),
+            };
+            self.pictures.took(app, &reading, bytes);
+            return;
+        }
         match answer {
             feature::Answer::Response(Response::Files(FilesResponse::Content { sha256, read })) => {
                 let bytes = read.as_ref().map(|bytes| bytes.0.as_slice());
-                if !self.pictures.took(app, sha256, bytes.map_err(|_| ())) {
+                if !self.pictures.took(app, &Source::Kept(sha256), bytes.map_err(|_| ())) {
                     let text = bytes.map(String::from_utf8_lossy);
                     self.took_content(app, sha256, text.as_deref().map_err(|why| why.as_str()));
                 }
@@ -3456,7 +3495,7 @@ enum Body {
     Note(Text),
     Wake(Text),
     Failure(Text),
-    Markdown(Markdown, usize),
+    Markdown(Markdown, Said),
     Step(Step),
     Request { line: View, lines: Lines },
     Question { line: View, rows: Text },
@@ -3478,6 +3517,36 @@ impl Body {
             | Body::Request { .. }
             | Body::Question { .. } => true,
         }
+    }
+}
+
+/// What a reply's Markdown is given to draw.
+#[derive(Default)]
+struct Said {
+    /// How many bytes of the item's text it was read from.
+    held: usize,
+    /// One for each block of the reply that holds images, in the order they come.
+    galleries: Vec<Gallery>,
+    /// The galleries' views, which the reply's Markdown draws where [`blocks::read`] gave each a block.
+    places: Rc<RefCell<Vec<View>>>,
+}
+
+impl Said {
+    /// Hangs the pictures of `galleries`, each read anew for this reply. Those it holds already stay as they are.
+    fn hang(&mut self, app: &App, pictures: &mut Pictures, id: ItemId, galleries: &[Vec<blocks::Image>], room: usize) {
+        for mut gone in self.galleries.drain(galleries.len().min(self.galleries.len())..) {
+            gone.show(app, pictures, &[], room);
+        }
+        self.galleries.resize_with(galleries.len(), || Gallery::said(app));
+        for (gallery, images) in self.galleries.iter_mut().zip(galleries) {
+            let named = |image: &blocks::Image| {
+                let name = image.path.rsplit('/').next().unwrap_or(&image.path);
+                let label = if image.alt.trim().is_empty() { name } else { &image.alt };
+                (Source::File { reply: id, path: image.path.clone() }, printable_line(label))
+            };
+            gallery.show(app, pictures, &images.iter().map(named).collect::<Vec<_>>(), room);
+        }
+        *self.places.borrow_mut() = self.galleries.iter().map(|gallery| gallery.view.clone()).collect();
     }
 }
 
@@ -4751,7 +4820,9 @@ mod tests {
             ThreadEvent::ItemFailed { item: item(12), at: None },
             ThreadEvent::ItemFailed { item: item(11), at: None },
             ThreadEvent::ItemStarted { item: item(13), kind: ItemKind::AssistantText, text: text("Done"), at: None },
-            ThreadEvent::TextAppended { item: item(13), text: text(" with **notes**.") },
+            ThreadEvent::TextAppended { item: item(13), text: text(" with **notes**.\n\n![The page](pa") },
+            ThreadEvent::TextAppended { item: item(13), text: text("ge.png)\n\n- ![Before](before.png)") },
+            ThreadEvent::TextAppended { item: item(13), text: text("\n- ![After](after.png)") },
             input(13, "exit 0"),
             ThreadEvent::ItemCompleted { item: item(13), at: None },
             ThreadEvent::Questioned { item: item(21), questions: vec![features(), library()], at: None },
@@ -5023,9 +5094,10 @@ mod tests {
 
     #[test]
     fn the_code_block_or_message_marked_is_what_is_copied() {
-        let (app, _) = screen_of_height(40);
+        let (app, _) = screen_of_height(100);
         let reply = "Totals:\n| crate | lines |\n|---|---|\n| tui | 9 |\n```sh\ncargo build\ncargo test\n```\n\n\
-                     1. In a list:\n\n   ```\n   nested\n   ```\n\n> Then:\n\n```rust\nfn main() {}\n```\n\nDone.";
+                     ![The page](page.png)\n\n1. In a list, ![a step](step.png):\n\n   ```\n   nested\n   ```\n\n\
+                     > Then:\n\n```rust\nfn main() {}\n```\n\nDone.";
         for message in [
             started(6, ItemKind::AssistantText, reply),
             event(ThreadEvent::ItemCompleted { item: ItemId(6), at: None }),
