@@ -5,6 +5,7 @@
 use crate::click::{Click, Clicks};
 use crate::conversation::ARM_AFTER;
 use crate::frame::Room;
+use crate::picture;
 use crate::theme;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::layout::Length;
@@ -48,6 +49,9 @@ pub struct Layer {
     panel: View,
     room: Room,
     width: u16,
+    /// Whether its panel is the whole screen, which leaves nothing of the page to dim.
+    fills: Cell<bool>,
+    dims: Cell<bool>,
 }
 
 impl Layer {
@@ -67,7 +71,16 @@ impl Layer {
         // What the dialog dims is no longer what the user works on, so a click there puts the dialog away, as escape
         // does.
         clicks.around(&view, &panel, put_away());
-        Self { view, panel, room: Room::default(), width }
+        Self { view, panel, room: Room::default(), width, fills: Cell::new(false), dims: Cell::new(false) }
+    }
+
+    /// Shown, it dims the page, which the pictures there are told as [`picture::dim`] says.
+    pub fn show(&self, shown: bool) {
+        self.view.visible(shown);
+        let dims = shown && !self.fills.get();
+        if self.dims.replace(dims) != dims {
+            picture::dim(dims);
+        }
     }
 
     pub fn room(&self) -> &Room {
@@ -79,14 +92,27 @@ impl Layer {
     }
 
     /// Fills the panel here so that its fill is in the theme in force, since it is fitted each time the screen is drawn
-    /// again.
-    pub fn fit(&self, app: &App, width: u16, height: u16) {
+    /// again. Where the dialog `fills`, its panel is the whole screen, with no space of its own around the view.
+    pub fn fit(&self, app: &App, width: u16, height: u16, fills: bool) {
         fill(&app.theme(), &self.panel);
+        self.fills.set(fills);
+        if fills {
+            self.panel.size(width, height).padding_x(0).padding_y(0);
+            self.view.padding_edge(Edge::Top, 0);
+            self.room.set(width, height);
+            return;
+        }
         let panel = self.width.min(width.saturating_sub(2 * MARGIN));
         let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
-        self.panel.width(panel);
+        self.panel.size(panel, Length::Auto).padding_x(SIDES).padding_y(1);
         self.view.padding_edge(Edge::Top, top);
         self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + CLEAR));
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        self.show(false);
     }
 }
 

@@ -1166,7 +1166,7 @@ impl List {
         self.confirming = None;
         self.asking = None;
         self.covered = false;
-        self.popup.view.visible(false);
+        self.popup.show(false);
         self.menu.view.visible(false);
     }
 
@@ -1826,7 +1826,7 @@ impl List {
     /// The dialog shows first: only a widget that shows takes the keyboard.
     fn take_typing(&self) {
         if self.types() && self.keyboard && !self.covered {
-            self.popup.view.visible(true);
+            self.popup.show(true);
             self.typing.visible(true);
             if !self.input.is_focused() {
                 self.input.focus();
@@ -1835,7 +1835,7 @@ impl List {
     }
 
     fn hide_question(&self, app: &App) {
-        self.popup.view.visible(false);
+        self.popup.show(false);
         app.blur();
     }
 
@@ -2342,14 +2342,14 @@ impl List {
     fn draw_question(&mut self, app: &App) {
         let menu = matches!(self.asking, Some(ListPrompt::Actions(_)));
         if !self.keyboard || !self.asks_the_user() || menu {
-            self.popup.view.visible(false);
+            self.popup.show(false);
             return;
         }
         match self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming)) {
             Some(asked) => self.draw_confirmation(app, asked),
             None => self.draw_asking(app),
         }
-        self.popup.view.visible(true);
+        self.popup.show(true);
         self.take_typing();
     }
 

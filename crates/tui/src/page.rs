@@ -1324,6 +1324,10 @@ impl Page {
     pub fn point(&mut self, app: &App, layer: PageLayer, row: RowClick, around: &mut Around) -> Option<PointerAction> {
         match layer {
             PageLayer::Menu => self.message_box.menu.point(row),
+            PageLayer::MessageBox => {
+                let took = self.message_box.point(app, row, around.by(Part::MessageBox));
+                took.then_some(PointerAction::Marked)
+            }
             PageLayer::Shown => {
                 let PageContents::Thread(conversation) = &*self.shown else { return None };
                 let took = conversation.borrow_mut().point(app, row, around.by(Part::Conversation));

@@ -3,16 +3,18 @@
 //! of each change, and shows what the library holds as a box comes on screen or as the library changes it.
 
 use crate::attach;
-use crate::click::Clicks;
+use crate::click::{Clicks, RowClick};
 use crate::conversation::Conversation;
-use crate::dialogs::DialogKind;
+use crate::dialogs::{DialogKind, DialogOpen};
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
+use crate::large;
 use crate::menu::{self, Menu, MenuKeyOutcome, Then};
 use crate::page;
 use crate::panes::Companion;
+use crate::picture;
 use crate::recall::{self, Direction};
 use crate::slash::{self, Does, Typed};
 use crate::theme::{self, Themed};
@@ -114,6 +116,20 @@ impl MessageBox {
     /// A waiting message's files stay as they were sent, so none attach while `editing` one.
     pub fn attaching(&self, editing: bool) -> bool {
         self.message.is_focused() && !editing
+    }
+
+    /// The draft's images shown large, at the one given, or else at the last, which is the one backspace would take.
+    fn enlarge(&self, app: &App, at: Option<usize>, cx: &mut dyn Context) {
+        let pictures = self.tray.enlarged(app, &cx.model().draft());
+        let at = at.unwrap_or(pictures.len().saturating_sub(1));
+        cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at })));
+    }
+
+    /// Whether the click was on one of the box's thumbnails, which it opens large.
+    pub fn point(&self, app: &App, row: RowClick, cx: &mut dyn Context) -> bool {
+        let Some(at) = self.tray.pointed(row, &cx.model().draft()) else { return false };
+        self.enlarge(app, Some(at), cx);
+        true
     }
 
     /// Whether backspace takes the last of what `draft` carries, as the box holds no text.
@@ -517,6 +533,7 @@ impl Feature for MessageBox {
             | Command::SendInBackground
             | Command::SendAndNew
             | Command::Image
+            | Command::OpenImage
             | Command::SideChat
                 if !seen =>
             {
@@ -528,6 +545,7 @@ impl Feature for MessageBox {
             Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
             Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),
+            Command::OpenImage => model.draft().files.iter().any(|file| picture::decodes(&file.media_type)),
             Command::SideChat => side_chats(model),
             Command::NewLocal => model.shown().is_some(),
             _ => false,
@@ -556,6 +574,7 @@ impl Feature for MessageBox {
                 }
             }
             Command::Image => attach::clip(app),
+            Command::OpenImage => self.enlarge(app, None, cx),
             Command::NewLocal => cx.queue(Ask::NewHere),
             Command::SideChat => {
                 let text = self.text();
