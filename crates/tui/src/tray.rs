@@ -1,0 +1,157 @@
+//! What goes with a message being written, above its text: its images as thumbnails in a row, and its other files and
+//! its contexts as chips in a line under them.
+
+use crate::attach;
+use crate::click::{Click, Clicks};
+use crate::fit::{columns, cut_start};
+use crate::picture::{self, Picture, Shape};
+use lithium_client::comments::MessageContext;
+use lithium_client::data::Upload;
+use lithium_client::unsent::Draft;
+use opentui::input::{KeyCode, KeyEvent, Modifiers};
+use opentui::native::{Image, WrapMode};
+use opentui::prelude::*;
+use std::cell::{Cell, RefCell};
+
+/// As T3 Code shows each 4rem square, which is three of its lines of text.
+const THUMBNAIL_ROWS: u16 = 3;
+
+const GAP: u16 = 1;
+
+/// Beside what backspace takes, while it takes one.
+const MARK: &str = "×";
+
+struct Thumbnail {
+    /// A copy, which tells whether a file of the draft is the one it shows.
+    file: Upload,
+    picture: Picture,
+}
+
+pub struct Tray {
+    pub view: View,
+    strip: View,
+    /// How many images come before those the strip has room for, which are the latest.
+    earlier: Text,
+    thumbnails: RefCell<Vec<Thumbnail>>,
+    strip_mark: Text,
+    chips: Text,
+    chips_mark: Text,
+    chips_row: View,
+    /// The shape of the terminal's cells as the thumbnails were last fitted by.
+    cells: Cell<f64>,
+}
+
+impl Tray {
+    pub fn new(app: &App, clicks: &Clicks) -> Self {
+        let mark = || {
+            let mark = Text::new(app, MARK).shrink(0.0).visible(false);
+            clicks.on(&mark, Click::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::NONE)));
+            mark
+        };
+        let (strip_mark, chips_mark) = (mark(), mark());
+        let earlier = Text::new(app, "").shrink(0.0).visible(false);
+        let strip = View::new(app).row().column_gap(GAP).height(THUMBNAIL_ROWS).overflow(Overflow::Hidden);
+        let chips = Text::new(app, "").wrap(WrapMode::None);
+        let chips_row = View::new(app).row().column_gap(GAP).height(1).child(&chips).child(&chips_mark);
+        let view = View::new(app).column().shrink(0.0).child(&strip).child(&chips_row).visible(false);
+        let thumbnails = RefCell::default();
+        let cells = Cell::new(app.session().cell_aspect());
+        Self { view, strip, earlier, thumbnails, strip_mark, chips, chips_mark, chips_row, cells }
+    }
+
+    /// The rows it shows all of what `draft` carries in.
+    pub fn rows_wanted(draft: &Draft) -> u16 {
+        let strip = if draft.files.iter().any(thumbnailed) { THUMBNAIL_ROWS } else { 0 };
+        let chips = draft.files.iter().any(|file| !thumbnailed(file)) || !draft.contexts.is_empty();
+        strip + u16::from(chips)
+    }
+
+    /// Whether the terminal's cells are of another shape than the thumbnails were last fitted by.
+    pub fn misfitted(&self, app: &App) -> bool {
+        !self.thumbnails.borrow().is_empty() && app.session().cell_aspect() != self.cells.get()
+    }
+
+    /// What `draft` carries, in as many of `rows` as it takes, which it says, and in `inside` columns: with fewer rows
+    /// than it wants, every file is a chip, in the one row. Backspace takes the last of them where `unattaches`.
+    pub fn show(&self, app: &App, draft: &Draft, inside: u16, rows: u16, unattaches: bool) -> u16 {
+        let pictures = rows >= Self::rows_wanted(draft);
+        let rows = if pictures { Self::rows_wanted(draft) } else { rows.min(1) };
+        let (pictured, chipped): (Vec<&Upload>, Vec<&Upload>) =
+            draft.files.iter().partition(|file| pictures && thumbnailed(file));
+        // The contexts show after the files, and the last shown is the first to go.
+        let last_pictured = draft.contexts.is_empty() && pictures && draft.files.last().is_some_and(thumbnailed);
+        self.show_strip(app, &pictured, usize::from(inside));
+        self.strip_mark.visible(unattaches && last_pictured);
+        let files = chipped.into_iter().map(attach::upload_label);
+        let contexts = draft.contexts.iter().map(MessageContext::chip);
+        let chips: Vec<String> = files.chain(contexts).map(|label| format!("[{label}]")).collect();
+        // The mark keeps its column whether or not it shows, so that typing moves nothing.
+        let room = usize::from(inside).saturating_sub(columns(app, MARK) + usize::from(GAP));
+        self.chips.set_text(cut_start(app, &chips.join(" "), room));
+        self.chips_mark.visible(unattaches && !last_pictured);
+        self.chips_row.visible(rows > 0 && !chips.is_empty());
+        self.view.height(rows).visible(rows > 0);
+        rows
+    }
+
+    /// The latest of `pictured` that fit in `room` columns, after the count of those before them.
+    fn show_strip(&self, app: &App, pictured: &[&Upload], room: usize) {
+        self.cells.set(app.session().cell_aspect());
+        let shape = Shape::square(app, THUMBNAIL_ROWS);
+        let each = usize::from(shape.columns() + GAP);
+        let room = room.saturating_sub(columns(app, MARK));
+        let fits = |room: usize| (room / each).clamp(1, pictured.len().max(1));
+        let mut shown = fits(room);
+        if shown < pictured.len() {
+            let count = columns(app, &format!("+{}", pictured.len())) + usize::from(GAP);
+            shown = fits(room.saturating_sub(count));
+        }
+        let earlier = pictured.len() - shown.min(pictured.len());
+        let mut kept = self.thumbnails.take();
+        let mut moved = false;
+        let mut thumbnails = Vec::with_capacity(shown);
+        for file in &pictured[earlier..] {
+            let was = kept.iter().position(|thumbnail| thumbnail.file == **file);
+            moved |= was != Some(0);
+            let thumbnail = was.map(|at| kept.remove(at)).unwrap_or_else(|| Thumbnail::new(app, file, shape));
+            thumbnail.picture.reshape(shape);
+            thumbnails.push(thumbnail);
+        }
+        moved |= !kept.is_empty();
+        if moved {
+            self.strip.clear();
+            self.strip.add(&self.earlier);
+            for thumbnail in &thumbnails {
+                self.strip.add(thumbnail.picture.view());
+            }
+            self.strip.add(&self.strip_mark);
+        }
+        self.earlier.set_text(format!("+{earlier}")).visible(earlier > 0);
+        self.strip.visible(!thumbnails.is_empty());
+        *self.thumbnails.borrow_mut() = thumbnails;
+    }
+
+    pub fn apply_theme(&self, theme: &Theme) {
+        self.earlier.fg(theme.muted);
+        self.chips.fg(theme.muted);
+        self.strip_mark.fg(theme.foreground);
+        self.chips_mark.fg(theme.foreground);
+    }
+}
+
+impl Thumbnail {
+    /// A file that does not decode shows as its chip, where its thumbnail would be.
+    fn new(app: &App, file: &Upload, shape: Shape) -> Self {
+        let picture = Picture::new(app, &format!("[{}]", attach::upload_label(file)), shape);
+        match Image::decode(app.session().context(), &file.bytes.0) {
+            Ok(image) => picture.show(&image),
+            Err(_) => picture.fail(),
+        }
+        Self { file: file.clone(), picture }
+    }
+}
+
+/// Whether the file shows as a thumbnail: an image of a kind OpenTUI decodes.
+fn thumbnailed(file: &Upload) -> bool {
+    picture::decodes(&file.media_type)
+}
