@@ -3102,21 +3102,24 @@ impl Feature for List {
                 self.not_added(app, machine, &folder, &reason, cx);
             }
             (Awaiting::AddProject(folder, _), Answer::Dropped) => self.not_added(app, machine, &folder, DROPPED, cx),
-            (Awaiting::AddCheckout { title, on }, Answer::Response(Response::Project(ProjectResponse::Changed))) => {
-                let said = format!("Added as a checkout of “{title}”, which {on} keeps.");
-                // The page went to the folder as it was added, and now shows the project's home in its place.
+            (Awaiting::AddCheckout { title, on }, answer) => {
+                let second = |reason: &str| {
+                    let reason = shown_reason(app, reason);
+                    format!("Added as a second project, not a checkout of “{title}”: {reason}")
+                };
+                let (said, refusing) = match answer {
+                    Answer::Response(Response::Project(ProjectResponse::Changed)) => {
+                        (format!("Added as a checkout of “{title}”, which {on} keeps."), false)
+                    }
+                    Answer::Response(Response::Refused(reason)) => (second(&reason), true),
+                    Answer::Dropped => (second(DROPPED), true),
+                    Answer::Response(_) => return,
+                };
+                // The page went to the folder as it was added, so what became of it is said there too.
                 if !cx.model().has_keys() {
                     cx.queue(Ask::Note(said.clone()));
                 }
-                self.say(said);
-            }
-            (Awaiting::AddCheckout { title, .. }, Answer::Response(Response::Refused(reason))) => {
-                let reason = shown_reason(app, &reason);
-                self.tell(format!("Added as a second project, not a checkout of “{title}”: {reason}"));
-            }
-            (Awaiting::AddCheckout { title, .. }, Answer::Dropped) => {
-                let reason = shown_reason(app, DROPPED);
-                self.tell(format!("Added as a second project, not a checkout of “{title}”: {reason}"));
+                self.said = Some(StatusLine { text: said, refusing });
             }
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
