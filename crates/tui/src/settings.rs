@@ -4,11 +4,12 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
-use crate::fit::{cut_end, one_line, shown_reason};
+use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
+use crate::home::Moves;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::list::{List, REMOVE_DROPPED, REMOVE_KEYS};
+use crate::list::{HOME_KEYS, List, REMOVE_DROPPED, REMOVE_KEYS};
 use crate::notify;
 use crate::theme;
 use crate::visibility::Visibility;
@@ -162,8 +163,17 @@ pub enum Act {
     Mode(RuntimeMode),
     Project(ProjectAt),
     Setup(ProjectAt),
+    /// Shows where the home of the project could be: the project itself, or, of checkouts whose project no machine is
+    /// seen to keep, the first of them.
+    Home(ProjectAt),
     /// Chosen only once its question is answered.
     Remove(ProjectAt),
+    /// As [`Act::Home`] names the project, with the folder on the machine chosen. Chosen only once its question is
+    /// answered.
+    MakeHome {
+        of: ProjectAt,
+        to: ProjectAt,
+    },
 }
 
 impl Act {
@@ -175,8 +185,9 @@ impl Act {
             | Act::Readable(_)
             | Act::EveryProject(_)
             | Act::Mode(_) => "choose",
-            Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) => "open",
+            Act::Accounts | Act::Writer | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
+            Act::MakeHome { .. } => "choose",
         }
     }
 }
@@ -203,6 +214,8 @@ pub struct SettingsValues {
     pub writer: Option<Writer>,
     pub mode: RuntimeMode,
     pub projects: Vec<ProjectHeld>,
+    /// Some machine of the group is not reachable, or has not listed its projects, so one may keep a project unseen.
+    pub unreached: bool,
 }
 
 /// A project as its settings show it: once, by its home, with its checkouts beside it.
@@ -212,6 +225,27 @@ pub struct ProjectHeld {
     /// `None` for checkouts with no project to be seen, which have nothing to set.
     pub home: Option<(ProjectAt, Project)>,
     pub checkouts: Vec<CheckoutHeld>,
+    /// Where its home could be, the machine that is its home among them. Empty where there is nothing to choose.
+    pub homes: Vec<HomeOffered>,
+}
+
+impl ProjectHeld {
+    /// What [`Act::Home`] names it by.
+    fn chosen_by(&self) -> Option<ProjectAt> {
+        self.home.as_ref().map(|(at, _)| *at).or_else(|| self.homes.first().map(|offered| offered.at))
+    }
+}
+
+/// A machine that is sat at and holds the project's repository, which its home could be.
+pub struct HomeOffered {
+    pub at: ProjectAt,
+    pub machine: String,
+    /// Its folder, and the project it keeps of its own there.
+    pub said: String,
+    /// It is the home of the project the settings are of.
+    pub is_home: bool,
+    /// Why it cannot be chosen now.
+    pub refused: Option<String>,
 }
 
 pub struct CheckoutHeld {
@@ -232,8 +266,9 @@ enum Line {
     Choice { mark: Mark, name: String, said: String, chosen: bool },
 }
 
-struct Removing {
-    project: ProjectAt,
+/// A question that only ctrl+y answers: [`Act::Remove`], or [`Act::MakeHome`].
+struct Asking {
+    act: Act,
     armed: Rc<Cell<bool>>,
 }
 
@@ -247,14 +282,21 @@ pub struct Settings {
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
-    removing: Option<Removing>,
+    /// The project whose home is being chosen, by what [`Act::Home`] names it, in place of the projects' rows.
+    homing: Option<ProjectAt>,
+    asking: Option<Asking>,
+    /// What the notice says while no question is asked, until the next key.
+    said: Option<String>,
     marks: Vec<Mark>,
+    /// Each row that cannot be chosen now, with why, as last drawn.
+    refused: Vec<(Act, String)>,
     window: Window<usize>,
     room: Room,
     /// Whether the projects list had the keys as Settings opened, which it gives them back to.
     from_list: bool,
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
+    moves: Moves,
 }
 
 impl Settings {
@@ -277,19 +319,23 @@ impl Settings {
             page: None,
             at: Section::General,
             cursor: None,
-            removing: None,
+            homing: None,
+            asking: None,
+            said: None,
             marks: Vec::new(),
+            refused: Vec::new(),
             window,
             room: room.clone(),
             from_list: false,
             removals: Vec::new(),
+            moves: Moves::default(),
         }
     }
 
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
-        (self.page, self.at, self.cursor, self.removing) = (None, at, None, None);
-        self.notice.visible(false);
+        (self.page, self.at, self.cursor, self.asking, self.homing) = (None, at, None, None, None);
+        self.said = None;
         self.window.to_first();
     }
 
@@ -298,7 +344,7 @@ impl Settings {
         if let Some(apart) = section.apart() {
             return Some(SettingsChoice::Show(apart));
         }
-        (self.page, self.cursor) = (Some(section), None);
+        (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
         None
     }
@@ -323,26 +369,33 @@ impl Settings {
     }
 
     pub fn tell(&mut self, said: &str) {
-        self.notice.set_text(said).visible(true);
+        self.said = Some(said.to_owned());
     }
 
-    /// Only ctrl+y, which is never text, answers a removal's question, and any other key keeps the project.
+    /// Only ctrl+y, which is never text, answers a question, and any other key leaves things as they are.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
-        if key.kind == KeyEventKind::Release || (self.removing.is_some() && key.kind == KeyEventKind::Repeat) {
+        if key.kind == KeyEventKind::Release || (self.asking.is_some() && key.kind == KeyEventKind::Repeat) {
             return None;
         }
-        self.notice.visible(false);
-        if let Some(removing) = self.removing.take() {
-            if key.matches("ctrl+y") && !removing.armed.get() {
-                self.tell("Kept: ctrl+y removes only once the question has shown for half a second.");
+        self.said = None;
+        if let Some(asking) = self.asking.take() {
+            if key.matches("ctrl+y") && !asking.armed.get() {
+                self.tell(match asking.act {
+                    Act::Remove(_) => "Kept: ctrl+y removes only once the question has shown for half a second.",
+                    _ => "Left as it is: ctrl+y chooses only once the question has shown for half a second.",
+                });
             }
-            let confirmed = key.matches("ctrl+y") && removing.armed.get();
-            return confirmed.then_some(SettingsChoice::Act(Act::Remove(removing.project)));
+            let confirmed = key.matches("ctrl+y") && asking.armed.get();
+            return confirmed.then_some(SettingsChoice::Act(asking.act));
         }
         let at = self.marks.iter().position(|mark| Some(*mark) == self.mark());
         let by = match () {
             () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
+                if let Some(project) = self.homing.take() {
+                    self.cursor = Some(Act::Home(project));
+                    return None;
+                }
                 return match self.page.take() {
                     Some(_) => {
                         self.cursor = None;
@@ -354,8 +407,17 @@ impl Settings {
             () if key.matches("enter") => {
                 return match self.mark()? {
                     Mark::Section(section) => self.enter(section),
-                    Mark::Act(Act::Remove(project)) => {
-                        self.removing = Some(Removing { project, armed: dialog::armed_after(app) });
+                    Mark::Act(Act::Home(project)) => {
+                        (self.homing, self.cursor) = (Some(project), None);
+                        self.window.to_first();
+                        None
+                    }
+                    Mark::Act(act @ (Act::Remove(_) | Act::MakeHome { .. })) => {
+                        let refused = self.refused.iter().find(|(refused, _)| *refused == act);
+                        match refused.map(|(_, why)| why.clone()) {
+                            Some(why) => self.tell(&why),
+                            None => self.asking = Some(Asking { act, armed: dialog::armed_after(app) }),
+                        }
                         None
                     }
                     Mark::Act(act) => Some(SettingsChoice::Act(act)),
@@ -392,23 +454,43 @@ impl Settings {
         dialog::apply_theme(app, &self.title, None, &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        let removing = self.removing.as_ref().map(|removing| removing.project);
+        let asking = self.asking.as_ref().map(|asking| asking.act);
+        let asked = asking.and_then(|act| match act {
+            Act::Remove(project) => list.removal_asked(app, project, inside),
+            Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
+            _ => None,
+        });
         // A blank row sets the question apart from the rows above it.
-        let asked = removing.and_then(|project| list.removal_asked(app, project, inside));
         let asked = asked.map(|asked| [String::new()].into_iter().chain(asked).collect::<Vec<_>>());
-        if removing.is_some() && asked.is_none() {
-            self.removing = None;
-            self.notice.visible(false);
+        if asking.is_some() && asked.is_none() {
+            self.asking = None;
         }
-        match &asked {
-            Some(asked) => self.notice.fg(theme.foreground).set_text(asked.join("\n")).visible(true),
-            None => self.notice.fg(theme.warning),
+        let notice = match &asked {
+            Some(asked) => Some((asked.clone(), theme.foreground)),
+            None => self.said.as_ref().map(|said| (wrapped(app, said, inside), theme.warning)),
         };
-        let notice_rows = match &asked {
-            Some(asked) => asked.len(),
-            None => usize::from(self.notice.is_visible()),
+        let notice_rows = notice.as_ref().map_or(0, |(rows, _)| rows.len());
+        match notice {
+            Some((rows, color)) => self.notice.fg(color).set_text(rows.join("\n")).visible(true),
+            None => self.notice.visible(false),
         };
+        let homing =
+            self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
+        if homing.is_none_or(|held| held.homes.is_empty()) {
+            self.homing = None;
+        }
         let lines = self.lines(app, held);
+        self.refused = held
+            .projects
+            .iter()
+            .flat_map(|project| {
+                let of = project.chosen_by();
+                let refused = project.homes.iter().filter_map(move |offered| {
+                    Some((Act::MakeHome { of: of?, to: offered.at }, offered.refused.clone()?))
+                });
+                refused.collect::<Vec<_>>()
+            })
+            .collect();
         self.marks = lines
             .iter()
             .filter_map(|line| match line {
@@ -416,6 +498,13 @@ impl Settings {
                 _ => None,
             })
             .collect();
+        // A home that moved names its project's row otherwise than before, which the cursor stays on.
+        if let Some(Mark::Act(Act::Home(was))) = self.mark().filter(|mark| !self.marks.contains(mark)) {
+            let of_it = held.projects.iter().find(|project| project.homes.iter().any(|offered| offered.at == was));
+            if let Some(now) = of_it.and_then(ProjectHeld::chosen_by) {
+                self.cursor = Some(Act::Home(now));
+            }
+        }
         if self.mark().is_none_or(|mark| !self.marks.contains(&mark)) {
             let chosen = lines.iter().find_map(|line| match line {
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
@@ -425,8 +514,11 @@ impl Settings {
                 self.put(mark);
             }
         }
+        let homing =
+            self.homing.and_then(|project| held.projects.iter().find(|held| held.chosen_by() == Some(project)));
         let title = match self.page {
             None => "Settings".to_owned(),
+            Some(_) if homing.is_some() => format!("Home of {}", homing.map_or("", |held| &held.name)),
             Some(section) => match &held.machine {
                 Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
                 _ => section.name().to_owned(),
@@ -441,9 +533,10 @@ impl Settings {
         };
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
         let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
-        self.keys.set_text(match asked {
-            Some(_) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
-            None => self.named.row(app, hints.collect(), usize::from(width)),
+        self.keys.set_text(match (asked, asking) {
+            (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
+            (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
+            (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
         });
         let drawn: Vec<ChooserLine> = lines
             .into_iter()
@@ -534,11 +627,25 @@ impl Settings {
                     choice(Act::Mode(mode), mode_name(mode), mode_description(mode).to_owned(), held.mode == mode)
                 }));
             }
+            Some(Section::Projects) if self.homing.is_some() => {
+                let chosen = held.projects.iter().find(|held| held.chosen_by() == self.homing);
+                let Some((of, project)) = chosen.and_then(|project| Some((project.chosen_by()?, project))) else {
+                    return lines;
+                };
+                lines.push(Line::Said("The home keeps the project's name, defaults, and actions.".to_owned()));
+                lines.push(Line::Said("Its new threads start there, and every other folder is a checkout.".to_owned()));
+                lines.push(Line::Said(String::new()));
+                lines.extend(project.homes.iter().map(|offered| {
+                    let act = Act::MakeHome { of, to: offered.at };
+                    choice(act, &offered.machine, offered.said.clone(), offered.is_home)
+                }));
+            }
             Some(Section::Projects) => {
                 if held.projects.is_empty() {
                     lines.push(Line::Said("No projects yet.".to_owned()));
                 }
-                for ProjectHeld { name, home, checkouts } in &held.projects {
+                for project in &held.projects {
+                    let ProjectHeld { name, home, checkouts, homes } = project;
                     lines.push(Line::Heading(name.clone()));
                     if let Some((at, project)) = home {
                         let starts_on = starts_on(app, held, at.machine, &project.defaults);
@@ -546,6 +653,17 @@ impl Settings {
                         let setup =
                             project.setup().map_or_else(|| "None".to_owned(), |setup| one_line(app, &setup.command));
                         lines.push(choice(Act::Setup(*at), "Setup command", setup, false));
+                    }
+                    if let Some(of) = project.chosen_by().filter(|_| !homes.is_empty()) {
+                        let on: Vec<&str> =
+                            homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
+                        let said = match on[..] {
+                            [] => "No machine keeps it".to_owned(),
+                            _ => on.join(", "),
+                        };
+                        lines.push(choice(Act::Home(of), "Home", said, false));
+                    }
+                    if let Some((at, _)) = home {
                         let removes = "Deletes its entry and its threads, not its files".to_owned();
                         lines.push(choice(Act::Remove(*at), "Remove project", removes, false));
                     }
@@ -607,6 +725,10 @@ impl Dialog for Settings {
                 self.remove(project, named, around);
                 DialogOutcome::Took
             }
+            Some(SettingsChoice::Act(Act::MakeHome { of, to })) => {
+                self.make_home(of, to, around);
+                DialogOutcome::Took
+            }
             chosen => self.chose(chosen),
         }
     }
@@ -635,6 +757,19 @@ impl Settings {
         match cx.remove_project(project) {
             Some(ticket) => self.removals.push((ticket, named)),
             None => self.tell("Not removed, as the daemon could not be reached."),
+        }
+    }
+
+    /// The question answered, the choice is made of the list as it now stands, and the projects show again.
+    fn make_home(&mut self, of: ProjectAt, to: ProjectAt, around: &mut dyn DialogSurroundings) {
+        let Some(plan) = around.list().home_plan(of, to) else { return };
+        (self.homing, self.cursor) = (None, Some(Act::Home(of)));
+        let machines = around.daemons().machines();
+        if let Some(down) = plan.machines().find(|machine| !around.up(*machine)) {
+            return self.tell(&format!("Not chosen: {} is not reachable.", machines.name(down)));
+        }
+        if let Some(said) = self.moves.begin(plan, &|machine| machines.name(machine), around) {
+            self.tell(&said);
         }
     }
 }
@@ -694,7 +829,14 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else { return };
+        let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {
+            let machines = cx.daemons().machines();
+            let ended = self.moves.heard(app, ticket, answer, &|machine| machines.name(machine), cx);
+            if let Some(said) = ended.flatten() {
+                cx.queue(Ask::Say(SaidIn::Settings, said));
+            }
+            return;
+        };
         let (_, named) = self.removals.remove(at);
         let reason = match answer {
             Answer::Response(Response::Project(ProjectResponse::Removed)) => return cx.queue(Ask::Removed(named)),
@@ -714,8 +856,11 @@ impl Feature for Settings {
 mod tests {
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
-    use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, RuntimeMode, WorkspaceUpdate};
+    use lithium_client::machine::{Linked, Machine};
+    use lithium_protocol::request::{self, CarriedProject};
+    use lithium_protocol::{
+        ClientMessage, Defaults, Project, ProjectAction, ProjectRepository, RuntimeMode, ThreadState, WorkspaceUpdate,
+    };
 
     #[test]
     fn the_mode_for_new_threads_reaches_the_daemon_and_shows_as_the_daemon_holds_it() {
@@ -755,5 +900,82 @@ mod tests {
         assert!(asked.contains("Remove project “empty”?"), "{asked}");
         assert!(sent_early.is_empty(), "removed before the question had shown for half a second");
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: empty.id })]);
+    }
+
+    /// A home moved with less than the project's whole record would look right and start its threads otherwise than
+    /// its user set. And the folder moved from stops being the project only once the machine chosen has answered that
+    /// it keeps the record, so that a choice that fails there changes nothing.
+    #[test]
+    fn a_home_chosen_takes_the_projects_whole_record_and_only_then_is_the_folder_left_made_a_checkout() {
+        let (app, machines, sent) =
+            among_linked(100, 34, thread_page(earlier()), vec![Linked::both("mini")], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let (here, there) = ("/home/someone/atlas", "/Users/someone/atlas");
+        let setup = ProjectAction {
+            id: "setup".to_owned(),
+            name: "Setup".to_owned(),
+            command: "make deps".to_owned(),
+            run_on_worktree_create: true,
+            agent_waits: false,
+        };
+        let defaults = Defaults { model: None, mode: Some(RuntimeMode::ApprovalRequired) };
+        let kept = Project {
+            title: "Atlas".to_owned(),
+            defaults: defaults.clone(),
+            actions: vec![setup.clone()],
+            ..project(here)
+        };
+        let list = |project: Project, folder: &str| WholeList {
+            agents: vec!["test".to_owned()],
+            choosing: Vec::new(),
+            accounts: Vec::new(),
+            remembered: Default::default(),
+            projects: vec![project],
+            threads: vec![summary(1, folder, "Fix the list", ThreadState::Idle)],
+        };
+        app.proxy().send(list(kept, here)).unwrap();
+        let own = Project { title: "atlas of its own".to_owned(), ..project(there) };
+        app.proxy().send(FromMachine { machine: mini, said: list(own, there) }).unwrap();
+        settled(&app);
+        for (machine, request) in repositories_asked() {
+            let folder = if machine == mini { there } else { here };
+            let repository = Some("github.com/someone/atlas".to_owned());
+            let projects = vec![ProjectRepository { project: project_of(folder), repository }];
+            app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
+        }
+        let choose_mini = || {
+            for name in ["Home", "mini"] {
+                mark(&app, name);
+                app.press("enter");
+            }
+            let asked = settled(&app);
+            app.advance(ARM_AFTER);
+            app.press("ctrl+y");
+            asked
+        };
+        let moves = || {
+            let moves = |(_, sent): &&(Machine, ClientMessage)| {
+                matches!(sent, ClientMessage::MakeProjectHome(_) | ClientMessage::MakeProjectCheckout(_))
+            };
+            sent.borrow().iter().filter(moves).cloned().collect::<Vec<_>>()
+        };
+
+        in_settings(&app, &["Projects"]);
+        let asked = choose_mini();
+        app.proxy().send(FromMachine { machine: mini, said: refusing("the disk is full") }).unwrap();
+        let refused = (settled(&app), moves());
+        choose_mini();
+        let home = replying(|asked| matches!(asked, ClientMessage::MakeProjectHome(_)), Ok(()));
+        app.proxy().send(FromMachine { machine: mini, said: home }).unwrap();
+        settled(&app);
+
+        let carried = CarriedProject { title: "Atlas".to_owned(), defaults, actions: vec![setup] };
+        let made = request::MakeProjectHome { project: project_of(there), carried: Some(carried) };
+        let made = (mini, ClientMessage::MakeProjectHome(made));
+        assert!(asked.contains("Make mini the home of “Atlas”?") && asked.contains("atlas of its own"), "{asked}");
+        assert!(refused.0.contains("nothing was changed"), "{}", refused.0);
+        assert_eq!(refused.1, std::slice::from_ref(&made));
+        let left = request::MakeProjectCheckout { project: project_of(here) };
+        assert_eq!(moves(), [made.clone(), made, (Machine::HERE, ClientMessage::MakeProjectCheckout(left))]);
     }
 }

@@ -4,6 +4,7 @@
 
 pub use lithium_protocol::machines::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
+pub use lithium_protocol::request::CarriedProject;
 pub use lithium_protocol::{
     Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
     CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cut,

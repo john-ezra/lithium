@@ -444,6 +444,8 @@ pub(crate) fn refusing(reason: impl Into<String>) -> Replying {
                 | Asked::RenameProject(_)
                 | Asked::SetProjectDefaults(_)
                 | Asked::SetProjectActions(_)
+                | Asked::MakeProjectHome(_)
+                | Asked::MakeProjectCheckout(_)
                 | Asked::RemoveProject(_)
                 | Asked::Organize(_)
                 | Asked::ProjectFromThread(_)
@@ -786,7 +788,7 @@ pub(crate) fn mark(app: &TestApp, name: &str) {
 }
 
 pub(crate) fn dropped() -> Disconnected {
-    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }
+    Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true, untried: false }
 }
 
 pub(crate) fn event(event: ThreadEvent) -> ThreadSaid {

@@ -75,10 +75,12 @@ fn kind(asked: &ClientMessage) -> usize {
         M::FollowTerminal(_) => 57,
         M::Workspace(_) => 58,
         M::Group(_) => 59,
+        M::MakeProjectHome(_) => 60,
+        M::MakeProjectCheckout(_) => 61,
     }
 }
 
-const KINDS: usize = 60;
+const KINDS: usize = 62;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -161,6 +163,8 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Linear { ask: LinearAsk::Disconnect }.into(),
         request::SetProjectDefaults { project, defaults: Defaults::default() }.into(),
         request::SetProjectActions { project, actions: Vec::new() }.into(),
+        request::MakeProjectHome { project, carried: None }.into(),
+        request::MakeProjectCheckout { project }.into(),
         request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }.into(),
         request::Seen { thread, turn: item }.into(),
         request::MarkUnread { thread }.into(),

@@ -1,5 +1,6 @@
 //! The folders this daemon keeps, each with the record of a project: its name, its defaults, and its actions. A folder
-//! is listed as a project, or as a checkout, which shows and takes nothing of that record. The record stays in the file
+//! is listed as a project, or as a checkout, which shows and takes nothing of that record. Every folder of a worker is
+//! a checkout, and on any other machine each one the user made so, which its record says. The record stays in the file
 //! all the while, so a folder listed as a project again has what it had.
 //!
 //! What a later daemon adds to a project's record, this version passes over, and a member this one lacks it reads as
@@ -10,6 +11,7 @@ use crate::machines::Standing;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::machines::MachineKind;
+use lithium_protocol::request::CarriedProject;
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -69,9 +71,14 @@ impl Projects {
         self.standing.borrow().kind == MachineKind::Worker
     }
 
+    /// Whether the folder is a checkout: any of a worker's, and else one the user made so.
+    fn is_checkout(&self, kept: &Project) -> bool {
+        kept.checkout || self.of_a_worker()
+    }
+
     /// As it is listed and acted on: a checkout shows nothing of the record its folder is kept with.
     fn listed_as(&self, kept: &Project) -> Project {
-        if !self.of_a_worker() {
+        if !self.is_checkout(kept) {
             return kept.clone();
         }
         Project {
@@ -89,7 +96,7 @@ impl Projects {
     /// Where the project is in `held`, or why nothing of it can be set: `what` names what was to be.
     fn settable(&self, held: &ProjectsFile, id: ProjectId, what: &str) -> Result<usize, String> {
         let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
-        if self.of_a_worker() {
+        if self.is_checkout(&held.projects[at]) {
             return Err(format!(
                 "{} is a checkout on this machine, which keeps nothing of its project: {what} is set on the \
                  project's home, the machine that keeps the project",
@@ -214,20 +221,13 @@ impl Projects {
         .await
     }
 
-    /// Two actions of one id would leave the user no way to tell the daemon which is meant.
     pub(crate) async fn set_actions(
         self: &Arc<Self>,
         id: ProjectId,
         actions: Vec<ProjectAction>,
     ) -> Result<u64, String> {
         self.off("setting the project's actions", move |projects| {
-            let ids: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
-            if ids.len() != actions.len() {
-                return Err("two of the project's actions have one id".to_owned());
-            }
-            if actions.iter().any(|action| action.command.trim().is_empty()) {
-                return Err("an action's command cannot be empty".to_owned());
-            }
+            kept_as_actions(&actions)?;
             let mut held = projects.lock();
             let at = projects.settable(&held, id, "a project's actions")?;
             let was = std::mem::replace(&mut held.projects[at].actions, actions);
@@ -236,6 +236,58 @@ impl Projects {
                 return Err(format!("the daemon cannot keep the project's actions: {error}"));
             }
             Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
+        })
+        .await
+    }
+
+    /// The folder is a project, whatever it was, and with `carried` its record is what a home moved here brings. A
+    /// worker's stays a checkout, so that the home's settings are never handed to a machine that would not show them.
+    pub(crate) async fn make_home(
+        self: &Arc<Self>,
+        id: ProjectId,
+        carried: Option<CarriedProject>,
+    ) -> Result<u64, String> {
+        self.off("keeping the project", move |projects| {
+            if let Some(carried) = &carried {
+                if carried.title.trim().is_empty() {
+                    return Err("a project's name cannot be empty".to_owned());
+                }
+                kept_as_actions(&carried.actions)?;
+            }
+            let mut held = projects.lock();
+            let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
+            if projects.of_a_worker() {
+                return Err(format!(
+                    "this machine is a worker, which keeps no projects, so {} stays a checkout",
+                    held.projects[at].folder
+                ));
+            }
+            let was = held.projects[at].clone();
+            let kept = &mut held.projects[at];
+            kept.checkout = false;
+            if let Some(CarriedProject { title, defaults, actions }) = carried {
+                (kept.title, kept.defaults, kept.actions) = (title.trim().to_owned(), defaults, actions);
+            }
+            if let Err(error) = projects.write(&held) {
+                held.projects[at] = was;
+                return Err(format!("the daemon cannot keep the project: {error}"));
+            }
+            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
+        })
+        .await
+    }
+
+    /// The folder is a checkout from here on, with its record kept as it is.
+    pub(crate) async fn make_checkout(self: &Arc<Self>, id: ProjectId) -> Result<u64, String> {
+        self.off("keeping the checkout", move |projects| {
+            let mut held = projects.lock();
+            let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
+            let was = std::mem::replace(&mut held.projects[at].checkout, true);
+            if let Err(error) = projects.write(&held) {
+                held.projects[at].checkout = was;
+                return Err(format!("the daemon cannot keep the folder as a checkout: {error}"));
+            }
+            Ok(projects.list.send(ListChange::Project(projects.listed_as(&held.projects[at]))))
         })
         .await
     }
@@ -344,6 +396,18 @@ pub(crate) fn resolve_folder(folder: &str) -> Result<String, String> {
         return Err(format!("{folder} is not a folder"));
     }
     resolved.into_os_string().into_string().map_err(|_| format!("the folder {folder} has a name that is not UTF-8"))
+}
+
+/// Two actions of one id would leave the user no way to tell the daemon which is meant.
+fn kept_as_actions(actions: &[ProjectAction]) -> Result<(), String> {
+    let ids: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+    if ids.len() != actions.len() {
+        return Err("two of the project's actions have one id".to_owned());
+    }
+    if actions.iter().any(|action| action.command.trim().is_empty()) {
+        return Err("an action's command cannot be empty".to_owned());
+    }
+    Ok(())
 }
 
 fn title_of(folder: &str) -> String {

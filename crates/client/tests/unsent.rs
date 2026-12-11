@@ -78,7 +78,11 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     client.daemons.open_new_thread(NewThread::named(Some("test".to_owned()), PROJECT.to_owned()));
     client.daemons.type_into(DraftOf::New, "Hello".to_owned());
     client.daemons.start(Machine::HERE, false).unwrap();
-    client.hear(Heard::Dropped(Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }));
+    client.hear(Heard::Dropped(Disconnected {
+        reason: "the daemon closed the connection".to_owned(),
+        retrying: true,
+        untried: false,
+    }));
     client.hear(Heard::Reconnected);
     let asked = client.sent.borrow().last().map(|line| line.id).unwrap();
     client.hear(Heard::Said(Box::new(lithium_testing::reply(asked, Ok(())))));
