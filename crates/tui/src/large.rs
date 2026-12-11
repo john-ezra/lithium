@@ -4,6 +4,7 @@
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::feature::{Context, Feature};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, key_named};
@@ -29,6 +30,7 @@ pub struct Large {
     title: Text,
     /// Which of the set shows, between the marks a click steps by; none of them for a picture alone.
     steps: View,
+    marks: [Text; 2],
     count: Text,
     stage: View,
     keys: Text,
@@ -39,6 +41,8 @@ pub struct Large {
     among: u64,
     set: Vec<Picture>,
     at: usize,
+    /// The shape of the terminal's cells as the picture was last fitted by.
+    cells: f64,
 }
 
 impl Large {
@@ -53,7 +57,8 @@ impl Large {
             step
         };
         let steps = View::new(app).row().column_gap(1).shrink(0.0);
-        steps.add(&step(PREVIOUS, "left")).add(&count).add(&step(NEXT, "right"));
+        let marks = [step(PREVIOUS, "left"), step(NEXT, "right")];
+        steps.add(&marks[0]).add(&count).add(&marks[1]);
         let header = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&steps);
         let stage = View::new(app).column().grow(1.0).align_items(Align::Center).justify(Justify::Center);
         let stage = stage.overflow(Overflow::Hidden);
@@ -63,7 +68,8 @@ impl Large {
         named.clicked_in(&keys);
         let view = View::new(app).column().child(&header).child(&stage).child(&keys).visible(false);
         let (room, clicks, among) = (room.clone(), clicks.clone(), clicks.rows());
-        Self { view, title, steps, count, stage, keys, named, room, clicks, among, set: Vec::new(), at: 0 }
+        let (set, cells) = (Vec::new(), app.session().cell_aspect());
+        Self { view, title, steps, marks, count, stage, keys, named, room, clicks, among, set, at: 0, cells }
     }
 
     /// Shows `set` in place of what it showed.
@@ -81,6 +87,10 @@ impl Large {
 
     fn draw(&mut self, app: &App) {
         dialog::apply_theme(app, &self.title, Some(&self.count), &self.keys);
+        for mark in &self.marks {
+            mark.fg(app.theme().foreground);
+        }
+        self.cells = app.session().cell_aspect();
         let (width, height) = self.room.size();
         self.view.size(width, height);
         let several = self.set.len() > 1;
@@ -153,5 +163,20 @@ impl Dialog for Large {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Large::draw(self, app);
+    }
+
+    fn feature(&self) -> Option<&dyn Feature> {
+        Some(self)
+    }
+
+    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
+        Some(self)
+    }
+}
+
+impl Feature for Large {
+    /// The terminal says how large its cells are a moment after each resize, and the picture is fitted by it.
+    fn refresh(&mut self, app: &App, _: &mut dyn Context) -> bool {
+        !self.set.is_empty() && app.session().cell_aspect() != self.cells
     }
 }

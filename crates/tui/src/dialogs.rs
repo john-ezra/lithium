@@ -144,7 +144,7 @@ pub trait Dialog {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings);
 
-    /// Of a dialog that owns commands.
+    /// Of a dialog that owns commands, or that says when what it draws from has moved.
     fn feature(&self) -> Option<&dyn Feature> {
         None
     }
