@@ -105,7 +105,7 @@ fn a_reply_held_when_the_link_drops_goes_unanswered() {
     let at = At::of(Source::Thread(id.id), 2);
 
     told(&mut daemons, &inbox, id, Heard::Said(Box::new(lithium_testing::reply_at(asked, Ok(()), at))));
-    let dropped = Disconnected { reason: "gone".to_owned(), retrying: true };
+    let dropped = Disconnected { reason: "gone".to_owned(), retrying: true, untried: false };
     let after = told(&mut daemons, &inbox, id, Heard::Dropped(dropped));
 
     assert_eq!(after, [Told::Dropped(vec![ticket])]);

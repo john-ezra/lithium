@@ -66,6 +66,8 @@ pub struct Link {
 pub struct Disconnected {
     pub reason: String,
     pub retrying: bool,
+    /// No attempt to reach the daemon has ended yet, so nothing says whether it can be reached.
+    pub untried: bool,
 }
 
 /// The new connection follows no thread and not the workspace. What the app sends after it hears this goes over it.
@@ -573,7 +575,7 @@ impl Link {
         let (connection, _) = mpsc::unbounded_channel();
         let outbox = Outbox::new(connection);
         let reason = format!("lithium has yet to reach {on}");
-        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true }));
+        told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true, untried: true }));
         let task = tokio::spawn(keep(None, path, Some(on), outbox.clone(), told)).abort_handle();
         LinkTask { outbox, task }
     }
@@ -634,7 +636,7 @@ async fn keep(
             let since = Instant::now();
             let Some(reason) = up.serve(queue, &told).await else { return };
             waits.dropped_after(since.elapsed());
-            if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true })).await {
+            if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
                 return;
             }
         }
@@ -642,13 +644,15 @@ async fn keep(
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
             Err(ConnectFailure::Unanswered(error)) => {
-                if !told.tell(Heard::Dropped(Disconnected { reason: error.to_string(), retrying: true })).await {
+                let reason = error.to_string();
+                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
                     return;
                 }
                 continue;
             }
             Err(ConnectFailure::Refused(error)) => {
-                told.tell(Heard::Dropped(Disconnected { reason: error.to_string(), retrying: false })).await;
+                let reason = error.to_string();
+                told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await;
                 return;
             }
         };

@@ -11,11 +11,12 @@ use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group};
+use crate::home::HomePlan;
 use crate::keys::{Command, CommandPlace, Hint, KeyResolution, Keys, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::not_loaded;
-use crate::settings::{CheckoutHeld, ProjectHeld};
+use crate::settings::{CheckoutHeld, HomeOffered, ProjectHeld};
 use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, Ticket};
@@ -82,8 +83,14 @@ enum Awaiting {
     RemoveProject(String),
     /// With the thread's title, which the project takes.
     TurnIntoProject(String),
-    /// With the folder as typed, to ask for again where the daemon does not add it.
-    AddProject(String),
+    /// With the folder as typed, to ask for again where the daemon does not add it, and the newest project its
+    /// machine had, which tells one the daemon made from one it had already.
+    AddProject(String, Option<ProjectId>),
+    /// A folder just added being made a checkout of the project named, which the machine named keeps.
+    AddCheckout {
+        title: String,
+        on: String,
+    },
     NoProject,
     /// Of the thread whose deletion is being confirmed.
     Worktree(ThreadAt),
@@ -122,6 +129,8 @@ pub struct List {
     deleting: HashMap<ThreadAt, Deletion>,
     shelving: Option<Shelving>,
     awaiting: HashMap<Ticket, Awaiting>,
+    /// The project this interface added last, until it is known whether another machine keeps its repository.
+    added: Option<ProjectAt>,
     asking: Option<ListPrompt>,
     pub popup: Layer,
     pub menu: AnchoredPopup,
@@ -299,6 +308,7 @@ const WORKTREE_KEYS: &[Hint] = &[
     Hint::own("any other key", "keeps it"),
 ];
 pub const REMOVE_KEYS: &[Hint] = &[Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
+pub const HOME_KEYS: &[Hint] = &[Hint::own("ctrl+y", "choose"), Hint::own("any other key", "leaves it")];
 
 const ADD_FROM: &str = "~/";
 
@@ -607,6 +617,7 @@ impl List {
             deleting: HashMap::new(),
             shelving: None,
             awaiting: HashMap::new(),
+            added: None,
             asking: None,
             popup,
             menu,
@@ -919,8 +930,9 @@ impl List {
 
     /// Each project once, by its home, with the checkouts of its repository beside it, in the list's order. Where
     /// machines that are sat at each keep the repository as a project, each is one, and the checkouts go with the
-    /// first. Checkouts with no project to be seen come under their folder's name.
-    pub fn in_settings(&self, app: &App) -> Vec<ProjectHeld> {
+    /// first. Checkouts with no project to be seen come under their folder's name. `up` says whether a machine is
+    /// reachable.
+    pub fn in_settings(&self, app: &App, up: &dyn Fn(Machine) -> bool) -> Vec<ProjectHeld> {
         let list = self.copy.read();
         let mut held = Vec::new();
         for group in self.groups(&list) {
@@ -931,7 +943,8 @@ impl List {
             };
             let mut checkouts: Vec<CheckoutHeld> = group.checkouts().iter().map(checkout).collect();
             if group.homes().is_empty() {
-                held.push(ProjectHeld { name: one_line(app, group.title()), home: None, checkouts });
+                let (name, homes) = (one_line(app, group.title()), self.homes_offered(app, &group, None, up));
+                held.push(ProjectHeld { name, home: None, checkouts, homes });
                 continue;
             }
             for (at, project) in group.homes() {
@@ -941,10 +954,74 @@ impl List {
                     name: format!("{title}{on}"),
                     home,
                     checkouts: std::mem::take(&mut checkouts),
+                    homes: self.homes_offered(app, &group, Some(*at), up),
                 });
             }
         }
         held
+    }
+
+    /// Where the home of the group's project `of` could be, or, with none, of its checkouts: each machine that keeps
+    /// the repository as a project, and each that is sat at and has a checkout of it. Empty where that leaves nothing
+    /// to choose.
+    fn homes_offered(
+        &self,
+        app: &App,
+        group: &Group,
+        of: Option<ProjectAt>,
+        up: &dyn Fn(Machine) -> bool,
+    ) -> Vec<HomeOffered> {
+        if group.key == GroupKey::NoProject {
+            return Vec::new();
+        }
+        let sat_at = group.checkouts().iter().filter(|(at, _)| !self.machines.is_worker(at.machine));
+        let places: Vec<&(ProjectAt, &Project)> = group.homes().iter().chain(sat_at).collect();
+        if places.len() < 2 && of.is_some() {
+            return Vec::new();
+        }
+        let offered = places.into_iter().map(|(at, kept)| {
+            let name = self.machines.name(at.machine);
+            let folder = folder_as_shown(&kept.folder, self.home.as_deref());
+            let is_home = Some(*at) == of;
+            let said = match kept.checkout || is_home {
+                true => folder,
+                false => format!("{folder} · keeps “{}”", kept.title),
+            };
+            let plan = HomePlan::of(group, of.unwrap_or(*at), *at);
+            let down = plan.as_ref().and_then(|plan| plan.machines().find(|machine| !up(*machine)));
+            let refused = match (plan, down) {
+                (None, _) => Some("It can no longer be chosen.".to_owned()),
+                (Some(_), Some(down)) => Some(format!(
+                    "Not chosen: {} is not reachable, as every machine the choice changes must be.",
+                    self.machines.name(down)
+                )),
+                (Some(plan), None) if plan.idle() => Some(format!("{} is its home already.", beginning(&name))),
+                (Some(_), None) => None,
+            };
+            let machine = one_line(app, &beginning(&name));
+            HomeOffered { at: *at, machine, said: one_line(app, &said), is_home, refused }
+        });
+        offered.collect()
+    }
+
+    /// What choosing the folder `to` as the home asks first, a line to a row: `of` names the project as
+    /// [`crate::settings::Act::Home`] does. `None` where it can no longer be chosen.
+    pub fn home_asked(
+        &self,
+        app: &App,
+        of: ProjectAt,
+        to: ProjectAt,
+        inside: usize,
+        unreached: bool,
+    ) -> Option<Vec<String>> {
+        let alone = self.machines.is_controller(to.machine);
+        let said = self.home_plan(of, to)?.asked(&|machine| self.machines.name(machine), unreached, alone);
+        Some(said.iter().flat_map(|said| wrapped(app, &one_line(app, said), inside)).collect())
+    }
+
+    pub fn home_plan(&self, of: ProjectAt, to: ProjectAt) -> Option<HomePlan> {
+        let list = self.copy.read();
+        HomePlan::of(&self.group(&list, self.key_of(to)?)?, of, to)
     }
 
     /// Where a new thread asked for in `folder` on `machine` starts instead, where that folder is a checkout: on its
@@ -2478,6 +2555,11 @@ fn question(app: &App, before: &str, title: &str, after: &str, inside: usize) ->
     Some(wrapped(app, &format!("{before}{}{after}", cut_end(app, &title, room)), inside))
 }
 
+/// A machine's name where it begins a row or a sentence: only this machine's is in words of Lithium's own.
+fn beginning(name: &str) -> String {
+    if name == "this machine" { capitalized(name) } else { name.to_owned() }
+}
+
 fn colored(app: &App, text: &str, inside: usize, color: Color) -> Vec<(String, Color)> {
     wrapped(app, text, inside).into_iter().map(|line| (line, color)).collect()
 }
@@ -2756,10 +2838,49 @@ impl List {
         match cx.daemons().add_project(machine, folder.clone()) {
             Ok(ticket) => {
                 cx.hear(ticket);
-                self.awaiting.insert(ticket, Awaiting::AddProject(folder));
+                let had = self.copy.read().projects.keys().filter(|at| at.machine == machine).map(|at| at.id).max();
+                self.awaiting.insert(ticket, Awaiting::AddProject(folder, had));
             }
             Err(_) => self.tell("Not added, as the daemon could not be reached.".to_owned()),
         }
+    }
+
+    /// A folder just added whose repository another machine keeps as a project is made a checkout of that project,
+    /// not a second project, as soon as a machine is seen to keep it. While none is, it stays to be settled until
+    /// every machine that is reachable has listed its projects and said which repository each is of, and until an
+    /// attempt to reach each of the others has ended, as none has while the interface starts: any of them may be the
+    /// one that keeps the project.
+    fn settle_added(&mut self, app: &App, cx: &mut dyn Context) {
+        let Some(added) = self.added else { return };
+        let (model, list) = (cx.model(), self.copy.read());
+        if !list.projects.contains_key(&added) {
+            return;
+        }
+        let group = self.key_of(added).and_then(|key| self.group(&list, key));
+        let group = group.filter(|group| group.key != GroupKey::NoProject);
+        let homes = group.as_ref().map_or(&[][..], |group| group.homes());
+        let Some((kept, project)) = homes.iter().find(|(at, _)| at.machine != added.machine) else {
+            let said = |machine: &Machine| list.listed.contains(machine) && !self.grouping.awaits(*machine);
+            let unsaid = |machine: &Machine| model.untried(*machine) || (model.up(*machine) && !said(machine));
+            if !self.machines.all().iter().any(unsaid) {
+                self.added = None;
+            }
+            return;
+        };
+        self.added = None;
+        if !homes.iter().any(|(at, _)| *at == added) {
+            return;
+        }
+        let (title, on) = (one_line(app, &project.title), one_line(app, &self.machines.name(kept.machine)));
+        if let Ok(ticket) = cx.daemons().make_project_checkout(added) {
+            cx.hear(ticket);
+            self.awaiting.insert(ticket, Awaiting::AddCheckout { title, on });
+        }
+    }
+
+    /// The folder the interface was started in was added as a project as it started.
+    pub fn added(&mut self, project: ProjectAt) {
+        self.added = Some(project);
     }
 
     /// Where the daemon does not add it, it is asked for again as typed while the list has the keys.
@@ -2958,20 +3079,45 @@ impl Feature for List {
             (Awaiting::TurnIntoProject(_), Answer::Response(Response::Refused(reason))) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, &reason)));
             }
-            (Awaiting::AddProject(_), Answer::Response(Response::Project(ProjectResponse::Made(project)))) => {
-                let project = ProjectAt::new(machine, project);
+            (Awaiting::AddProject(_, had), Answer::Response(Response::Project(ProjectResponse::Made(project)))) => {
+                let (made, project) = (had.is_none_or(|had| project > had), ProjectAt::new(machine, project));
                 if cx.model().project(project).is_some_and(|kept| kept.checkout) {
                     let on = one_line(app, &self.machines.name(machine));
                     self.choose_project(project);
-                    self.say(format!("Added as a checkout: {on} is a worker, which keeps no projects."));
-                } else if cx.model().has_keys() {
+                    self.say(match self.machines.is_worker(machine) {
+                        true => format!("Added as a checkout: {on} is a worker, which keeps no projects."),
+                        false => format!("It is a checkout on {on} already."),
+                    });
+                    return;
+                }
+                if made {
+                    self.added = Some(project);
+                    self.settle_added(app, cx);
+                }
+                if cx.model().has_keys() {
                     cx.queue(Ask::Enter(project));
                 }
             }
-            (Awaiting::AddProject(folder), Answer::Response(Response::Refused(reason))) => {
+            (Awaiting::AddProject(folder, _), Answer::Response(Response::Refused(reason))) => {
                 self.not_added(app, machine, &folder, &reason, cx);
             }
-            (Awaiting::AddProject(folder), Answer::Dropped) => self.not_added(app, machine, &folder, DROPPED, cx),
+            (Awaiting::AddProject(folder, _), Answer::Dropped) => self.not_added(app, machine, &folder, DROPPED, cx),
+            (Awaiting::AddCheckout { title, on }, Answer::Response(Response::Project(ProjectResponse::Changed))) => {
+                let said = format!("Added as a checkout of “{title}”, which {on} keeps.");
+                // The page went to the folder as it was added, and now shows the project's home in its place.
+                if !cx.model().has_keys() {
+                    cx.queue(Ask::Note(said.clone()));
+                }
+                self.say(said);
+            }
+            (Awaiting::AddCheckout { title, .. }, Answer::Response(Response::Refused(reason))) => {
+                let reason = shown_reason(app, &reason);
+                self.tell(format!("Added as a second project, not a checkout of “{title}”: {reason}"));
+            }
+            (Awaiting::AddCheckout { title, .. }, Answer::Dropped) => {
+                let reason = shown_reason(app, DROPPED);
+                self.tell(format!("Added as a second project, not a checkout of “{title}”: {reason}"));
+            }
             (Awaiting::TurnIntoProject(_), Answer::Dropped) => {
                 self.tell(format!("Could not turn thread into a project: {}", shown_reason(app, DROPPED)));
             }
@@ -3000,13 +3146,14 @@ impl Feature for List {
     }
 
     /// The cursor keeps its place among the rows it was among.
-    fn refresh(&mut self, _: &App, cx: &mut dyn Context) -> bool {
+    fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let relisted: HashMap<Machine, Revision> =
             self.machines.all().into_iter().map(|machine| (machine, self.copy.relisted(machine))).collect();
         let at = (self.copy.revision(), relisted, self.grouping.revision());
         if at == self.seen_at {
             return false;
         }
+        self.settle_added(app, cx);
         // A machine that joins or leaves the group lists nothing anew of the others.
         let anew =
             at.1.iter().any(|(machine, relisted)| self.seen_at.1.get(machine).is_some_and(|seen| seen != relisted));
@@ -3030,9 +3177,12 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
+    use lithium_client::link::Disconnected;
+    use lithium_client::machine::Linked;
     use lithium_protocol::request;
     use lithium_protocol::{
-        ClientMessage, Deleted, ItemId, RemovableWorktree, ThreadEvent, ThreadPlace, UncommittedCounts, WorkspaceUpdate,
+        ClientMessage, Deleted, ItemId, ProjectRepository, RemovableWorktree, ThreadEvent, ThreadPlace,
+        UncommittedCounts, WorkspaceUpdate,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -3470,5 +3620,93 @@ mod tests {
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject(request::RemoveProject { project: id })]);
         assert!(removed.contains("Removed “project”."), "{removed}");
         assert_eq!(rows(&removed)[..3], ["Projects", "› site", "failed Deploy the site test"], "{removed}");
+    }
+
+    /// A second project of a repository that already has a home would show the project twice, each with settings of
+    /// its own, and with nothing said where that home has yet to be reached, as it is while `lithium <folder>` starts,
+    /// or where the folder is held as a project for a third machine that is off while its first thread is sent.
+    /// And a project a machine had already must stay one when its folder is added again: made a checkout, its name and
+    /// settings would go out of use with nothing said.
+    #[test]
+    fn a_folder_added_is_a_checkout_where_another_machine_keeps_its_repository_and_one_had_already_stays_a_project() {
+        let (here, there) = ("/home/someone/atlas", "/Users/someone/atlas");
+        let list = |projects: Vec<Project>| WholeList {
+            agents: vec!["test".to_owned()],
+            choosing: Vec::new(),
+            accounts: Vec::new(),
+            remembered: Default::default(),
+            projects,
+            threads: Vec::new(),
+        };
+        let atlas = |folder: &str| Project { title: "Atlas".to_owned(), ..project(folder) };
+        let of_one_repository = |app: &TestApp, mini: Machine| {
+            for (machine, request) in repositories_asked() {
+                let folder = if machine == mini { there } else { here };
+                let repository = Some("github.com/someone/atlas".to_owned());
+                let projects = vec![ProjectRepository { project: project_of(folder), repository }];
+                let said = lithium_testing::reply(request, Ok(projects));
+                app.proxy().send(FromMachine { machine, said }).unwrap();
+            }
+        };
+        let add = |app: &TestApp, on: Machine, folder: &str| {
+            app.type_text(folder);
+            app.press("enter");
+            let listed = WorkspaceUpdate::ProjectListed { project: project(folder) };
+            app.proxy().send(FromMachine { machine: on, said: listed }).unwrap();
+            let added = replying(|asked| matches!(asked, ClientMessage::AddProject(_)), Ok(project_of(folder)));
+            app.proxy().send(FromMachine { machine: on, said: added }).unwrap();
+            settled(app);
+        };
+        let made = |sent: &SentTo| {
+            let made = |(_, sent): &(Machine, ClientMessage)| matches!(sent, ClientMessage::MakeProjectCheckout(_));
+            sent.borrow().iter().filter(|sent| made(sent)).cloned().collect::<Vec<_>>()
+        };
+        let linked = || among_linked(100, 34, thread_page(earlier()), vec![Linked::both("mini")], |_| Machine::HERE);
+        let adding_there = |had: bool| {
+            let (app, machines, sent) = linked();
+            let mini = machines.named("mini").unwrap();
+            app.proxy().send(list(vec![atlas(here)])).unwrap();
+            let far = if had { vec![project(there)] } else { Vec::new() };
+            app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
+            settled(&app);
+            of_one_repository(&app, mini);
+            app.press("alt+l");
+            app.press("a");
+            mark(&app, "mini");
+            app.press("enter");
+            add(&app, mini, there);
+            of_one_repository(&app, mini);
+            settled(&app);
+            (mini, made(&sent))
+        };
+        let adding_here_before_the_home_is_reached = || {
+            let linked = vec![Linked::both("mini"), Linked::both("shed")];
+            let (app, machines, sent) = among_linked(100, 34, thread_page(earlier()), linked, |_| Machine::HERE);
+            let mini = machines.named("mini").unwrap();
+            let yet = || Disconnected { untried: true, ..dropped() };
+            app.proxy().send(FromMachine { machine: mini, said: yet() }).unwrap();
+            app.proxy().send(FromMachine { machine: machines.named("shed").unwrap(), said: yet() }).unwrap();
+            app.proxy().send(list(Vec::new())).unwrap();
+            settled(&app);
+            app.press("alt+l");
+            app.press("a");
+            add(&app, Machine::HERE, here);
+            of_one_repository(&app, mini);
+            settled(&app);
+            app.proxy().send(FromMachine { machine: mini, said: Reconnected }).unwrap();
+            app.proxy().send(FromMachine { machine: mini, said: list(vec![atlas(there)]) }).unwrap();
+            settled(&app);
+            of_one_repository(&app, mini);
+            settled(&app);
+            made(&sent)
+        };
+
+        let (mini, added) = adding_there(false);
+        let checkout = |folder: &str| {
+            ClientMessage::MakeProjectCheckout(request::MakeProjectCheckout { project: project_of(folder) })
+        };
+        assert_eq!(added, [(mini, checkout(there))]);
+        assert_eq!(adding_there(true).1, []);
+        assert_eq!(adding_here_before_the_home_is_reached(), [(Machine::HERE, checkout(here))]);
     }
 }

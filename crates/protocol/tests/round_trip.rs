@@ -768,8 +768,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }));
     round_trip(&ClientMessage::SetProjectActions(request::SetProjectActions {
         project: project.id,
-        actions: vec![setup],
+        actions: vec![setup.clone()],
     }));
+    let carried = request::CarriedProject { title: text.clone(), defaults: Defaults::default(), actions: vec![setup] };
+    round_trip(&ClientMessage::MakeProjectHome(request::MakeProjectHome {
+        project: project.id,
+        carried: Some(carried),
+    }));
+    round_trip(&ClientMessage::MakeProjectHome(request::MakeProjectHome { project: project.id, carried: None }));
+    round_trip(&ClientMessage::MakeProjectCheckout(request::MakeProjectCheckout { project: project.id }));
     round_trip(&ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits }));
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&WorkspaceUpdate::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
