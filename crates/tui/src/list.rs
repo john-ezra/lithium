@@ -2846,22 +2846,29 @@ impl List {
     }
 
     /// A folder just added whose repository another machine keeps as a project is made a checkout of that project,
-    /// not a second project, once every machine that is reachable has listed its projects and said which repository
-    /// each is of. Until then nothing says whether another keeps it. A machine is waited for too while no attempt to
-    /// reach it has ended, as none has while the interface starts, since it may be the one that keeps the project.
+    /// not a second project, as soon as a machine is seen to keep it. While none is, it stays to be settled until
+    /// every machine that is reachable has listed its projects and said which repository each is of, and until an
+    /// attempt to reach each of the others has ended, as none has while the interface starts: any of them may be the
+    /// one that keeps the project.
     fn settle_added(&mut self, app: &App, cx: &mut dyn Context) {
         let Some(added) = self.added else { return };
         let (model, list) = (cx.model(), self.copy.read());
-        let said = |machine: &Machine| list.listed.contains(machine) && !self.grouping.awaits(*machine);
-        let unsaid = |machine: &Machine| model.untried(*machine) || (model.up(*machine) && !said(machine));
-        if !list.projects.contains_key(&added) || self.machines.all().iter().any(unsaid) {
+        if !list.projects.contains_key(&added) {
             return;
         }
-        self.added = None;
         let group = self.key_of(added).and_then(|key| self.group(&list, key));
-        let Some(group) = group.filter(|group| group.key != GroupKey::NoProject) else { return };
-        let Some((kept, project)) = group.homes().iter().find(|(at, _)| at.machine != added.machine) else { return };
-        if !group.homes().iter().any(|(at, _)| *at == added) {
+        let group = group.filter(|group| group.key != GroupKey::NoProject);
+        let homes = group.as_ref().map_or(&[][..], |group| group.homes());
+        let Some((kept, project)) = homes.iter().find(|(at, _)| at.machine != added.machine) else {
+            let said = |machine: &Machine| list.listed.contains(machine) && !self.grouping.awaits(*machine);
+            let unsaid = |machine: &Machine| model.untried(*machine) || (model.up(*machine) && !said(machine));
+            if !self.machines.all().iter().any(unsaid) {
+                self.added = None;
+            }
+            return;
+        };
+        self.added = None;
+        if !homes.iter().any(|(at, _)| *at == added) {
             return;
         }
         let (title, on) = (one_line(app, &project.title), one_line(app, &self.machines.name(kept.machine)));
@@ -3616,7 +3623,8 @@ mod tests {
     }
 
     /// A second project of a repository that already has a home would show the project twice, each with settings of
-    /// its own, and with nothing said where that home has yet to be reached, as it is while `lithium <folder>` starts.
+    /// its own, and with nothing said where that home has yet to be reached, as it is while `lithium <folder>` starts,
+    /// or where the folder is held as a project for a third machine that is off while its first thread is sent.
     /// And a project a machine had already must stay one when its folder is added again: made a checkout, its name and
     /// settings would go out of use with nothing said.
     #[test]
@@ -3672,10 +3680,12 @@ mod tests {
             (mini, made(&sent))
         };
         let adding_here_before_the_home_is_reached = || {
-            let (app, machines, sent) = linked();
+            let linked = vec![Linked::both("mini"), Linked::both("shed")];
+            let (app, machines, sent) = among_linked(100, 34, thread_page(earlier()), linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
-            let yet = Disconnected { untried: true, ..dropped() };
-            app.proxy().send(FromMachine { machine: mini, said: yet }).unwrap();
+            let yet = || Disconnected { untried: true, ..dropped() };
+            app.proxy().send(FromMachine { machine: mini, said: yet() }).unwrap();
+            app.proxy().send(FromMachine { machine: machines.named("shed").unwrap(), said: yet() }).unwrap();
             app.proxy().send(list(Vec::new())).unwrap();
             settled(&app);
             app.press("alt+l");
