@@ -408,6 +408,9 @@ impl Conversation {
                 reply.galleries.iter().for_each(|gallery| gallery.fit(app, said));
             }
         }
+        for gallery in self.waiting_messages.iter().filter_map(|row| row.gallery.as_ref()) {
+            gallery.fit(app, sent);
+        }
     }
 
     /// The pictures the step's calls returned, under it: a step alone shows its own, and the step that leads a run
@@ -427,7 +430,7 @@ impl Conversation {
             led.iter().filter_map(|step| item_at(&thread, &self.at, *step)).flat_map(|item| &item.attachments);
         let mut wanted: Vec<(Source, String)> = Vec::new();
         for attachment in returned {
-            if let Some(kept) = picture::pictured(attachment).map(Source::Kept)
+            if let Some(kept) = picture::pictured(attachment)
                 && !wanted.iter().any(|(held, _)| *held == kept)
             {
                 wanted.push((kept, attachment_text(attachment)));
@@ -719,29 +722,49 @@ impl Conversation {
         let copy = self.thread.clone();
         let thread = copy.read();
         let waiting = &thread.waiting;
-        self.waiting_messages.retain(|row| {
+        let picture_room = self.picture_room();
+        let pictures = &mut self.pictures;
+        let mut leave = |row: &mut WaitingRow| {
+            row.view.detach();
+            if let Some(gallery) = &mut row.gallery {
+                gallery.show(app, pictures, &[], picture_room);
+            }
+        };
+        self.waiting_messages.retain_mut(|row| {
             let waits = waiting.iter().any(|message| message.id == row.id);
             if !waits {
-                row.view.detach();
+                leave(row);
             }
             waits
         });
         let in_place = self.waiting_messages.iter().zip(waiting).take_while(|(row, message)| row.id == message.id);
         let in_place = in_place.count();
-        for row in self.waiting_messages.drain(in_place..) {
-            row.view.detach();
+        for mut row in self.waiting_messages.drain(in_place..) {
+            leave(&mut row);
         }
         let muted = theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic();
             let view = said(app, &theme, muted).child(&text);
+            let mut gallery = None;
             for attachment in &message.attachments {
-                view.add(&Text::new(app, attachment_text(attachment)).fg(muted));
+                let line = attachment_text(attachment);
+                match picture::pictured(attachment) {
+                    Some(kept) => {
+                        let gallery = gallery.get_or_insert_with(|| {
+                            let gallery = Gallery::waiting(app);
+                            view.add(&gallery.view);
+                            gallery
+                        });
+                        gallery.add(app, &mut self.pictures, kept, &line, picture_room);
+                    }
+                    None => _ = view.add(&Text::new(app, line).fg(muted)),
+                }
             }
             view.add(&label);
             self.waiting.add(&view);
-            self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, shown: None });
+            self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, gallery, shown: None });
         }
         let editing = self.editing;
         let (running, starting) = (thread.running_turn, thread.starting.as_deref());
@@ -1156,13 +1179,13 @@ impl Conversation {
             for attachment in &item.attachments[*attached..] {
                 let label = attachment_text(attachment);
                 match picture::pictured(attachment) {
-                    Some(sha256) => {
+                    Some(kept) => {
                         let gallery = gallery.get_or_insert_with(|| {
                             let gallery = Gallery::sent(app);
                             column.add(&gallery.view);
                             gallery
                         });
-                        gallery.add(app, &mut self.pictures, Source::Kept(sha256), &label, picture_room);
+                        gallery.add(app, &mut self.pictures, kept, &label, picture_room);
                     }
                     None => _ = column.add(&Text::new(app, label).fg(theme.muted)),
                 }
@@ -3905,6 +3928,8 @@ struct WaitingRow {
     view: View,
     text: Text,
     label: Text,
+    /// Its images, where it has any.
+    gallery: Option<Gallery>,
     /// What it shows, whether as edited, and the label under it; none until it shows anything.
     shown: Option<(String, bool, String)>,
 }

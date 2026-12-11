@@ -25,15 +25,20 @@ pub enum Source {
     File { reply: ItemId, path: String },
 }
 
-/// The hash the attachment's picture is kept under, where it is of a kind OpenTUI decodes.
-pub fn pictured(attachment: &Attachment) -> Option<ContentHash> {
+/// Where the attachment's picture is kept, where it is of a kind OpenTUI decodes.
+pub fn pictured(attachment: &Attachment) -> Option<Source> {
     let (media_type, sha256) = match attachment {
         Attachment::Stored { media_type, sha256, .. } | Attachment::File { media_type, sha256, .. } => {
             (media_type, sha256)
         }
         Attachment::Inline { .. } => return None,
     };
-    matches!(media_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif").then_some(*sha256)
+    decodes(media_type).then_some(Source::Kept(*sha256))
+}
+
+/// Whether OpenTUI decodes images of the kind.
+pub fn decodes(media_type: &str) -> bool {
+    matches!(media_type, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
 }
 
 /// The room a picture takes, in cells.
@@ -43,6 +48,22 @@ pub enum Shape {
     Within { columns: u16, rows: u16 },
     /// All of these, cropped to fill them.
     Filling { columns: u16, rows: u16 },
+    /// As [`Shape::Filling`], in a room too small for its line: empty until the picture has come, and its line in a
+    /// line's room if it cannot be shown.
+    Small { columns: u16, rows: u16 },
+}
+
+impl Shape {
+    /// A square of `rows`, as the terminal's cells are shaped.
+    pub fn square(app: &App, rows: u16) -> Self {
+        let columns = (f64::from(rows) * app.session().cell_aspect()).round() as u16;
+        Shape::Small { columns: columns.max(1), rows }
+    }
+
+    pub fn columns(self) -> u16 {
+        let (Shape::Within { columns, .. } | Shape::Filling { columns, .. } | Shape::Small { columns, .. }) = self;
+        columns
+    }
 }
 
 enum Standing {
@@ -97,8 +118,8 @@ impl Picture {
         self.stand(Standing::Waiting);
     }
 
-    /// Its line for good: in a line's room where the picture would have had its own shape, and else in the room it
-    /// was to fill, which keeps its place among the others.
+    /// Its line for good: in the room it was to fill where that is large enough for a line, which keeps its place
+    /// among the others, and else in a line's room.
     pub fn fail(&self) {
         self.stand(Standing::Failed);
     }
@@ -142,6 +163,14 @@ impl Picture {
             Shape::Filling { columns, rows } => {
                 image.fit(ImageFit::Cover).size(columns, rows);
                 view.size(columns, rows);
+            }
+            Shape::Small { columns, rows } => {
+                image.fit(ImageFit::Cover).size(columns, rows);
+                line.visible(failed);
+                match failed {
+                    true => _ = view.size(Length::Auto, Length::Auto),
+                    false => _ = view.size(columns, rows),
+                }
             }
             Shape::Within { columns, rows } => {
                 if shown {
@@ -330,6 +359,7 @@ impl Pictures {
 enum Hung {
     Sent,
     Returned,
+    Waiting,
     Said,
 }
 
@@ -339,13 +369,16 @@ const SENT_ROWS: u16 = 12;
 /// As T3 Code keeps an image a tool call returned within 10rem.
 const RETURNED_ROWS: u16 = 10;
 
+/// As T3 Code shows a waiting message's images 2rem square.
+const WAITING_ROWS: u16 = 2;
+
 /// As T3 Code keeps an image in a reply within 30rem.
 const SAID_ROWS: u16 = 30;
 
 impl Hung {
     /// Several are each half as high as a lone one: a sent message's as T3 Code's grid of them is, and those tool
-    /// calls returned so that a run of calls that returned many stays short. A reply's are each as large as a lone one,
-    /// as T3 Code keeps them.
+    /// calls returned so that a run of calls that returned many stays short. A waiting message's are small squares,
+    /// and a reply's each as large as a lone one, as T3 Code keeps them, whatever their number.
     fn shape(self, app: &App, pictures: usize, room: usize) -> Shape {
         let columns = u16::try_from(room).unwrap_or(u16::MAX).max(1);
         match (self, pictures < 2) {
@@ -357,7 +390,16 @@ impl Hung {
             }
             (Hung::Returned, true) => Shape::Within { columns, rows: RETURNED_ROWS },
             (Hung::Returned, false) => Shape::Within { columns, rows: RETURNED_ROWS / 2 },
+            (Hung::Waiting, _) => Shape::square(app, WAITING_ROWS),
             (Hung::Said, _) => Shape::Within { columns, rows: SAID_ROWS },
+        }
+    }
+
+    /// The columns between two side by side.
+    fn gap(self) -> u16 {
+        match self {
+            Hung::Sent | Hung::Returned | Hung::Said => 2,
+            Hung::Waiting => 1,
         }
     }
 }
@@ -380,13 +422,18 @@ impl Gallery {
         Self::new(app, Hung::Returned)
     }
 
+    /// As T3 Code lays out the images of a message that waits to be sent: small squares.
+    pub fn waiting(app: &App) -> Self {
+        Self::new(app, Hung::Waiting)
+    }
+
     /// As T3 Code lays out the images a reply holds: each in its own shape.
     pub fn said(app: &App) -> Self {
         Self::new(app, Hung::Said)
     }
 
     fn new(app: &App, hung: Hung) -> Self {
-        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(2).row_gap(1);
+        let view = View::new(app).row().flex_wrap(Wrap::Wrap).column_gap(hung.gap()).row_gap(1);
         Self { view, hung, pictures: Vec::new() }
     }
 
