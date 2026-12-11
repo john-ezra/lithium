@@ -2401,9 +2401,10 @@ impl Screen {
         self.list.set_column(beside);
         self.list.view.width(self.threads.width()).visible(beside || listing);
         self.main.visible(beside || !listing);
-        self.popup.fit(app, width, height);
-        self.popup.view.visible(self.stack().dialog().is_some());
-        self.list.popup.fit(app, width, height);
+        let dialog = self.stack().dialog();
+        self.popup.fit(app, width, height, dialog.is_some_and(|kind| self.dialogs.borrow().get(kind).fills()));
+        self.popup.show(dialog.is_some());
+        self.list.popup.fit(app, width, height, false);
         // Every change to the panes is laid out here, so each is kept as it is made.
         self.keep_panes();
     }

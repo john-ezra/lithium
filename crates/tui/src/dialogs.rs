@@ -14,6 +14,7 @@ use crate::fork::Fork;
 use crate::issues::Issues;
 use crate::keys::{Command, Hint, Keys};
 use crate::keys_line::KeysLine;
+use crate::large::{self, Large};
 use crate::list::List;
 use crate::machines_page::MachinesPage;
 use crate::projects::ProjectPicker;
@@ -55,6 +56,8 @@ pub enum DialogKind {
     Setup,
     Machines,
     Settings,
+    /// An image opened large.
+    Large,
 }
 
 impl DialogKind {
@@ -76,7 +79,8 @@ impl DialogKind {
             Self::Writer => Some(Self::Setup),
             Self::Setup => Some(Self::Machines),
             Self::Machines => Some(Self::Settings),
-            Self::Settings => None,
+            Self::Settings => Some(Self::Large),
+            Self::Large => None,
         })
     }
 }
@@ -85,12 +89,14 @@ impl DialogKind {
 pub enum DialogOpen {
     /// At the section.
     Settings(Section),
+    Large(large::Set),
 }
 
 impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Settings(_) => DialogKind::Settings,
+            Self::Large(_) => DialogKind::Large,
         }
     }
 }
@@ -108,6 +114,11 @@ pub trait Dialog {
 
     /// Put away when another thread shows, as what it shows is the thread's.
     fn about_the_thread(&self) -> bool {
+        false
+    }
+
+    /// Whether it takes the whole screen, where the others take a panel over the page dimmed.
+    fn fills(&self) -> bool {
         false
     }
 
@@ -133,7 +144,7 @@ pub trait Dialog {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings);
 
-    /// Of a dialog that owns commands.
+    /// Of a dialog that owns commands, or that says when what it draws from has moved.
     fn feature(&self) -> Option<&dyn Feature> {
         None
     }
@@ -219,6 +230,7 @@ pub struct Dialogs {
     pub setup: SetupPage,
     pub machines: MachinesPage,
     pub settings: Settings,
+    pub large: Large,
 }
 
 impl Dialogs {
@@ -254,6 +266,7 @@ impl Dialogs {
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));
+        let large = mounted(layer, Large::new(app, room, named(), clicks));
         Self {
             chooser,
             branches,
@@ -271,6 +284,7 @@ impl Dialogs {
             setup,
             machines,
             settings,
+            large,
         }
     }
 
@@ -281,6 +295,7 @@ impl Dialogs {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)
             }
+            DialogOpen::Large(set) => self.large.open(set),
         }
     }
 
@@ -302,6 +317,7 @@ impl Dialogs {
             DialogKind::Setup => &self.setup,
             DialogKind::Machines => &self.machines,
             DialogKind::Settings => &self.settings,
+            DialogKind::Large => &self.large,
         }
     }
 
@@ -323,6 +339,7 @@ impl Dialogs {
             DialogKind::Setup => &mut self.setup,
             DialogKind::Machines => &mut self.machines,
             DialogKind::Settings => &mut self.settings,
+            DialogKind::Large => &mut self.large,
         }
     }
 }

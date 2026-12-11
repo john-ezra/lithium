@@ -2,7 +2,7 @@
 //! its contexts as chips in a line under them.
 
 use crate::attach;
-use crate::click::{Click, Clicks};
+use crate::click::{Click, Clicks, RowClick};
 use crate::fit::{columns, cut_start};
 use crate::picture::{self, Picture, Shape};
 use lithium_client::comments::MessageContext;
@@ -25,6 +25,8 @@ struct Thumbnail {
     /// A copy, which tells whether a file of the draft is the one it shows.
     file: Upload,
     picture: Picture,
+    /// What a click on it says, which no other thumbnail made has said.
+    row: usize,
 }
 
 pub struct Tray {
@@ -33,6 +35,10 @@ pub struct Tray {
     /// How many images come before those the strip has room for, which are the latest.
     earlier: Text,
     thumbnails: RefCell<Vec<Thumbnail>>,
+    clicks: Clicks,
+    /// The set of rows its thumbnails are, and how many it has made.
+    among: u64,
+    made: Cell<usize>,
     strip_mark: Text,
     chips: Text,
     chips_mark: Text,
@@ -56,7 +62,31 @@ impl Tray {
         let view = View::new(app).column().shrink(0.0).child(&strip).child(&chips_row).visible(false);
         let thumbnails = RefCell::default();
         let cells = Cell::new(app.session().cell_aspect());
-        Self { view, strip, earlier, thumbnails, strip_mark, chips, chips_mark, chips_row, cells }
+        let (clicks, among, made) = (clicks.clone(), clicks.rows(), Cell::new(0));
+        Self { view, strip, earlier, thumbnails, clicks, among, made, strip_mark, chips, chips_mark, chips_row, cells }
+    }
+
+    /// The images of `draft`, each anew for whoever shows them large, with what a thumbnail already holds decoded.
+    pub fn enlarged(&self, app: &App, draft: &Draft) -> Vec<Picture> {
+        let thumbnails = self.thumbnails.borrow();
+        let anew = |file: &Upload| {
+            let held = thumbnails.iter().find(|thumbnail| thumbnail.file == *file);
+            pictured(
+                app,
+                file,
+                &attach::upload_label(file),
+                Shape::whole(app),
+                held.and_then(|held| held.picture.image()),
+            )
+        };
+        draft.files.iter().filter(|file| thumbnailed(file)).map(anew).collect()
+    }
+
+    /// Which of the images of `draft` the thumbnail clicked shows.
+    pub fn pointed(&self, row: RowClick, draft: &Draft) -> Option<usize> {
+        let thumbnails = self.thumbnails.borrow();
+        let clicked = thumbnails.iter().find(|thumbnail| row.among == self.among && row.at == thumbnail.row)?;
+        draft.files.iter().filter(|file| thumbnailed(file)).position(|file| *file == clicked.file)
     }
 
     /// The rows it shows all of what `draft` carries in.
@@ -113,7 +143,7 @@ impl Tray {
         for file in &pictured[earlier..] {
             let was = kept.iter().position(|thumbnail| thumbnail.file == **file);
             moved |= was != Some(0);
-            let thumbnail = was.map(|at| kept.remove(at)).unwrap_or_else(|| Thumbnail::new(app, file, shape));
+            let thumbnail = was.map(|at| kept.remove(at)).unwrap_or_else(|| self.thumbnail(app, file, shape));
             thumbnail.picture.reshape(shape);
             thumbnails.push(thumbnail);
         }
@@ -131,6 +161,13 @@ impl Tray {
         *self.thumbnails.borrow_mut() = thumbnails;
     }
 
+    fn thumbnail(&self, app: &App, file: &Upload, shape: Shape) -> Thumbnail {
+        let picture = pictured(app, file, &format!("[{}]", attach::upload_label(file)), shape, None);
+        let row = self.made.replace(self.made.get() + 1);
+        self.clicks.on(picture.view(), Click::Row(RowClick { among: self.among, at: row }));
+        Thumbnail { file: file.clone(), picture, row }
+    }
+
     pub fn apply_theme(&self, theme: &Theme) {
         self.earlier.fg(theme.muted);
         self.chips.fg(theme.muted);
@@ -139,16 +176,14 @@ impl Tray {
     }
 }
 
-impl Thumbnail {
-    /// A file that does not decode shows as its chip, where its thumbnail would be.
-    fn new(app: &App, file: &Upload, shape: Shape) -> Self {
-        let picture = Picture::new(app, &format!("[{}]", attach::upload_label(file)), shape);
-        match Image::decode(app.session().context(), &file.bytes.0) {
-            Ok(image) => picture.show(&image),
-            Err(_) => picture.fail(),
-        }
-        Self { file: file.clone(), picture }
+/// The file's picture, decoded here unless it is `held` so already. A file that does not decode shows as its line.
+fn pictured(app: &App, file: &Upload, label: &str, shape: Shape, held: Option<Image>) -> Picture {
+    let picture = Picture::new(app, label, shape);
+    match held.map_or_else(|| Image::decode(app.session().context(), &file.bytes.0), Ok) {
+        Ok(image) => picture.show(&image),
+        Err(_) => picture.fail(),
     }
+    picture
 }
 
 /// Whether the file shows as a thumbnail: an image of a kind OpenTUI decodes.

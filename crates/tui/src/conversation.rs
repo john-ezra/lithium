@@ -5,6 +5,7 @@
 use crate::agents::elapsed;
 use crate::blocks;
 use crate::click::{Clicks, RowClick};
+use crate::dialogs::DialogOpen;
 use crate::feature::{self, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
 use crate::fit::{
@@ -13,9 +14,10 @@ use crate::fit::{
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::{self, Line, NamedKeys};
+use crate::large;
 use crate::links::{self, FoundLink, LinkContext, Target};
 use crate::panes::Companion;
-use crate::picture::{self, Gallery, Pictures, Source};
+use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::question::{self, Act, Call, Outcome, Row};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, Themed};
@@ -43,7 +45,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::iter;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +86,8 @@ enum Did {
     },
     /// Taken, with a note for the page.
     Notes(String),
+    /// The pictures shown large.
+    Enlarges(large::Set),
 }
 
 impl Did {
@@ -116,6 +120,7 @@ impl Did {
             Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
             Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
             Did::Notes(note) => cx.note(note),
+            Did::Enlarges(set) => cx.queue(Ask::OpenDialog(DialogOpen::Large(set))),
         }
         true
     }
@@ -446,7 +451,23 @@ impl Conversation {
             column.add(&gallery.view.padding_edge(Edge::Left, GLANCE_INDENT));
             gallery
         });
-        gallery.show(app, &mut self.pictures, &wanted, room);
+        let hung = gallery.show(app, &mut self.pictures, &wanted, room);
+        self.choosable(app, Hangs::Under(step), hung);
+    }
+
+    fn picture(&self, hangs: Hangs, at: usize) -> Option<&Picture> {
+        gallery(&self.items, &self.waiting_messages, hangs)?.picture(at)
+    }
+
+    /// Each picture newly hung is one of what the mark moves through, which a click reaches as the keys do.
+    fn choosable(&self, app: &App, hangs: Hangs, hung: Range<usize>) {
+        for at in hung {
+            let (Some(picture), mark) = (self.picture(hangs, at), Mark::Picture(hangs, at)) else { continue };
+            self.steps.row(picture.view(), mark);
+            if self.marked == Some(mark) {
+                picture.mark(Some(&self.theme(app)));
+            }
+        }
     }
 
     /// Asks the thread's daemon for each picture drawn that it has yet to be asked for.
@@ -634,7 +655,7 @@ impl Conversation {
         self.column.clear();
         self.steps.afresh();
         self.items.clear();
-        self.pictures.clear();
+        self.pictures.clear(app);
         self.at.clear();
         self.runs.clear();
         self.run_lines.clear();
@@ -723,24 +744,17 @@ impl Conversation {
         let thread = copy.read();
         let waiting = &thread.waiting;
         let picture_room = self.picture_room();
-        let pictures = &mut self.pictures;
-        let mut leave = |row: &mut WaitingRow| {
-            row.view.detach();
-            if let Some(gallery) = &mut row.gallery {
-                gallery.show(app, pictures, &[], picture_room);
-            }
-        };
-        self.waiting_messages.retain_mut(|row| {
+        self.waiting_messages.retain(|row| {
             let waits = waiting.iter().any(|message| message.id == row.id);
             if !waits {
-                leave(row);
+                row.view.detach();
             }
             waits
         });
         let in_place = self.waiting_messages.iter().zip(waiting).take_while(|(row, message)| row.id == message.id);
         let in_place = in_place.count();
-        for mut row in self.waiting_messages.drain(in_place..) {
-            leave(&mut row);
+        for row in self.waiting_messages.drain(in_place..) {
+            row.view.detach();
         }
         let muted = theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
@@ -764,7 +778,9 @@ impl Conversation {
             }
             view.add(&label);
             self.waiting.add(&view);
+            let hung = 0..gallery.as_ref().map_or(0, Gallery::len);
             self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, gallery, shown: None });
+            self.choosable(app, Hangs::Waiting(message.id), hung);
         }
         let editing = self.editing;
         let (running, starting) = (thread.running_turn, thread.starting.as_deref());
@@ -1113,6 +1129,7 @@ impl Conversation {
         let Some(ItemDisplay::Own { column, body, attached, gallery }) = self.items.get_mut(&id) else { return };
         #[cfg(test)]
         self.redrawn.push(id);
+        let mut hung = Vec::new();
         match body {
             Body::Plain(text) => {
                 // A message of pictures alone keeps no empty row above them.
@@ -1134,7 +1151,8 @@ impl Conversation {
             Body::Markdown(markdown, reply) => {
                 let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));
                 if let Some(read) = &read {
-                    reply.hang(app, &mut self.pictures, id, &read.galleries, room);
+                    let said = reply.hang(app, &mut self.pictures, id, &read.galleries, room);
+                    hung.extend(said.into_iter().enumerate().map(|(at, hung)| (Hangs::Said(id, at), hung)));
                     markdown.set_markdown(&*read.drawn);
                     reply.held = item.text.len();
                 }
@@ -1189,12 +1207,16 @@ impl Conversation {
                             column.add(&gallery.view);
                             gallery
                         });
-                        gallery.add(app, &mut self.pictures, kept, &label, picture_room);
+                        let at = gallery.add(app, &mut self.pictures, kept, &label, picture_room);
+                        hung.push((Hangs::Under(id), at..at + 1));
                     }
                     None => _ = column.add(&Text::new(app, label).fg(theme.muted)),
                 }
             }
             *attached = item.attachments.len();
+        }
+        for (hangs, hung) in hung {
+            self.choosable(app, hangs, hung);
         }
         self.place(id);
     }
@@ -1263,9 +1285,14 @@ impl Conversation {
             self.hold_place(app, held);
         }
         let marked = match self.marked {
-            Some(Mark::Step(id) | Mark::Run(id) | Mark::Message(id) | Mark::Code(id, _)) if self.hidden(id) => {
-                self.folded.get(&id).map(|&under| Mark::Fold(under))
-            }
+            Some(
+                Mark::Step(id)
+                | Mark::Run(id)
+                | Mark::Message(id)
+                | Mark::Code(id, _)
+                | Mark::Picture(Hangs::Under(id) | Hangs::Said(id, _), _),
+            ) if self.hidden(id) => self.folded.get(&id).map(|&under| Mark::Fold(under)),
+            Some(Mark::Picture(hangs, at)) if self.picture(hangs, at).is_none() => None,
             Some(Mark::Fold(under)) if !self.fold_lines.contains_key(&under) => None,
             Some(Mark::Step(step)) => match self.gathered.get(&step) {
                 Some(&head) if !self.opened_runs.contains(&head) => Some(Mark::Run(head)),
@@ -1992,6 +2019,7 @@ impl Conversation {
                 if self.opened_runs.contains(&item.id) {
                     marks.extend(line.run.steps.iter().map(|step| Mark::Step(*step)));
                 }
+                marks.extend(self.picture_marks(Hangs::Under(item.id)));
             } else if !self.gathered.contains_key(&item.id)
                 && !self.hidden(item.id)
                 && !self.delegations.contains_key(&item.id)
@@ -1999,6 +2027,7 @@ impl Conversation {
                 && body.shows(item)
             {
                 marks.push(Mark::Step(item.id));
+                marks.extend(self.picture_marks(Hangs::Under(item.id)));
             } else if !self.hidden(item.id) {
                 marks.extend(self.message_marks(item));
             }
@@ -2008,23 +2037,41 @@ impl Conversation {
             marks.extend(self.card_marks(Some(item.id)));
         }
         marks.extend(self.card_marks(None));
+        let waiting = self.waiting_messages.iter().map(|row| Hangs::Waiting(row.id));
+        marks.extend(waiting.flat_map(|hangs| self.picture_marks(hangs)));
         marks
     }
 
-    /// A message of the user's with words to copy, and a reply once it has ended, with its code blocks.
+    fn picture_marks(&self, hangs: Hangs) -> impl Iterator<Item = Mark> + use<> {
+        let hung = gallery(&self.items, &self.waiting_messages, hangs).map_or(0, Gallery::len);
+        (0..hung).map(move |at| Mark::Picture(hangs, at))
+    }
+
+    /// A message of the user's with words to copy, and a reply once it has ended, with its code blocks, and under
+    /// either the pictures that go with it. A reply's own pictures come among its code blocks, as the last frame laid
+    /// them out.
     fn message_marks(&self, item: &Item) -> Vec<Mark> {
-        match self.items.get(&item.id) {
+        let id = item.id;
+        let mut marks = match self.items.get(&id) {
             Some(ItemDisplay::Own { body: Body::Plain(_), .. }) if !item.text.trim().is_empty() => {
-                vec![Mark::Message(item.id)]
+                vec![Mark::Message(id)]
             }
-            Some(ItemDisplay::Own { body: Body::Markdown(..), .. }) => match self.codes.get(&item.id) {
-                Some(codes) => iter::once(Mark::Message(item.id))
-                    .chain((0..codes.len()).map(|at| Mark::Code(item.id, at)))
-                    .collect(),
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
-        }
+            Some(ItemDisplay::Own { body: Body::Markdown(_, said), .. }) => {
+                let codes = self.codes.get(&id);
+                let mut within: Vec<Mark> = (0..codes.map_or(0, Vec::len)).map(|at| Mark::Code(id, at)).collect();
+                let coded = within.len();
+                within.extend((0..said.galleries.len()).flat_map(|at| self.picture_marks(Hangs::Said(id, at))));
+                if coded > 0 && within.len() > coded {
+                    let top = |mark: &Mark| self.rows_of(*mark).map_or(f64::MAX, |(top, _)| top);
+                    within.sort_by(|one, other| top(one).total_cmp(&top(other)));
+                }
+                codes.map(|_| Mark::Message(id)).into_iter().chain(within).collect()
+            }
+            Some(ItemDisplay::Own { body: Body::Step(_), .. }) | None => return Vec::new(),
+            Some(_) => Vec::new(),
+        };
+        marks.extend(self.picture_marks(Hangs::Under(id)));
+        marks
     }
 
     fn card_marks(&self, after: Option<ItemId>) -> Vec<Mark> {
@@ -2057,7 +2104,7 @@ impl Conversation {
                 Some(ItemDisplay::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
                 _ => None,
             },
-            Mark::Message(_) | Mark::Code(..) => None,
+            Mark::Message(_) | Mark::Code(..) | Mark::Picture(..) => None,
         }
     }
 
@@ -2075,6 +2122,7 @@ impl Conversation {
                 let (above, rows) = block_place(markdown, *self.codes.get(&id)?.get(at)?)?;
                 return Some((markdown.rect().screen_y + above, rows));
             }
+            Mark::Picture(hangs, at) => self.picture(hangs, at)?.view().rect(),
             mark => self.line_of(mark)?.rect(),
         };
         Some((rect.screen_y, f64::from(rect.height)))
@@ -2128,6 +2176,11 @@ impl Conversation {
             Mark::Card(task) => self.draw_card(app, task),
             Mark::Message(id) => self.draw(app, id),
             Mark::Code(..) => self.place_band(app),
+            Mark::Picture(hangs, at) => {
+                if let Some(picture) = self.picture(hangs, at) {
+                    picture.mark((self.marked == Some(mark)).then(|| self.theme(app)).as_ref());
+                }
+            }
         }
     }
 
@@ -2202,6 +2255,11 @@ impl Conversation {
                 return self.child(task).map_or(Did::Taken, Did::OpensBeside);
             }
             Mark::Message(_) | Mark::Code(..) => return self.copy(app, mark),
+            Mark::Picture(hangs, at) => {
+                let hung = gallery(&self.items, &self.waiting_messages, hangs);
+                let pictures = hung.map(|hung| hung.enlarged(app, &mut self.pictures)).unwrap_or_default();
+                return Did::Enlarges(large::Set { pictures, at });
+            }
         };
         let mut reads = Vec::new();
         if self.opened.remove(&call) {
@@ -2285,6 +2343,7 @@ impl Conversation {
                 Some((copied, false)) if copied == mark => ("could not copy", None),
                 _ => ("copy", None),
             },
+            Mark::Picture(..) => ("open large", None),
             _ => ("open or close", None),
         };
         let hints =
@@ -2967,6 +3026,37 @@ enum Mark {
     Message(ItemId),
     /// Counted among the code blocks at the reply's top.
     Code(ItemId, usize),
+    /// Counted among those hung with it.
+    Picture(Hangs, usize),
+}
+
+/// Where pictures hang together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hangs {
+    /// Under the message that carries them, or the step whose calls returned them.
+    Under(ItemId),
+    /// In a reply, counted among its blocks of pictures.
+    Said(ItemId, usize),
+    /// On the message that waits to be sent.
+    Waiting(ItemId),
+}
+
+fn gallery<'a>(
+    items: &'a HashMap<ItemId, ItemDisplay>,
+    waiting: &'a [WaitingRow],
+    hangs: Hangs,
+) -> Option<&'a Gallery> {
+    match hangs {
+        Hangs::Under(id) => match items.get(&id)? {
+            ItemDisplay::Own { gallery, .. } => gallery.as_ref(),
+            ItemDisplay::Through(_) => None,
+        },
+        Hangs::Said(id, at) => match items.get(&id)? {
+            ItemDisplay::Own { body: Body::Markdown(_, said), .. } => said.galleries.get(at),
+            _ => None,
+        },
+        Hangs::Waiting(id) => waiting.iter().find(|row| row.id == id)?.gallery.as_ref(),
+    }
 }
 
 /// Where a reply's top-level block is, from the reply's top, and how many rows it takes. OpenTUI gives each block's rows
@@ -3532,21 +3622,29 @@ struct Said {
 }
 
 impl Said {
-    /// Hangs the pictures of `galleries`, each read anew for this reply. Those it holds already stay as they are.
-    fn hang(&mut self, app: &App, pictures: &mut Pictures, id: ItemId, galleries: &[Vec<blocks::Image>], room: usize) {
-        for mut gone in self.galleries.drain(galleries.len().min(self.galleries.len())..) {
-            gone.show(app, pictures, &[], room);
-        }
+    /// Hangs the pictures of `galleries`, each read anew for this reply. Those it holds already stay as they are; it
+    /// says which of each gallery's are new.
+    fn hang(
+        &mut self,
+        app: &App,
+        pictures: &mut Pictures,
+        id: ItemId,
+        galleries: &[Vec<blocks::Image>],
+        room: usize,
+    ) -> Vec<Range<usize>> {
+        self.galleries.truncate(galleries.len());
         self.galleries.resize_with(galleries.len(), || Gallery::said(app));
+        let mut hung = Vec::with_capacity(galleries.len());
         for (gallery, images) in self.galleries.iter_mut().zip(galleries) {
             let named = |image: &blocks::Image| {
                 let name = image.path.rsplit('/').next().unwrap_or(&image.path);
                 let label = if image.alt.trim().is_empty() { name } else { &image.alt };
                 (Source::File { reply: id, path: image.path.clone() }, printable_line(label))
             };
-            gallery.show(app, pictures, &images.iter().map(named).collect::<Vec<_>>(), room);
+            hung.push(gallery.show(app, pictures, &images.iter().map(named).collect::<Vec<_>>(), room));
         }
         *self.places.borrow_mut() = self.galleries.iter().map(|gallery| gallery.view.clone()).collect();
+        hung
     }
 }
 
@@ -5114,7 +5212,10 @@ mod tests {
         app.press("alt+v");
         let last = marked_rows();
         app.press("enter");
-        app.press("up");
+        // Past the reply's two pictures, which come between its code blocks.
+        for _ in 0..3 {
+            app.press("up");
+        }
         let first = marked_rows();
         app.press("enter");
         app.press("up");

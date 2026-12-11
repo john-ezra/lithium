@@ -1,6 +1,6 @@
 //! An image drawn as its picture, with its line of text in its place until the picture has come and for good when it
 //! cannot be shown. A [`Picture`] is the widget alone, for whoever has the image in hand; [`Pictures`] are those of
-//! one view that scrolls, whose bytes a daemon gives.
+//! one view that scrolls, and those shown apart from it, whose bytes a daemon gives.
 
 use lithium_client::data::{Attachment, ContentHash, ItemId};
 use opentui::app::AnimationTick;
@@ -10,7 +10,9 @@ use opentui::prelude::*;
 use opentui::widget::ImageView;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::fmt;
+use std::ops::Range;
+use std::rc::{Rc, Weak};
 
 /// Sent once a picture that is drawn wants its bytes, so that whoever holds it asks for them.
 pub struct Wanted;
@@ -60,6 +62,12 @@ impl Shape {
         Shape::Small { columns: columns.max(1), rows }
     }
 
+    /// Its own shape, as large as the terminal allows.
+    pub fn whole(app: &App) -> Self {
+        let (columns, rows) = app.size();
+        Shape::Within { columns, rows }
+    }
+
     pub fn columns(self) -> u16 {
         let (Shape::Within { columns, .. } | Shape::Filling { columns, .. } | Shape::Small { columns, .. }) = self;
         columns
@@ -73,10 +81,39 @@ enum Standing {
     Failed,
 }
 
+thread_local! {
+    static DIMMED: Cell<usize> = const { Cell::new(0) };
+    static EVERY: RefCell<HashMap<*const Parts, Weak<Parts>>> = RefCell::new(HashMap::new());
+}
+
+/// One more thing dims the page, or one fewer. OpenTUI has a fill take a picture's cells whole, however faint the fill,
+/// so what dims the page would leave a black box where each picture is. While anything does, every picture gives way to
+/// its line, as one that has yet to come.
+pub fn dim(dims: bool) {
+    let before = DIMMED.get();
+    let after = if dims { before + 1 } else { before.saturating_sub(1) };
+    DIMMED.set(after);
+    if (before == 0) != (after == 0) {
+        let every: Vec<Picture> =
+            EVERY.with_borrow(|every| every.values().filter_map(Weak::upgrade).map(Picture).collect());
+        every.iter().for_each(Picture::place);
+    }
+}
+
+/// Where a view scrolls, as last laid out.
+type Sight = Rc<dyn Fn() -> Rect>;
+
 struct Parts {
     view: View,
+    /// What scrolls it, where anything does.
+    scrolled: Option<Sight>,
+    label: String,
     line: Text,
     image: ImageView,
+    /// Down its first column while it is marked, as nothing drawn behind a picture shows.
+    bar: View,
+    /// The colors of the bar and of the band behind its line.
+    marked: Cell<Option<(Color, Color)>>,
     shape: Cell<Shape>,
     standing: RefCell<Standing>,
     /// The cells its picture took, which it keeps once the picture is let go of.
@@ -88,25 +125,71 @@ struct Parts {
 #[derive(Clone)]
 pub struct Picture(Rc<Parts>);
 
+/// The same one, not one that looks the same.
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Picture {}
+
+impl fmt::Debug for Picture {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("Picture").field(&self.0.label).finish()
+    }
+}
+
 impl Picture {
     pub fn new(app: &App, label: &str, shape: Shape) -> Self {
+        Self::make(app, label, shape, None)
+    }
+
+    fn make(app: &App, label: &str, shape: Shape, scrolled: Option<Sight>) -> Self {
         let line = Text::new(app, label).fg(app.theme().muted);
         let image = ImageView::new(app).visible(false);
-        let view = View::new(app).column().overflow(Overflow::Hidden).shrink(0.0).child(&line).child(&image);
+        let bar = View::new(app).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
+        let bar = bar.size(1, Length::percent(100.0)).visible(false);
+        let view = View::new(app).column().overflow(Overflow::Hidden).shrink(0.0);
+        view.add(&line).add(&image).add(&bar);
         let picture = Self(Rc::new(Parts {
             view,
+            scrolled,
+            label: label.to_owned(),
             line,
             image,
+            bar,
+            marked: Cell::new(None),
             shape: Cell::new(shape),
             standing: RefCell::new(Standing::Waiting),
             took: Cell::new(None),
         }));
+        EVERY.with_borrow_mut(|every| every.insert(Rc::as_ptr(&picture.0), Rc::downgrade(&picture.0)));
         picture.place();
         picture
     }
 
     pub fn view(&self) -> &View {
         &self.0.view
+    }
+
+    /// Its line of text.
+    pub fn label(&self) -> &str {
+        &self.0.label
+    }
+
+    /// The picture, while it is shown.
+    pub fn image(&self) -> Option<Image> {
+        match &*self.0.standing.borrow() {
+            Standing::Shown(image) => Some(image.clone()),
+            Standing::Waiting | Standing::Failed => None,
+        }
+    }
+
+    /// Marked as the theme marks what is chosen: its line on a band, and its picture by a bar down its edge.
+    pub fn mark(&self, theme: Option<&Theme>) {
+        self.0.marked.set(theme.map(|theme| (theme.accent, theme.highlight_bg)));
+        self.place();
     }
 
     pub fn show(&self, image: &Image) {
@@ -132,12 +215,14 @@ impl Picture {
         self.place();
     }
 
-    /// A picture that is hidden keeps the place it last had.
-    pub fn in_sight(&self, sight: &Rect) -> bool {
+    /// Shown, and within what scrolls it where anything does. A picture that is hidden keeps the place it last had.
+    fn in_sight(&self) -> bool {
         let rect = self.0.view.rect();
         let (top, bottom) = (rect.screen_y, rect.screen_y + f64::from(rect.height));
-        let placed = rect.height > 0.0 && top < sight.screen_y + f64::from(sight.height) && bottom > sight.screen_y;
-        placed && self.0.view.is_shown()
+        let sight = self.0.scrolled.as_ref().map(|sight| sight());
+        let within =
+            sight.is_none_or(|sight| top < sight.screen_y + f64::from(sight.height) && bottom > sight.screen_y);
+        rect.height > 0.0 && within && self.0.view.is_shown()
     }
 
     fn stand(&self, standing: Standing) {
@@ -151,14 +236,18 @@ impl Picture {
     }
 
     fn place(&self) {
-        let Parts { view, line, image, shape, standing, took } = &*self.0;
-        let (shown, failed) = match *standing.borrow() {
+        let Parts { view, line, image, bar, marked, shape, standing, took, .. } = &*self.0;
+        let (held, failed) = match *standing.borrow() {
             Standing::Waiting => (false, false),
             Standing::Shown(_) => (true, false),
             Standing::Failed => (false, true),
         };
+        let shown = held && DIMMED.get() == 0;
         image.visible(shown);
         line.visible(!shown);
+        let (edge, band) = marked.get().unzip();
+        bar.bg(edge.unwrap_or(Color::TRANSPARENT)).visible(shown && edge.is_some());
+        view.bg(band.filter(|_| !shown).unwrap_or(Color::TRANSPARENT));
         match shape.get() {
             Shape::Filling { columns, rows } => {
                 image.fit(ImageFit::Cover).size(columns, rows);
@@ -173,7 +262,7 @@ impl Picture {
                 }
             }
             Shape::Within { columns, rows } => {
-                if shown {
+                if held {
                     image.fit(ImageFit::Contain);
                     let (wide, tall) = image.fitted_size(columns.into(), rows.into(), image.cell_aspect());
                     took.set(Some((wide.min(columns.into()) as u16, tall.min(rows.into()) as u16)));
@@ -191,6 +280,13 @@ impl Picture {
     }
 }
 
+impl Drop for Parts {
+    fn drop(&mut self) {
+        // At the thread's end the registry may be gone before the last picture is.
+        let _ = EVERY.try_with(|every| every.borrow_mut().remove(&std::ptr::from_ref(self)));
+    }
+}
+
 /// How much the pictures held decoded may come to, as four bytes for each of their pixels: four screenshots of a 4K
 /// screen, or forty of a window. A picture in sight is held whatever they come to.
 const MOST_HELD: u64 = 128 * 1024 * 1024;
@@ -200,7 +296,8 @@ const NOTICED: f64 = 20.0;
 
 struct Placed {
     source: Source,
-    picture: Picture,
+    /// Whoever placed it holds it, and it is tracked no longer once they let it go.
+    picture: Weak<Parts>,
     /// While it waits to be drawn, and so to be asked for.
     waiting: Option<AnimationTick>,
 }
@@ -213,12 +310,11 @@ struct Held {
     seen: u64,
 }
 
-/// The pictures of one view that scrolls. Each is asked for once it is drawn, and those out of sight are let go of,
-/// the one seen longest ago first, while what is held decoded comes to more than [`MOST_HELD`]; one let go of is asked
-/// for again when next drawn.
+/// The pictures of one view that scrolls, and those of it shown apart from it. Each is asked for once it is drawn, and
+/// those out of sight are let go of, the one seen longest ago first, while what is held decoded comes to more than
+/// [`MOST_HELD`]; one let go of is asked for again when next drawn.
 pub struct Pictures {
-    /// Where the view scrolls, as last laid out.
-    sight: Rc<dyn Fn() -> Rect>,
+    sight: Sight,
     placed: Vec<Placed>,
     held: HashMap<Source, Held>,
     asked: HashSet<Source>,
@@ -244,23 +340,57 @@ impl Pictures {
 
     /// A picture of what is at `source`, for its caller to place in the view.
     pub fn add(&mut self, app: &App, source: Source, label: &str, shape: Shape) -> Picture {
-        let picture = Picture::new(app, label, shape);
-        let mut waiting = None;
-        match self.held.get(&source) {
-            Some(held) => picture.show(&held.image),
-            None if self.failed.contains(&source) => picture.fail(),
-            None => waiting = Some(self.wait(app, &picture, &source)),
-        }
-        self.placed.push(Placed { source, picture: picture.clone(), waiting });
+        self.place(app, source, Picture::make(app, label, shape, Some(self.sight.clone())))
+    }
+
+    /// A picture of what is at `source`, for its caller to show apart from the view: in sight whenever it is shown,
+    /// and kept however often the view is drawn afresh.
+    pub fn apart(&mut self, app: &App, source: Source, label: &str, shape: Shape) -> Picture {
+        self.place(app, source, Picture::new(app, label, shape))
+    }
+
+    fn place(&mut self, app: &App, source: Source, picture: Picture) -> Picture {
+        self.placed.push(Placed { source, picture: Rc::downgrade(&picture.0), waiting: None });
+        self.settle(app, self.placed.len() - 1);
         picture
+    }
+
+    /// The picture placed there as what is known of its source has it: shown, its line for good, or waiting to be
+    /// drawn and so asked for.
+    fn settle(&mut self, app: &App, at: usize) {
+        let Placed { source, picture, .. } = &self.placed[at];
+        let Some(picture) = picture.upgrade().map(Picture) else { return };
+        let waiting = match self.held.get(source) {
+            Some(held) => {
+                picture.show(&held.image);
+                None
+            }
+            None if self.failed.contains(source) => {
+                picture.fail();
+                None
+            }
+            None => {
+                picture.release();
+                Some(self.wait(app, &picture, source))
+            }
+        };
+        self.placed[at].waiting = waiting;
+    }
+
+    fn settle_each(&mut self, app: &App, of: impl Fn(&Self, &Source) -> bool) {
+        for at in 0..self.placed.len() {
+            if of(self, &self.placed[at].source) {
+                self.settle(app, at);
+            }
+        }
     }
 
     /// OpenTUI counts a widget as drawn when its tick begins, wherever it is, so where it is says whether it was.
     fn wait(&self, app: &App, picture: &Picture, source: &Source) -> AnimationTick {
-        let (drawn, sight, proxy) = (self.drawn.clone(), self.sight.clone(), app.proxy());
-        let (waiting, source) = (picture.clone(), source.clone());
+        let (drawn, proxy) = (self.drawn.clone(), app.proxy());
+        let (waiting, source) = (Rc::downgrade(&picture.0), source.clone());
         picture.view().on_animation_tick(NOTICED, move |_, _| {
-            if waiting.in_sight(&sight())
+            if waiting.upgrade().is_some_and(|waiting| Picture(waiting).in_sight())
                 && !drawn.borrow().contains(&source)
                 && drawn.borrow_mut().insert(source.clone())
             {
@@ -269,21 +399,23 @@ impl Pictures {
         })
     }
 
-    /// `picture`, which [`Pictures::add`] gave, is no longer in the view.
-    pub fn forget(&mut self, picture: &Picture) {
-        self.placed.retain(|placed| !Rc::ptr_eq(&placed.picture.0, &picture.0));
+    /// Those still held by whoever placed them.
+    fn placed(&self) -> impl Iterator<Item = (usize, Picture)> {
+        self.placed.iter().enumerate().filter_map(|(at, placed)| Some((at, Picture(placed.picture.upgrade()?))))
     }
 
     /// The view is drawn afresh: its pictures are placed anew, and those that could not be shown are tried again.
-    pub fn clear(&mut self) {
-        self.placed.clear();
+    /// Those still placed, as the ones shown apart from it are, are asked for again where they are not held.
+    pub fn clear(&mut self, app: &App) {
         self.asked.clear();
         self.failed.clear();
         self.drawn.borrow_mut().clear();
+        self.settle_each(app, |pictures, source| !pictures.held.contains_key(source));
     }
 
     /// The pictures drawn whose bytes are to be asked for, each said once.
     pub fn wanted(&mut self) -> Vec<Source> {
+        self.placed.retain(|placed| placed.picture.strong_count() > 0);
         let drawn: Vec<Source> = self.drawn.borrow_mut().drain().collect();
         let wanted: Vec<Source> = drawn
             .into_iter()
@@ -307,30 +439,21 @@ impl Pictures {
         let sized = image.and_then(|image| Ok((image.info().map_err(|_| ())?, image)));
         match sized {
             Ok((info, image)) => {
-                for placed in self.placed.iter().filter(|placed| placed.source == *source) {
-                    placed.picture.show(&image);
-                }
                 let bytes = u64::from(info.width) * u64::from(info.height) * 4;
                 self.held.insert(source.clone(), Held { image, bytes, seen: self.clock });
-                self.let_go(app);
             }
-            Err(()) => {
-                self.failed.insert(source.clone());
-                for placed in self.placed.iter_mut().filter(|placed| placed.source == *source) {
-                    placed.waiting = None;
-                    placed.picture.fail();
-                }
-            }
+            Err(()) => _ = self.failed.insert(source.clone()),
         }
+        self.settle_each(app, |_, placed| placed == source);
+        self.let_go(app);
         true
     }
 
     fn let_go(&mut self, app: &App) {
         self.clock += 1;
-        let sight = (self.sight)();
-        let in_sight: HashSet<Source> = (self.placed.iter())
-            .filter(|placed| placed.picture.in_sight(&sight))
-            .map(|placed| placed.source.clone())
+        let in_sight: HashSet<Source> = (self.placed())
+            .filter(|(_, picture)| picture.in_sight())
+            .map(|(at, _)| self.placed[at].source.clone())
             .collect();
         for source in &in_sight {
             if let Some(held) = self.held.get_mut(source) {
@@ -344,12 +467,7 @@ impl Pictures {
                 .map(|(source, _)| source.clone());
             let Some(source) = longest_ago else { return };
             self.held.remove(&source);
-            for at in 0..self.placed.len() {
-                if self.placed[at].source == source {
-                    self.placed[at].picture.release();
-                    self.placed[at].waiting = Some(self.wait(app, &self.placed[at].picture, &source));
-                }
-            }
+            self.settle_each(app, |_, placed| *placed == source);
         }
     }
 }
@@ -437,28 +555,51 @@ impl Gallery {
         Self { view, hung, pictures: Vec::new() }
     }
 
-    /// One more, of what is at `source`, in `room` columns.
-    pub fn add(&mut self, app: &App, pictures: &mut Pictures, source: Source, label: &str, room: usize) {
+    /// One more, of what is at `source`, in `room` columns. Says which it is.
+    pub fn add(&mut self, app: &App, pictures: &mut Pictures, source: Source, label: &str, room: usize) -> usize {
         self.hang(app, pictures, source, label, room);
         self.fit(app, room);
+        self.pictures.len() - 1
     }
 
     /// Exactly those of `wanted`, in its order, each with its line of text. Those it holds that are still wanted, from
-    /// its first on, stay as they are.
-    pub fn show(&mut self, app: &App, pictures: &mut Pictures, wanted: &[(Source, String)], room: usize) {
+    /// its first on, stay as they are; it says which are new.
+    pub fn show(
+        &mut self,
+        app: &App,
+        pictures: &mut Pictures,
+        wanted: &[(Source, String)],
+        room: usize,
+    ) -> Range<usize> {
         let held = self.pictures.iter().map(|(source, _)| source);
         let kept = held.zip(wanted).take_while(|(held, (wanted, _))| *held == wanted).count();
         if kept == self.pictures.len() && kept == wanted.len() {
-            return;
+            return kept..kept;
         }
         for (_, picture) in self.pictures.drain(kept..) {
-            pictures.forget(&picture);
             picture.view().detach();
         }
         for (source, label) in &wanted[kept..] {
             self.hang(app, pictures, source.clone(), label, room);
         }
         self.fit(app, room);
+        kept..self.pictures.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pictures.len()
+    }
+
+    pub fn picture(&self, at: usize) -> Option<&Picture> {
+        self.pictures.get(at).map(|(_, picture)| picture)
+    }
+
+    /// Its pictures anew, for whoever shows them large apart from the view: held and let go of with the rest of
+    /// `pictures`, for as long as they are kept.
+    pub fn enlarged(&self, app: &App, pictures: &mut Pictures) -> Vec<Picture> {
+        let shape = Shape::whole(app);
+        let anew = |(source, picture): &(Source, Picture)| pictures.apart(app, source.clone(), picture.label(), shape);
+        self.pictures.iter().map(anew).collect()
     }
 
     fn hang(&mut self, app: &App, pictures: &mut Pictures, source: Source, label: &str, room: usize) {
