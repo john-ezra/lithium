@@ -1037,9 +1037,13 @@ impl Conversation {
                 self.hook_links(&markdown, item.id);
                 let said = Said::default();
                 let places = said.places.clone();
+                // OpenTUI lets go of the widget of a block that is gone only after it has asked for the widget of the
+                // block in its place, so a gallery given for both would be let go of. Each asking is given a holder
+                // of its own, which the gallery moves into, but for the block that still has the gallery's holder.
                 markdown.code_block_renderer(blocks::PICTURES, move |block| {
-                    let gallery: usize = block.code.trim().parse().ok()?;
-                    Some(places.borrow().get(gallery)?.as_any())
+                    let gallery = places.borrow().get(block.code.trim().parse::<usize>().ok()?)?.clone();
+                    let held = block.previous.filter(|held| gallery.parent().as_ref() == Some(*held)).cloned();
+                    Some(held.unwrap_or_else(|| View::new(block.app).child(&gallery).as_any()))
                 });
                 column.add(&markdown);
                 Body::Markdown(markdown, said)
@@ -4915,8 +4919,8 @@ mod tests {
             ThreadEvent::ItemFailed { item: item(11), at: None },
             ThreadEvent::ItemStarted { item: item(13), kind: ItemKind::AssistantText, text: text("Done"), at: None },
             ThreadEvent::TextAppended { item: item(13), text: text(" with **notes**.\n\n![The page](pa") },
-            ThreadEvent::TextAppended { item: item(13), text: text("ge.png)\n\nIt is") },
-            ThreadEvent::TextAppended { item: item(13), text: text(" drawn.") },
+            ThreadEvent::TextAppended { item: item(13), text: text("ge.png)\n\n- ![Before](before.png)") },
+            ThreadEvent::TextAppended { item: item(13), text: text("\n- ![After](after.png)") },
             input(13, "exit 0"),
             ThreadEvent::ItemCompleted { item: item(13), at: None },
             ThreadEvent::Questioned { item: item(21), questions: vec![features(), library()], at: None },
