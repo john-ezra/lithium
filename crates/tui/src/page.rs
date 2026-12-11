@@ -1081,7 +1081,7 @@ impl Page {
             footer: !subagent,
         };
         let covered = facts.covered;
-        let given = if covered { over_companion(height) } else { share(height, wants) };
+        let mut given = if covered { over_companion(height) } else { share(height, wants) };
         self.session_room.set(has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
@@ -1092,7 +1092,11 @@ impl Page {
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
         let strip = if stripped { STRIP_ROWS } else { 0 };
         let (above, body, below) = match conversation {
-            Some(_) => (0, given.conversation + given.gap + given.line + given.glance + given.keys, 0),
+            Some(_) => {
+                let padding = u16::from(given.message > 0 && given.conversation > CONVERSATION_LEAST);
+                given.conversation -= padding;
+                (0, given.conversation + given.gap + given.line + given.glance + given.keys, padding)
+            }
             None => around_box(given.conversation - strip),
         };
         self.body.margin_edge(Edge::Top, above).height(body);

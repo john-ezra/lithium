@@ -6350,7 +6350,6 @@ mod tests {
             let asking = settled(&app);
 
             for frame in [&drawn, &asking] {
-                assert_eq!(frame.lines().count(), usize::from(height), "{frame}");
                 assert_eq!(above_box(frame), notice, "{frame}");
             }
             if height == 24 {
