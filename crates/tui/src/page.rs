@@ -221,7 +221,6 @@ pub struct Page {
     composer: View,
     footer: composer::Row,
     strip: composer::Row,
-    below: View,
     subagent_bar: View,
     subagent_lead: Text,
     runs_alone: Text,
@@ -474,7 +473,6 @@ impl Page {
             .padding_edge(Edge::Right, RIGHT - 1)
             .child(&cue)
             .visible(false);
-        let below = View::new(app).visible(false);
         let others = Text::new(app, "").wrap(WrapMode::None);
         let others_row = margins(View::new(app)).child(&others).visible(false);
         let goal = Text::new(app, "").wrap(WrapMode::None);
@@ -496,7 +494,6 @@ impl Page {
             .child(&choice.view)
             .child(&composer)
             .child(&strip.view)
-            .child(&below)
             .child(&message_box.menu.view);
         let view = View::new(app)
             .column()
@@ -551,7 +548,6 @@ impl Page {
             composer,
             footer,
             strip,
-            below,
             subagent_bar,
             subagent_lead,
             runs_alone,
@@ -1085,7 +1081,7 @@ impl Page {
             footer: !subagent,
         };
         let covered = facts.covered;
-        let given = if covered { over_companion(height) } else { share(height, wants) };
+        let mut given = if covered { over_companion(height) } else { share(height, wants) };
         self.session_room.set(has_room_for_session(given));
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
@@ -1095,14 +1091,19 @@ impl Page {
         let unplaced = self.unplaced(unsent);
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
         let strip = if stripped { STRIP_ROWS } else { 0 };
-        let (body, below) = match conversation {
-            Some(_) => (given.conversation + given.gap + given.line + given.glance + given.keys, 0),
+        let (above, body, below) = match conversation {
+            Some(_) => {
+                let padding = u16::from(given.message > 0 && given.conversation > CONVERSATION_LEAST);
+                given.conversation -= padding;
+                (0, given.conversation + given.gap + given.line + given.glance + given.keys, padding)
+            }
             None => around_box(given.conversation - strip),
         };
-        self.body.height(body);
+        self.body.margin_edge(Edge::Top, above).height(body);
         self.hero.visible(conversation.is_none() && given.conversation - strip >= HERO_ROWS);
         self.strip.view.height(strip).visible(strip > 0);
-        self.below.height(below).visible(below > 0);
+        let padding = below.min(1);
+        self.foot.padding_edge(Edge::Bottom, padding).margin_edge(Edge::Bottom, below - padding);
         let wheeled = self.wheeled.replace(0);
         // Covered, the conversation keeps the rows it had, which it has again once it shows.
         if let Some(conversation) = conversation.filter(|_| !covered) {
@@ -1120,7 +1121,7 @@ impl Page {
         let composer = if given.message > 0 { given.message + BOX_ROWS + given.footer } else { 0 };
         let over = height.saturating_sub(given.bar + composer + strip + below);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
-        self.message_box.lay_out_menu(app, menu, composer + strip + below);
+        self.message_box.lay_out_menu(app, menu, composer + strip + padding);
         self.subagent_bar.visible(subagent);
         self.footer.view.height(given.footer).visible(given.footer > 0);
         // Shown before the message box is laid out, which takes the keyboard only where it shows.
@@ -1449,9 +1450,10 @@ fn fill(body: &View, hero: &View, shown: &PageContents) {
     };
 }
 
-fn around_box(rows: u16) -> (u16, u16) {
+fn around_box(rows: u16) -> (u16, u16, u16) {
     let above = if rows < HERO_ROWS { rows } else { (rows / 2).max(HERO_ROWS) };
-    (above, rows - above)
+    let body = above.min(HERO_ROWS + 1);
+    (above - body, body, rows - above)
 }
 
 fn ran(thread: &Thread) -> &'static str {
