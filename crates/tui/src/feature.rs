@@ -185,6 +185,10 @@ impl<'a> Model<'a> {
         self.daemons.up(machine)
     }
 
+    pub fn untried(&self, machine: Machine) -> bool {
+        self.daemons.untried(machine)
+    }
+
     /// What a view says of that daemon while the link to it is down.
     pub fn down(&self, machine: Machine) -> Option<&'static str> {
         self.daemons.down(machine).as_ref().map(down_word)

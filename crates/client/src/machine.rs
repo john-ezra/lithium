@@ -231,6 +231,15 @@ impl Machines {
     /// Whether it is a worker, which is not offered where the machines a thread could run on are listed, nor named as
     /// a place a project lives.
     pub fn is_worker(&self, machine: Machine) -> bool {
-        self.0.borrow().named.iter().any(|held| held.machine == machine && held.kind == MachineKind::Worker)
+        self.is_of(machine, MachineKind::Worker)
+    }
+
+    /// Whether it is a controller, which no other machine reaches, so that what it keeps shows only on it.
+    pub fn is_controller(&self, machine: Machine) -> bool {
+        self.is_of(machine, MachineKind::Controller)
+    }
+
+    fn is_of(&self, machine: Machine, kind: MachineKind) -> bool {
+        self.0.borrow().named.iter().any(|held| held.machine == machine && held.kind == kind)
     }
 }

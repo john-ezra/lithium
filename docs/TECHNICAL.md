@@ -295,6 +295,20 @@ Each machine of the group has a kind, which says what it is for:
 
 A machine keeps its own kind, and tells it to the group as it tells where it listens.
 
+### Where a project lives
+
+A project has one home: the machine that keeps its name, its defaults, and its setup command, and where its new threads start. Every other machine's folder of the same repository is a checkout, as a worker's folders are. Folders are of one repository where the remote of each names the same one.
+
+- **Adding a folder.** A folder added on one machine while another machine of the group keeps its repository as a project is added as a checkout of that project, and the interface says so. It is added as a project of its own where the other machine cannot be reached at that moment, or where the daemon does not make it a checkout, which the interface also says. A folder a machine already kept as a project stays one.
+- **Two projects of one repository.** Machines that each added the repository while apart each keep a project of it, and each shows, with the other's machine named beside it, until its home is chosen.
+- **Choosing the home.** Settings > Projects shows a Home row under a project where two or more machines that are sat at hold its repository, and under a checkout whose project no machine keeps. It lists those machines, and never a worker. Choosing one asks first, and says what the choice does: the project's name, defaults, and setup command go to the machine chosen, where they replace that machine's own for the folder, and every other machine's folder becomes a checkout. Threads stay on the machine they ran on. The same row moves a home later, and choosing a project's own machine makes it the only home where another machine kept a second project.
+- **What a checkout keeps.** A folder made a checkout by choice keeps what it held as a project in its machine's `projects.json`, unshown and unused. Choosing it as the home of a checkout no machine keeps the project of makes it a project again with what it held.
+- **While a machine is away.** A home is chosen only while every machine the choice changes can be reached, and the interface names the one that cannot. A machine that is not linked at that moment is not changed: where it keeps the project too, both show once it is back, until the home is chosen again.
+- **A choice cut short.** The interface asks the machine chosen first, and the others only once it has answered. Where that machine refuses, nothing is changed. Where another then fails to answer, both keep the project, the interface says which machine still does, and choosing the home again finishes it.
+- **A controller.** No other machine reaches a controller, so a project it is the home of shows only in its own interface, and it is chosen or changed only there.
+
+Every machine the choice changes must run a Lithium that knows the request. A machine on an older one is not linked at all until it is updated: the interface shows it as reconnecting, lists none of its folders or threads, and offers it nowhere, so nothing on it is changed.
+
 ### How a machine can be reached
 
 How another machine proves itself when it pairs with this one is a setting the daemon keeps, with two values:

@@ -47,7 +47,7 @@ use lithium_client::daemons::{
     WriterOffer,
 };
 use lithium_client::data::{
-    BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
+    BranchList, GitStanding, ItemId, ProjectId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
     ThreadSummary,
 };
 use lithium_client::drafts::Drafts;
@@ -81,8 +81,20 @@ macro_rules! around {
 
 pub enum StartPage {
     Thread(Box<Opened>),
-    New { agent: Option<String>, folder: String },
-    Home { agent: Option<String> },
+    New {
+        agent: Option<String>,
+        folder: String,
+    },
+    /// As `New`, in a folder the daemon added as the project just now, which is made a checkout where another machine
+    /// keeps its repository.
+    Added {
+        agent: Option<String>,
+        folder: String,
+        project: ProjectId,
+    },
+    Home {
+        agent: Option<String>,
+    },
 }
 
 /// The screen says which pane has the keys, and so which box takes them, so the toolkit's own Tab, which moves the
@@ -153,6 +165,11 @@ pub fn build(
             ))
         }
         StartPage::New { agent, folder } => {
+            daemons.open_new_thread(NewThread::named(agent, folder));
+            PageContents::New(UnstartedThread::default())
+        }
+        StartPage::Added { agent, folder, project } => {
+            list.added(ProjectAt::new(on, project));
             daemons.open_new_thread(NewThread::named(agent, folder));
             PageContents::New(UnstartedThread::default())
         }
@@ -2673,7 +2690,7 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Remove(_) => {}
+            Act::Remove(_) | Act::Home(_) | Act::MakeHome { .. } => {}
         }
         self.marks.over(app);
     }
@@ -4538,7 +4555,8 @@ impl DialogSurroundings for Screen {
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
             accounts: offered.map(|offered| offered.accounts).unwrap_or_default(),
-            projects: self.list.in_settings(app),
+            projects: self.list.in_settings(app, &|machine| self.up(machine)),
+            unreached: self.machines.all().into_iter().any(|machine| !self.up(machine)) || self.unlisted(),
         }
     }
 
@@ -5476,7 +5494,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(dropped()).unwrap();
         let reason = "the daemon speaks protocol 99, and this lithium speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false }).unwrap();
+        app.proxy().send(Disconnected { reason, retrying: false, ..dropped() }).unwrap();
         let frame = settled(&app);
 
         assert!(boxed(&frame).contains("Asked as it dropped"), "{frame}");

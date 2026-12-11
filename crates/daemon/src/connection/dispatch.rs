@@ -84,6 +84,21 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     async move { listed(projects.set_actions(project, actions).await.map(|at| ((), at))) },
                 )
             }
+            ClientMessage::MakeProjectHome(asked) => {
+                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
+                let request::MakeProjectHome { project, carried } = asked;
+                Replying::run(
+                    reply,
+                    async move { listed(projects.make_home(project, carried).await.map(|at| ((), at))) },
+                )
+            }
+            ClientMessage::MakeProjectCheckout(asked) => {
+                let (reply, projects) = (asked.replier(request), daemon.projects().clone());
+                Replying::run(
+                    reply,
+                    async move { listed(projects.make_checkout(asked.project).await.map(|at| ((), at))) },
+                )
+            }
             ClientMessage::RemoveProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {

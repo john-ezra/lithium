@@ -4,6 +4,7 @@ use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::response::project::ProjectResponse;
 use crate::response::{self, Response};
+use lithium_protocol::request::CarriedProject;
 use lithium_protocol::{Call, Defaults, ProjectAction, ProjectId, request};
 
 impl Daemons {
@@ -49,6 +50,17 @@ impl Daemons {
     /// In place of the project's actions. Answered once the list holds them, or refused.
     pub fn set_project_actions(&self, at: ProjectAt, actions: Vec<ProjectAction>) -> Result<Ticket, NotSent> {
         self.project_call(at.machine, request::SetProjectActions { project: at.id, actions })
+    }
+
+    /// The folder is kept as a project, which makes its machine the project's home, with `carried` in place of its own
+    /// name, defaults, and actions where a home moved from another machine brings them. Refused on a worker.
+    pub fn make_project_home(&self, at: ProjectAt, carried: Option<CarriedProject>) -> Result<Ticket, NotSent> {
+        self.project_call(at.machine, request::MakeProjectHome { project: at.id, carried })
+    }
+
+    /// The folder is kept as a checkout of a project another machine keeps, with what it held as a project unshown.
+    pub fn make_project_checkout(&self, at: ProjectAt) -> Result<Ticket, NotSent> {
+        self.project_call(at.machine, request::MakeProjectCheckout { project: at.id })
     }
 
     /// Replied to once the list holds the project.

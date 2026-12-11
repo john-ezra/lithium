@@ -7,6 +7,7 @@ use client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
     MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
 };
+use lithium_protocol::request::CarriedProject;
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -443,6 +444,61 @@ async fn a_workers_folders_are_checkouts_that_take_no_settings_and_are_projects_
         assert!(reason.contains("is a checkout") && reason.contains("home"), "{reason}");
     }
     assert_eq!((held.title.as_str(), &held.defaults, &held.actions), ("Atlas", &defaults, &vec![setup]));
+    assert_eq!(again, held);
+}
+
+/// A home moved must arrive whole: a name, defaults, or actions dropped on the way would leave the project looking
+/// right and starting its threads otherwise than its user set. The folder left must list as a checkout from then on,
+/// a restart included, or the project shows twice again, and must keep what it held, which is the way back should the
+/// new home be lost.
+#[tokio::test]
+async fn a_home_moved_arrives_whole_and_the_folder_left_is_a_checkout_that_keeps_what_it_held() {
+    let (left, taking) = (SocketPath::new(), SocketPath::new());
+    let (from, to) = (Daemon::start(&left, "127.0.0.1:0"), Daemon::start(&taking, "127.0.0.1:0"));
+    // Answered once each daemon listens at its socket.
+    for daemon in [&from, &to] {
+        daemon.ask(&MachinesRequest::Reachability);
+    }
+    let (mut home, mut other) = (Client::join(&left.0).await, Client::join(&taking.0).await);
+    let folder = temp_folder();
+    let project = home.call(request::AddProject { folder: folder.clone() }).await.unwrap();
+    let there = other.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let setup = ProjectAction {
+        id: "setup".to_owned(),
+        name: "Setup".to_owned(),
+        command: "true".to_owned(),
+        run_on_worktree_create: true,
+        agent_waits: false,
+    };
+    let defaults = Defaults { model: None, mode: Some(RuntimeMode::ApprovalRequired) };
+    home.call(request::RenameProject { project, title: "Atlas".to_owned() }).await.unwrap();
+    home.call(request::SetProjectDefaults { project, defaults: defaults.clone() }).await.unwrap();
+    home.call(request::SetProjectActions { project, actions: vec![setup.clone()] }).await.unwrap();
+    other.call(request::RenameProject { project: there, title: "Atlas of its own".to_owned() }).await.unwrap();
+    let held = Client::project(&left.0, project).await;
+
+    let carried =
+        CarriedProject { title: held.title.clone(), defaults: defaults.clone(), actions: vec![setup.clone()] };
+    other.call(request::MakeProjectHome { project: there, carried: Some(carried) }).await.unwrap();
+    home.call(request::MakeProjectCheckout { project }).await.unwrap();
+    drop(home);
+    from.stop();
+    let from = Daemon::start(&left, "127.0.0.1:0");
+    from.ask(&MachinesRequest::Reachability);
+    let mut home = Client::join(&left.0).await;
+    let (moved, left_as) = (Client::project(&taking.0, there).await, Client::project(&left.0, project).await);
+    let refused = home.call(request::RenameProject { project, title: "Other".to_owned() }).await;
+    home.call(request::MakeProjectHome { project, carried: None }).await.unwrap();
+    let again = Client::project(&left.0, project).await;
+
+    assert_eq!((moved.title.as_str(), &moved.defaults, &moved.actions), ("Atlas", &defaults, &vec![setup]));
+    assert!(!moved.checkout, "{moved:?}");
+    let name = folder.rsplit('/').next().unwrap().to_owned();
+    let bare =
+        Project { title: name, defaults: Defaults::default(), actions: Vec::new(), checkout: true, ..held.clone() };
+    assert_eq!(left_as, bare);
+    let reason = refused.expect_err("a checkout took a project's name").message;
+    assert!(reason.contains("is a checkout"), "{reason}");
     assert_eq!(again, held);
 }
 

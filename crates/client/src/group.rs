@@ -80,6 +80,11 @@ impl Grouping {
         }
     }
 
+    /// Whether the machine's daemon has yet to answer which repository each of its projects is of, as last asked.
+    pub fn awaits(&self, machine: Machine) -> bool {
+        self.record.borrow().asked.contains_key(&machine)
+    }
+
     pub(crate) fn forget(&self, machine: Machine) {
         let mut record = self.record.borrow_mut();
         record.repositories.retain(|at, _| at.machine != machine);

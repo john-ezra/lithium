@@ -26,6 +26,7 @@ mod fork;
 mod frame;
 mod group;
 mod highlight;
+mod home;
 mod input;
 mod interface;
 mod issues;
@@ -110,8 +111,9 @@ given, a new thread in it, the daemon adding the project if it has none, and mak
 daemon has, with its threads, and those of every other member of this machine's group, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
 member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its
-absolute path, and without <folder> the new thread is in the project <machine> has had most recently at work. A worker
-keeps no projects, so a folder there is a checkout, and the new thread is in its project, on the machine that keeps it.";
+absolute path, and without <folder> the new thread is in the project <machine> has had most recently at work. A folder
+whose repository another machine of the group keeps as a project is a checkout of that project, as is every folder of a
+worker, which keeps no projects, and the new thread is in its project, on the machine that keeps it.";
 
 fn usage() -> String {
     let (machines, threads, update) = (machines::SYNOPSIS, thread_command::SYNOPSIS, update::SYNOPSIS);
@@ -336,6 +338,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             home_page(agent, &interface, avoided, || Ok(runtime.block_on(link.list())?.0))?
         }
         Request::Start { agent, folder } => {
+            // Listed first, since the daemon answers with a project it had as it does with one it makes.
+            let had: Vec<ProjectId> = runtime.block_on(link.list())?.0.iter().map(|project| project.id).collect();
             // `project.folder`, not `folder`, is the daemon's name for it, with every link in its path resolved.
             let added = runtime.block_on(link.add_project(&folder))?;
             let (projects, threads) = runtime.block_on(link.list())?;
@@ -348,7 +352,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             };
             match first {
                 Some(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),
-                None => StartPage::New { agent, folder: project.folder },
+                None if had.contains(&added) => StartPage::New { agent, folder: project.folder },
+                None => StartPage::Added { agent, folder: project.folder, project: added },
             }
         }
         Request::Open(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),

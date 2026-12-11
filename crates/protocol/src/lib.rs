@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 104;
+pub const PROTOCOL_VERSION: u32 = 105;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +218,8 @@ requests! {
         RenameProject => (),
         SetProjectDefaults => (),
         SetProjectActions => (),
+        MakeProjectHome => (),
+        MakeProjectCheckout => (),
         RemoveProject => (),
         SetDefaultMode => (),
         SetWriter => (),
@@ -531,10 +533,11 @@ pub struct Project {
     /// In the order the user put them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ProjectAction>,
-    /// The folder is a checkout: a place the work of a project runs, whose one record another machine keeps. It
+    /// The folder is a checkout: a place the work of a project runs, whose one record another machine keeps. Every
+    /// folder of a worker is one, and on any other machine each that [`request::MakeProjectCheckout`] made so. It
     /// carries nothing of that project, so it has no defaults and no actions, and its daemon refuses to set them or
-    /// its title. It is listed among the projects so that a client or daemon of before checkouts still finds the
-    /// folder and the threads in it.
+    /// its title. It is listed among the projects so that whatever looks for a machine's folder of a repository, or
+    /// for the threads in it, finds it there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkout: bool,
 }

@@ -1446,7 +1446,9 @@ mod tests {
         app.press("down");
         app.press("enter");
         let choosing = settled(&app);
-        app.proxy().send(Disconnected { reason: "the daemon stopped".to_owned(), retrying: true }).unwrap();
+        app.proxy()
+            .send(Disconnected { reason: "the daemon stopped".to_owned(), retrying: true, untried: false })
+            .unwrap();
         let lost = settled(&app);
         app.press("enter");
         let pressed = settled(&app);

@@ -458,6 +458,30 @@ pub struct SetProjectActions {
     pub actions: Vec<ProjectAction>,
 }
 
+/// The folder is kept as a project, which makes its machine the project's home. With `carried`, the record takes that
+/// name, those defaults, and those actions in place of its own, as a home moved from another machine brings them;
+/// without, it has what it held. Refused on a worker, which keeps no projects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakeProjectHome {
+    pub project: ProjectId,
+    pub carried: Option<CarriedProject>,
+}
+
+/// What a project's home keeps of it besides its folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedProject {
+    pub title: String,
+    pub defaults: Defaults,
+    pub actions: Vec<ProjectAction>,
+}
+
+/// The folder is kept as a checkout of a project another machine keeps, until [`MakeProjectHome`] names it. What it
+/// held as a project stays with the daemon, unshown and unused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakeProjectCheckout {
+    pub project: ProjectId,
+}
+
 /// Applies in projects whose own defaults name no mode. Told on the workspace's stream with
 /// [`WorkspaceUpdate::NewThreads`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
