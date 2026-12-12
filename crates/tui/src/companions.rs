@@ -346,7 +346,7 @@ impl Companions {
         let view = match companion {
             Companion::Changes | Companion::Launcher => None,
             Companion::Child(id) => {
-                let pane = ChildPane::new(app, id, named());
+                let pane = ChildPane::new(app, id, named(), &self.clicks);
                 let view = pane.view.clone();
                 self.children.insert(id, pane);
                 Some(view)

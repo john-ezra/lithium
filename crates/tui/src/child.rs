@@ -3,7 +3,8 @@
 //! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
 //! never the thread shown.
 
-use crate::click::{PointerAction, RowClick};
+use crate::attach;
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
@@ -16,14 +17,17 @@ use crate::list::{List, ThreadStanding};
 use crate::message_box;
 use crate::page;
 use crate::theme::{self, Themed};
+use crate::tray::Tray;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{ItemId, ItemKind, Thread};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::unsent::{Draft, DraftOf};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 const OPENING: &str = "Opening…";
 
@@ -40,6 +44,7 @@ pub struct ChildPane {
     room: Room,
     conversation: Option<Rc<RefCell<Conversation>>>,
     writing_box: View,
+    tray: Tray,
     pub writing: Textarea,
     side_chat: bool,
     /// Over the top of the conversation while it asks whether to delete the side chat, as a terminal's pane asks
@@ -59,7 +64,7 @@ const DELETE_KEYS: [Hint; 2] = [Hint::own("ctrl+y", "delete"), Hint::own("any ot
 const WRITING_LINES: u16 = 6;
 
 impl ChildPane {
-    pub fn new(app: &App, id: ThreadAt, named: KeysLine) -> Self {
+    pub fn new(app: &App, id: ThreadAt, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -69,7 +74,8 @@ impl ChildPane {
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
         let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
-        let writing_box = theme::block(app).padding_y(1).child(&writing).visible(false);
+        let tray = Tray::new(app, clicks);
+        let writing_box = theme::block(app).padding_y(1).child(&tray.view).child(&writing).visible(false);
         let question = Text::new(app, DELETE).wrap(WrapMode::Word);
         let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
         let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
@@ -90,6 +96,7 @@ impl ChildPane {
             room,
             conversation,
             writing_box,
+            tray,
             writing,
             side_chat,
             asking,
@@ -116,14 +123,18 @@ impl ChildPane {
         self.side_chat
     }
 
-    /// As T3 Code deletes a side chat whose tab the user closes before it has run; one with words waiting, sent or typed,
-    /// stays.
+    fn draft(&self, model: &Model) -> Arc<Draft> {
+        model.unsent().draft(DraftOf::Thread(self.id))
+    }
+
+    /// Closing the pane deletes a side chat that has never run, unless it has a message or draft.
     pub fn unused(&self, model: &Model) -> bool {
         let unused =
             |thread: &Thread| thread.side_chat_of().is_some() && thread.items.is_empty() && thread.waiting.is_empty();
         model.thread(self.id).is_some_and(|thread| unused(&thread))
             && !model.unsettled(self.id)
             && self.writing.text().trim().is_empty()
+            && !self.draft(model).carries()
     }
 
     /// From then on it shows its message box.
@@ -156,7 +167,7 @@ impl ChildPane {
         self.said.set_text(said);
     }
 
-    pub fn draw(&self, app: &App, title: &str, status: &str, lit: bool, hints: Vec<Hint>) {
+    fn draw(&self, app: &App, title: &str, status: &str, lit: bool, hints: Vec<Hint>, draft: &Draft) {
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
@@ -173,21 +184,22 @@ impl ChildPane {
         self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
         let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
         self.keys.height(keys);
+        let tray = Tray::rows_wanted(draft);
+        let inside = width.saturating_sub(theme::BLOCK_SIDES);
         let rows = match self.side_chat {
             // Shared out as the page's are, so that what the side chat asks shows with the keys that answer it.
             true => {
-                let inside = width.saturating_sub(theme::BLOCK_SIDES);
                 let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
                 let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
                 let typed = typed.clamp(1, WRITING_LINES);
                 let wants = self.conversation().and_then(|conversation| conversation.borrow().wants(app));
-                let wants = page::WantedRows { request: wants, message: typed, ..page::WantedRows::default() };
+                let wants = page::WantedRows { request: wants, message: typed + tray, ..page::WantedRows::default() };
                 page::share(height.saturating_sub(keys), wants)
             }
             false => page::Rows { conversation: height.saturating_sub(1 + keys), ..page::Rows::default() },
         };
         self.writing.in_theme(&theme);
-        self.writing.height(rows.message);
+        self.tray.apply_theme(&theme);
         // A question it asks stands in the box's place while it can be answered.
         let writes = self.side_chat && rows.message > 0;
         self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
@@ -203,6 +215,7 @@ impl ChildPane {
         if self.question_held.replace(held) && !held && writes && lit {
             self.writing.focus();
         }
+        self.tray.fit(app, draft, &self.writing, inside, rows.message, tray);
     }
 }
 
@@ -250,6 +263,9 @@ impl CompanionPane for ChildPane {
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut PaneSurroundings) -> Option<PointerAction> {
+        if self.side_chat && self.tray.point(app, row, &self.draft(&around.model()), around) {
+            return Some(PointerAction::Marked);
+        }
         let conversation = self.conversation().cloned()?;
         let marked = conversation.borrow_mut().point(app, row, &mut At::new(around, self.id.machine));
         marked.then_some(PointerAction::Marked)
@@ -271,6 +287,7 @@ impl CompanionPane for ChildPane {
             (None, Some(thread)) => ThreadStanding::of(thread).word(&theme).0,
             (None, None) => "",
         };
+        let draft = self.draft(model);
         let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
             Some(choosing) => choosing.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect(),
             None => {
@@ -291,6 +308,7 @@ impl CompanionPane for ChildPane {
                 let hints = [
                     opens.then(|| Hint::own("enter", "open thread")),
                     (side_chat && !held).then(|| Hint::own("enter", "send")),
+                    Tray::unattaches(&draft, &self.writing).then(|| Hint::own("backspace", "unattach")),
                     (!held).then(|| Hint::own("esc", "close")),
                     stop.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
                     (side_chat && said).then(|| key(Command::AddToChat)).flatten(),
@@ -308,13 +326,17 @@ impl CompanionPane for ChildPane {
         // The pane fits it to its rows.
         drop(thread);
         drop(conversation);
-        ChildPane::draw(self, app, &named, status, model.has_keys(), hints);
+        ChildPane::draw(self, app, &named, status, model.has_keys(), hints, &draft);
     }
 }
 
 impl Feature for ChildPane {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
+            Command::Image => self.side_chat && self.writing.is_focused(),
+            Command::OpenImage => {
+                self.side_chat && self.writing_box.is_visible() && Tray::has_images(&self.draft(model))
+            }
             Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
             Command::AddToChat => self.added(model).is_some(),
             command => self
@@ -325,7 +347,7 @@ impl Feature for ChildPane {
 
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         match command {
-            Command::DeleteSideChat | Command::AddToChat => {
+            Command::DeleteSideChat | Command::AddToChat | Command::Image | Command::OpenImage => {
                 self.available(app, command, model).then(|| entry_of(command).hint)
             }
             command => self.conversation()?.borrow().hint(app, command, &model.at(self.id.machine)),
@@ -341,6 +363,11 @@ impl Feature for ChildPane {
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match command {
+            Command::Image => attach::clip(app, DraftOf::Thread(self.id)),
+            Command::OpenImage => {
+                let draft = self.draft(&cx.model());
+                self.tray.enlarge(app, &draft, None, cx);
+            }
             // As T3 Code's side chat pane asks before it deletes one. One never used has nothing to lose, and closing its
             // pane deletes it.
             Command::DeleteSideChat if self.unused(&cx.model()) => cx.close(),
@@ -362,7 +389,7 @@ impl Feature for ChildPane {
 
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let Some(conversation) = self.conversation().cloned() else { return false };
-        conversation.borrow_mut().refresh(app, &mut At::new(cx, self.id.machine))
+        conversation.borrow_mut().refresh(app, &mut At::new(cx, self.id.machine)) | self.tray.misfitted(app)
     }
 
     /// What the pane hears its conversation asked: the pane's own deletion closes it, so is heard by none.
@@ -391,19 +418,13 @@ impl ChildPane {
         cx.close();
     }
 
-    /// As the page's message box sends: what is typed joins the turn running, and with nothing typed, a queue the thread
-    /// holds is let go.
     fn send(&self, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) {
-        let (reachable, holds_queue) = {
-            let model = cx.model();
-            let holds_queue = model.thread(self.id).is_some_and(|thread| thread.holds_queue());
-            (model.up(self.id.machine) && model.follows(self.id), holds_queue)
-        };
-        if !reachable {
+        let model = cx.model();
+        if !model.up(self.id.machine) || !model.follows(self.id) {
             return;
         }
-        if text.trim().is_empty() {
-            if holds_queue {
+        if text.trim().is_empty() && !self.draft(&model).carries() {
+            if model.thread(self.id).is_some_and(|thread| thread.holds_queue()) {
                 _ = cx.daemons().resume_thread(self.id);
             }
             return;
@@ -427,6 +448,9 @@ impl ChildPane {
         let finding = conversation.as_ref().filter(|shown| shown.borrow().found().is_some());
         match () {
             () if keyed.took() => {}
+            () if key.matches("backspace") && Tray::unattaches(&self.draft(&cx.model()), &self.writing) => {
+                cx.daemons().remove_last_attachment(DraftOf::Thread(self.id));
+            }
             () if key.matches("enter") => self.send(&text, steer, cx),
             () if key.matches("escape") => match finding {
                 Some(finding) => finding.borrow_mut().end_find(app),

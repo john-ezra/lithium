@@ -48,7 +48,7 @@ use lithium_client::daemons::{
 };
 use lithium_client::data::{
     BranchList, GitStanding, ItemId, ProjectId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
-    ThreadSummary,
+    ThreadSummary, Upload,
 };
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
@@ -377,9 +377,18 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, attach::Clipped(outcome): &attach::Clipped| {
-            let outcome = outcome.clone();
-            screen.borrow_mut().box_acts(cx.app(), |message_box, cx| message_box.clipped(outcome, cx));
+        move |cx, attach::Clipped(of, outcome): &attach::Clipped| {
+            let mut screen = screen.borrow_mut();
+            // Focus can move while the clipboard answers. Only the box that asked may take its image.
+            let shown = match *of {
+                DraftOf::Thread(id) => screen.box_on_screen(id),
+                DraftOf::New => screen.shown_id().is_none(),
+            };
+            if !shown {
+                return;
+            }
+            let image = attach::clipboard_image(outcome.clone(), &screen.daemons.unsent().draft(*of).files);
+            screen.attach(cx.app(), *of, image.map(|file| vec![file]));
         }
     });
     app.on_message({
@@ -451,17 +460,7 @@ pub fn build(
             }
         }
     });
-    // Runs before the message box takes the paste as text, so that a paste naming files, or a long one, can attach
-    // instead.
-    message.on_paste({
-        let screen = screen.clone();
-        move |cx, text| {
-            if screen.borrow_mut().paste(cx.app(), text) {
-                cx.prevent_default();
-                cx.stop_propagation();
-            }
-        }
-    });
+    screen.borrow().listen_for_paste(&message, None);
     message.on_change({
         let screen = screen.clone();
         move |cx, _| screen.borrow_mut().typed(cx.app())
@@ -1191,15 +1190,23 @@ impl Screen {
         };
         let terminal_open = thread.as_ref().is_some_and(|conversation| !conversation.thread().terminals.is_empty());
         let turn = thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
-        let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
-        let composer = self.stack().pane() == Some(Pane::Thread) && self.page.message_box.is_focused();
+        let focused = match self.stack().pane() {
+            Some(Pane::Thread) if self.page.message_box.is_focused() => Some(self.page.draft_of(self.on)),
+            Some(Pane::Companion(Companion::Child(id))) => self
+                .companions
+                .children()
+                .get(&id)
+                .filter(|pane| pane.is_side_chat() && pane.writing.is_focused())
+                .map(|_| DraftOf::Thread(id)),
+            _ => None,
+        };
         keys::KeyContext {
             terminal_focus: self.stack().in_terminal(),
             terminal_open,
-            composer,
+            composer: focused.is_some(),
             turn,
             draft: matches!(*self.page.shown, PageContents::New(_)),
-            empty: composer && self.page.box_empty(self.daemons.unsent(), self.on) && !editing,
+            empty: focused.is_some_and(|of| self.daemons.unsent().draft(of).is_empty()),
         }
     }
 
@@ -1489,7 +1496,8 @@ impl Screen {
             (Owner::Conversation, Seat::Page) => page(),
             (Owner::Pane, _) => pane(),
             (Owner::List, _) => Some(Instance::List),
-            (Owner::MessageBox, _) => Some(Instance::MessageBox),
+            (Owner::MessageBox, Seat::Keys) => pane().or(Some(Instance::MessageBox)),
+            (Owner::MessageBox, Seat::Page) => Some(Instance::MessageBox),
             (Owner::Dialog(kind), _) => Some(Instance::Dialog(kind)),
         }
     }
@@ -1891,29 +1899,54 @@ impl Screen {
         self.history_at = self.history.len() - 1;
     }
 
-    /// Says whether it attached the text, or what it named, in place of typing it in.
-    fn paste(&mut self, app: &App, text: &str) -> bool {
-        if self.page.editing().is_some() {
+    /// Before the editor types a paste, either box can take it as an attachment.
+    fn listen_for_paste(&self, message: &Textarea, side: Option<ThreadAt>) {
+        let this = self.this.clone();
+        message.on_paste(move |cx, text| {
+            let Some(screen) = this.upgrade() else { return };
+            let mut screen = screen.borrow_mut();
+            let of = side.map_or_else(|| screen.page.draft_of(screen.on), DraftOf::Thread);
+            if screen.paste(cx.app(), of, text) {
+                cx.prevent_default();
+                cx.stop_propagation();
+            }
+        });
+    }
+
+    fn paste(&mut self, app: &App, of: DraftOf, text: &str) -> bool {
+        let draft = self.daemons.unsent().draft(of);
+        if draft.edit.is_some() {
             return false;
         }
         // A terminal's paste carries only text, so with an image on the clipboard some send an empty paste.
         if text.is_empty() {
-            attach::clip(app);
+            attach::clip(app, of);
             return true;
         }
-        let files =
-            match attach::pasted(text, &self.page.draft(self.daemons.unsent(), self.on).files, self.home.as_deref()) {
-                PasteOutcome::Text => return false,
-                PasteOutcome::Files(files) => files,
-                PasteOutcome::Long(file) => vec![file],
-                PasteOutcome::Refused(why) => {
-                    self.note(why);
-                    Vec::new()
-                }
-            };
-        self.daemons.attach_files(self.page.draft_of(self.on), files);
-        self.marks.page(app);
+        let files = match attach::pasted(text, &draft.files, self.home.as_deref()) {
+            PasteOutcome::Text => return false,
+            PasteOutcome::Files(files) => Ok(files),
+            PasteOutcome::Long(file) => Ok(vec![file]),
+            PasteOutcome::Refused(why) => Err(why),
+        };
+        drop(draft);
+        self.attach(app, of, files);
         true
+    }
+
+    fn attach(&mut self, app: &App, of: DraftOf, files: Result<Vec<Upload>, String>) {
+        match files {
+            Ok(files) => {
+                self.daemons.attach_files(of, files);
+                if let DraftOf::Thread(id) = of
+                    && self.shown_id() != Some(id)
+                {
+                    return self.marks.pane(app, Companion::Child(id));
+                }
+            }
+            Err(why) => self.note(why),
+        }
+        self.marks.page(app);
     }
 
     fn typed(&mut self, app: &App) {
@@ -3023,6 +3056,7 @@ impl Screen {
     fn listen_to_side_chat(&self, id: ThreadAt) {
         let Some(pane) = self.companions.children().get(&id) else { return };
         let this = self.this.clone();
+        self.listen_for_paste(&pane.writing, Some(id));
         pane.writing.on_change(move |cx, _| {
             if let Some(screen) = this.upgrade()
                 && let Ok(mut screen) = screen.try_borrow_mut()
@@ -4110,10 +4144,11 @@ impl Screen {
             return;
         }
         let DraftOf::Thread(id) = of else { return };
-        if let Some(pane) = self.companions.children().get(&id).filter(|pane| pane.is_side_chat())
-            && pane.writing.text() != text
-        {
-            pane.writing.set_text(text);
+        if let Some(pane) = self.companions.children().get(&id).filter(|pane| pane.is_side_chat()) {
+            if pane.writing.text() != text {
+                pane.writing.set_text(text);
+            }
+            self.marks.pane(app, Companion::Child(id));
         }
     }
 
@@ -7510,6 +7545,35 @@ mod tests {
         };
         app.proxy().send(event_of(ThreadId(2), waits)).unwrap();
         (app, sent)
+    }
+
+    #[test]
+    fn an_attachment_sent_alone_in_a_side_chat_goes_only_to_that_chat() {
+        let (app, sent) = side_chat_with_a_message();
+        settled(&app);
+        sent.borrow_mut().clear();
+        let directory = TestDirectory::new("side-attachment");
+        let file = directory.0.join("notes.txt");
+        std::fs::write(&file, "For the side chat").unwrap();
+
+        app.paste(&file.display().to_string());
+        app.press("enter");
+        app.press("alt+o");
+        app.type_text("Continue");
+        app.press("enter");
+
+        let sent = sent.borrow();
+        let deliveries: Vec<_> = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Send(send) => Some((send.thread, send.text.as_str(), &send.attachments[..])),
+                _ => None,
+            })
+            .collect();
+        let [(ThreadId(2), "", [attachment]), (THREAD, "Continue", [])] = deliveries.as_slice() else {
+            panic!("{deliveries:?}");
+        };
+        assert_eq!(attachment.bytes.0, b"For the side chat");
     }
 
     /// A message the user sent a side chat is their work, which closing its pane before the side chat has run would
