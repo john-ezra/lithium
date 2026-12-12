@@ -3,12 +3,16 @@
 //! would start on is worked out from these choices, what its machine's daemon offers, and its project's defaults.
 
 use crate::daemons::DaemonOffer;
-use lithium_protocol::{BranchList, DefaultModel, Defaults, NewWorktree, RememberedChoice, RuntimeMode, Selection};
+use lithium_protocol::{
+    BranchList, DefaultModel, Defaults, NewWorktree, RememberedChoice, RuntimeMode, Selection, ThreadId,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewThread {
     /// Empty until a folder is chosen.
     pub folder: String,
+    /// A handoff belongs in the project list under `folder`, even when the source runs in its own worktree.
+    pub handoff: Option<Handoff>,
     /// Outranks every default.
     pub named: Option<String>,
     /// The agent and choice of the page left for this one, which rank below the project's own default.
@@ -31,7 +35,17 @@ pub struct Carried {
     pub selection: Option<Selection>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub source: ThreadId,
+    pub folder: String,
+}
+
 impl NewThread {
+    pub fn working_folder(&self) -> &str {
+        self.handoff.as_ref().map_or(&self.folder, |from| &from.folder)
+    }
+
     pub fn with(named: Option<String>, carried: Option<Carried>, folder: String) -> Self {
         Self { folder, named, carried, ..Self::default() }
     }
@@ -88,6 +102,7 @@ impl NewThread {
 
     /// To `folder` on a machine whose daemon `runs` some agents, keeping what was chosen of those.
     pub(crate) fn moved(&mut self, folder: String, runs: impl Fn(&String) -> bool) {
+        self.handoff = None;
         self.named = self.named.take().filter(&runs);
         self.choice = self.choice.take().filter(|_| self.named.is_some());
         self.carried = self.carried.take().filter(|carried| runs(&carried.agent));

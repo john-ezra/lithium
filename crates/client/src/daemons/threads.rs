@@ -85,7 +85,11 @@ impl Daemons {
     }
 
     /// Of a new thread, whose making is told as [`Notice::Started`] rather than under a ticket.
-    pub(super) fn ask_starting(&mut self, machine: Machine, asked: request::Start) {
+    pub(super) fn ask_starting(
+        &mut self,
+        machine: Machine,
+        asked: impl Subscription<Item = ThreadUpdate, Outcome = ()> + 'static,
+    ) {
         self.daemon(machine);
         let _ = self.follow_thread(machine, asked, Opening::Start, false);
     }

@@ -91,6 +91,7 @@ pub enum EditEnd {
 /// What a new thread starts with, as the user sent its first message.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StartChoice {
+    pub(crate) handoff: Option<ThreadId>,
     pub(crate) folder: String,
     /// `None` where the daemon has yet to list its agents, which then starts it on its first.
     pub(crate) agent: Option<String>,

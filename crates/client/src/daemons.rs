@@ -985,11 +985,11 @@ impl Daemons {
     /// The new thread is asked of the connection that came back, with the same identifiers, so that the daemon makes
     /// it once.
     fn ask_start(&mut self, machine: Machine) {
-        let Some(message) = self.unsent.starting.as_ref().filter(|start| start.machine == machine).map(Start::message)
-        else {
-            return;
-        };
-        self.ask_starting(machine, message);
+        let Some(start) = self.unsent.starting.as_ref().filter(|start| start.machine == machine) else { return };
+        match start.choice.handoff {
+            Some(thread) => self.ask_starting(machine, request::Handoff { thread, send_id: start.send_id }),
+            None => self.ask_starting(machine, start.message()),
+        }
     }
 
     /// The new connection follows the workspace.
@@ -1084,6 +1084,13 @@ impl Daemons {
         Ok(())
     }
 
+    /// A request for a briefing is a turn of its own. Its reply belongs to the draft only if this send opened it.
+    pub fn request_briefing(&mut self, id: ThreadAt, text: String) -> Result<SendId, NotSent> {
+        let send_id = SendId::new()?;
+        self.submit_as(id, send_id, text, Vec::new(), Vec::new(), None);
+        Ok(send_id)
+    }
+
     fn submit_as(
         &mut self,
         id: ThreadAt,
@@ -1141,7 +1148,7 @@ impl Daemons {
     /// checkout never.
     pub fn run_on(&self, machine: Machine) -> Vec<FolderAt> {
         let folder = self.unsent.new_thread().folder.clone();
-        if folder.is_empty() {
+        if folder.is_empty() || self.unsent.new_thread().handoff.is_some() {
             return Vec::new();
         }
         let mut machines: Vec<FolderAt> = match self.offers.scratch_is(machine, &folder) {
@@ -1196,7 +1203,10 @@ impl Daemons {
         let new = self.unsent.new_thread();
         let scratch = self.offered(machine).and_then(|offered| offered.scratch);
         let outside = self.head(machine, &new.folder) == Some(GitStanding::Outside);
-        !new.folder.is_empty() && scratch.as_ref() != Some(&new.folder) && (!outside || new.worktree)
+        new.handoff.is_none()
+            && !new.folder.is_empty()
+            && scratch.as_ref() != Some(&new.folder)
+            && (!outside || new.worktree)
     }
 
     /// The branch the new thread's worktree would start from, on `machine`.
@@ -1223,6 +1233,7 @@ impl Daemons {
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
+            handoff: new.handoff.as_ref().map(|from| from.source),
             folder: new.folder.clone(),
             agent: self.new_agent(machine),
             selection: self.new_selection(machine),

@@ -14,6 +14,7 @@ pub enum Does {
     Rename,
     /// What follows the name is the side chat's first message.
     SideChat,
+    Handoff,
     /// The usage limits of the agent's account show, and what follows the name stays in the box.
     Usage,
     /// The message goes to the thread as typed, and the daemon carries it out through the agent's own goal; with
@@ -42,7 +43,7 @@ impl Own {
     }
 }
 
-pub const OWN: [Own; 9] = [
+pub const OWN: [Own; 10] = [
     Own {
         name: "model",
         description: "Switch response model for this thread",
@@ -70,6 +71,13 @@ pub const OWN: [Own; 9] = [
         argument: true,
         does: Some(Does::Rename),
         offered: |context, _| context.renames,
+    },
+    Own {
+        name: "handoff",
+        description: "Ask for an editable briefing for a fresh thread",
+        argument: false,
+        does: Some(Does::Handoff),
+        offered: |context, _| context.handoff,
     },
     Own {
         name: "side",

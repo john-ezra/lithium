@@ -33,6 +33,12 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } };
                 Replying::Start(Starting { reply, streamer, start })
             }
+            ClientMessage::Handoff(asked) => {
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
+                let request::Handoff { thread, send_id } = asked;
+                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Handoff } };
+                Replying::Start(Starting { reply, streamer, start })
+            }
             ClientMessage::SideChat(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::SideChat { thread, send_id } = asked;

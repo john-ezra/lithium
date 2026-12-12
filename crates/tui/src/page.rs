@@ -621,7 +621,7 @@ impl Page {
         let new = self.new_shown(unsent);
         Unmarked {
             draft: unsent.draft(self.draft_of(model.on())),
-            switching: new.as_ref().and_then(|new| model.switching(&new.folder)),
+            switching: new.as_ref().and_then(|new| model.switching(new.working_folder())),
             new,
             selection: model.shown().and_then(|_| model.selection()),
             rewinding: self.rewinding(model),
@@ -1004,14 +1004,17 @@ impl Page {
         if shows_machine {
             left.extend(label(&model.machine_name(model.on()), theme.muted, "", host, 0));
         }
-        if model.offers_worktree() {
+        let offers_worktree = model.offers_worktree();
+        if offers_worktree {
             let worktree = self.wants_worktree(model.unsent());
             let workspace = if worktree { chooser::NEW_WORKTREE } else { chooser::CURRENT_CHECKOUT };
             let chooses = host.or_else(|| key(Command::Worktree));
             left.extend(label(workspace, theme.muted, STRIP_LEAD, chooses, 2));
-            if let Some(branch) = strip_branch(app, model, &new) {
-                right.extend(label(&branch, theme.muted, STRIP_LEAD, key(Command::Branch), 3));
-            }
+        }
+        if (offers_worktree || new.handoff.is_some())
+            && let Some(branch) = strip_branch(app, model, &new)
+        {
+            right.extend(label(&branch, theme.muted, STRIP_LEAD, key(Command::Branch), 3));
         }
         if let Some(RunSettings { mode, .. }) = &runs_on {
             right.extend(label(mode, theme.muted, STRIP_LEAD, key(Command::Mode), 1));
@@ -1428,12 +1431,12 @@ fn box_edge(theme: &Theme, lit: bool) -> Color {
 }
 
 fn strip_branch(app: &App, model: &Model, new: &NewThread) -> Option<String> {
-    let Some(GitStanding::At(head)) = model.head(&new.folder) else { return None };
+    let Some(GitStanding::At(head)) = model.head(new.working_folder()) else { return None };
     if new.worktree {
         let from = model.new_base().unwrap_or_else(|| branch_shown(app, Some(&head), false));
         return Some(format!("From {from}"));
     }
-    Some(model.switching(&new.folder).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
+    Some(model.switching(new.working_folder()).unwrap_or_else(|| branch_shown(app, Some(&head), false)))
 }
 
 fn fill(body: &View, hero: &View, shown: &PageContents) {

@@ -375,6 +375,8 @@ impl MessageBox {
                 self.hold(rest.to_owned(), cx);
                 cx.queue(Ask::Run(command));
             }
+            Typed::Carried(Does::Handoff, "") if !cx.model().draft().carries() => cx.queue(Ask::Handoff),
+            Typed::Carried(Does::Handoff, _) => cx.note("Use /handoff on its own, without attachments".to_owned()),
             Typed::Carried(Does::SideChat, rest) => self.side_chat(rest, cx),
             Typed::Carried(Does::Usage, rest) => {
                 self.hold(rest.to_owned(), cx);
@@ -539,7 +541,7 @@ fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let (machine, chooses, usage) = (model.on(), model.selection().is_some(), usage::follows(model));
     let page = menu::MenuContext { machine, chooses, usage, ..Default::default() };
     if model.shown().is_none() {
-        let (agent, folder) = (model.agent(), model.unsent().new_thread().folder.clone());
+        let (agent, folder) = (model.agent(), model.unsent().new_thread().working_folder().to_owned());
         return Some(menu::MenuContext { agent, folder, ..page });
     }
     let thread = model.thread_shown()?;
@@ -547,7 +549,13 @@ fn menu_context(model: &Model) -> Option<menu::MenuContext> {
     let compacts = at_rest && !thread.items.is_empty();
     let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
     let (renames, side_chats) = (true, side_chats(model));
-    Some(menu::MenuContext { agent, folder, renames, compacts, side_chats, ..page })
+    let handoff = thread.running_turn.is_none()
+        && !thread.items.is_empty()
+        && thread.waiting.is_empty()
+        && model.reachable()
+        && model.allows(Action::Send)
+        && model.shown().is_some_and(|id| !model.unsettled(id) && !model.rewinding(id));
+    Some(menu::MenuContext { agent, folder, renames, compacts, side_chats, handoff, ..page })
 }
 
 /// Whether a side chat can start beside the thread shown.

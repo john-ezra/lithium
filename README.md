@@ -7,6 +7,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 ## What it does
 
 - Keeps every conversation with an agent as a thread, grouped by project. Threads run side by side, and they keep running after you close the interface.
+- Hands work to a fresh thread in the same folder with a briefing you can edit before sending.
 - Keeps unfinished messages with their threads, including new threads in the project list, until you close the interface.
 - Gives a thread a Git worktree of its own when you ask, so two agents can work in one repository without touching each other's files.
 - Runs a project's setup command in each new worktree, such as installing its dependencies, before the agent starts if you ask it to wait.

@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 105;
+pub const PROTOCOL_VERSION: u32 = 106;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +253,7 @@ requests! {
     streamed {
         Start => (ThreadUpdate, ()),
         Open => (ThreadUpdate, ()),
+        Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),
         OpenTerminal => (TerminalEvent, ()),
@@ -624,6 +625,9 @@ pub struct ThreadSummary {
     /// chat beside, as [`Thread::forked_from`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
+    /// A fresh thread started with an editable briefing from this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_from: Option<ThreadId>,
     /// It is a side chat beside `parent`, which opens beside it rather than as the thread shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_chat: bool,
@@ -1199,7 +1203,7 @@ pub struct DelegatedFrom {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkedFrom {
     pub thread: ThreadId,
-    /// The item that opened the turn. `None` only for a side chat started before the thread's first turn ended.
+    /// The item that opened the turn. A handoff and a side chat before the first completed turn have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<ItemId>,
     /// Its title until its first message titles it.
@@ -1207,6 +1211,12 @@ pub struct ForkedFrom {
     /// A side chat beside `thread`, as [`ClientMessage::SideChat`] starts one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_chat: bool,
+}
+
+impl ForkedFrom {
+    pub fn is_handoff(&self) -> bool {
+        !self.side_chat && self.turn.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2514,6 +2524,11 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
+    /// A handoff shares the workspace without carrying on any turn.
+    pub fn handed_off_from(&self) -> Option<ThreadId> {
+        self.forked_from.as_ref().filter(|from| from.is_handoff()).map(|from| from.thread)
+    }
+
     /// The thread this one is a side chat beside.
     pub fn side_chat_of(&self) -> Option<ThreadId> {
         self.forked_from.as_ref().filter(|from| from.side_chat).map(|from| from.thread)
@@ -2597,6 +2612,7 @@ impl Thread {
             head: self.head.clone(),
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread).or(self.side_chat_of()),
+            handed_off_from: self.handed_off_from(),
             side_chat: self.side_chat_of().is_some(),
             unseen: self.unseen(),
             place: self.place,

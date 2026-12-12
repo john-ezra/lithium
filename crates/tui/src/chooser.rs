@@ -583,6 +583,7 @@ impl Dialog for Chooser {
             (_, Some((selection, agent))) => {
                 let (agents, reported) = match model.shown().and_then(|id| model.thread(id)) {
                     Some(thread) => (vec![agent.clone()], thread.settings.model.as_deref().map(str::to_owned)),
+                    None if model.unsent().new_thread().handoff.is_some() => (vec![agent.clone()], None),
                     None => (
                         offered.as_ref().map(|offered| offered.offered_to_choose(Some(&agent))).unwrap_or_default(),
                         None,

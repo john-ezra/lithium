@@ -49,3 +49,41 @@ fn a_fork_carries_on_the_conversation_and_the_choice_it_was_forked_with_and_stil
     );
     assert_eq!(said(&source_again), said(&source), "the thread forked from changed");
 }
+
+#[test]
+fn a_handoff_starts_with_only_the_edited_briefing_even_after_a_restart() {
+    use lithium_protocol::{SendId, request};
+    let path = SocketPath::new();
+    let fresh = || {
+        Agents::new().register_choosing(
+            "test",
+            |_, conversation| {
+                assert_eq!(conversation, lithiumd::Conversation::New);
+                Box::new(TestAgent::new(Duration::ZERO))
+            },
+            TestAgent::lister(),
+        )
+    };
+    let first = Run::start(&path, fresh());
+    let (source, next) = first.block_on(async {
+        let (mut client, mut source) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+        client.exchange_on(&mut source, "Not part of the briefing", supervised()).await;
+        let mut next =
+            client.opened(request::Handoff { thread: source.id, send_id: SendId::new().unwrap() }).await.unwrap();
+        assert_eq!(next.selection, source.selection);
+        assert_eq!(next.folder, source.folder);
+        assert_eq!(next.project, source.project);
+        client.exchange_on(&mut next, "Continue here", supervised()).await;
+        (source, next)
+    });
+    first.stop();
+    let second = Run::start(&path, fresh());
+    second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let reopened = client.open(next.id).await;
+        assert_eq!(reopened.summary().handed_off_from, Some(source.id));
+        assert_eq!(said(&reopened), [(UserMessage, "Continue here"), (AssistantText, REPLY)]);
+        assert_eq!(said(&client.open(source.id).await), said(&source));
+    });
+    second.stop();
+}

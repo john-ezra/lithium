@@ -78,10 +78,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::MakeProjectHome(_) => 60,
         M::MakeProjectCheckout(_) => 61,
         M::Picture(_) => 62,
+        M::Handoff(_) => 63,
     }
 }
 
-const KINDS: usize = 63;
+const KINDS: usize = 64;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -103,6 +104,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Open { thread }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
         request::SideChat { thread, send_id: send_id() }.into(),
+        request::Handoff { thread, send_id: send_id() }.into(),
         request::Send {
             thread,
             text: "Hello".to_owned(),

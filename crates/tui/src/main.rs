@@ -25,6 +25,7 @@ mod focus;
 mod fork;
 mod frame;
 mod group;
+mod handoff;
 mod highlight;
 mod home;
 mod input;

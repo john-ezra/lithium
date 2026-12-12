@@ -686,9 +686,11 @@ impl List {
         list
     }
 
-    pub fn park(&mut self, draft: Parked) {
-        self.parked.push((self.current, draft));
+    pub fn park(&mut self, draft: Parked) -> DraftId {
+        let id = self.current;
+        self.parked.push((id, draft));
         self.current.0 += 1;
+        id
     }
 
     pub fn take_draft(&mut self, id: DraftId) -> Option<Parked> {
