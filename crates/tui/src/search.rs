@@ -282,6 +282,8 @@ impl Search {
 
     pub fn typed(&mut self, cx: &mut dyn Context) -> u64 {
         self.said = None;
+        self.chosen = None;
+        self.window.to_first();
         self.typed += 1;
         if let Some((asked, _)) = self.asked.take() {
             cx.stop_hearing(asked);
@@ -535,8 +537,7 @@ impl Search {
         self.keys.set_text(keys);
         let sections = self.sections(list);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
-        let at = self.at(&choices);
-        self.chosen = at.map(|at| self.choice_key(&choices[at]));
+        let chosen = self.at(&choices).map(|at| self.choice_key(&choices[at]));
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));
         self.rows.clear();
@@ -547,7 +548,7 @@ impl Search {
             lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false, None));
             for choice in choices {
                 let key = self.choice_key(choice);
-                let chosen = Some(&key) == self.chosen.as_ref();
+                let chosen = Some(key) == chosen;
                 let choice_lines = self.choice_lines(app, list, choice, chosen);
                 let last = choice_lines.len().saturating_sub(1);
                 for (at, line) in choice_lines.into_iter().enumerate() {
@@ -568,7 +569,7 @@ impl Search {
             return;
         }
         let last = lines.iter().position(|(_, last, _)| *last);
-        let mark = self.chosen.zip(last).map(|(chosen, last)| (chosen, last.saturating_sub(1)..last + 1));
+        let mark = chosen.zip(last).map(|(chosen, last)| (chosen, last.saturating_sub(1)..last + 1));
         let shown = self.window.show(lines.len(), room, mark);
         for (line, _, key) in &lines[shown] {
             if let Some(key) = key {
