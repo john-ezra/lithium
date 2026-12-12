@@ -3,7 +3,6 @@
 
 use lithium_client::change::ThreadChange;
 use lithium_client::daemons::{Daemons, Notice, Since, Ticket};
-use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
@@ -108,7 +107,7 @@ impl Client {
         let inbox = Inbox::new(Arc::new(Woken(Mutex::new(wake))));
         let mut links = Links::new(runtime, places.socket(), Arc::new(inbox.clone()));
         links.carry(Machine::HERE, link);
-        let daemons = Daemons::new(Box::new(links), inbox, Machines::here_only(), Drafts::none());
+        let daemons = Daemons::new(Box::new(links), inbox, Machines::here_only());
         Self { daemons, woken, socket: places.socket() }
     }
 

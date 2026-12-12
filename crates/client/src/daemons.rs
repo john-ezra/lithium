@@ -9,7 +9,6 @@
 use crate::change::ThreadChange;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
-use crate::drafts::Drafts;
 use crate::group::{GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Transport, next_request};
@@ -20,9 +19,7 @@ use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
-use crate::unsent::{
-    Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
-};
+use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, Member, ReachableBy, UnusedCode};
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, GitStanding,
@@ -561,8 +558,8 @@ pub enum Notice {
 
 impl Daemons {
     /// `inbox` is the one `transport` tells what it hears.
-    /// `drafts` keeps each thread's draft past the app. Each machine whose link is already up is followed from here.
-    pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines, drafts: Drafts) -> Self {
+    /// Each machine whose link is already up is followed from here.
+    pub fn new(transport: Box<dyn Transport>, inbox: Inbox, machines: Machines) -> Self {
         let offers = Offers::default();
         let mut daemons = Self {
             transport: RefCell::new(transport),
@@ -575,7 +572,7 @@ impl Daemons {
             machines,
             asked: RefCell::default(),
             streams: RefCell::default(),
-            unsent: Unsent::new(drafts),
+            unsent: Unsent::default(),
             list: ListCopy::default(),
             schedules: Schedules::default(),
             told: VecDeque::new(),
@@ -1014,9 +1011,7 @@ impl Daemons {
     }
 
     fn hold(&mut self, id: ThreadAt, thread: Thread) {
-        let started_by = thread.started_by;
         self.daemon(id.machine).threads.entry(id.id).or_default().copy = Some(ThreadCopy::new(thread));
-        self.unsent.read(id, started_by);
     }
 
     /// Every thread a copy is held of.
@@ -1032,43 +1027,14 @@ impl Daemons {
         held
     }
 
-    /// Of a thread the daemon no longer has, for `why`, in words for the user: what was typed for it, and what was sent
-    /// to it that it had yet to show it took, are kept, and the copy that was held is returned. Nothing is held or
-    /// followed under its number after, not even another conversation the daemon opened again under it, so that nothing
-    /// shown of the thread, nor sent to it, can reach that other.
-    pub fn let_go(&mut self, id: ThreadAt, why: String) -> Option<ThreadCopy> {
+    /// A replacement can have the same number. No input or outstanding send may reach it.
+    pub fn let_go(&mut self, id: ThreadAt) -> Option<ThreadCopy> {
         let daemon = self.each.get_mut(&id.machine)?;
         daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
-        let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
+        daemon.submitted.remove(&id.id);
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
-        let Draft { text, files: typed_files, contexts: typed_contexts, edit } = self.unsent.remove(id);
-        let mut texts = Vec::new();
-        let (mut files, mut contexts) = (Vec::new(), Vec::new());
-        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
-            texts.push(text);
-            files.extend(sent_files);
-            contexts.extend(sent_contexts);
-        }
-        texts.extend(edit.filter(Edit::changed).map(|edit| edit.typed));
-        texts.push(text);
-        files.extend(typed_files);
-        contexts.extend(typed_contexts);
-        texts.retain(|text| !text.is_empty());
-        if let Some(thread) = &held
-            && (!texts.is_empty() || !files.is_empty() || !contexts.is_empty())
-        {
-            let thread = thread.read();
-            let whose = Whose::Gone {
-                at: id,
-                on: self.machines.paired_name(id.machine),
-                title: thread.title().into_owned(),
-                folder: thread.folder.clone(),
-                agent: thread.agent.clone(),
-                why,
-            };
-            self.unsent.keep(KeptMessage { text: above(texts, ""), files, contexts, whose });
-        }
+        self.unsent.remove(id);
         if let Some(stream) = stream {
             self.leave_stream(id.machine, stream.request);
         }
@@ -1245,10 +1211,8 @@ impl Daemons {
         self.unsent.change_new(|new| new.moved(folder, runs));
     }
 
-    /// The new thread's page on `machine` is left before the thread started, and what was typed on it is kept.
-    pub fn leave_new(&mut self, machine: Machine) {
-        let (agent, on) = (self.new_agent(machine), self.machines.paired_name(machine));
-        self.unsent.leave_new(machine, on, agent);
+    pub fn replace_new_draft(&mut self, draft: Arc<Draft>) -> Arc<Draft> {
+        self.unsent.replace_new(draft)
     }
 
     /// A new thread on `machine` as the user chose it, with what its box holds as its first message, held until the
@@ -1427,16 +1391,6 @@ impl Daemons {
     /// Empties the box of its words, files, and contexts; an edit under way stays.
     pub fn clear_draft(&mut self, of: DraftOf) {
         self.unsent.clear(of);
-    }
-
-    /// The oldest message kept goes into the box, saying whose it was.
-    pub fn bring_back_kept(&mut self, into: DraftOf) -> Option<Whose> {
-        self.unsent.take_kept(into)
-    }
-
-    /// Of a thread deleted, whose draft goes too.
-    pub fn forget_draft(&mut self, saved_as: SendId) {
-        self.unsent.forget(saved_as);
     }
 
     /// The page shows a new thread starting with `new`, whose box holds what it held.

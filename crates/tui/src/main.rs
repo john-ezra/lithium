@@ -81,7 +81,6 @@ mod writer;
 
 use interface::Interface;
 use lithium_client::data::{MachineKind, Project, ProjectId, ThreadId, ThreadSummary};
-use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
 use lithium_client::local::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
@@ -435,7 +434,6 @@ fn show(
             None => links.link(machine, &machines.name(machine)),
         }
     }
-    let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
     let terminal = Box::new(notify::TerminalNotifier);
     let notifications = match &state {
         Some(state) => Notifications::in_state(state, terminal),
@@ -455,7 +453,6 @@ fn show(
         start,
         home,
         machines,
-        drafts,
         notifications,
         visibility,
         look,

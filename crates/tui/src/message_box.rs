@@ -7,7 +7,7 @@ use crate::click::{Clicks, RowClick};
 use crate::conversation::Conversation;
 use crate::dialogs::{DialogKind, DialogOpen};
 use crate::feature::{Answer, Ask, Context, Feature, Model};
-use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
+use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::large;
@@ -28,7 +28,7 @@ use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
-use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
+use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
 use opentui::native::{ClipboardOutcome, EditorQuery};
 use opentui::prelude::*;
@@ -62,8 +62,6 @@ pub struct MessageBox {
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Said once, wherever the thread's page shows next.
     notes: HashMap<ThreadAt, Vec<String>>,
-    /// Folders under it are named from it.
-    home: Option<String>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
     /// The library's commands, and what the menu wanted of them, as its entries were last worked out from them.
@@ -73,14 +71,7 @@ pub struct MessageBox {
 }
 
 impl MessageBox {
-    pub fn new(
-        app: &App,
-        message: Textarea,
-        room: &Room,
-        clicks: &Clicks,
-        below: [&View; 2],
-        home: Option<String>,
-    ) -> Self {
+    pub fn new(app: &App, message: Textarea, room: &Room, clicks: &Clicks, below: [&View; 2]) -> Self {
         let tray = Tray::new(app, clicks);
         let view = theme::block(app).padding_y(1).child(&tray.view).child(&message);
         for row in below {
@@ -94,7 +85,6 @@ impl MessageBox {
             menu_rows: Cell::new(0),
             recalled: None,
             notes: HashMap::new(),
-            home,
             side_chats: Vec::new(),
             offered: None,
             given_rows: Cell::new(true),
@@ -463,55 +453,6 @@ impl MessageBox {
             Err(why) => cx.note(why),
         }
     }
-
-    /// What the page says of the oldest message kept, with `key` naming the key that puts it in the box.
-    pub fn kept_said(&self, app: &App, unsent: &Unsent, key: impl FnOnce() -> Option<String>) -> Option<String> {
-        let whose = self.whose(app, &unsent.next_kept()?);
-        let more = match unsent.kept_count() - 1 {
-            0 => String::new(),
-            1 => " 1 more is kept after it.".to_owned(),
-            more => format!(" {more} more are kept after it."),
-        };
-        let puts = key().map(|key| format!(" {key} puts it in the box.")).unwrap_or_default();
-        Some(format!("Kept: what you had typed for {whose}.{puts}{more}"))
-    }
-
-    /// What a kept message was typed for, as the note that keeps it says.
-    fn whose(&self, app: &App, whose: &Whose) -> String {
-        match whose {
-            Whose::Gone { on, title, folder, agent, why, .. } => match one_line(app, title) {
-                title if title.is_empty() => {
-                    let place = self.place_of(app, on.as_deref(), folder, Some(agent));
-                    format!("the new thread in {place}, which the daemon no longer has ({why})")
-                }
-                title => {
-                    let folder = self.folder_on(app, on.as_deref(), folder);
-                    format!("the thread “{title}”, in {folder}, which the daemon no longer has ({why})")
-                }
-            },
-            Whose::Unstarted { on, folder, agent, .. } => {
-                let place = self.place_of(app, on.as_deref(), folder, agent.as_deref());
-                format!("a new thread in {place}, which was not started")
-            }
-        }
-    }
-
-    /// `on` names the machine where it is not this one.
-    fn place_of(&self, app: &App, on: Option<&str>, folder: &str, agent: Option<&str>) -> String {
-        let folder = self.folder_on(app, on, folder);
-        match agent {
-            Some(agent) => format!("{folder}, on {}", one_line(app, agent)),
-            None => folder,
-        }
-    }
-
-    fn folder_on(&self, app: &App, on: Option<&str>, folder: &str) -> String {
-        let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
-        match on {
-            Some(name) => format!("{folder} on {}", one_line(app, name)),
-            None => folder,
-        }
-    }
 }
 
 impl Feature for MessageBox {
@@ -526,8 +467,7 @@ impl Feature for MessageBox {
         // What it holds is not sent, put back, or added to while it is out of sight.
         let seen = self.given_rows.get();
         match command {
-            Command::Kept
-            | Command::Queue
+            Command::Queue
             | Command::SendNow
             | Command::EditQueued
             | Command::SendInBackground
@@ -539,7 +479,6 @@ impl Feature for MessageBox {
             {
                 false
             }
-            Command::Kept => model.unsent().kept_count() > 0,
             Command::Queue => takes() && !editing(),
             Command::SendNow | Command::EditQueued => takes(),
             Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
@@ -555,12 +494,6 @@ impl Feature for MessageBox {
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         let shown = cx.model().shown();
         match command {
-            Command::Kept => {
-                let page = cx.model().page();
-                let Some(whose) = cx.daemons().bring_back_kept(page) else { return };
-                self.show_draft(cx);
-                cx.note(format!("In the box: what you had typed for {}.", self.whose(app, &whose)));
-            }
             Command::Queue => self.send(SendMode::Queued, cx),
             Command::SendAndNew | Command::SendInBackground => self.send(SendMode::ThenNew, cx),
             Command::SendNow => {

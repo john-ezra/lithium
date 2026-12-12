@@ -5,7 +5,6 @@
 //! to read it.
 
 use lithium_protocol::ThreadId;
-use serde::{Deserialize, Serialize};
 
 const ENVELOPE: &str = "lithium_context";
 
@@ -23,7 +22,7 @@ pub enum MessageContext {
     Thread(ThreadReference),
 }
 
-/// The comments among them, which alone a draft keeps.
+/// The comments among the attached contexts.
 pub fn of(contexts: &[MessageContext]) -> Vec<Comment> {
     contexts.iter().filter_map(MessageContext::comment).collect()
 }
@@ -85,15 +84,14 @@ impl MessageContext {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Old,
     New,
 }
 
 /// A line as its side of the change numbers it: a removed line by the old file, any other by the new.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
     pub side: Side,
     pub number: u64,
@@ -137,27 +135,13 @@ impl QuotedLine {
 }
 
 /// The places of a comment's first and last line among the file's changed and unchanged lines, counted from 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-// As a pair, the form the drafts kept on disk hold it in.
-#[serde(from = "(u64, u64)", into = "(u64, u64)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rows {
     pub first: u64,
     pub last: u64,
 }
 
-impl From<(u64, u64)> for Rows {
-    fn from((first, last): (u64, u64)) -> Self {
-        Self { first, last }
-    }
-}
-
-impl From<Rows> for (u64, u64) {
-    fn from(rows: Rows) -> Self {
-        (rows.first, rows.last)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comment {
     pub path: String,
     /// What the changes were of, as the pane named them.
