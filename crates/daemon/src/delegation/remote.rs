@@ -9,9 +9,9 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, Options, OrganizeAction, Project,
-    ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, ModelList, OrganizeAction, Project, ProjectId,
+    ProjectRepository, RequestId, SendId, StreamNumbers, Streamed, Subscription, Task, TaskStatus, Thread as Snapshot,
+    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::io;
 use std::sync::Arc;
@@ -295,18 +295,10 @@ pub(crate) async fn delegate(
         }
         (None, None) => matching(daemon, &parent, &mut far, &machine, &projects).await?,
     };
-    // The parent's options go with its model, which they were chosen for.
-    let (model, options) = match asked.model {
-        Some(id) => (Some(id), Options::new()),
-        None if agent == parent_agent => (held.model, held.options),
-        None => (None, Options::new()),
-    };
-    let selection = choosing.contains(&agent).then_some(Selection { model, mode, plan, options });
+    let selection =
+        super::inherited_selection(&parent_agent, held, &agent, asked.model, mode, plan, choosing.contains(&agent));
     let title = title(asked.title.as_deref(), &asked.task);
-    let prompt = match asked.role.as_deref() {
-        None | Some("general") => asked.task,
-        Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
-    };
+    let prompt = super::role_prompt(asked.role.as_deref(), asked.task);
 
     let unsent = |why: String| Refusal::new("internal_error", format!("Lithium could not start the task: {why}"));
     let (start, message) = (SendId::new().map_err(|error| unsent(error.to_string()))?, SendId::new());
@@ -356,20 +348,8 @@ pub(crate) async fn delegate(
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;
 
-    let begun = parent.tasks().start(asked.request.as_deref(), |task, after| Task {
-        id: task,
-        child: id,
-        machine: Some(machine.clone()),
-        title,
-        agent,
-        selection,
-        request: asked.request.clone(),
-        after,
-        ended: None,
-        delivered: None,
-        native: None,
-        progress: None,
-        started: None,
+    let begun = parent.tasks().start(asked.request.as_deref(), |task, after| {
+        super::pending_task(task, id, Some(machine.clone()), title, agent, selection, asked.request.clone(), after)
     });
     let task = match begun {
         Ok(TaskStart::New(task)) => task,

@@ -170,13 +170,54 @@ pub(crate) struct Memory {
 }
 
 #[derive(Default)]
+pub(super) struct Backoff(Option<(u64, u64)>);
+
+impl Backoff {
+    pub(super) fn waiting(&self, now: u64) -> bool {
+        self.0.is_some_and(|(retry_at, _)| retry_at > now)
+    }
+
+    /// An ask runs at once; a failure after it still backs off from the last wait, not from the start.
+    pub(super) fn poke(&mut self, now: u64) {
+        self.0 = self.0.map(|(_, wait)| (now, wait));
+    }
+
+    pub(super) fn record_failure(&mut self, now: u64, initial: u64, max: u64) {
+        let wait = self.0.map_or(initial, |(_, wait)| (wait * 2).min(max));
+        self.0 = Some((now + wait, wait));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+pub(super) async fn run_bounded<T, F>(futures: impl IntoIterator<Item = F>) -> Vec<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    let mut set = JoinSet::new();
+    let mut results = Vec::new();
+    for fut in futures {
+        if set.len() == READS_AT_ONCE {
+            results.extend(set.join_next().await.and_then(Result::ok));
+        }
+        set.spawn(fut);
+    }
+    while let Some(ended) = set.join_next().await {
+        results.extend(ended.ok());
+    }
+    results
+}
+
+#[derive(Default)]
 struct SyncedPullRequest {
     requested: bool,
     read_at: Option<u64>,
     /// Whether GitHub has no such pull request, or nothing here can read one.
     unreadable: bool,
-    /// When the next read may be made, and how long the wait for it was.
-    failed: Option<(u64, u64)>,
+    failed: Backoff,
     updated_at: Option<u64>,
     closed_at: Option<u64>,
 }
@@ -238,25 +279,18 @@ async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, SyncedPullRequest
     for key in wanted.into_iter().filter(|key| groups.contains_key(key)) {
         let kept = memory.entry(key).or_default();
         kept.requested = true;
-        // An ask reads at once; a failure after it waits longer than the last, not from the start.
-        kept.failed = kept.failed.map(|(_, wait)| (now, wait));
+        kept.failed.poke(now);
     }
 
-    let mut reads = JoinSet::new();
-    let mut read: Vec<(Key, Result<Summary, String>)> = Vec::new();
-    for (key, group) in &groups {
-        let kept = memory.entry(key.clone()).or_default();
-        if !(scope == Scope::All || kept.requested) || !due(kept, group, now) {
-            continue;
-        }
-        if reads.len() == READS_AT_ONCE {
-            read.extend(reads.join_next().await.and_then(Result::ok));
-        }
-        reads.spawn(summarised(daemon.git().clone(), group.folder.clone(), group.target.clone(), key.clone()));
-    }
-    while let Some(ended) = reads.join_next().await {
-        read.extend(ended.ok());
-    }
+    let tasks: Vec<_> = groups
+        .iter()
+        .filter(|(key, group)| {
+            let kept = memory.entry((*key).clone()).or_default();
+            (scope == Scope::All || kept.requested) && due(kept, group, now)
+        })
+        .map(|(key, group)| summarised(daemon.git().clone(), group.folder.clone(), group.target.clone(), key.clone()))
+        .collect();
+    let read = run_bounded(tasks).await;
     for (key, found) in read {
         let (Some(kept), Some(group)) = (memory.get_mut(&key), groups.get(&key)) else { continue };
         match found {
@@ -274,8 +308,7 @@ async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, SyncedPullRequest
                 if unreadable(&why) {
                     (kept.unreadable, kept.read_at, kept.requested) = (true, Some(now), false);
                 }
-                let wait = kept.failed.map_or(FAILED_MS, |(_, wait)| (wait * 2).min(SLOW_MS));
-                kept.failed = Some((now + wait, wait));
+                kept.failed.record_failure(now, FAILED_MS, SLOW_MS);
             }
         }
     }
@@ -286,7 +319,7 @@ async fn summarised(git: Git, folder: PathBuf, target: Target, key: Key) -> (Key
 }
 
 fn due(kept: &SyncedPullRequest, group: &Group, now: u64) -> bool {
-    if kept.failed.is_some_and(|(retry_at, _)| retry_at > now) {
+    if kept.failed.waiting(now) {
         return false;
     }
     if kept.requested {

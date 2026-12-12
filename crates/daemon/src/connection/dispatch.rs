@@ -10,7 +10,6 @@ use lithium_protocol::{
     At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, Replies, RequestId, Source, Streamed,
     Subscription,
 };
-use std::io;
 use std::path::Path;
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -18,26 +17,35 @@ use tokio::sync::{mpsc, oneshot};
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request gets a
     /// [`Replying`] that holds its one reply, which [`Connection::take`] sends.
-    pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
+    pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> Replying {
         let daemon = self.daemon;
-        Ok(match message {
+        match message {
             ClientMessage::Start(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Start { agent, folder, worktree, first, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
-                Replying::Start(Starting { reply, streamer, start })
+                Replying::Start(Starting {
+                    reply,
+                    streamer,
+                    start: Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } },
+                })
             }
             ClientMessage::Fork(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } };
-                Replying::Start(Starting { reply, streamer, start })
+                Replying::Start(Starting {
+                    reply,
+                    streamer,
+                    start: Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } },
+                })
             }
             ClientMessage::SideChat(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::SideChat { thread, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } };
-                Replying::Start(Starting { reply, streamer, start })
+                Replying::Start(Starting {
+                    reply,
+                    streamer,
+                    start: Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } },
+                })
             }
             ClientMessage::Delete(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
@@ -66,38 +74,23 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::RenameProject(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::RenameProject { project, title } = asked;
-                Replying::run(reply, async move { listed(projects.rename(project, title).await.map(|at| ((), at))) })
+                run_listed(reply, async move { projects.rename(asked.project, asked.title).await })
             }
             ClientMessage::SetProjectDefaults(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::SetProjectDefaults { project, defaults } = asked;
-                Replying::run(reply, async move {
-                    listed(projects.set_defaults(project, defaults).await.map(|at| ((), at)))
-                })
+                run_listed(reply, async move { projects.set_defaults(asked.project, asked.defaults).await })
             }
             ClientMessage::SetProjectActions(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::SetProjectActions { project, actions } = asked;
-                Replying::run(
-                    reply,
-                    async move { listed(projects.set_actions(project, actions).await.map(|at| ((), at))) },
-                )
+                run_listed(reply, async move { projects.set_actions(asked.project, asked.actions).await })
             }
             ClientMessage::MakeProjectHome(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                let request::MakeProjectHome { project, carried } = asked;
-                Replying::run(
-                    reply,
-                    async move { listed(projects.make_home(project, carried).await.map(|at| ((), at))) },
-                )
+                run_listed(reply, async move { projects.make_home(asked.project, asked.carried).await })
             }
             ClientMessage::MakeProjectCheckout(asked) => {
                 let (reply, projects) = (asked.replier(request), daemon.projects().clone());
-                Replying::run(
-                    reply,
-                    async move { listed(projects.make_checkout(asked.project).await.map(|at| ((), at))) },
-                )
+                run_listed(reply, async move { projects.make_checkout(asked.project).await })
             }
             ClientMessage::RemoveProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
@@ -170,7 +163,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::Send { thread: id, text, send_id, selection, steer, attachments } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
+                    return Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id))))));
                 };
                 // Kept before the message is sent, since the message refers to them.
                 let kept = crate::attachments::keep(daemon.store(), id, attachments).await;
@@ -199,50 +192,31 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::Now(reply.reply(self.with_thread(thread, |thread| thread.send_now(item, turn))))
             }
             ClientMessage::EditWaiting(asked) => {
-                let reply = asked.replier(request);
-                let request::EditWaiting { thread, item, text } = asked;
-                let edited = self.with_thread(thread, |thread| thread.edit_waiting(item, text));
-                Replying::Now(reply.reply(done_at(edited.and_then(|edited| edited.map_err(Failure::refused)))))
+                self.commit_thread_refused(asked.replier(request), asked.thread, |t| {
+                    t.edit_waiting(asked.item, asked.text)
+                })
             }
             ClientMessage::RemoveWaiting(asked) => {
-                let reply = asked.replier(request);
-                let request::RemoveWaiting { thread, item } = asked;
-                let removed = self.with_thread(thread, |thread| thread.remove_waiting(item));
-                Replying::Now(reply.reply(done_at(removed.and_then(|removed| removed.map_err(Failure::refused)))))
+                self.commit_thread_refused(asked.replier(request), asked.thread, |t| t.remove_waiting(asked.item))
             }
             ClientMessage::Interrupt(asked) => {
-                let reply = asked.replier(request);
-                let request::Interrupt { thread, turn } = asked;
-                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.interrupt_holding(turn)))))
+                self.commit_thread(asked.replier(request), asked.thread, |t| t.interrupt_holding(asked.turn))
             }
             ClientMessage::Stop(asked) => {
-                let reply = asked.replier(request);
-                let stopped = self.with_thread(asked.thread, |thread| crate::delegation::stop(daemon, thread));
-                Replying::Now(reply.reply(done_at(stopped)))
+                self.commit_thread(asked.replier(request), asked.thread, |t| crate::delegation::stop(daemon, t))
             }
-            ClientMessage::Resume(asked) => {
-                let reply = asked.replier(request);
-                Replying::Now(reply.reply(done_at(self.with_thread(asked.thread, |thread| thread.resume()))))
-            }
+            ClientMessage::Resume(asked) => self.commit_thread(asked.replier(request), asked.thread, |t| t.resume()),
             ClientMessage::Answer(asked) => {
-                let reply = asked.replier(request);
-                let request::Answer { thread, item, answer } = asked;
-                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.answer(item, answer)))))
+                self.commit_thread(asked.replier(request), asked.thread, |t| t.answer(asked.item, asked.answer))
             }
-            ClientMessage::Reply(asked) => {
-                let reply = asked.replier(request);
-                let request::Reply { thread, item, first, replies } = asked;
-                let replied = self.with_thread(thread, |thread| thread.reply(item, first, replies));
-                Replying::Now(reply.reply(done_at(replied)))
-            }
+            ClientMessage::Reply(asked) => self.commit_thread(asked.replier(request), asked.thread, |t| {
+                t.reply(asked.item, asked.first, asked.replies)
+            }),
             ClientMessage::Seen(asked) => {
-                let reply = asked.replier(request);
-                let request::Seen { thread, turn } = asked;
-                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.seen(turn)))))
+                self.commit_thread(asked.replier(request), asked.thread, |t| t.seen(asked.turn))
             }
             ClientMessage::MarkUnread(asked) => {
-                let reply = asked.replier(request);
-                Replying::Now(reply.reply(done_at(self.with_thread(asked.thread, |thread| thread.mark_unread()))))
+                self.commit_thread(asked.replier(request), asked.thread, |t| t.mark_unread())
             }
             ClientMessage::Look(asked) => {
                 let reply = asked.replier(request);
@@ -341,7 +315,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::PullRequest { thread: id, host, repository, number } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
+                    return Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id))))));
                 };
                 let read = pull_requests::detail(daemon.clone(), thread.folder(), host, repository, number);
                 Replying::read(reply, async move { done(read.await.map_err(Failure::failed)) })
@@ -350,7 +324,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::PullRequestDiff { thread: id, host, repository, number, page } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id)))));
                 };
                 let git = daemon.git().clone();
                 let read = pull_requests::changes(git, thread.folder(), host, repository, number, page);
@@ -363,7 +337,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::File { thread: id, path } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id)))));
                 };
                 let read = crate::viewer::read(thread.folder(), path, daemon.store().home().userdata());
                 Replying::read(reply, async move { read.await.map_err(Failure::failed) })
@@ -372,7 +346,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::Picture { thread: id, path } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id)))));
                 };
                 let read = crate::viewer::picture(thread.folder(), path, daemon.store().home().userdata());
                 Replying::read(reply, async move { read.await.map_err(Failure::failed) })
@@ -384,7 +358,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 // The earlier one, if still unanswered, is answered as overtaken as its sender goes.
                 self.diffing = Some(overtaking);
                 let Some(served) = daemon.served(id) else {
-                    return Ok(Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id))))));
+                    return Replying::Now(reply.reply(Err(Failure::not_found(no_such_thread(id)))));
                 };
                 let turn = turn.map(|turn| (turn, served.thread.ended_turn(turn)));
                 let diff = served.checkpoints.changes(served.thread.folder(), served.origin.started_at, turn);
@@ -400,7 +374,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let Some(thread) = daemon.thread(asked.thread) else {
                     let unfound = Failure::not_found(no_such_thread(asked.thread));
-                    return Ok(Replying::Now(reply.reply(done(Err(unfound)))));
+                    return Replying::Now(reply.reply(done(Err(unfound))));
                 };
                 Replying::run(reply, crate::naming::title_again(daemon.clone(), thread))
             }
@@ -463,18 +437,37 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let request::PullRequestAct { thread: id, host, repository, number, act } = asked;
                 let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
+                    return Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id))))));
                 };
                 let Some(target) = Target::of(&host, &repository, number) else {
                     let unnamed = Failure::refused(pull_requests::unnamed(&repository));
-                    return Ok(Replying::Now(reply.reply((Err(unnamed), At::default()))));
+                    return Replying::Now(reply.reply((Err(unnamed), At::default())));
                 };
                 let daemon = daemon.clone();
                 Replying::run(reply, async move {
                     done(pull_requests::act(&daemon, &thread, &target, act).await.map_err(Failure::failed))
                 })
             }
-        })
+        }
+    }
+
+    fn commit_thread(
+        &self,
+        reply: lithium_protocol::Replier<(), lithium_protocol::Commits>,
+        id: lithium_protocol::ThreadId,
+        act: impl FnOnce(&crate::thread::Thread) -> At,
+    ) -> Replying {
+        Replying::Now(reply.reply(done_at(self.with_thread(id, act))))
+    }
+
+    fn commit_thread_refused(
+        &self,
+        reply: lithium_protocol::Replier<(), lithium_protocol::Commits>,
+        id: lithium_protocol::ThreadId,
+        act: impl FnOnce(&crate::thread::Thread) -> Result<At, String>,
+    ) -> Replying {
+        let outcome = self.with_thread(id, act).and_then(|outcome| outcome.map_err(Failure::refused));
+        Replying::Now(reply.reply(done_at(outcome)))
     }
 
     /// What the thread does with what was asked, or that the daemon has no such thread.
@@ -486,6 +479,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let thread = self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
         Ok(act(&thread))
     }
+}
+
+fn run_listed(
+    reply: lithium_protocol::Replier<(), lithium_protocol::Commits>,
+    run: impl std::future::Future<Output = Result<u64, String>> + Send + 'static,
+) -> Replying {
+    Replying::run(reply, async move { listed(run.await.map(|at| ((), at))) })
 }
 
 /// The outcome of a request that changed what it was asked to, or nothing.

@@ -62,8 +62,26 @@ fn pattern() -> snow::params::NoiseParams {
     PAIRING_PATTERN.parse().expect("the pairing pattern parses")
 }
 
-fn prologue(first: u8) -> Vec<u8> {
-    [PROLOGUE.as_bytes(), &[first]].concat()
+fn build_handshake(
+    pattern: &str,
+    first: u8,
+    own: &PrivateKey,
+    psk: Option<&[u8; 32]>,
+    target: Option<&PublicKey>,
+    initiator: bool,
+) -> io::Result<snow::HandshakeState> {
+    let prologue = [PROLOGUE.as_bytes(), &[first]].concat();
+    let mut builder = snow::Builder::new(pattern.parse().expect("the Noise pattern parses"))
+        .local_private_key(&own.0)
+        .and_then(|builder| builder.prologue(&prologue))
+        .map_err(failed)?;
+    if let Some(psk) = psk {
+        builder = builder.psk(0, psk).map_err(failed)?;
+    }
+    if let Some(target) = target {
+        builder = builder.remote_public_key(&target.0).map_err(failed)?;
+    }
+    if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(failed)
 }
 
 pub(super) fn handshake(
@@ -72,13 +90,7 @@ pub(super) fn handshake(
     psk: &[u8; 32],
     initiator: bool,
 ) -> io::Result<snow::HandshakeState> {
-    let prologue = prologue(first);
-    let builder = snow::Builder::new(pattern())
-        .local_private_key(&own.0)
-        .and_then(|builder| builder.prologue(&prologue))
-        .and_then(|builder| builder.psk(0, psk))
-        .map_err(failed)?;
-    if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(failed)
+    build_handshake(PAIRING_PATTERN, first, own, Some(psk), None, initiator)
 }
 
 /// With a `target`, this side is the caller; with none, the one called.
@@ -87,24 +99,11 @@ pub(super) fn known_handshake(
     own: &PrivateKey,
     target: Option<&PublicKey>,
 ) -> io::Result<snow::HandshakeState> {
-    let prologue = prologue(first);
-    let builder = snow::Builder::new(KNOWN_PATTERN.parse().expect("the link pattern parses"))
-        .local_private_key(&own.0)
-        .and_then(|builder| builder.prologue(&prologue));
-    match target {
-        Some(target) => builder.and_then(|builder| builder.remote_public_key(&target.0)?.build_initiator()),
-        None => builder.and_then(snow::Builder::build_responder),
-    }
-    .map_err(failed)
+    build_handshake(KNOWN_PATTERN, first, own, None, target, target.is_some())
 }
 
 pub(super) fn tailnet_handshake(own: &PrivateKey, initiator: bool) -> io::Result<snow::HandshakeState> {
-    let prologue = prologue(TAILNET_PAIRING);
-    let builder = snow::Builder::new(TAILNET_PATTERN.parse().expect("the pattern of a pairing over Tailscale parses"))
-        .local_private_key(&own.0)
-        .and_then(|builder| builder.prologue(&prologue))
-        .map_err(failed)?;
-    if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(failed)
+    build_handshake(TAILNET_PATTERN, TAILNET_PAIRING, own, None, None, initiator)
 }
 
 pub(super) fn remote(handshake: &snow::HandshakeState) -> io::Result<PublicKey> {

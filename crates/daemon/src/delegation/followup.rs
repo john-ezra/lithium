@@ -4,7 +4,7 @@
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, At, Selection, Task, ThreadId};
+use lithium_protocol::{Action, At, Selection, ThreadId};
 use std::sync::Arc;
 
 /// A message the thread took.
@@ -54,21 +54,9 @@ fn task_of(
     }
     let (agent, _) = thread.runs_on();
     let selection = thread.selection().map(|held| selection.unwrap_or(held));
-    let begun = parent.tasks().start(None, |id, after| Task {
-        id,
-        child: thread.id(),
-        machine: None,
-        title: from.title,
-        agent,
-        selection,
-        request: None,
-        after,
-        ended: None,
-        delivered: None,
-        native: None,
-        progress: None,
-        started: None,
-    });
+    let begun = parent
+        .tasks()
+        .start(None, |id, after| super::pending_task(id, thread.id(), None, from.title, agent, selection, None, after));
     let task = match begun {
         Ok(TaskStart::New(task) | TaskStart::Again(task)) => task,
         Err(_) => {

@@ -1,6 +1,6 @@
 use super::protocol::ModelEntry;
-use crate::agent::effort_label;
-use lithium_protocol::{ModelOption, OptionValue};
+use crate::agent::{effort_label, option_value};
+use lithium_protocol::ModelOption;
 
 /// A selection names the options by these ids.
 pub(super) const EFFORT: &str = "reasoningEffort";
@@ -10,17 +10,11 @@ pub(super) const SERVICE_TIER: &str = "serviceTier";
 const STANDARD: &str = "default";
 
 pub(super) fn model_options(entry: &ModelEntry) -> Vec<ModelOption> {
-    let value = |id: &str, label: &str, description: &str, default: bool| OptionValue {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        description: description.to_owned(),
-        default,
-    };
     let mut options = Vec::new();
     let efforts: Vec<_> = (entry.supported_reasoning_efforts.iter())
         .map(|offered| {
             let effort = offered.reasoning_effort.as_str();
-            value(effort, effort_label(effort), "", effort == entry.default_reasoning_effort)
+            option_value(effort, effort_label(effort), "", effort == entry.default_reasoning_effort)
         })
         .collect();
     if !efforts.is_empty() {
@@ -36,8 +30,8 @@ pub(super) fn model_options(entry: &ModelEntry) -> Vec<ModelOption> {
     if !tiers.is_empty() {
         let default = entry.default_service_tier.as_deref().filter(|tier| tiers.iter().any(|(id, ..)| id == tier));
         let default = default.unwrap_or(STANDARD);
-        let standard = value(STANDARD, "Standard", "", default == STANDARD);
-        let others = tiers.iter().map(|&(id, name, description)| value(id, name, description, id == default));
+        let standard = option_value(STANDARD, "Standard", "", default == STANDARD);
+        let others = tiers.iter().map(|&(id, name, description)| option_value(id, name, description, id == default));
         let values = [standard].into_iter().chain(others).collect();
         options.push(ModelOption { id: SERVICE_TIER.to_owned(), label: "Service Tier".to_owned(), values });
     }

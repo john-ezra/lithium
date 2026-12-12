@@ -1,5 +1,5 @@
 use crate::agent::{Agent, FromUser, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
-use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
+use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,12 +22,7 @@ impl TestAgent {
     pub fn lister() -> Lister {
         let model =
             |id: &str| Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() };
-        let value = |id: &str, label: &str, default| OptionValue {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            description: String::new(),
-            default,
-        };
+        let value = |id, label, default| crate::agent::option_value(id, label, "", default);
         let values = vec![value("default", "Default", true), value("low", "Low", false), value("high", "High", false)];
         let effort = ModelOption { id: "effort".to_owned(), label: "Reasoning".to_owned(), values };
         Arc::new(move || {

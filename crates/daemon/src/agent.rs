@@ -122,6 +122,24 @@ pub(crate) fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+pub(crate) fn option_value(id: &str, label: &str, description: &str, default: bool) -> lithium_protocol::OptionValue {
+    lithium_protocol::OptionValue {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        description: description.to_owned(),
+        default,
+    }
+}
+
+pub(crate) fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+}
+
+pub(crate) fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|folder| folder.join(name)).find(|path| is_executable(path))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CompactionOutcome {
     /// How many tokens the context held before and after, where the provider says.
@@ -592,6 +610,16 @@ impl Turn {
     async fn kept(&self, media_type: &str, content: Vec<u8>) -> io::Result<Attachment> {
         let (store, thread, media_type) = (self.store.clone(), self.thread(), media_type.to_owned());
         tokio::task::spawn_blocking(move || store.keep(thread, &media_type, content)).await.map_err(io::Error::other)?
+    }
+
+    /// Waits for `waiting`, returning `None` if the user interrupts first. Other user actions are discarded.
+    pub(crate) async fn until_interrupted<T>(&mut self, waiting: impl Future<Output = T>) -> Option<T> {
+        let interrupted = async { while self.from_user().await != FromUser::Interrupt {} };
+        tokio::select! {
+            biased;
+            () = interrupted => None,
+            done = waiting => Some(done),
+        }
     }
 
     /// Clients never see it; when the daemon next loads the thread, it hands the last value kept to the agent's

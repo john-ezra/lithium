@@ -444,13 +444,8 @@ impl Connection {
         let (id, line) = self.calls.call(method, params);
         let owed = self.adapter.ask(&line);
         loop {
-            let awaited = tokio::select! {
-                awaited = self.adapter.awaiting(Some(&owed)) => awaited,
-                action = turn.from_user() => match action {
-                    FromUser::Interrupt => return Err(CallFailure::Interrupted),
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
-                },
-            };
+            let awaited =
+                turn.until_interrupted(self.adapter.awaiting(Some(&owed))).await.ok_or(CallFailure::Interrupted)?;
             let line = match awaited {
                 LineWait::Line(line) => line,
                 LineWait::Ended => return Err(CallFailure::Stopped),
@@ -566,18 +561,9 @@ impl Connection {
         let prompt = PromptRequest::new(self.session.clone(), blocks);
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
-        loop {
-            let written = tokio::select! {
-                written = self.adapter.write_out() => written,
-                action = turn.from_user() => match action {
-                    FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
-                    // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on. Nor
-                    // has it taken up the message, so no message is sent into it.
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
-                },
-            };
-            return Ok(written.ok().map(|()| id));
-        }
+        let written =
+            turn.until_interrupted(self.adapter.write_out()).await.ok_or_else(|| TurnFailed(INTERRUPTED.to_owned()))?;
+        Ok(written.ok().map(|()| id))
     }
 }
 
@@ -644,38 +630,40 @@ impl AntigravityAgent {
     /// session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64), TurnFailed> {
         let selection = turn.selection();
-        if let Some(mut connection) = self.connection.take() {
+        for fresh in [false, true] {
+            let mut connection = match fresh {
+                false => match self.connection.take() {
+                    Some(connection) => connection,
+                    None => continue,
+                },
+                true => self.connect(turn).await?,
+            };
             match connection.choose(&selection, turn).await {
-                Ok(()) => {
-                    if let Err(failed) = turn.handing_over() {
-                        self.connection = Some(connection);
-                        return Err(failed);
-                    }
-                    if let Some(prompt) = connection.prompt(text, turn).await? {
-                        return Ok((connection, prompt));
-                    }
-                }
-                Err(CallFailure::Stopped) => {}
+                Ok(()) => {}
+                Err(CallFailure::Stopped) if !fresh => continue,
                 Err(unanswered) => {
                     // One that did not answer in time is let go.
                     let late = matches!(unanswered, CallFailure::Late);
                     let failed = Self::unanswered(&mut connection, unanswered, UNCHOSEN).await;
-                    if !late {
+                    if !fresh && !late {
                         self.connection = Some(connection);
                     }
                     return Err(failed);
                 }
             }
+            if let Err(failed) = turn.handing_over() {
+                if !fresh {
+                    self.connection = Some(connection);
+                }
+                return Err(failed);
+            }
+            match connection.prompt(text, turn).await? {
+                Some(prompt) => return Ok((connection, prompt)),
+                None if !fresh => {}
+                None => return Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
+            }
         }
-        let mut connection = self.connect(turn).await?;
-        if let Err(unanswered) = connection.choose(&selection, turn).await {
-            return Err(Self::unanswered(&mut connection, unanswered, UNCHOSEN).await);
-        }
-        turn.handing_over()?;
-        match connection.prompt(text, turn).await? {
-            Some(prompt) => Ok((connection, prompt)),
-            None => Err(TurnFailed(connection.adapter.stopped(Some(NOT_SENT.to_owned())).await)),
-        }
+        unreachable!("both attempts return")
     }
 
     async fn connect(&mut self, turn: &mut Turn) -> Result<Connection, TurnFailed> {

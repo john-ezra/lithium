@@ -457,12 +457,8 @@ impl Machines {
     /// A machine that proves no code is sent nothing.
     async fn paired(&self, mut stream: TcpStream) -> io::Result<()> {
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
-        let Some((psk, mut handshake)) = self.opened(&first)? else { return Ok(()) };
-        write_handshake(&mut stream, &mut handshake).await?;
-        let third = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
-        read_handshake(&mut handshake, &third)?;
-        let caller = remote(&handshake)?;
-        let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
+        let Some((psk, handshake)) = self.opened(&first)? else { return Ok(()) };
+        let (caller, mut transport) = finish_responder(&mut stream, handshake).await?;
         let answer = if self.grant(&psk, caller) { GRANTED } else { REFUSED };
         noise::write_transport(&mut stream, &mut transport, &[answer]).await?;
         stream.shutdown().await
@@ -504,17 +500,41 @@ impl Machines {
     }
 }
 
+async fn finish_responder(
+    stream: &mut TcpStream,
+    mut handshake: snow::HandshakeState,
+) -> io::Result<(PublicKey, snow::TransportState)> {
+    write_handshake(stream, &mut handshake).await?;
+    let third = read_frame(stream, HANDSHAKE_FRAME).await?;
+    read_handshake(&mut handshake, &third)?;
+    let caller = remote(&handshake)?;
+    Ok((caller, handshake.into_transport_mode().map_err(noise::failed)?))
+}
+
 async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<PublicKey, String> {
+    let handshake = noise::handshake(PAIRING, own, psk, true)
+        .map_err(|error| format!("pairing with the daemon at {address} failed: {error}"))?;
+    let closed =
+        format!("the daemon at {address} took no pairing with that code: a code is good once, for five minutes");
+    pair_call(address, PAIRING, own, handshake, closed, |_| Ok(()), None).await
+}
+
+async fn pair_call(
+    address: SocketAddr,
+    tag: u8,
+    own: &PrivateKey,
+    mut handshake: snow::HandshakeState,
+    closed: String,
+    hold: impl FnOnce(&PublicKey) -> Result<(), String>,
+    payload: Option<&[u8]>,
+) -> Result<PublicKey, String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
-    let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
-    stream.write_all(&[PAIRING]).await.map_err(failed)?;
+    stream.write_all(&[tag]).await.map_err(failed)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
     let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-            return Err(format!(
-                "the daemon at {address} took no pairing with that code: a code is good once, for five minutes"
-            ));
+            return Err(closed);
         }
         second => second.map_err(failed)?,
     };
@@ -523,8 +543,12 @@ async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<P
     if target == own.public() {
         return Err(format!("the daemon at {address} is this machine's own"));
     }
+    hold(&target)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
     let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+    if let Some(payload) = payload {
+        noise::write_transport(&mut stream, &mut transport, payload).await.map_err(failed)?;
+    }
     match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
         [GRANTED] => Ok(target),
         [REFUSED] => Err(format!(

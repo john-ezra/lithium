@@ -6,7 +6,6 @@ use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -197,17 +196,10 @@ fn diagnosed(said: &str) -> Option<Unavailable> {
 }
 
 fn program() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path).map(|folder| folder.join("tailscale")).find(|path| executable(path))
-    });
-    on_path.or_else(|| {
+    crate::agent::find_on_path("tailscale").or_else(|| {
         let app = Path::new(MAC_APP);
-        (cfg!(target_os = "macos") && executable(app)).then(|| app.to_owned())
+        (cfg!(target_os = "macos") && crate::agent::is_executable(app)).then(|| app.to_owned())
     })
-}
-
-fn executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
 fn ipv4(addresses: &[IpAddr]) -> Vec<IpAddr> {

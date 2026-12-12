@@ -429,19 +429,8 @@ async fn start(
     };
     let title = delegation::title(Some(&title), &prompt);
     let begun = parent.tasks().start(Some(&call), |id, _| Task {
-        id,
-        child,
-        machine: None,
-        title,
-        agent,
-        selection,
-        request: Some(call.clone()),
-        after,
-        ended: None,
-        delivered: None,
         native: Some(native.clone()),
-        progress: None,
-        started: None,
+        ..delegation::pending_task(id, child, None, title, agent, selection, Some(call.clone()), after)
     });
     let task = match begun {
         Ok(TaskStart::New(task)) => task,

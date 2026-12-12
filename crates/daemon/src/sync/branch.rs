@@ -1,4 +1,4 @@
-use super::{READS_AT_ONCE, Scope};
+use super::{Backoff, Scope, run_bounded};
 use crate::daemon::Daemon;
 use crate::git::Git;
 use crate::git::actions::DEFAULT_BRANCHES;
@@ -9,7 +9,6 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::task::JoinSet;
 
 const NOT_OPEN_MS: u64 = 5 * 60_000;
 
@@ -35,8 +34,7 @@ struct BranchLookup {
     at: Option<u64>,
     /// Some when the last lookup that answered found a pull request, holding whether it is open.
     found: Option<bool>,
-    /// When the next lookup may be made, and how long the wait for it was.
-    failed: Option<(u64, u64)>,
+    failed: Backoff,
 }
 
 struct Member {
@@ -83,12 +81,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     for (branch, group) in &groups {
         let looked = memory.0.entry(branch.clone()).or_default();
         if group.asked {
-            // An ask looks at once; a failure after it waits longer than the last, not from the start.
-            looked.failed = looked.failed.map(|(_, wait)| (now, wait));
+            looked.failed.poke(now);
             chosen.push(branch);
             continue;
         }
-        if scope != Scope::All || looked.failed.is_some_and(|(retry_at, _)| retry_at > now) {
+        if scope != Scope::All || looked.failed.waiting(now) {
             continue;
         }
         let kept = group.members.iter().any(|member| member.kept.is_some());
@@ -108,34 +105,29 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     bare.sort();
     chosen.extend(bare.into_iter().take(BARE_AT_ONCE).map(|(_, _, branch)| branch));
 
-    let mut lookups = JoinSet::new();
-    let mut looked_up: Vec<(Branch, Result<Option<OfBranch>, String>)> = Vec::new();
-    for branch in chosen {
-        // Before the lookup, so that one that keeps failing holds no place in every look.
-        memory.0.entry(branch.clone()).or_default().at = Some(now);
-        if lookups.len() == READS_AT_ONCE {
-            looked_up.extend(lookups.join_next().await.and_then(Result::ok));
-        }
-        let (git, branch) = (daemon.git().clone(), branch.clone());
-        lookups.spawn(async move {
-            let found = pull_request_of(&git, &branch.0, &branch.1).await;
-            (branch, found)
-        });
-    }
-    while let Some(ended) = lookups.join_next().await {
-        looked_up.extend(ended.ok());
-    }
+    let tasks: Vec<_> = chosen
+        .into_iter()
+        .map(|branch| {
+            // Before the lookup, so that one that keeps failing holds no place in every look.
+            memory.0.entry(branch.clone()).or_default().at = Some(now);
+            let (git, branch) = (daemon.git().clone(), branch.clone());
+            async move {
+                let found = pull_request_of(&git, &branch.0, &branch.1).await;
+                (branch, found)
+            }
+        })
+        .collect();
+    let looked_up = run_bounded(tasks).await;
     for (branch, found) in looked_up {
         let (Some(looked), Some(group)) = (memory.0.get_mut(&branch), groups.get(&branch)) else { continue };
         let found = match found {
             Ok(found) => found,
             Err(_) => {
-                let wait = looked.failed.map_or(FAILED_MS, |(_, wait)| (wait * 2).min(FAILED_MAX_MS));
-                looked.failed = Some((now + wait, wait));
+                looked.failed.record_failure(now, FAILED_MS, FAILED_MAX_MS);
                 continue;
             }
         };
-        looked.failed = None;
+        looked.failed.clear();
         looked.found = found.as_ref().map(|found| found.state == PullRequestState::Open);
         if let Some(found) = &found {
             daemon.syncing().looked_up(&found.url, found.state, found.is_draft);

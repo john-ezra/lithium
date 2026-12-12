@@ -76,47 +76,80 @@ pub(crate) async fn delegate(
     let mode = asked.mode.unwrap_or(held.mode);
     let plan = asked.plan.unwrap_or(held.plan);
     within(&held, mode, plan)?;
-    // The parent's options go with its model, which they were chosen for.
-    let (model, options) = match asked.model {
-        Some(id) => (Some(id), Options::new()),
-        None if agent == parent_agent => (held.model, held.options),
-        None => (None, Options::new()),
-    };
-    let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
+    let selection =
+        inherited_selection(&parent_agent, held, &agent, asked.model, mode, plan, daemon.agents().chooses(&agent));
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
     let begun = parent
         .tasks()
-        .start(asked.request.as_deref(), |id, after| Task {
-            id,
-            child,
-            machine: None,
-            title,
-            agent,
-            selection,
-            request: asked.request.clone(),
-            after,
-            ended: None,
-            delivered: None,
-            native: None,
-            progress: None,
-            started: None,
+        .start(asked.request.as_deref(), |id, after| {
+            pending_task(id, child, None, title, agent, selection, asked.request.clone(), after)
         })
         .map_err(not_kept)?;
     let task = match begun {
         TaskStart::Again(task) => return Ok(task),
         TaskStart::New(task) => task,
     };
-    let prompt = match asked.role.as_deref() {
-        None | Some("general") => asked.task,
-        Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
-    };
+    let prompt = role_prompt(asked.role.as_deref(), asked.task);
     let worktree = asked.worktree.then(NewWorktree::default);
     // The daemon's, so that the child starts, or its task ends, whether or not the call is still waiting for it.
     let launching = tokio::spawn(launch(daemon.clone(), parent.clone(), task.clone(), worktree, prompt));
     let _ = launching.await;
     Ok(parent.tasks().get(task.id).unwrap_or(task))
+}
+
+pub(crate) fn inherited_selection(
+    parent_agent: &str,
+    held: Selection,
+    agent: &str,
+    asked_model: Option<String>,
+    mode: RuntimeMode,
+    plan: bool,
+    chooses: bool,
+) -> Option<Selection> {
+    // The parent's options go with its model, which they were chosen for.
+    let (model, options) = match asked_model {
+        Some(id) => (Some(id), Options::new()),
+        None if agent == parent_agent => (held.model, held.options),
+        None => (None, Options::new()),
+    };
+    chooses.then_some(Selection { model, mode, plan, options })
+}
+
+pub(crate) fn role_prompt(role: Option<&str>, task: String) -> String {
+    match role {
+        None | Some("general") => task,
+        Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{task}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pending_task(
+    id: u32,
+    child: ThreadId,
+    machine: Option<String>,
+    title: String,
+    agent: String,
+    selection: Option<Selection>,
+    request: Option<String>,
+    after: Option<lithium_protocol::ItemId>,
+) -> Task {
+    Task {
+        id,
+        child,
+        machine,
+        title,
+        agent,
+        selection,
+        request,
+        after,
+        ended: None,
+        delivered: None,
+        native: None,
+        progress: None,
+        started: None,
+    }
 }
 
 async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {

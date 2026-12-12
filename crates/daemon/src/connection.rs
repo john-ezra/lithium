@@ -175,7 +175,7 @@ impl<'d, W> Connection<'d, W> {
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     /// The one place a request's reply is sent from, or handed to what sends it once it is ready.
     async fn take(&mut self, request: RequestId, message: ClientMessage) -> io::Result<()> {
-        match self.dispatch(request, message).await? {
+        match self.dispatch(request, message).await {
             Replying::Now(replied) => self.writer.send(&DaemonLine::Reply(replied)).await?,
             Replying::Read(reading) => {
                 let outbox = self.outbox.clone();

@@ -1,9 +1,9 @@
 //! A pairing another machine makes is taken on this machine's own Tailscale's word about the connection in hand and
 //! nothing else. Once paired, each link is proven by the keys, and Tailscale is asked nothing more.
 
-use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
+use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake};
 use super::roster::{MemberName, TAKEN};
-use super::{Machines, PAIRED_WITHIN, lock, named};
+use super::{Machines, PAIRED_WITHIN, finish_responder, lock, named, pair_call};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
     GRANTED, HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, REFUSED, TAILNET_PAIRING, TailnetDevice,
@@ -114,11 +114,7 @@ impl Machines {
         let mut handshake = noise::tailnet_handshake(&own, false)?;
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         read_handshake(&mut handshake, &first)?;
-        write_handshake(&mut stream, &mut handshake).await?;
-        let third = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
-        read_handshake(&mut handshake, &third)?;
-        let caller = remote(&handshake)?;
-        let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
+        let (caller, mut transport) = finish_responder(&mut stream, handshake).await?;
         let address = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
             [JOIN] => None,
             [JOIN_AT | ONLY_BACK, high, low] if u16::from_be_bytes([high, low]) != 0 => {
@@ -143,39 +139,16 @@ async fn call(
     back: Option<u16>,
     hold: impl FnOnce(&PublicKey) -> Result<(), String>,
 ) -> Result<PublicKey, String> {
-    let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
-    let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
-    let mut handshake = noise::tailnet_handshake(own, true).map_err(failed)?;
-    stream.write_all(&[TAILNET_PAIRING]).await.map_err(failed)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
-        Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-            return Err(format!(
-                "the daemon at {address} took no pairing over Tailscale: it is set to be reached by code only, its \
-                 Tailscale does not place this machine as a device of its own user, or the daemon there is of a \
-                 Lithium that cannot pair so"
-            ));
-        }
-        second => second.map_err(failed)?,
-    };
-    read_handshake(&mut handshake, &second).map_err(failed)?;
-    let target = remote(&handshake).map_err(failed)?;
-    if target == own.public() {
-        return Err(format!("the daemon at {address} is this machine's own"));
-    }
-    hold(&target)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+    let handshake = noise::tailnet_handshake(own, true)
+        .map_err(|error| format!("pairing with the daemon at {address} failed: {error}"))?;
+    let closed = format!(
+        "the daemon at {address} took no pairing over Tailscale: it is set to be reached by code only, its \
+         Tailscale does not place this machine as a device of its own user, or the daemon there is of a \
+         Lithium that cannot pair so"
+    );
     let asked = match back {
         Some(port) => [&[JOIN_AT][..], &port.to_be_bytes()].concat(),
         None => vec![JOIN],
     };
-    noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(failed)?;
-    match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
-        [GRANTED] => Ok(target),
-        [REFUSED] => Err(format!(
-            "the daemon at {address} refused the pairing: it could not keep this machine as a member of its group"
-        )),
-        _ => Err(failed(io::Error::new(io::ErrorKind::InvalidData, "its answer is not a pairing's"))),
-    }
+    pair_call(address, TAILNET_PAIRING, own, handshake, closed, hold, Some(&asked)).await
 }

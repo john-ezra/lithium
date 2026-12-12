@@ -48,7 +48,7 @@ pub(super) fn compile(model: Option<&str>, options: &Options) -> ResolvedOptions
 }
 
 fn value(id: &str, label: &str, default: bool) -> OptionValue {
-    OptionValue { id: id.to_owned(), label: label.to_owned(), description: String::new(), default }
+    crate::agent::option_value(id, label, "", default)
 }
 
 /// A model listed again with its larger context window becomes that model with the window to choose. `None` if `listed`

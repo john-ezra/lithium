@@ -26,18 +26,26 @@ struct Identity {
     version: u32,
 }
 
-#[derive(Serialize, Deserialize)]
-struct KeyFile {
-    format: String,
+#[derive(Serialize)]
+struct Envelope<'a, T: Serialize> {
+    format: &'a str,
     version: u32,
+    #[serde(flatten)]
+    body: T,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyBody {
     private: String,
 }
 
 #[derive(Serialize, Deserialize)]
-struct GroupFile {
-    format: String,
-    version: u32,
+struct GroupBody {
     members: Vec<StoredMember>,
+}
+
+fn write_file<T: Serialize>(directory: &Path, name: &str, format: &str, version: u32, body: T) -> io::Result<()> {
+    crate::store::replace(&directory.join(name), &encode(&Envelope { format, version, body }))
 }
 
 /// `None` if it is not there; an error if it is of another format or version.
@@ -71,48 +79,38 @@ fn unreadable(name: &str, why: String) -> io::Error {
 }
 
 pub(super) fn read_key(directory: &Path) -> io::Result<Option<PrivateKey>> {
-    let Some(file) = read::<KeyFile>(directory, KEY, "lithium-key")? else { return Ok(None) };
+    let Some(file) = read::<KeyBody>(directory, KEY, "lithium-key")? else { return Ok(None) };
     let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "machines/key holds no key of the right form");
     parse_hex(&file.private).map(|bytes| Some(PrivateKey(bytes))).ok_or_else(unreadable)
 }
 
 pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
-    let file = KeyFile { format: "lithium-key".to_owned(), version: VERSION, private: hex(&key.0) };
-    crate::store::replace(&directory.join(KEY), &encode(&file))
+    write_file(directory, KEY, "lithium-key", VERSION, KeyBody { private: hex(&key.0) })
 }
 
 /// Where none is kept yet, what the lists of an earlier Lithium make of it.
 pub(super) fn read_group(directory: &Path) -> io::Result<Vec<StoredMember>> {
-    match read::<GroupFile>(directory, GROUP, "lithium-group")? {
+    match read::<GroupBody>(directory, GROUP, "lithium-group")? {
         Some(file) => Ok(file.members),
         None => read_before(directory),
     }
 }
 
 pub(super) fn write_group(directory: &Path, members: &[StoredMember]) -> io::Result<()> {
-    let file = GroupFile { format: "lithium-group".to_owned(), version: VERSION, members: members.to_vec() };
-    crate::store::replace(&directory.join(GROUP), &encode(&file))
+    write_file(directory, GROUP, "lithium-group", VERSION, GroupBody { members: members.to_vec() })
 }
 
 /// What a machine keeps of itself: its kind, and how a machine proves itself when it pairs with this one, which is
 /// `None` until it is set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Own {
     pub kind: MachineKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<ReachableBy>,
 }
 
 /// A daemon of a Lithium from before kinds reads version 1 alone, so one put back over this file listens nowhere.
 const REACHABLE_VERSION: u32 = 2;
-
-#[derive(Serialize, Deserialize)]
-struct ReachableFile {
-    format: String,
-    version: u32,
-    kind: MachineKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    by: Option<ReachableBy>,
-}
 
 /// As a Lithium from before kinds kept it, when a machine reached by nobody was what a controller is now.
 #[derive(Deserialize)]
@@ -132,10 +130,7 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
     let Some((version, text)) = read_text(directory, REACHABLE, "lithium-reachable")? else { return Ok(None) };
     let read = |error| unreadable(REACHABLE, format!("is {error}"));
     match version {
-        REACHABLE_VERSION => {
-            let file: ReachableFile = decode(&text).map_err(read)?;
-            Ok(Some(Own { kind: file.kind, by: file.by }))
-        }
+        REACHABLE_VERSION => Ok(Some(decode::<Own>(&text).map_err(read)?)),
         VERSION => Ok(Some(match decode::<ReachableBefore>(&text).map_err(read)?.by {
             ReachedBefore::Nobody => Own { kind: MachineKind::Controller, by: None },
             ReachedBefore::Code => Own { kind: MachineKind::Both, by: Some(ReachableBy::Code) },
@@ -149,9 +144,7 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<Own>> {
 }
 
 pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
-    let format = "lithium-reachable".to_owned();
-    let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by };
-    crate::store::replace(&directory.join(REACHABLE), &encode(&file))
+    write_file(directory, REACHABLE, "lithium-reachable", REACHABLE_VERSION, own)
 }
 
 /// Read only from `reaches.json`, which a Lithium from before the group kept.

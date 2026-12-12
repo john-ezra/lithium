@@ -33,7 +33,6 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -305,26 +304,35 @@ impl Claude {
         Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
     }
 
+    async fn open_one_shot(
+        &self,
+        folder: &Path,
+        configure: impl FnOnce(&mut Value),
+        start_failed: &str,
+    ) -> Result<LiveAdapter, String> {
+        let on = SessionSettings { mode: "default", ..SessionSettings::default() };
+        let mut options = self.agent(folder, Conversation::New).options(&on, None)?;
+        configure(&mut options);
+        let adapter = (self.launch)(None, None).await.map_err(|_| start_failed.to_owned())?;
+        let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
+        kept.adapter.send(&options);
+        Ok(kept)
+    }
+
     pub fn lister(&self) -> Lister {
         let claude = self.clone();
         Arc::new(move || {
             let claude = claude.clone();
             Box::pin(async move {
                 let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-                let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some());
-                let Some(here) = here else {
-                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
+                let start_failed = "Claude's adapter would not start to say which models Claude offers.";
+                let Some(here) = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some()) else {
+                    return unlisted(start_failed);
                 };
-                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-                let options = match claude.agent(&here, Conversation::New).options(&on, None) {
-                    Ok(options) => options,
-                    Err(reason) => return unlisted(&reason),
+                let mut kept = match claude.open_one_shot(&here, |_| {}, start_failed).await {
+                    Ok(kept) => kept,
+                    Err(reason) => return ModelList::Unavailable { reason },
                 };
-                let Ok(adapter) = (claude.launch)(None, None).await else {
-                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
-                };
-                let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
-                kept.adapter.send(&options);
                 let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
                 match kept.call(call).await {
                     Some(CallAnswer::With(listed)) => options::models(listed)
@@ -348,19 +356,23 @@ impl Claude {
 
     async fn limits(&self) -> Option<Vec<Limit>> {
         let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
-        let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        let mut options = self.agent(&here, Conversation::New).options(&on, None).ok()?;
-        options["persistSession"] = json!(false);
-        options["settings"] = json!({"disableAllHooks": true});
-        options["mcpServers"] = json!({});
-        options["strictMcpConfig"] = json!(true);
-        if let Some(environment) = options["env"].as_object_mut() {
-            // Claude Code finds the claude.ai account's tool servers apart from any setting.
-            environment.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), json!("false"));
-        }
-        let adapter = (self.launch)(None, None).await.ok()?;
-        let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
-        kept.adapter.send(&options);
+        let mut kept = self
+            .open_one_shot(
+                &here,
+                |options| {
+                    options["persistSession"] = json!(false);
+                    options["settings"] = json!({"disableAllHooks": true});
+                    options["mcpServers"] = json!({});
+                    options["strictMcpConfig"] = json!(true);
+                    if let Some(environment) = options["env"].as_object_mut() {
+                        // Claude Code finds the claude.ai account's tool servers apart from any setting.
+                        environment.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), json!("false"));
+                    }
+                },
+                "",
+            )
+            .await
+            .ok()?;
         match kept.call(json!({"type": "usage", "fields": usage::fields()})).await? {
             CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
             CallAnswer::Refused => None,
@@ -372,17 +384,11 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
-                let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-                let options = match claude.agent(&folder, Conversation::New).options(&on, None) {
-                    Ok(options) => options,
+                let start_failed = "Claude's adapter would not start to say which commands Claude offers.";
+                let mut kept = match claude.open_one_shot(&folder, |_| {}, start_failed).await {
+                    Ok(kept) => kept,
                     Err(reason) => return CommandList::Unavailable { reason },
                 };
-                let Ok(adapter) = (claude.launch)(None, None).await else {
-                    let reason = "Claude's adapter would not start to say which commands Claude offers.";
-                    return CommandList::Unavailable { reason: reason.to_owned() };
-                };
-                let mut kept = LiveAdapter::new(adapter, SessionSettings::default(), None);
-                kept.adapter.send(&options);
                 let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
                 let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
                 commands::listed(commands, skills)
@@ -424,14 +430,7 @@ impl Claude {
 }
 
 fn find_program(name: &str) -> Option<String> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|folder| folder.join(name))
-        .find(|path| {
-            std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        })?
-        .into_os_string()
-        .into_string()
-        .ok()
+    crate::agent::find_on_path(name)?.into_os_string().into_string().ok()
 }
 
 /// The session's identifier is kept in the thread's record, so that an adapter started again, by this daemon or a later
@@ -621,34 +620,38 @@ impl LiveAdapter {
     }
 
     /// `None` if the adapter did not answer, when it is to be let go.
+    async fn apply_setting(&mut self, call: Value, what: &str) -> Option<bool> {
+        match self.call(call).await {
+            Some(CallAnswer::With(_)) => Some(true),
+            Some(CallAnswer::Refused) => Some(false),
+            None => {
+                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of {what}");
+                None
+            }
+        }
+    }
+
     async fn set_model(&mut self, model: &Option<String>) -> Option<bool> {
         if self.on.model == *model {
             return Some(true);
         }
-        match self.call(json!({"type": "set_model", "model": model, "fields": []})).await {
-            Some(CallAnswer::With(_)) => self.on.model.clone_from(model),
-            Some(CallAnswer::Refused) => return Some(false),
-            None => {
-                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of model");
-                return None;
-            }
+        let applied = self.apply_setting(json!({"type": "set_model", "model": model, "fields": []}), "model").await?;
+        if applied {
+            self.on.model.clone_from(model);
         }
-        Some(true)
+        Some(applied)
     }
 
     async fn set_flags(&mut self, on: &SessionSettings) -> Option<bool> {
         if (&self.on.effort, self.on.fast) == (&on.effort, on.fast) {
             return Some(true);
         }
-        match self.call(json!({"type": "apply_flag_settings", "settings": on.flags(), "fields": []})).await {
-            Some(CallAnswer::With(_)) => (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast),
-            Some(CallAnswer::Refused) => return Some(false),
-            None => {
-                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of its settings");
-                return None;
-            }
+        let call = json!({"type": "apply_flag_settings", "settings": on.flags(), "fields": []});
+        let applied = self.apply_setting(call, "its settings").await?;
+        if applied {
+            (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast);
         }
-        Some(true)
+        Some(applied)
     }
 
     /// `None` if it did not answer or was refused.

@@ -694,37 +694,42 @@ impl CodexAgent {
     /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
     /// Writing the message counts toward the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<Option<Delivered>, TurnFailed> {
-        if let Some(mut server) = self.server.take()
-            && server.adapter.written().await.is_some()
-        {
+        for fresh in [false, true] {
+            let mut server = match fresh {
+                false => {
+                    let Some(mut kept) = self.server.take() else { continue };
+                    if kept.adapter.written().await.is_none() {
+                        continue;
+                    }
+                    kept
+                }
+                true => match self.connect(turn).await? {
+                    Some(server) => server,
+                    None => return Ok(None),
+                },
+            };
             let (started, owed) = match server.start(turn, begin).await {
                 Ok(started) => started,
                 Err(failed) => {
-                    self.server = Some(server);
+                    if !fresh {
+                        self.server = Some(server);
+                    }
                     return Err(failed);
                 }
             };
-            let Some(given) = until_interrupted(turn, server.adapter.give(&owed)).await else {
+            let Some(given) = turn.until_interrupted(server.adapter.give(&owed)).await else {
                 return Ok(None);
             };
             match given {
                 Ok(()) => return Ok(Some(Delivered { server, started, owed })),
                 Err(DeliveryFailure::Late) => return Err(late()),
-                Err(DeliveryFailure::Ended) => {}
+                Err(DeliveryFailure::Ended) if !fresh => {}
+                Err(DeliveryFailure::Ended) => {
+                    return Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await));
+                }
             }
         }
-        let Some(mut server) = self.connect(turn).await? else { return Ok(None) };
-        let (started, owed) = server.start(turn, begin).await?;
-        let Some(given) = until_interrupted(turn, server.adapter.give(&owed)).await else {
-            return Ok(None);
-        };
-        match given {
-            Ok(()) => Ok(Some(Delivered { server, started, owed })),
-            Err(DeliveryFailure::Late) => Err(late()),
-            Err(DeliveryFailure::Ended) => {
-                Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
-            }
-        }
+        unreachable!("both attempts return")
     }
 
     fn opening(&self) -> ConversationStart<'_> {
@@ -737,7 +742,7 @@ impl CodexAgent {
 
     async fn connect(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
         let connecting = self.codex.connect(turn.thread(), &self.folder, self.opening(), self.subagents.clone());
-        let Some(connected) = until_interrupted(turn, connecting).await else {
+        let Some(connected) = turn.until_interrupted(connecting).await else {
             return Ok(None);
         };
         let (server, settings) = connected.map_err(unsent)?;
@@ -765,7 +770,7 @@ impl CodexAgent {
             self.server = Some(server);
             return Err(failed);
         }
-        let Some(changed) = until_interrupted(turn, goal_calls(&mut server, &command)).await else {
+        let Some(changed) = turn.until_interrupted(goal_calls(&mut server, &command)).await else {
             return Ok(());
         };
         let notice = match changed {
@@ -1422,16 +1427,6 @@ enum Whose {
     Subagent,
     Unnamed,
     Another,
-}
-
-/// Other actions from the user are discarded: nothing has been put to the user yet, so none can come.
-async fn until_interrupted<T>(turn: &mut Turn, waiting: impl Future<Output = T>) -> Option<T> {
-    let interrupted = async { while turn.from_user().await != FromUser::Interrupt {} };
-    tokio::select! {
-        biased;
-        () = interrupted => None,
-        done = waiting => Some(done),
-    }
 }
 
 impl Agent for CodexAgent {
