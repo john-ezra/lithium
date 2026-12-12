@@ -477,10 +477,6 @@ impl Dialog for Accounts {
         self.show(app, machine);
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Accounts::key(self, app, key, back) {
             Some(AccountsChoice::Change(change)) => {
@@ -520,14 +516,6 @@ impl Dialog for Accounts {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Accounts::draw(self, app);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

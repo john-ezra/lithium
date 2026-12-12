@@ -237,14 +237,6 @@ impl Dialog for Rewind {
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Rewind::draw(self, app);
     }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
 }
 
 impl Feature for Rewind {

@@ -193,10 +193,6 @@ impl Dialog for ProjectPicker {
         self.show();
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let offered = around.list().pickable(around.on(), around.new_project());
         let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return DialogOutcome::Passed };
@@ -222,14 +218,6 @@ impl Dialog for ProjectPicker {
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         let offered = around.list().pickable(around.on(), around.new_project());
         ProjectPicker::draw(self, app, &offered);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

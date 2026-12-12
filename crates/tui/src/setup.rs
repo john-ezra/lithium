@@ -192,10 +192,6 @@ impl Dialog for SetupPage {
         ("Here, in the setup command", self.named.all())
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if self.passes(key) {
             return DialogOutcome::Passed;
@@ -234,14 +230,6 @@ impl Dialog for SetupPage {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         SetupPage::draw(self, app);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

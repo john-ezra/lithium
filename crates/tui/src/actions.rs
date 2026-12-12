@@ -850,14 +850,6 @@ impl Dialog for Actions {
         true
     }
 
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
-
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.showing = true;
         if let Some(thread) = self.thread {

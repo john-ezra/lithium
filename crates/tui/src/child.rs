@@ -310,14 +310,6 @@ impl CompanionPane for ChildPane {
         drop(conversation);
         ChildPane::draw(self, app, &named, status, model.has_keys(), hints);
     }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
 }
 
 impl Feature for ChildPane {

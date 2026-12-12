@@ -773,14 +773,6 @@ impl CompanionPane for FilePane {
         FilePane::draw(self, app, &title, model.down(model.on()), model.has_keys(), edits, others);
     }
 
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
-
     /// What it was reading is no longer waited on.
     fn released(&mut self, around: &mut PaneSurroundings) {
         if let Some(asked) = self.asked.take() {

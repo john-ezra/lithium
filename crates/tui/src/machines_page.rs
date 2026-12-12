@@ -1335,10 +1335,6 @@ impl Dialog for MachinesPage {
         Dialog::draw(self, app, around);
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let chosen = MachinesPage::key(self, key);
         self.chose(chosen, around)
@@ -1365,14 +1361,6 @@ impl Dialog for MachinesPage {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         MachinesPage::draw(self, app, around.now(), |name| around.disconnected(name));
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 
