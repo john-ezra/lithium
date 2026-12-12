@@ -8,9 +8,6 @@ use super::protocol::{
 use crate::agent::item::{self, TextBlock, image_type};
 use crate::agent::{CompactionOutcome, ItemInput, first_line};
 use lithium_protocol::{Bytes, ContextUsage, ItemKind, Limit, Setting, Settings, Todo, TodoState, UsedPercent, Window};
-use serde::Deserialize;
-use serde::de::IntoDeserializer;
-use serde::de::value::{Error as NotRead, StrDeserializer};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -375,8 +372,8 @@ fn held(id: &str, item: &ThreadItem) -> Vec<item::Step<String>> {
             let returned = blocks.filter_map(|block| match block["type"].as_str()? {
                 "text" => Some(text(block["text"].as_str()?)),
                 "image" => {
-                    let image = from_base64(block["data"].as_str()?).filter(|image| !image.is_empty())?;
-                    Some(attach(block["mimeType"].as_str()?, image))
+                    let image = Bytes::from_base64(block["data"].as_str()?).filter(|image| !image.0.is_empty())?;
+                    Some(attach(block["mimeType"].as_str()?, image.0))
                 }
                 _ => None,
             });
@@ -385,18 +382,12 @@ fn held(id: &str, item: &ThreadItem) -> Vec<item::Step<String>> {
         // Codex names the image alone, having read it.
         ThreadItem::ImageView { path, .. } => vec![item::Step::View { key: id.to_owned(), path: path.into() }],
         ThreadItem::ImageGeneration { result, saved_path, .. } => {
-            let image = result.as_deref().and_then(from_base64);
+            let image = result.as_deref().and_then(Bytes::from_base64).map(|bytes| bytes.0);
             let image = image.and_then(|image| Some(attach(image_type(&image)?, image)));
             image.into_iter().chain(saved_path.as_deref().map(text)).collect()
         }
         _ => Vec::new(),
     }
-}
-
-/// Standard, padded Base64, as the Model Context Protocol and Codex write an image.
-fn from_base64(text: &str) -> Option<Vec<u8>> {
-    let text: StrDeserializer<NotRead> = text.into_deserializer();
-    Bytes::deserialize(text).ok().map(|bytes| bytes.0)
 }
 
 #[cfg(test)]

@@ -116,7 +116,7 @@ impl Translator {
         Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys, held }
     }
 
-    pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
+    pub(crate) fn update(&mut self, params: Option<&RawValue>, config: Option<&mut Configurable>) -> Vec<Step> {
         let mut steps = Vec::new();
         let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
             steps.push(Step::Skipped("an update that is not of the expected shape".to_owned()));
@@ -147,13 +147,23 @@ impl Translator {
                 self.call(call, &mut steps);
             }
             SessionUpdate::Unknown => steps.push(Step::Skipped("an update of a kind Lithium does not know".to_owned())),
+            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                if let (Some(config), Some(mode)) = (config, current_mode_id) {
+                    config.mode = Some(mode);
+                }
+            }
+            SessionUpdate::ConfigOptionUpdate { config_options } => {
+                if let (Some(config), Some(options)) = (config, config_options) {
+                    config.hear_options(options);
+                }
+            }
+            SessionUpdate::AvailableCommandsUpdate { available_commands } => {
+                if let (Some(config), Some(commands)) = (config, available_commands) {
+                    config.commands = Some(offered(commands));
+                }
+            }
             // Each says something of the session that the conversation does not show.
-            SessionUpdate::UserMessageChunk
-            | SessionUpdate::Plan
-            | SessionUpdate::AvailableCommandsUpdate
-            | SessionUpdate::CurrentModeUpdate
-            | SessionUpdate::ConfigOptionUpdate
-            | SessionUpdate::SessionInfoUpdate => {}
+            SessionUpdate::UserMessageChunk | SessionUpdate::Plan | SessionUpdate::SessionInfoUpdate => {}
             SessionUpdate::UsageUpdate { used, size } => {
                 if let Some(used) = used {
                     steps.push(Step::Context(ContextUsage { used, size: size.filter(|size| *size > 0) }));
@@ -345,6 +355,7 @@ impl Translator {
         if params.session_id != self.session {
             return Err("a permission request for another session".to_owned());
         }
+        let own_read = params.tool_call.own_read();
         let call = self.calls.get(&params.tool_call.id);
         let title = params.tool_call.title.filter(|title| !title.trim().is_empty());
         let text = title.or_else(|| call.map(|call| call.title.clone())).unwrap_or_else(|| UNTITLED.to_owned());
@@ -360,9 +371,7 @@ impl Translator {
         let (allow_once, allow_always, reject_once) =
             (option("allow_once"), option("allow_always"), option("reject_once"));
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.shown);
-        let naming = serde_json::from_str::<Naming>(params_text);
         let (call, kind) = (call.map(|call| call.key), params.tool_call.kind);
-        let own_read = naming.is_ok_and(|naming| naming.tool_call.own_read());
         Ok(PermissionPrompt { text, detail, call, kind, own_read, allow_once, allow_always, reject_once })
     }
 
@@ -592,13 +601,13 @@ impl Configurable {
         if params.session_id != session {
             return;
         }
-        match serde_json::from_str::<Configured>(params.update.get()) {
-            Ok(Configured::CurrentModeUpdate { current_mode_id }) => self.mode = Some(current_mode_id),
-            Ok(Configured::ConfigOptionUpdate { config_options }) => self.hear_options(config_options),
-            Ok(Configured::AvailableCommandsUpdate { available_commands }) => {
-                self.commands = Some(offered(available_commands));
+        match serde_json::from_str::<SessionUpdate>(params.update.get()) {
+            Ok(SessionUpdate::CurrentModeUpdate { current_mode_id: Some(mode) }) => self.mode = Some(mode),
+            Ok(SessionUpdate::ConfigOptionUpdate { config_options: Some(options) }) => self.hear_options(options),
+            Ok(SessionUpdate::AvailableCommandsUpdate { available_commands: Some(commands) }) => {
+                self.commands = Some(offered(commands));
             }
-            Ok(Configured::Other) | Err(_) => {}
+            _ => {}
         }
     }
 
@@ -859,19 +868,6 @@ fn offered(available: Each<AvailableCommand>) -> Commands {
     offered
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
-enum Configured {
-    #[serde(rename_all = "camelCase")]
-    CurrentModeUpdate { current_mode_id: String },
-    #[serde(rename_all = "camelCase")]
-    ConfigOptionUpdate { config_options: Each<ConfigOption> },
-    #[serde(rename_all = "camelCase")]
-    AvailableCommandsUpdate { available_commands: Each<AvailableCommand> },
-    #[serde(other)]
-    Other,
-}
-
 /// Runs where a prompt starts with `/` and its name.
 #[derive(Deserialize)]
 struct AvailableCommand {
@@ -915,9 +911,21 @@ enum SessionUpdate {
     ToolCallUpdate(CallUpdate),
     UserMessageChunk,
     Plan,
-    AvailableCommandsUpdate,
-    CurrentModeUpdate,
-    ConfigOptionUpdate,
+    #[serde(rename_all = "camelCase")]
+    AvailableCommandsUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        available_commands: Option<Each<AvailableCommand>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        current_mode_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        config_options: Option<Each<ConfigOption>>,
+    },
     SessionInfoUpdate,
     UsageUpdate {
         #[serde(default, deserialize_with = "lenient")]
@@ -1060,33 +1068,7 @@ struct RequestedCall {
     kind: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Naming {
-    tool_call: NamedCall,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NamedCall {
-    #[serde(default, deserialize_with = "lenient")]
-    title: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    raw_input: Option<CallNames>,
-}
-
-/// The server and tool of a call through Antigravity's `call_mcp_tool`, or the command a call runs.
-#[derive(Deserialize)]
-struct CallNames {
-    #[serde(default, rename = "ServerName", deserialize_with = "lenient")]
-    server: Option<String>,
-    #[serde(default, rename = "ToolName", deserialize_with = "lenient")]
-    tool: Option<String>,
-    #[serde(default, rename = "CommandLine", deserialize_with = "lenient")]
-    command: Option<String>,
-}
-
-impl NamedCall {
+impl RequestedCall {
     /// Of the daemon's tools, by the server and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or
     /// else by a title of `Run mcp_<server>_<tool>` on a call that runs no command.
     fn own_read(&self) -> bool {
@@ -1097,15 +1079,15 @@ impl NamedCall {
             let named = !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             (named && crate::tools::reading().any(|reading| reading == tool)).then_some(tool)
         };
-        let named = self.raw_input.as_ref();
+        let field = |name: &str| {
+            self.raw_input.as_ref()?.texts.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+        };
         if title.starts_with("MCP Tool ") {
             return tool("MCP Tool ").is_some_and(|tool| {
-                named.is_some_and(|named| {
-                    named.server.as_deref() == Some(super::TOOL_SERVER) && named.tool.as_deref() == Some(tool)
-                })
+                field("ServerName") == Some(super::TOOL_SERVER) && field("ToolName") == Some(tool)
             });
         }
-        named.is_none_or(|named| named.command.is_none()) && tool(&format!("Run mcp_{}_", super::TOOL_SERVER)).is_some()
+        field("CommandLine").is_none() && tool(&format!("Run mcp_{}_", super::TOOL_SERVER)).is_some()
     }
 }
 
@@ -1265,7 +1247,7 @@ mod tests {
         let mut translator = Translator::new("s");
         let mut read = |update: &str| {
             let line = format!(r#"{{"sessionId":"s","update":{update}}}"#);
-            let steps = translator.update(Some(&RawValue::from_string(line).unwrap()));
+            let steps = translator.update(Some(&RawValue::from_string(line).unwrap()), None);
             steps.into_iter().filter(|step| matches!(step, Step::Item(item::Step::Input { .. }))).collect::<Vec<_>>()
         };
         let run = r#"{"sessionUpdate":"tool_call","toolCallId":"r","kind":"execute","title":"touch a",
@@ -1295,7 +1277,7 @@ mod tests {
 
     fn read_all(updates: &[Value]) -> Vec<Step> {
         let mut translator = Translator::new("s");
-        updates.iter().flat_map(|value| translator.update(Some(&update(value.clone())))).collect()
+        updates.iter().flat_map(|value| translator.update(Some(&update(value.clone())), None)).collect()
     }
 
     fn chunk(kind: &str, text: &str) -> Value {
@@ -1425,13 +1407,14 @@ mod tests {
         let mut translator = Translator::new("s");
         let other = raw(&json!({"sessionId": "t", "update": chunk("agent_message_chunk", "Hi")}));
 
-        assert_eq!(translator.update(Some(&other)), [Step::Skipped("an update for another session".to_owned())]);
+        assert_eq!(translator.update(Some(&other), None), [Step::Skipped("an update for another session".to_owned())]);
     }
 
     #[test]
     fn a_permission_request_names_its_call_its_input_in_order_and_its_once_options() {
         let mut translator = Translator::new("s");
-        translator.update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "touch a"}))));
+        translator
+            .update(Some(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "touch a"}))), None);
         // Written out, since the fields' order matters, which a JSON object built here would not keep.
         let request = r#"{"sessionId":"s","toolCall":{"toolCallId":"c","title":"touch a","rawInput":{"CommandLine":"touch a","WaitMsBeforeAsync":5000}},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"},7]}"#;
 
@@ -1457,7 +1440,7 @@ mod tests {
         let mut translator = Translator::new("s");
         let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
             "rawInput": {"CommandLine": "rm -rf x"}});
-        translator.update(Some(&update(call)));
+        translator.update(Some(&update(call)), None);
         let only_the_call = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"},
             "options": [{"optionId": "allow", "kind": "allow_once"}]}));
         let its_own =
@@ -1494,9 +1477,11 @@ mod tests {
         let mut translator = Translator::new("s");
         let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run command",
             "rawInput": {"CommandLine": "rm -rf x"}});
-        translator.update(Some(&update(call)));
-        translator
-            .update(Some(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed"}))));
+        translator.update(Some(&update(call)), None);
+        translator.update(
+            Some(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed"}))),
+            None,
+        );
         let request = raw(&json!({"sessionId": "s", "toolCall": {"toolCallId": "c"}, "options": []}));
 
         let asked = translator.permission(Some(&request)).unwrap();
@@ -1527,7 +1512,7 @@ mod tests {
         let mut translator = Translator::new("s");
         let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "ls", "status": "in_progress",
             "content": [{"type": "content", "content": {"type": "text", "text": "so far"}}]});
-        translator.update(Some(&update(call)));
+        translator.update(Some(&update(call)), None);
 
         assert_eq!(
             translator.end(),

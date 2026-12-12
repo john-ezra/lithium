@@ -1,9 +1,9 @@
 //! `agy` counts two groups of models apart, Gemini's and the other makers', each with a five-hour and a weekly bucket.
 //! Each bucket becomes a window in Lithium's own values, never in `agy`'s words, which are its to change.
 
+use crate::agent::reading::Each;
 use lithium_protocol::{Limit, Models, UsedPercent, Window};
 use serde::Deserialize;
-use serde_json::Value;
 use std::num::NonZeroU32;
 
 /// `None` when it tells of none, as when `agy` is not signed in, says it failed, or is older than 1.5.22, which has no
@@ -13,9 +13,14 @@ pub(super) fn limits(printed: &[u8]) -> Option<Vec<Limit>> {
     if printed.status != "SUCCESS" {
         return None;
     }
-    let buckets = printed.command.data.groups.into_iter().flat_map(|group| group.buckets);
-    let windows: Vec<Limit> =
-        buckets.filter_map(|bucket| serde_json::from_value::<Bucket>(bucket).ok()?.limit()).collect();
+    let windows: Vec<Limit> = printed
+        .command
+        .data
+        .groups
+        .into_iter()
+        .flat_map(|group| group.buckets.readable())
+        .filter_map(Bucket::limit)
+        .collect();
     (!windows.is_empty()).then_some(windows)
 }
 
@@ -39,7 +44,7 @@ struct Data {
 struct Group {
     /// Each read by itself, so one Lithium cannot read costs only itself.
     #[serde(default)]
-    buckets: Vec<Value>,
+    buckets: Each<Bucket>,
 }
 
 #[derive(Deserialize)]

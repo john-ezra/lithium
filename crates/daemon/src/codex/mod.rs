@@ -29,15 +29,13 @@ use lithium_protocol::{
 };
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
-    About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
-    AskForApproval, ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS,
-    Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, ItemNotification, METHOD_NOT_FOUND,
-    ModeKind, ModelListParams, ModelListResponse, Notification, NotificationMethod, PROTOCOL_ERRORS, Place,
-    RateLimitsReadParams, RateLimitsResponse, RequestId, RequestMethod, RpcError, SCHEMA_OF, SandboxPolicy,
-    SkillsListParams, SkillsListResponse, ThreadForkParams, ThreadResponse, ThreadResumeParams, ThreadRevertParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    About, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer, AskForApproval,
+    ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, GoalClearResponse, GoalResponse, GoalStatus,
+    Granular, INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeResponse, ItemNotification, METHOD_NOT_FOUND,
+    ModeKind, ModelListResponse, Notification, NotificationMethod, PROTOCOL_ERRORS, Place, RateLimitsResponse,
+    RequestId, RequestMethod, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListResponse, ThreadParams, ThreadResponse,
+    TurnStartParams, TurnStartResponse, Unread, UserInput,
 };
-use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -75,10 +73,7 @@ fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolic
 /// The experimental fields carry the collaboration mode that puts a turn in Plan.
 fn initialize() -> ClientRequest {
     let client_info = ClientInfo { name: "lithium".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
-    ClientRequest::Initialize(InitializeParams {
-        client_info,
-        capabilities: InitializeCapabilities { experimental_api: true },
-    })
+    ClientRequest::Initialize { client_info, capabilities: InitializeCapabilities { experimental_api: true } }
 }
 
 const UNANSWERABLE: &str = "Lithium does not answer this request.";
@@ -181,12 +176,12 @@ impl Codex {
 
     async fn limits(&self) -> Option<Vec<Limit>> {
         let mut adapter = self.asking().await.ok()?;
-        let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
+        let who = ClientRequest::AccountRead { refresh_token: false };
         let signed_in = call::<AccountResponse>(&mut adapter, 1, who, STARTING).await.ok()?;
         if !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
             return None;
         }
-        let read = ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true });
+        let read = ClientRequest::RateLimitsRead { exclude_reset_credit_details: true };
         let limits = call::<RateLimitsResponse>(&mut adapter, 2, read, STARTING).await.ok()?;
         Some(translate::limits(limits.codex()?)).filter(|windows| !windows.is_empty())
     }
@@ -216,7 +211,7 @@ impl Codex {
         };
         let (mut models, mut options, mut cursor, mut default) = (Vec::new(), BTreeMap::new(), None, None);
         for id in 1.. {
-            let page = ClientRequest::ModelList(ModelListParams { cursor });
+            let page = ClientRequest::ModelList { cursor };
             let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page, STARTING).await else {
                 return unlisted("Codex did not say which models it offers.");
             };
@@ -243,8 +238,7 @@ impl Codex {
         Arc::new(move |folder| {
             let (codex, folder) = (codex.clone(), folder.to_string_lossy().into_owned());
             Box::pin(async move {
-                let skills =
-                    ClientRequest::SkillsList(SkillsListParams { cwds: vec![folder.clone()], force_reload: true });
+                let skills = ClientRequest::SkillsList { cwds: vec![folder.clone()], force_reload: true };
                 let listed = match codex.asking().await {
                     Ok(mut adapter) => call::<SkillsListResponse>(&mut adapter, 1, skills, STARTING).await.ok(),
                     Err(_) => None,
@@ -421,9 +415,10 @@ impl Server {
     }
 
     fn steer(&mut self, turn: &str, input: Vec<UserInput>) -> RequestId {
-        let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
+        let req =
+            ClientRequest::TurnSteer { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
         let id = self.next_id();
-        self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
+        self.adapter.send(&protocol::request(id, req));
         RequestId::Number(id)
     }
 
@@ -433,16 +428,17 @@ impl Server {
     }
 
     fn set_goal(&mut self, objective: Option<String>, status: GoalStatus) -> RequestId {
-        let params = ThreadGoalSetParams { thread_id: self.conversation.clone(), objective, status: Some(status) };
+        let req =
+            ClientRequest::ThreadGoalSet { thread_id: self.conversation.clone(), objective, status: Some(status) };
         let id = self.next_id();
-        self.adapter.send(&protocol::request(id, ClientRequest::ThreadGoalSet(params)));
+        self.adapter.send(&protocol::request(id, req));
         RequestId::Number(id)
     }
 
     fn interrupt(&mut self, conversation: String, turn: String) -> RequestId {
-        let params = TurnInterruptParams { thread_id: conversation, turn_id: turn };
         let id = self.next_id();
-        self.adapter.send(&protocol::request(id, ClientRequest::TurnInterrupt(params)));
+        self.adapter
+            .send(&protocol::request(id, ClientRequest::TurnInterrupt { thread_id: conversation, turn_id: turn }));
         RequestId::Number(id)
     }
 
@@ -600,7 +596,7 @@ impl Codex {
         let version = initialized.version().map(str::to_owned);
         adapter.send(&protocol::initialized());
         // Asked first, since Codex sends a message on to OpenAI whether or not anyone is signed in.
-        let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
+        let who = ClientRequest::AccountRead { refresh_token: false };
         let account: AccountResponse =
             call(&mut adapter, 1, who, STARTING).await.map_err(|unanswered| match unanswered {
                 CallFailure::Refused(error) => format!(
@@ -618,18 +614,22 @@ impl Codex {
             return Err(NOBODY_SIGNED_IN.to_owned());
         }
         let (request, doing) = match opening {
-            ConversationStart::Resume(id) => {
-                let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
-                (ClientRequest::ThreadResume(params), "resume this thread's conversation")
-            }
-            ConversationStart::Fork(id, last_turn) => {
-                let last_turn_id = last_turn.map(str::to_owned);
-                let params = ThreadForkParams { thread_id: id.to_owned(), last_turn_id, exclude_turns: true, config };
-                (ClientRequest::ThreadFork(params), "fork the conversation")
-            }
+            ConversationStart::Resume(id) => (
+                ClientRequest::ThreadResume { thread_id: id.to_owned(), exclude_turns: true, config },
+                "resume this thread's conversation",
+            ),
+            ConversationStart::Fork(id, last_turn) => (
+                ClientRequest::ThreadFork {
+                    thread_id: id.to_owned(),
+                    last_turn_id: last_turn.map(str::to_owned),
+                    exclude_turns: true,
+                    config,
+                },
+                "fork the conversation",
+            ),
             ConversationStart::New => {
                 let cwd = folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
-                (ClientRequest::ThreadStart(ThreadStartParams { cwd, config }), "start a conversation")
+                (ClientRequest::ThreadStart { cwd, config }, "start a conversation")
             }
         };
         let loaded: ThreadResponse =
@@ -852,10 +852,9 @@ impl CodexAgent {
                     .0
             }
         };
-        let (id, params) =
-            (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
-        let reverted =
-            call::<IgnoredAny>(&mut server.adapter, id, ClientRequest::ThreadRevert(params), REVERTING).await;
+        let id = server.next_id();
+        let req = ClientRequest::ThreadRevert { thread_id: server.conversation.clone(), before_turn_id: before };
+        let reverted = call::<IgnoredAny>(&mut server.adapter, id, req, REVERTING).await;
         let version = server.version.clone();
         if !matches!(reverted, Err(CallFailure::Stopped(_))) {
             self.server = Some(server);
@@ -906,7 +905,7 @@ fn tell_goal(turn: &mut Turn, goal: Option<&protocol::Goal>) {
 /// The error's `bool` says whether the app-server is still well.
 async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Changed, (bool, TurnFailed)> {
     let thread = |server: &Server| ThreadParams { thread_id: server.conversation.clone() };
-    let set = |server: &Server, objective: Option<String>, status| ThreadGoalSetParams {
+    let set = |server: &Server, objective: Option<String>, status| ClientRequest::ThreadGoalSet {
         thread_id: server.conversation.clone(),
         objective,
         status: Some(status),
@@ -929,8 +928,7 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
         }
         GoalCommand::Pause | GoalCommand::Resume if server.goal.is_none() => said,
         GoalCommand::Pause => {
-            let pause = ClientRequest::ThreadGoalSet(set(server, None, GoalStatus::Paused));
-            let paused: GoalResponse = server.call(pause).await.map_err(failed)?;
+            let paused: GoalResponse = server.call(set(server, None, GoalStatus::Paused)).await.map_err(failed)?;
             server.goal = paused.goal;
             done
         }
@@ -941,7 +939,7 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
                 server.call::<GoalClearResponse>(clear).await.map_err(failed)?;
             }
             // Paused until the turn starts, so that Codex starts none of its own first.
-            let request = ClientRequest::ThreadGoalSet(set(server, Some(objective.clone()), GoalStatus::Paused));
+            let request = set(server, Some(objective.clone()), GoalStatus::Paused);
             let set: GoalResponse = server.call(request).await.map_err(failed)?;
             server.goal = set.goal;
             Ok(Changed::Started(Some(commands::start_on(objective))))

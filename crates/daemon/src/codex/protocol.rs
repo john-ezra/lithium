@@ -168,38 +168,58 @@ enum Never {}
 #[derive(Debug, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum ClientRequest {
-    #[serde(rename = "initialize")]
-    Initialize(InitializeParams),
-    #[serde(rename = "account/read")]
-    AccountRead(AccountReadParams),
-    #[serde(rename = "account/rateLimits/read")]
-    RateLimitsRead(RateLimitsReadParams),
+    #[serde(rename = "initialize", rename_all = "camelCase")]
+    Initialize { client_info: ClientInfo, capabilities: InitializeCapabilities },
+    /// Definition `v2/GetAccountParams`. `refresh_token` is never set, since refreshing would reach OpenAI.
+    #[serde(rename = "account/read", rename_all = "camelCase")]
+    AccountRead { refresh_token: bool },
+    /// Definition `v2/GetAccountRateLimitsParams`.
+    #[serde(rename = "account/rateLimits/read", rename_all = "camelCase")]
+    RateLimitsRead { exclude_reset_credit_details: bool },
     #[serde(rename = "model/list")]
-    ModelList(ModelListParams),
-    #[serde(rename = "thread/start")]
-    ThreadStart(ThreadStartParams),
-    #[serde(rename = "thread/resume")]
-    ThreadResume(ThreadResumeParams),
-    #[serde(rename = "thread/fork")]
-    ThreadFork(ThreadForkParams),
-    #[serde(rename = "thread/revert")]
-    ThreadRevert(ThreadRevertParams),
+    ModelList {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    #[serde(rename = "thread/start", rename_all = "camelCase")]
+    ThreadStart { cwd: String, config: Config },
+    #[serde(rename = "thread/resume", rename_all = "camelCase")]
+    ThreadResume { thread_id: String, exclude_turns: bool, config: Config },
+    #[serde(rename = "thread/fork", rename_all = "camelCase")]
+    ThreadFork {
+        thread_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_turn_id: Option<String>,
+        exclude_turns: bool,
+        config: Config,
+    },
+    /// Codex drops the conversation's history from the turn `before_turn_id` on.
+    #[serde(rename = "thread/revert", rename_all = "camelCase")]
+    ThreadRevert { thread_id: String, before_turn_id: String },
     #[serde(rename = "turn/start")]
     TurnStart(TurnStartParams),
-    #[serde(rename = "turn/steer")]
-    TurnSteer(TurnSteerParams),
-    #[serde(rename = "turn/interrupt")]
-    TurnInterrupt(TurnInterruptParams),
+    /// Codex refuses it if `expected_turn_id` is not the turn that runs.
+    #[serde(rename = "turn/steer", rename_all = "camelCase")]
+    TurnSteer { thread_id: String, expected_turn_id: String, input: Vec<UserInput> },
+    #[serde(rename = "turn/interrupt", rename_all = "camelCase")]
+    TurnInterrupt { thread_id: String, turn_id: String },
     #[serde(rename = "thread/compact/start")]
     ThreadCompactStart(ThreadParams),
     #[serde(rename = "thread/goal/get")]
     ThreadGoalGet(ThreadParams),
-    #[serde(rename = "thread/goal/set")]
-    ThreadGoalSet(ThreadGoalSetParams),
+    /// A member left out leaves that part of the goal as it is.
+    #[serde(rename = "thread/goal/set", rename_all = "camelCase")]
+    ThreadGoalSet {
+        thread_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        objective: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<GoalStatus>,
+    },
     #[serde(rename = "thread/goal/clear")]
     ThreadGoalClear(ThreadParams),
-    #[serde(rename = "skills/list")]
-    SkillsList(SkillsListParams),
+    #[serde(rename = "skills/list", rename_all = "camelCase")]
+    SkillsList { cwds: Vec<String>, force_reload: bool },
 }
 
 pub fn request(id: i64, request: ClientRequest) -> serde_json::Value {
@@ -224,13 +244,6 @@ pub fn refusal(id: &RequestId, code: i64, why: &str) -> serde_json::Value {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InitializeParams {
-    pub client_info: ClientInfo,
-    pub capabilities: InitializeCapabilities,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct InitializeCapabilities {
     /// The collaboration mode is one of the fields Codex's protocol marks experimental.
     pub experimental_api: bool,
@@ -240,30 +253,6 @@ pub struct InitializeCapabilities {
 pub struct ClientInfo {
     pub name: String,
     pub version: String,
-}
-
-/// Definition `v2/GetAccountRateLimitsParams`.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RateLimitsReadParams {
-    /// Codex's schema asks this of a client that reads the limits in the background; Lithium does not read the credits'
-    /// details.
-    pub exclude_reset_credit_details: bool,
-}
-
-/// Definition `v2/GetAccountParams`.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountReadParams {
-    /// Never set, since refreshing the sign-in would reach OpenAI.
-    pub refresh_token: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ModelListParams {
-    /// Where the page before this one ended, for every page but the first.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -327,34 +316,6 @@ pub struct CollaborationSettings {
     pub reasoning_effort: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadStartParams {
-    pub cwd: String,
-    pub config: Config,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadResumeParams {
-    pub thread_id: String,
-    /// Otherwise the answer would hold the whole conversation.
-    pub exclude_turns: bool,
-    pub config: Config,
-}
-
-/// In the folder of the thread forked from.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadForkParams {
-    pub thread_id: String,
-    /// The turns after it are left out.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_turn_id: Option<String>,
-    pub exclude_turns: bool,
-    pub config: Config,
-}
-
 /// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
 pub type Config = serde_json::Map<String, Value>;
 
@@ -402,53 +363,11 @@ pub enum UserInput {
     Image { url: String },
 }
 
-/// Codex refuses it if `expected_turn_id` is not the turn that runs.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnSteerParams {
-    pub thread_id: String,
-    pub expected_turn_id: String,
-    pub input: Vec<UserInput>,
-}
-
-/// Codex drops the conversation's history from the turn `before_turn_id` on.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadRevertParams {
-    pub thread_id: String,
-    pub before_turn_id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnInterruptParams {
-    pub thread_id: String,
-    pub turn_id: String,
-}
-
 /// Definitions `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadParams {
     pub thread_id: String,
-}
-
-/// A member left out leaves that part of the goal as it is.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadGoalSetParams {
-    pub thread_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub objective: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<GoalStatus>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillsListParams {
-    pub cwds: Vec<String>,
-    pub force_reload: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -636,7 +555,7 @@ impl AccountResponse {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResponse {
-    pub thread: ThreadRef,
+    pub thread: IdRef,
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -698,83 +617,77 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(given: D) -> R
     Ok(Option::<Box<RawValue>>::deserialize(given)?.and_then(|raw| serde_json::from_str(raw.get()).ok()))
 }
 
-/// Definition `v2/Thread`.
+/// Definitions `v2/Thread` and `v2/Turn`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-pub struct ThreadRef {
+pub struct IdRef {
     pub id: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct TurnStartResponse {
-    pub turn: TurnRef,
+    pub turn: IdRef,
 }
 
-/// Definition `v2/Turn`.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-pub struct TurnRef {
-    pub id: String,
-}
-
-/// The kinds of definition `ServerRequest` Lithium answers, each of a turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestMethod {
-    Command,
-    FileChange,
-    Permissions,
-    Elicitation,
-    Questions,
-}
-
-impl RequestMethod {
-    fn of(method: &str) -> Option<Self> {
-        Some(match method {
-            "item/commandExecution/requestApproval" => Self::Command,
-            "item/fileChange/requestApproval" => Self::FileChange,
-            "item/permissions/requestApproval" => Self::Permissions,
-            "mcpServer/elicitation/request" => Self::Elicitation,
-            "item/tool/requestUserInput" => Self::Questions,
-            _ => return None,
-        })
-    }
-
-    /// A tool server's request is of the conversation, as Codex names its turn only where it can tell which turn the
-    /// tool server asked in.
-    pub fn place(self) -> Place {
-        match self {
-            Self::Elicitation => Place::Conversation,
-            _ => Place::TurnId,
+macro_rules! define_incoming {
+    (
+        $method_enum:ident, $payload_enum:ident {
+            $($wire:literal => $variant:ident $(($payload:ty))? => $place:ident),* $(,)?
         }
-    }
+    ) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $method_enum {
+            $($variant,)*
+        }
 
-    pub fn read(self, message: &Unread) -> Result<ServerRequest, DecodeError> {
-        Ok(match self {
-            Self::Command => ServerRequest::Command(message.read()?),
-            Self::FileChange => ServerRequest::FileChange(message.read()?),
-            Self::Permissions => ServerRequest::Permissions(message.read()?),
-            Self::Elicitation => ServerRequest::Elicitation(message.read()?),
-            Self::Questions => ServerRequest::Questions(message.read()?),
-        })
-    }
+        impl $method_enum {
+            fn of(method: &str) -> Option<Self> {
+                match method {
+                    $($wire => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+
+            pub fn place(self) -> Place {
+                match self {
+                    $(Self::$variant => Place::$place,)*
+                }
+            }
+
+            pub fn read(self, message: &Unread) -> Result<$payload_enum, DecodeError> {
+                Ok(match self {
+                    $(Self::$variant => define_incoming!(@read $payload_enum::$variant, message $(, $payload)?),)*
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        #[cfg_attr(test, derive(Serialize))]
+        #[cfg_attr(test, serde(tag = "method", content = "params"))]
+        pub enum $payload_enum {
+            $(
+                #[cfg_attr(test, serde(rename = $wire))]
+                $variant $(($payload))?,
+            )*
+        }
+    };
+    (@read $payload_enum:ident::$variant:ident, $message:ident, $payload:ty) => {
+        $payload_enum::$variant($message.read()?)
+    };
+    (@read $payload_enum:ident::$variant:ident, $message:ident) => {
+        $payload_enum::$variant
+    };
 }
 
-#[derive(Debug)]
-#[cfg_attr(test, derive(Serialize))]
-#[cfg_attr(test, serde(tag = "method", content = "params"))]
-pub enum ServerRequest {
-    #[cfg_attr(test, serde(rename = "item/commandExecution/requestApproval"))]
-    Command(CommandApprovalParams),
-    #[cfg_attr(test, serde(rename = "item/fileChange/requestApproval"))]
-    FileChange(FileChangeApprovalParams),
-    #[cfg_attr(test, serde(rename = "item/permissions/requestApproval"))]
-    Permissions(PermissionsApprovalParams),
-    #[cfg_attr(test, serde(rename = "mcpServer/elicitation/request"))]
-    Elicitation(ElicitationParams),
-    #[cfg_attr(test, serde(rename = "item/tool/requestUserInput"))]
-    Questions(QuestionsParams),
-}
+// The kinds of definition `ServerRequest` Lithium answers, each of a turn (elicitation is of the conversation).
+define_incoming!(RequestMethod, ServerRequest {
+    "item/commandExecution/requestApproval" => Command(CommandApprovalParams) => TurnId,
+    "item/fileChange/requestApproval" => FileChange(FileChangeApprovalParams) => TurnId,
+    "item/permissions/requestApproval" => Permissions(PermissionsApprovalParams) => TurnId,
+    "mcpServer/elicitation/request" => Elicitation(ElicitationParams) => Conversation,
+    "item/tool/requestUserInput" => Questions(QuestionsParams) => TurnId,
+});
 
 /// Definition `ToolRequestUserInputParams`: questions the model puts to the user through its `request_user_input`
 /// tool, which Codex offers in Plan. Whether the request blocks, and when Codex would answer it itself, are Codex's to
@@ -1033,121 +946,24 @@ pub enum Scope {
     Session,
 }
 
-/// The kinds of definition `ServerNotification` Lithium follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotificationMethod {
-    TurnStarted,
-    TurnCompleted,
-    ItemStarted,
-    ItemCompleted,
-    AgentMessageDelta,
-    ReasoningSummaryTextDelta,
-    ReasoningSummaryPartAdded,
-    Error,
-    ServerRequestResolved,
-    RateLimitsUpdated,
-    ThreadSettingsUpdated,
-    GoalUpdated,
-    GoalCleared,
-    TokenUsageUpdated,
-    PlanUpdated,
-}
-
-impl NotificationMethod {
-    fn of(method: &str) -> Option<Self> {
-        Some(match method {
-            "turn/started" => Self::TurnStarted,
-            "turn/completed" => Self::TurnCompleted,
-            "item/started" => Self::ItemStarted,
-            "item/completed" => Self::ItemCompleted,
-            "item/agentMessage/delta" => Self::AgentMessageDelta,
-            "item/reasoning/summaryTextDelta" => Self::ReasoningSummaryTextDelta,
-            "item/reasoning/summaryPartAdded" => Self::ReasoningSummaryPartAdded,
-            "error" => Self::Error,
-            "serverRequest/resolved" => Self::ServerRequestResolved,
-            "account/rateLimits/updated" => Self::RateLimitsUpdated,
-            "thread/settings/updated" => Self::ThreadSettingsUpdated,
-            "thread/goal/updated" => Self::GoalUpdated,
-            "thread/goal/cleared" => Self::GoalCleared,
-            "thread/tokenUsage/updated" => Self::TokenUsageUpdated,
-            "turn/plan/updated" => Self::PlanUpdated,
-            _ => return None,
-        })
-    }
-
-    pub fn place(self) -> Place {
-        match self {
-            Self::TurnStarted | Self::TurnCompleted => Place::Turn,
-            Self::ServerRequestResolved | Self::ThreadSettingsUpdated | Self::GoalUpdated | Self::GoalCleared => {
-                Place::Conversation
-            }
-            Self::RateLimitsUpdated => Place::Account,
-            _ => Place::TurnId,
-        }
-    }
-
-    pub fn read(self, message: &Unread) -> Result<Notification, DecodeError> {
-        Ok(match self {
-            Self::TurnStarted => Notification::TurnStarted,
-            Self::TurnCompleted => Notification::TurnCompleted(message.read()?),
-            Self::ItemStarted => Notification::ItemStarted(message.read()?),
-            Self::ItemCompleted => Notification::ItemCompleted(message.read()?),
-            Self::AgentMessageDelta => Notification::AgentMessageDelta(message.read()?),
-            Self::ReasoningSummaryTextDelta => Notification::ReasoningSummaryTextDelta(message.read()?),
-            Self::ReasoningSummaryPartAdded => Notification::ReasoningSummaryPartAdded(message.read()?),
-            Self::Error => Notification::Error(message.read()?),
-            Self::ServerRequestResolved => Notification::ServerRequestResolved(message.read()?),
-            Self::RateLimitsUpdated => Notification::RateLimitsUpdated(message.read()?),
-            Self::ThreadSettingsUpdated => Notification::ThreadSettingsUpdated(message.read()?),
-            Self::GoalUpdated => Notification::GoalUpdated(message.read()?),
-            Self::GoalCleared => Notification::GoalCleared,
-            Self::TokenUsageUpdated => Notification::TokenUsageUpdated(message.read()?),
-            Self::PlanUpdated => Notification::PlanUpdated(message.read()?),
-        })
-    }
-}
-
-/// Definition `ServerNotification`, as far as the conversation goes.
-#[derive(Debug)]
-#[cfg_attr(test, derive(Serialize))]
-#[cfg_attr(test, serde(tag = "method", content = "params"))]
-pub enum Notification {
-    /// Tells nothing more once the turn is known to be this one.
-    #[cfg_attr(test, serde(rename = "turn/started"))]
-    TurnStarted,
-    #[cfg_attr(test, serde(rename = "turn/completed"))]
-    TurnCompleted(TurnNotification),
-    #[cfg_attr(test, serde(rename = "item/started"))]
-    ItemStarted(ItemNotification),
-    #[cfg_attr(test, serde(rename = "item/completed"))]
-    ItemCompleted(ItemNotification),
-    #[cfg_attr(test, serde(rename = "item/agentMessage/delta"))]
-    AgentMessageDelta(DeltaNotification),
-    #[cfg_attr(test, serde(rename = "item/reasoning/summaryTextDelta"))]
-    ReasoningSummaryTextDelta(DeltaNotification),
-    #[cfg_attr(test, serde(rename = "item/reasoning/summaryPartAdded"))]
-    ReasoningSummaryPartAdded(SummaryPartNotification),
-    #[cfg_attr(test, serde(rename = "error"))]
-    Error(ErrorNotification),
-    #[cfg_attr(test, serde(rename = "serverRequest/resolved"))]
-    ServerRequestResolved(ResolvedNotification),
-    /// Said unasked, of the account Codex runs under, which is no conversation's.
-    #[cfg_attr(test, serde(rename = "account/rateLimits/updated"))]
-    RateLimitsUpdated(RateLimitsNotification),
-    /// As a turn started on another model or mode changes it.
-    #[cfg_attr(test, serde(rename = "thread/settings/updated"))]
-    ThreadSettingsUpdated(SettingsNotification),
-    /// By Lithium or by Codex.
-    #[cfg_attr(test, serde(rename = "thread/goal/updated"))]
-    GoalUpdated(GoalUpdatedNotification),
-    #[cfg_attr(test, serde(rename = "thread/goal/cleared"))]
-    GoalCleared,
-    #[cfg_attr(test, serde(rename = "thread/tokenUsage/updated"))]
-    TokenUsageUpdated(TokenUsageNotification),
-    /// The whole plan, each time it changes.
-    #[cfg_attr(test, serde(rename = "turn/plan/updated"))]
-    PlanUpdated(PlanNotification),
-}
+// The kinds of definition `ServerNotification` Lithium follows.
+define_incoming!(NotificationMethod, Notification {
+    "turn/started" => TurnStarted => Turn,
+    "turn/completed" => TurnCompleted(TurnNotification) => Turn,
+    "item/started" => ItemStarted(ItemNotification) => TurnId,
+    "item/completed" => ItemCompleted(ItemNotification) => TurnId,
+    "item/agentMessage/delta" => AgentMessageDelta(DeltaNotification) => TurnId,
+    "item/reasoning/summaryTextDelta" => ReasoningSummaryTextDelta(DeltaNotification) => TurnId,
+    "item/reasoning/summaryPartAdded" => ReasoningSummaryPartAdded(SummaryPartNotification) => TurnId,
+    "error" => Error(ErrorNotification) => TurnId,
+    "serverRequest/resolved" => ServerRequestResolved(ResolvedNotification) => Conversation,
+    "account/rateLimits/updated" => RateLimitsUpdated(RateLimitsNotification) => Account,
+    "thread/settings/updated" => ThreadSettingsUpdated(SettingsNotification) => Conversation,
+    "thread/goal/updated" => GoalUpdated(GoalUpdatedNotification) => Conversation,
+    "thread/goal/cleared" => GoalCleared => Conversation,
+    "thread/tokenUsage/updated" => TokenUsageUpdated(TokenUsageNotification) => TurnId,
+    "turn/plan/updated" => PlanUpdated(PlanNotification) => TurnId,
+});
 
 /// Definition `v2/TurnPlanUpdatedNotification`, but for its ids and its explanation.
 #[derive(Debug, Deserialize)]
@@ -1797,53 +1613,45 @@ mod tests {
     fn written() -> Vec<(&'static str, Value)> {
         let thread = || "thread".to_owned();
         let mut requests = vec![
-            ClientRequest::Initialize(InitializeParams {
+            ClientRequest::Initialize {
                 client_info: ClientInfo { name: "lithium".to_owned(), version: "0.1.0".to_owned() },
                 capabilities: InitializeCapabilities { experimental_api: true },
-            }),
-            ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
-            ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true }),
-            ClientRequest::ModelList(ModelListParams { cursor: None }),
-            ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: config() }),
-            ClientRequest::ThreadResume(ThreadResumeParams {
-                thread_id: thread(),
-                exclude_turns: true,
-                config: config(),
-            }),
-            ClientRequest::ThreadFork(ThreadForkParams {
+            },
+            ClientRequest::AccountRead { refresh_token: false },
+            ClientRequest::RateLimitsRead { exclude_reset_credit_details: true },
+            ClientRequest::ModelList { cursor: None },
+            ClientRequest::ModelList { cursor: Some("page".to_owned()) },
+            ClientRequest::ThreadStart { cwd: "/work".to_owned(), config: config() },
+            ClientRequest::ThreadResume { thread_id: thread(), exclude_turns: true, config: config() },
+            ClientRequest::ThreadFork {
                 thread_id: thread(),
                 last_turn_id: Some("turn".to_owned()),
                 exclude_turns: true,
                 config: config(),
-            }),
-            ClientRequest::ThreadFork(ThreadForkParams {
+            },
+            ClientRequest::ThreadFork {
                 thread_id: thread(),
                 last_turn_id: None,
                 exclude_turns: true,
                 config: config(),
-            }),
-            ClientRequest::ThreadRevert(ThreadRevertParams { thread_id: thread(), before_turn_id: "turn".to_owned() }),
-            ClientRequest::TurnSteer(TurnSteerParams {
+            },
+            ClientRequest::ThreadRevert { thread_id: thread(), before_turn_id: "turn".to_owned() },
+            ClientRequest::TurnSteer {
                 thread_id: thread(),
                 expected_turn_id: "turn".to_owned(),
                 input: vec![UserInput::Text { text: "And this".to_owned() }],
-            }),
-            ClientRequest::TurnInterrupt(TurnInterruptParams { thread_id: thread(), turn_id: "turn".to_owned() }),
+            },
+            ClientRequest::TurnInterrupt { thread_id: thread(), turn_id: "turn".to_owned() },
             ClientRequest::ThreadCompactStart(ThreadParams { thread_id: thread() }),
             ClientRequest::ThreadGoalGet(ThreadParams { thread_id: thread() }),
             ClientRequest::ThreadGoalClear(ThreadParams { thread_id: thread() }),
-            ClientRequest::ThreadGoalSet(ThreadGoalSetParams {
+            ClientRequest::ThreadGoalSet {
                 thread_id: thread(),
                 objective: Some("Ship it".to_owned()),
                 status: Some(GoalStatus::Paused),
-            }),
-            ClientRequest::ThreadGoalSet(ThreadGoalSetParams {
-                thread_id: thread(),
-                objective: None,
-                status: Some(GoalStatus::Active),
-            }),
-            ClientRequest::SkillsList(SkillsListParams { cwds: vec!["/work".to_owned()], force_reload: true }),
+            },
+            ClientRequest::ThreadGoalSet { thread_id: thread(), objective: None, status: Some(GoalStatus::Active) },
+            ClientRequest::SkillsList { cwds: vec!["/work".to_owned()], force_reload: true },
         ];
         let granular = Granular {
             mcp_elicitations: true,
@@ -2028,7 +1836,7 @@ mod tests {
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
             (
                 "v2/TurnStartResponse",
-                value(TurnStartResponse { turn: TurnRef { id: turn() } }),
+                value(TurnStartResponse { turn: IdRef { id: turn() } }),
                 typed::<TurnStartResponse>,
             ),
         ];
@@ -2125,7 +1933,7 @@ mod tests {
             let sandbox = || Some(Sandbox { kind: serde_json::from_value(value(&kind)).unwrap() });
             for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse", "v2/ThreadForkResponse"] {
                 let response = ThreadResponse {
-                    thread: ThreadRef { id: "thread".to_owned() },
+                    thread: IdRef { id: "thread".to_owned() },
                     model: Some("gpt-6.2-sol".to_owned()),
                     approval_policy: policy(),
                     sandbox: sandbox(),

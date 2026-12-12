@@ -26,6 +26,12 @@ impl<T> Maybe<T> {
 #[serde(transparent)]
 pub struct Each<T>(pub Vec<Maybe<T>>);
 
+impl<T> Default for Each<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
 impl<T> Each<T> {
     pub fn readable(self) -> impl Iterator<Item = T> {
         self.0.into_iter().filter_map(Maybe::expected)
