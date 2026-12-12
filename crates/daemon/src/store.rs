@@ -13,6 +13,7 @@ use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
     Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -319,14 +320,9 @@ impl Store {
         let writer = directory.join("writer.json");
         let schedules = directory.join("schedules.json");
         // Left by a daemon that died as it wrote one of them.
-        let _ = std::fs::remove_file(incoming(&projects));
-        let _ = std::fs::remove_file(incoming(&accounts));
-        let _ = std::fs::remove_file(incoming(&schedules));
-        let _ = std::fs::remove_file(incoming(&last_thread));
-        let _ = std::fs::remove_file(incoming(&remembered));
-        let _ = std::fs::remove_file(incoming(&linear));
-        let _ = std::fs::remove_file(incoming(&defaults));
-        let _ = std::fs::remove_file(incoming(&writer));
+        for file in [&projects, &accounts, &schedules, &last_thread, &remembered, &linear, &defaults, &writer] {
+            let _ = std::fs::remove_file(incoming(file));
+        }
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
@@ -722,6 +718,33 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+pub(crate) fn replace_json_line(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    replace(path, &bytes)
+}
+
+pub(crate) fn read_versioned<T: DeserializeOwned>(
+    path: &Path,
+    name: &str,
+    expected: u32,
+    version: impl FnOnce(&T) -> u32,
+    default: impl FnOnce() -> T,
+) -> io::Result<T> {
+    let bytes = match std::fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(default()),
+        Err(error) => return Err(error),
+        Ok(bytes) => bytes,
+    };
+    let unreadable = |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("{name} cannot be read: {why}"));
+    let value: T = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    let found = version(&value);
+    if found != expected {
+        return Err(unreadable(format!("it is of version {found}, and this lithiumd reads only version {expected}")));
+    }
+    Ok(value)
+}
+
 /// Anything else unreadable is refused, since a guess could give a deleted thread's id to another.
 fn read_last_thread(path: &Path) -> io::Result<u64> {
     let why = match std::fs::read(path) {
@@ -814,21 +837,6 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
             Change::Thread(
-                ThreadEvent::ItemStarted { item, .. }
-                | ThreadEvent::Asked { item, .. }
-                | ThreadEvent::Questioned { item, .. }
-                | ThreadEvent::Woke { item, .. }
-                | ThreadEvent::MessageWaiting { item, .. }
-                | ThreadEvent::WakeWaiting { item, .. }
-                | ThreadEvent::Cleared { item, .. },
-            ) if item.0 > MAX_ID => {
-                return Err(format!(
-                    "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
-                    item.0
-                )
-                .into());
-            }
-            Change::Thread(
                 ref event @ (ThreadEvent::ItemStarted { item, .. }
                 | ThreadEvent::Asked { item, .. }
                 | ThreadEvent::Questioned { item, .. }
@@ -837,6 +845,13 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
                 | ThreadEvent::WakeWaiting { item, .. }
                 | ThreadEvent::Cleared { item, .. }),
             ) => {
+                if item.0 > MAX_ID {
+                    return Err(format!(
+                        "line {number} starts item {}, above the largest id an item may have, {MAX_ID}",
+                        item.0
+                    )
+                    .into());
+                }
                 next_item = next_item.max(item.0 + 1);
                 // What the agent kept before is of the conversation a clear ended.
                 if let ThreadEvent::Cleared { .. } = event {

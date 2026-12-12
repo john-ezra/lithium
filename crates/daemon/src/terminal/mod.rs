@@ -14,7 +14,7 @@ pub(crate) use kept::{Histories, HistoryFile};
 pub(crate) use shell::{Shell, login_shell};
 pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 
-use crate::child::group::Groups;
+use crate::child::group::{ActiveCount, Groups};
 use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
 use pty::WakePipe;
 use screen::Screen;
@@ -122,7 +122,7 @@ impl Terminals {
             }
             ending.close();
         });
-        let (relaying, groups, running) = (shared.clone(), self.groups.clone(), RunningRelay::new(&self.relays));
+        let (relaying, groups, running) = (shared.clone(), self.groups.clone(), ActiveCount::new(&self.relays));
         let relayed = std::thread::Builder::new().name("lithiumd-terminal".to_owned()).spawn(move || {
             relay(&relaying, pty.master, &wake, told, size, &groups);
             drop(running);
@@ -132,21 +132,6 @@ impl Terminals {
             return Err(error);
         }
         Ok(Terminal { shared })
-    }
-}
-
-struct RunningRelay(Arc<watch::Sender<usize>>);
-
-impl RunningRelay {
-    fn new(relays: &Arc<watch::Sender<usize>>) -> Self {
-        relays.send_modify(|relays| *relays += 1);
-        Self(relays.clone())
-    }
-}
-
-impl Drop for RunningRelay {
-    fn drop(&mut self) {
-        self.0.send_modify(|relays| *relays -= 1);
     }
 }
 

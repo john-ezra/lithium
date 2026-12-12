@@ -29,7 +29,7 @@ use crate::delegation::{self, mode_name};
 use crate::thread::Thread;
 use lithium_protocol::tools::{TOOLS_VERSION, ToolsAnswer, ToolsHello, ToolsToken};
 use lithium_protocol::{Selection, SendId, ThreadId};
-use mcp::{Failure, NOT_ACTIVE};
+use mcp::Failure;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -190,9 +190,12 @@ struct Caller {
 }
 
 impl Caller {
+    fn own(&self) -> Result<Arc<Thread>, Failure> {
+        self.daemon.thread(self.thread).ok_or_else(mcp::caller_gone)
+    }
+
     fn held(&self) -> Result<Selection, Failure> {
-        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-        Ok(self.daemon.thread(self.thread).ok_or_else(gone)?.selection().unwrap_or_default())
+        Ok(self.own()?.selection().unwrap_or_default())
     }
 
     fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {

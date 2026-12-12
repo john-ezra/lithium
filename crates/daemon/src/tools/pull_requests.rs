@@ -2,7 +2,7 @@
 //! branch.
 
 use super::Caller;
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::git_actions::{self, NewPullRequest};
 use crate::github::Target;
 use crate::github::pulls::{self, Check, Detail, LocateFailure, PullRequestQuery};
@@ -222,9 +222,7 @@ fn with_target(properties: Value) -> Value {
     json!({"type": "object", "properties": properties, "additionalProperties": false})
 }
 
-pub(super) fn invalid(message: &str) -> Failure {
-    Failure { code: "invalid_request", message: message.to_owned() }
-}
+pub(super) use super::arguments::invalid;
 
 fn failed(why: String) -> Failure {
     Failure { code: "github_failed", message: why }
@@ -244,10 +242,7 @@ pub(super) fn identity(target: &Target) -> Value {
 }
 
 fn thread_of(caller: &Caller) -> Result<(Arc<Thread>, PathBuf), Failure> {
-    let thread = caller
-        .daemon
-        .thread(caller.thread)
-        .ok_or_else(|| Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() })?;
+    let thread = caller.own()?;
     let folder = PathBuf::from(thread.folder());
     Ok((thread, folder))
 }
@@ -553,10 +548,7 @@ fn create(caller: Caller, given: Map<String, Value>) -> CallFuture {
             ));
         }
         let (thread, _) = thread_of(&caller)?;
-        let acting = caller.daemon.acting(caller.thread).ok_or_else(|| Failure {
-            code: NOT_ACTIVE,
-            message: "The thread this call comes from is gone.".to_owned(),
-        })?;
+        let acting = caller.daemon.acting(caller.thread).ok_or_else(super::mcp::caller_gone)?;
         let given = NewPullRequest {
             title: asked.title.trim(),
             body: &asked.body,

@@ -35,11 +35,10 @@ struct Account {
 async fn write(git: &Git, account: &Account, writing: WriteInput) -> Result<Value, String> {
     let WriteInput { folder, prompt, schema, images, model, options, models, .. } = writing;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-    let (schema_file, answer, prompt_file) =
-        (scratch.0.join("schema.json"), scratch.0.join("answer.json"), scratch.0.join("prompt.txt"));
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Codex what to write: {error}");
-    std::fs::write(&schema_file, schema.to_string()).map_err(cannot)?;
-    std::fs::write(&prompt_file, &prompt).map_err(cannot)?;
+    let schema_file = scratch.write("schema.json", schema.to_string()).map_err(cannot)?;
+    let answer = scratch.0.join("answer.json");
+    let input = scratch.stdin_file("prompt.txt", &prompt).map_err(cannot)?;
     // A model this account cannot run is left to Codex's own, and the options chosen for it with it.
     let offered = match models().await {
         ModelList::Listed { models, .. } => model.filter(|model| models.iter().any(|listed| listed.id == *model)),
@@ -84,7 +83,6 @@ async fn write(git: &Git, account: &Account, writing: WriteInput) -> Result<Valu
         args.extend(["--image".into(), path_text(&image.path)]);
     }
     args.push("-".into());
-    let input = std::fs::File::open(&prompt_file).map_err(cannot)?;
     let ran =
         git.program("codex", &folder, &args, Some(input), &variable_pairs(&account.variables), WRITING_LIMIT).await?;
     if !ran.status.success() {

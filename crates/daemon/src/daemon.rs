@@ -438,7 +438,6 @@ impl Daemon {
             return Err("this daemon has no agents".to_owned());
         };
         let Some(constructor) = self.agents.constructor(agent) else { return Err(self.agents.none_named(agent)) };
-        let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
         // The scratch folder may be gone, as after the user cleared it, and is made again.
         let scratch = self.scratch.folder(&self.git).await.ok();
         let folder = match scratch.as_deref() == Some(folder) {
@@ -468,7 +467,6 @@ impl Daemon {
                 return Err(self.unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
             }
         };
-        let id = stored.thread.id;
         let setup = self.setup_of(project, made.is_some(), asked_by);
         let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
         let renaming = match (&made, worktree, home) {
@@ -477,19 +475,15 @@ impl Daemon {
             }
             _ => None,
         };
-        let mut starting = self.starting();
-        let mut threads = self.lock();
-        let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
-        served.head.read();
-        let thread = served.thread.clone();
-        if let Some((worktree, branch, project)) = renaming {
-            let (git, store, heads) = (self.git.clone(), self.store.clone(), served.head.clone());
-            crate::naming::name_branch(&thread, BranchNaming { writer, git, store, project, worktree, branch, heads });
-        }
-        threads.insert(id, served);
-        forget(&mut starting, send_id, under_way);
-        drop((threads, starting));
+        let thread = self.register_thread(stored, agent, setup.is_some(), Some((send_id, under_way)), |served| {
+            if let Some((worktree, branch, project)) = renaming {
+                let (git, store, heads) = (self.git.clone(), self.store.clone(), served.head.clone());
+                crate::naming::name_branch(
+                    &served.thread,
+                    BranchNaming { writer, git, store, project, worktree, branch, heads },
+                );
+            }
+        });
         self.set_up(&thread, setup);
         self.projects.touch(project);
         Ok(thread)
@@ -507,9 +501,8 @@ impl Daemon {
         let source = self.thread(thread).ok_or_else(|| no_such_thread(thread))?;
         let mut point = source.fork().point(at)?;
         let Some(constructor) = self.agents.constructor(&point.agent) else {
-            return Err(format!("this daemon has no agent named \"{}\"", point.agent));
+            return Err(self.agents.none_named(&point.agent));
         };
-        let (chooses, launching) = (self.agents.chooses(&point.agent), self.agents.launching(&point.agent));
         let (folder, mut origin, _) = self.place(point.folder.clone(), None).await?;
         origin.project = Some(point.project);
         let agent = constructor(Path::new(&folder), point.conversation());
@@ -523,20 +516,12 @@ impl Daemon {
             Ok(stored) => stored,
             Err(error) => return Err(format!("the daemon cannot keep a new thread: {error}")),
         };
-        let id = stored.thread.id;
-        let mut starting = self.starting();
-        let mut threads = self.lock();
-        let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), false);
-        served.thread.fork().carry_on_from(&point, remake);
-        if let Some(selection) = point.selection.take() {
-            served.thread.select(selection);
-        }
-        served.head.read();
-        let thread = served.thread.clone();
-        threads.insert(id, served);
-        forget(&mut starting, send_id, under_way);
-        drop((threads, starting));
+        let thread = self.register_thread(stored, agent, false, Some((send_id, under_way)), |served| {
+            served.thread.fork().carry_on_from(&point, remake);
+            if let Some(selection) = point.selection.take() {
+                served.thread.select(selection);
+            }
+        });
         self.projects.touch(point.project);
         Ok(thread)
     }
@@ -571,7 +556,7 @@ impl Daemon {
         prompt: String,
     ) -> Result<Option<Arc<Thread>>, String> {
         let Some(constructor) = self.agents.constructor(&task.agent) else {
-            return Err(format!("this daemon has no agent named \"{}\"", task.agent));
+            return Err(self.agents.none_named(&task.agent));
         };
         self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), Conversation::New))
             .await
@@ -596,7 +581,6 @@ impl Daemon {
         prompt: String,
         agent: impl FnOnce(&str) -> Box<dyn Agent>,
     ) -> Result<Option<Arc<Thread>>, String> {
-        let (chooses, launching) = (self.agents.chooses(&task.agent), self.agents.launching(&task.agent));
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
         let (folder, mut origin, made) = self.place(parent.folder(), worktree).await?;
@@ -629,15 +613,35 @@ impl Daemon {
                 return Err(self.unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
             }
         };
+        let thread = self.register_thread(stored, agent, setup.is_some(), None, |_| {});
+        self.set_up(&thread, setup);
+        Ok(Some(thread))
+    }
+
+    fn register_thread(
+        &self,
+        stored: StoredThread,
+        agent: Box<dyn Agent>,
+        setting_up: bool,
+        pending: Option<(SendId, &Arc<PendingStart>)>,
+        before_insert: impl FnOnce(&ServedThread),
+    ) -> Arc<Thread> {
+        let id = stored.thread.id;
+        let (chooses, launching) =
+            (self.agents.chooses(&stored.thread.agent), self.agents.launching(&stored.thread.agent));
+        // Lock `starting` before `threads` whenever both are held.
+        let mut starting = pending.as_ref().map(|_| self.starting());
         let mut threads = self.lock();
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
+        let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), setting_up);
+        before_insert(&served);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
-        drop(threads);
-        self.set_up(&thread, setup);
-        Ok(Some(thread))
+        if let (Some(starting), Some((send_id, under_way))) = (starting.as_mut(), pending) {
+            forget(starting, send_id, under_way);
+        }
+        thread
     }
 
     /// The worktree made is held until the thread is served or [`Self::unplaced`] takes it away. On an error nothing is

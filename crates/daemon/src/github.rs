@@ -8,7 +8,7 @@ pub(crate) mod watch;
 use crate::child::group::CapturedOutput;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::{PullRequestAddress, PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{LinkSource, PullRequestAddress, PullRequestLink, PullRequestSnapshot, PullRequestState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -68,17 +68,16 @@ async fn gh_ran(
 ) -> Result<CapturedOutput, String> {
     let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
-    let scratch = match input {
-        Some(_) => Some(Scratch::new().map_err(|_| "Lithium could not write what it was to send GitHub.".to_owned())?),
-        None => None,
-    };
-    let file = match (&scratch, input) {
-        (Some(scratch), Some(input)) => {
-            let path = scratch.0.join("input");
-            std::fs::write(&path, input).map_err(|_| "Lithium could not write what it was to send GitHub.")?;
-            Some(std::fs::File::open(&path).map_err(|_| "Lithium could not read what it was to send GitHub.")?)
+    let (_scratch, file) = match input {
+        Some(input) => {
+            let scratch =
+                Scratch::new().map_err(|_| "Lithium could not write what it was to send GitHub.".to_owned())?;
+            let file = scratch
+                .stdin_file("input", input)
+                .map_err(|_| "Lithium could not write what it was to send GitHub.".to_owned())?;
+            (Some(scratch), Some(file))
         }
-        _ => None,
+        None => (None, None),
     };
     git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await
 }
@@ -172,13 +171,12 @@ pub(crate) async fn revalidate(
     path: &str,
     etag: Option<&str>,
 ) -> Result<Revalidation, String> {
-    let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     let validator = etag.map(|etag| format!("If-None-Match: {etag}"));
     let mut args = vec!["api", "--hostname", host, "--include", path];
     if let Some(validator) = &validator {
         args.extend(["--header", validator]);
     }
-    let ran = git.program_keeping("gh", folder, &args, None, &quiet, LIMIT, PRINTED).await?;
+    let ran = gh_ran(git, folder, &args, None, PRINTED).await?;
     let printed = String::from_utf8_lossy(&ran.stdout);
     // `gh` fails on any answer but a success, a 304 included, which it still prints the head of.
     let (head, body) = printed.split_once("\r\n\r\n").unwrap_or((&printed, ""));
@@ -193,10 +191,7 @@ pub(crate) async fn revalidate(
             });
             Ok(Revalidation::Changed { etag, body: body.to_owned() })
         }
-        _ => Err(match String::from_utf8_lossy(&ran.stderr).trim() {
-            "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),
-            said => format!("GitHub CLI failed: {said}"),
-        }),
+        _ => Err(failed(&ran)),
     }
 }
 
@@ -364,5 +359,18 @@ impl Target {
 
     pub(crate) fn repository(&self) -> String {
         format!("{}/{}", self.owner, self.name)
+    }
+
+    pub(crate) fn link(&self, source: LinkSource) -> PullRequestLink {
+        PullRequestLink {
+            host: self.host.clone(),
+            repository: self.repository(),
+            number: self.number,
+            url: self.url.clone(),
+            source,
+            snapshot: None,
+            watch: None,
+            linked: None,
+        }
     }
 }

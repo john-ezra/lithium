@@ -1,5 +1,5 @@
 use super::Caller;
-use super::arguments::invalid;
+use super::arguments::{invalid, opt_flag};
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use serde_json::{Map, Value, json};
 
@@ -37,11 +37,7 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         });
         let ids = ids.filter(|ids| (1..=MOST).contains(&ids.len()));
         let ids = ids.ok_or_else(|| invalid(format!("`taskIds` must be a list of 1 to {MOST} ids, none empty.")))?;
-        let waiting = match arguments.get("waiting") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(waiting)) => *waiting,
-            Some(_) => return Err(invalid("`waiting` must be true or false.".to_owned())),
-        };
+        let waiting = opt_flag(&arguments, "waiting")?.unwrap_or(true);
         let matched = caller.thread(caller.thread)?.commands().wait_for(&ids, waiting);
         if waiting && matched.is_empty() {
             let message = "This thread runs no background command by any of those ids that it would be woken for. \

@@ -175,10 +175,7 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         };
         let title = text(&arguments, "titleContains", 256)?.map(|title| title.trim().to_lowercase());
         let subagents = !matches!(arguments.get("includeSubagents"), Some(Value::Bool(false)));
-        let settled = match arguments.get("settled") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(flag(&arguments, "settled")?),
-        };
+        let settled = super::arguments::opt_flag(&arguments, "settled")?;
         let cursor = number(&arguments, "cursor", 0)?.unwrap_or(0) as usize;
         let limit = count(&arguments, "limit", LIST_LIMIT.0, LIST_LIMIT.1)?;
         let listed: Vec<Value> = caller
@@ -236,8 +233,7 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let machine = text(&arguments, "environmentId", usize::MAX)?;
         let (said, result) = match &machine {
             Some(machine) => {
-                let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
-                let thread = delegation::remote::read(&caller.daemon.machines, machine, id).await.map_err(refused)?;
+                let thread = delegation::remote::read(&caller.daemon.machines, machine, id).await?;
                 read_page(&thread, &page)?
             }
             None => {

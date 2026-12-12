@@ -369,24 +369,17 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
             commit: None,
         })
         .collect();
-    comments.extend(
-        shown("reviews")
-            .filter(|review| {
-                review["body"].as_str().is_some_and(|body| !body.trim().is_empty())
-                    || matches!(review["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
-            })
-            .map(|review| Comment {
-                id: text(&review["id"]).unwrap_or_default(),
-                kind: "review",
-                author: text(&review["author"]["login"]),
-                body: text(&review["body"]).unwrap_or_default(),
-                created_at: text(&review["submittedAt"]).or_else(|| text(&review["createdAt"])).unwrap_or_default(),
-                path: None,
-                review_state: text(&review["state"]),
-                bot: review["author"]["__typename"] == "Bot",
-                commit: text(&review["commit"]["oid"]),
-            }),
-    );
+    comments.extend(shown("reviews").filter(|review| is_worded_review(review)).map(|review| Comment {
+        id: text(&review["id"]).unwrap_or_default(),
+        kind: "review",
+        author: text(&review["author"]["login"]),
+        body: text(&review["body"]).unwrap_or_default(),
+        created_at: text(&review["submittedAt"]).or_else(|| text(&review["createdAt"])).unwrap_or_default(),
+        path: None,
+        review_state: text(&review["state"]),
+        bot: review["author"]["__typename"] == "Bot",
+        commit: text(&review["commit"]["oid"]),
+    }));
     comments.sort_by(|left, right| left.created_at.cmp(&right.created_at));
     let names = |nodes: &Value, name: fn(&Value) -> Option<String>| -> Vec<String> {
         nodes.as_array().into_iter().flatten().filter_map(name).collect()
@@ -405,11 +398,7 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         head_branch: text(&pull["headRefName"]).unwrap_or_default(),
         base_branch: text(&pull["baseRefName"]).unwrap_or_default(),
         head_sha: text(&pull["headRefOid"]),
-        mergeability: match pull["mergeable"].as_str() {
-            Some("MERGEABLE") => "mergeable",
-            Some("CONFLICTING") => "conflicting",
-            _ => "unknown",
-        },
+        mergeability: mergeability_of(&pull["mergeable"]),
         behind_by: pull["baseRef"]["compare"]["behindBy"].as_u64(),
         auto_merge_enabled: !pull["autoMergeRequest"].is_null(),
         merge_methods: [
@@ -451,6 +440,20 @@ pub(super) fn state_of(state: &Value) -> PullRequestState {
         Some("CLOSED") => PullRequestState::Closed,
         _ => PullRequestState::Open,
     }
+}
+
+pub(super) fn mergeability_of(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("MERGEABLE") => "mergeable",
+        Some("CONFLICTING") => "conflicting",
+        _ => "unknown",
+    }
+}
+
+/// A review of line comments alone says nothing itself: its comments come with their threads.
+pub(super) fn is_worded_review(review: &Value) -> bool {
+    review["body"].as_str().is_some_and(|body| !body.trim().is_empty())
+        || matches!(review["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
 }
 
 /// In milliseconds since the Unix epoch; `None` while it is open.

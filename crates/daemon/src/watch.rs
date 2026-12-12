@@ -5,12 +5,14 @@ use crate::daemon::Daemon;
 use crate::github::Target;
 use crate::github::pulls::Check;
 use crate::github::watch::{PullRequestDetails, Remark, Validators, read};
+pub(crate) use crate::projects::now;
 use crate::thread::Thread;
 use lithium_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use std::time::Duration;
 
 /// Checks take minutes, and asking more often spends the user's GitHub limit.
 const SWEEP: Duration = Duration::from_secs(2 * 60);
@@ -608,12 +610,6 @@ fn named_number(word: &str) -> Option<u64> {
     }
     let (path, number) = word.trim_end_matches('/').rsplit_once('/')?;
     ["/pull", "/pulls", "/merge_requests"].iter().any(|end| path.ends_with(end)).then(|| digits(number))?
-}
-
-/// Milliseconds since the Unix epoch.
-pub(crate) fn now() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn target_of(link: &PullRequestLink) -> Option<Target> {

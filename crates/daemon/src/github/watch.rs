@@ -1,6 +1,6 @@
 //! The user's own login is read only to leave out his own comments, and is kept nowhere.
 
-use super::pulls::{CHECK_FIELDS, Check, checks};
+use super::pulls::{CHECK_FIELDS, Check, checks, ended_of, is_worded_review, mergeability_of, state_of};
 use super::{Revalidation, Target, graphql, revalidate};
 use crate::git::Git;
 use lithium_protocol::{PullRequestSnapshot, PullRequestState};
@@ -113,17 +113,11 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
         .filter(|node| shown(node))
         .filter_map(|node| remark(node, None, None, "createdAt"))
         .collect();
-    // A review of line comments alone says nothing itself: its comments come with their threads.
-    let worded = |review: &&Value| {
-        review["body"].as_str().is_some_and(|body| !body.trim().is_empty())
-            || matches!(review["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
-    };
     let reviews = nodes(&pull["reviews"]);
     remarks.extend(
         reviews
             .iter()
-            .filter(|node| shown(node))
-            .filter(worded)
+            .filter(|node| shown(node) && is_worded_review(node))
             .filter_map(|node| remark(node, None, text(&node["state"]), "submittedAt")),
     );
     for thread in nodes(&pull["reviewThreads"]) {
@@ -137,23 +131,15 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
     let contexts = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
     let removal = nodes(&pull["removals"]).pop();
     Ok(PullRequestDetails {
-        state: match pull["state"].as_str() {
-            Some("MERGED") => PullRequestState::Merged,
-            Some("CLOSED") => PullRequestState::Closed,
-            _ => PullRequestState::Open,
-        },
+        state: state_of(&pull["state"]),
         title: text(&pull["title"]).unwrap_or_default(),
         head_branch: text(&pull["headRefName"]).unwrap_or_default(),
         base_branch: text(&pull["baseRefName"]).unwrap_or_default(),
         is_draft: pull["isDraft"] == true,
-        ended: super::pulls::ended_of(pull),
+        ended: ended_of(pull),
         head: text(&pull["headRefOid"]),
         checks: checks(contexts.as_array().map(Vec::as_slice).unwrap_or_default()),
-        mergeability: match pull["mergeable"].as_str() {
-            Some("MERGEABLE") => "mergeable",
-            Some("CONFLICTING") => "conflicting",
-            _ => "unknown",
-        },
+        mergeability: mergeability_of(&pull["mergeable"]),
         remarks,
         viewer: text(&data["viewer"]["login"]),
         author: text(&pull["author"]["login"]),
@@ -213,19 +199,6 @@ impl Validators {
 
 /// `iso` as GitHub writes a time, `2026-11-28T09:30:00Z`, to the second or finer, in UTC.
 pub(super) fn millis(iso: &str) -> Option<u64> {
-    let (date, time) = iso.trim().strip_suffix('Z')?.split_once('T')?;
-    let mut date = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());
-    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
-    let (time, fraction) = time.split_once('.').unwrap_or((time, ""));
-    let mut time = time.splitn(3, ':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
-    let fraction: String = fraction.chars().chain("000".chars()).take(3).collect();
-    let millis: i64 = fraction.parse().ok()?;
-    // Howard Hinnant's days from civil, for the proleptic Gregorian calendar.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    u64::try_from(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis).ok()
+    let iso = iso.trim();
+    iso.ends_with('Z').then(|| iso.parse::<jiff::Timestamp>().ok())??.as_millisecond().try_into().ok()
 }

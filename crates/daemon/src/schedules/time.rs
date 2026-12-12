@@ -1,16 +1,12 @@
 //! Times are reckoned on the daemon machine's clock and in its time zone.
 
+pub(crate) use crate::projects::now;
+
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use lithium_protocol::{SHORTEST_INTERVAL, Schedule, ScheduledTask};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MISSED_AFTER: u64 = 10 * 60_000;
-
-/// Milliseconds since the Unix epoch.
-pub(crate) fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-}
 
 pub(crate) fn next_run(task: &ScheduledTask, from: u64) -> Option<u64> {
     if !task.enabled {

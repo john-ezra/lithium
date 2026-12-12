@@ -214,8 +214,7 @@ impl Git {
                 return;
             }
             let Ok(scratch) = Scratch::new() else { return };
-            let file = scratch.0.join("deleting");
-            let Ok(input) = std::fs::write(&file, deleting).and_then(|()| std::fs::File::open(&file)) else { return };
+            let Ok(input) = scratch.stdin_file("deleting", deleting) else { return };
             let deletion = ["update-ref", "--no-deref", "-z", "--stdin"];
             let _ = self.output_fed(place, purpose(), PRINTED, deletion, &[], Some(input)).await;
             return;

@@ -52,10 +52,10 @@ async fn write(
     let folder = apart.as_ref().map_or(writing.folder.as_path(), |apart| apart.0.as_path());
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-    let mut ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
+    let mut ran = attempt(git, variables, folder, &scratch, &writing, &settings, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
-        ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, None).await?;
+        ran = attempt(git, variables, folder, &scratch, &writing, &settings, None).await?;
     }
     if !ran.success {
         let detail = error_result(ran.stdout.trim())
@@ -82,7 +82,7 @@ async fn attempt(
     git: &Git,
     variables: &[(String, OsString)],
     folder: &Path,
-    scratch: &Path,
+    scratch: &Scratch,
     writing: &WriteInput,
     settings: &str,
     images: Option<&[Value]>,
@@ -99,7 +99,7 @@ async fn run(
     git: &Git,
     variables: &[(String, OsString)],
     folder: &Path,
-    scratch: &Path,
+    scratch: &Scratch,
     writing: &WriteInput,
     settings: &str,
     images: Option<&[Value]>,
@@ -137,10 +137,8 @@ async fn run(
         args.push(NO_SESSION_PERSISTENCE.into());
     }
     args.extend(["--strict-mcp-config", "--permission-mode", "dontAsk"].map(String::from));
-    let file = scratch.join("input");
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
-    std::fs::write(&file, input).map_err(cannot)?;
-    let input = std::fs::File::open(&file).map_err(cannot)?;
+    let input = scratch.stdin_file("input", input).map_err(cannot)?;
     let ran = git.program("claude", folder, &args, Some(input), &variable_pairs(variables), WRITING_LIMIT).await?;
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     // A stream of JSON is a message to a line, the result last.

@@ -79,7 +79,7 @@ impl ListSender {
     /// The changes from now on.
     pub(crate) fn subscribe(&self) -> ListChanges {
         let counted = self.0.lock().expect("the workspace's count is consistent");
-        ListChanges { changes: counted.sender.subscribe(), count: counted.count }
+        Numbered { changes: counted.sender.subscribe(), count: counted.count }
     }
 
     pub(crate) fn followed(&self) -> bool {
@@ -94,21 +94,21 @@ impl ListSender {
 
 pub(crate) struct WeakListSender(Weak<Mutex<Counted>>);
 
-/// The workspace's changes from when it was followed.
-pub(crate) struct ListChanges {
-    changes: broadcast::Receiver<ListChange>,
-    /// The workspace's count of its changes as of the last received.
+/// A broadcast receiver paired with the count of changes as of the last received.
+pub struct Numbered<T> {
+    changes: broadcast::Receiver<T>,
     count: u64,
 }
 
-impl ListChanges {
-    /// The number of the last change received, and before any, the one a list read as they were followed stands at.
+impl<T: Clone> Numbered<T> {
+    /// The number of the last change received, and before any, the one the snapshot taken with them stands at.
     pub(crate) fn count(&self) -> u64 {
         self.count
     }
 
-    /// The next change, with its number in the workspace's count, as [`Changes::numbered`] says of a thread's.
-    pub(crate) async fn numbered(&mut self) -> Result<(u64, ListChange), broadcast::error::RecvError> {
+    /// The next change, with its number in the count: each comes in the order told, so the count goes up by one with
+    /// each, and by as many as were missed when the follower falls behind.
+    pub(crate) async fn numbered(&mut self) -> Result<(u64, T), broadcast::error::RecvError> {
         let received = self.changes.recv().await;
         self.count += match &received {
             Ok(_) => 1,
@@ -119,19 +119,22 @@ impl ListChanges {
     }
 }
 
-impl Deref for ListChanges {
-    type Target = broadcast::Receiver<ListChange>;
+impl<T> Deref for Numbered<T> {
+    type Target = broadcast::Receiver<T>;
 
     fn deref(&self) -> &Self::Target {
         &self.changes
     }
 }
 
-impl DerefMut for ListChanges {
+impl<T> DerefMut for Numbered<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.changes
     }
 }
+
+/// The workspace's changes from when it was followed.
+pub(crate) type ListChanges = Numbered<ListChange>;
 
 impl WeakListSender {
     pub(crate) fn upgrade(&self) -> Option<ListSender> {
@@ -866,28 +869,17 @@ struct State {
 
 /// A thread's changes from when it was followed, which end once the thread is deleted.
 pub struct Changes {
-    events: broadcast::Receiver<ThreadEvent>,
+    events: Numbered<ThreadEvent>,
     thread: Weak<Mutex<State>>,
-    /// The thread's count of its changes as of the last received, as [`log::Log::count`] keeps it.
-    count: u64,
 }
 
 impl Changes {
-    /// The number of the last change received, and before any, the one the snapshot taken with them stands at.
     pub(crate) fn count(&self) -> u64 {
-        self.count
+        self.events.count()
     }
 
-    /// The next change, with its number in the thread's count: each comes in the order told, so the count goes up by
-    /// one with each, and by as many as were missed when the follower falls behind.
     pub(crate) async fn numbered(&mut self) -> Result<(u64, ThreadEvent), broadcast::error::RecvError> {
-        let received = self.events.recv().await;
-        self.count += match &received {
-            Ok(_) => 1,
-            Err(broadcast::error::RecvError::Lagged(missed)) => *missed,
-            Err(broadcast::error::RecvError::Closed) => 0,
-        };
-        received.map(|event| (self.count, event))
+        self.events.numbered().await
     }
 }
 
@@ -1103,7 +1095,7 @@ impl Record {
     /// `None` once the thread is deleted.
     fn follow(&self, state: &mut State) -> Option<Changes> {
         let count = state.log.count();
-        Some(Changes { events: state.log.follow()?, thread: Arc::downgrade(&self.state), count })
+        Some(Changes { events: Numbered { changes: state.log.follow()?, count }, thread: Arc::downgrade(&self.state) })
     }
 
     /// What a follower is first shown, and the changes it is sent after, under one lock. The snapshot stands at the

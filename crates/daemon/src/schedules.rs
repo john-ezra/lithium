@@ -8,7 +8,6 @@ pub(crate) mod time;
 pub(crate) use acts::{ScheduleRequest, act, add, check, future_once, holds_worktrees};
 pub(crate) use run::{Trigger, keep, run};
 
-use crate::store::replace;
 use lithium_protocol::{ProjectId, RunStatus, ScheduleId, ScheduledTask, SendId, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -73,25 +72,13 @@ impl Drop for Reservation<'_> {
 impl Schedules {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every task it holds.
     pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
-        let held = match std::fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                SchedulesFile { version: VERSION, next: 1, ..SchedulesFile::default() }
-            }
-            Err(error) => return Err(error),
-            Ok(bytes) => {
-                let unreadable = |why: String| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("schedules.json cannot be read: {why}"))
-                };
-                let held: SchedulesFile =
-                    serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if held.version != VERSION {
-                    let why =
-                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
-                    return Err(unreadable(why));
-                }
-                held
-            }
-        };
+        let held = crate::store::read_versioned(
+            &path,
+            "schedules.json",
+            VERSION,
+            |file: &SchedulesFile| file.version,
+            || SchedulesFile { version: VERSION, next: 1, ..SchedulesFile::default() },
+        )?;
         let schedules = Self { path, held: Mutex::new(held), changed: watch::channel(0).0, running: Mutex::default() };
         let now = time::now();
         let interrupted = |kept: &StoredTask| kept.task.last_run_status == RunStatus::Running;
@@ -269,9 +256,7 @@ impl Schedules {
     }
 
     fn write(&self, held: &SchedulesFile) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
-        bytes.push(b'\n');
-        replace(&self.path, &bytes)
+        crate::store::replace_json_line(&self.path, held)
     }
 
     fn lock(&self) -> MutexGuard<'_, SchedulesFile> {

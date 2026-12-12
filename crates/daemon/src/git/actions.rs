@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const PATCH_PRINTED: usize = 1024 * 1024;
@@ -482,20 +482,22 @@ impl Git {
         command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
         let input = input.map_or_else(Stdio::null, Stdio::from);
         command.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let started = self.groups.start_session(program, &mut command).map_err(|error| match error.kind() {
+        let seconds = limit.as_secs();
+        let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound => format!("{program} is not installed, or not on the daemon's PATH"),
             _ => format!("{program} cannot be run: {error}"),
-        })?;
-        let (ended, seconds) = (AtomicBool::new(false), limit.as_secs());
-        let limit = async {
-            tokio::time::sleep(limit).await;
-            ended.store(true, Ordering::Relaxed);
         };
-        let written = started.output_when(limit, OutputLimits { stdout: kept, stderr: super::SAID }).await;
-        if ended.load(Ordering::Relaxed) {
-            return Err(format!("{program} did not finish within {seconds} seconds, so the daemon ended it"));
-        }
-        written.map_err(|error| format!("{program} cannot be run: {error}"))
+        let overran = || format!("{program} did not finish within {seconds} seconds, so the daemon ended it");
+        super::run_bounded(
+            &self.groups,
+            program,
+            &mut command,
+            Some(tokio::time::Instant::now() + limit),
+            OutputLimits { stdout: kept, stderr: super::SAID },
+            cannot,
+            overran,
+        )
+        .await
     }
 }
 
@@ -568,6 +570,16 @@ impl Scratch {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    pub(crate) fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> io::Result<PathBuf> {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    pub(crate) fn stdin_file(&self, name: &str, bytes: impl AsRef<[u8]>) -> io::Result<std::fs::File> {
+        std::fs::File::open(self.write(name, bytes)?)
     }
 }
 

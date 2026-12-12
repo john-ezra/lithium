@@ -219,22 +219,14 @@ impl Accounts {
     /// An account of a provider the daemon lacks is kept as it is. A file that is there but cannot be read is left as
     /// it is, since writing over it would lose every account it holds.
     pub(crate) fn open(path: PathBuf, profiles: PathBuf, agents: &Agents, list: ListSender) -> io::Result<Self> {
-        let mut stored = match std::fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-            Ok(bytes) => {
-                let unreadable = |why: String| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("accounts.json cannot be read: {why}"))
-                };
-                let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if file.version != VERSION {
-                    let why =
-                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", file.version);
-                    return Err(unreadable(why));
-                }
-                file.accounts
-            }
-        };
+        let mut stored = crate::store::read_versioned(
+            &path,
+            "accounts.json",
+            VERSION,
+            |file: &File| file.version,
+            || File { version: VERSION, accounts: Vec::new() },
+        )?
+        .accounts;
         for (kind, provider, _) in agents.providers() {
             if !stored.iter().any(|account| account.id == kind) {
                 let first = StoredAccount {

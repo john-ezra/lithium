@@ -6,8 +6,8 @@ use lithium_protocol::{ItemId, RuntimeMode, ThreadId};
 use serde_json::{Map, Value};
 use std::time::Duration;
 
-pub(super) fn invalid(message: String) -> Failure {
-    Failure { code: "invalid_request", message }
+pub(super) fn invalid(message: impl Into<String>) -> Failure {
+    Failure { code: "invalid_request", message: message.into() }
 }
 
 pub(super) fn text(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
@@ -59,12 +59,16 @@ pub(super) fn item(arguments: &Map<String, Value>, name: &str) -> Result<Option<
     Ok(id.map(|id| ItemId(id as u64)))
 }
 
-pub(super) fn flag(arguments: &Map<String, Value>, name: &str) -> Result<bool, Failure> {
+pub(super) fn opt_flag(arguments: &Map<String, Value>, name: &str) -> Result<Option<bool>, Failure> {
     match arguments.get(name) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(flag)) => Ok(*flag),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(invalid(format!("`{name}` must be true or false."))),
     }
+}
+
+pub(super) fn flag(arguments: &Map<String, Value>, name: &str) -> Result<bool, Failure> {
+    Ok(opt_flag(arguments, name)?.unwrap_or(false))
 }
 
 pub(super) fn object(arguments: &Map<String, Value>, name: &str) -> Result<Map<String, Value>, Failure> {

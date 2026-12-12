@@ -14,8 +14,8 @@ use std::sync::Mutex;
 /// they were made, and the number each returns is the list's for that change.
 pub(crate) struct Remembered {
     choices: RememberedChoices,
-    writer: RememberedWriter,
-    mode: DefaultMode,
+    writer: Kept<Writer>,
+    mode: Kept<ModeFile>,
     list: ListSender,
 }
 
@@ -23,8 +23,8 @@ impl Remembered {
     pub(crate) fn open(store: &Store, list: ListSender) -> Self {
         Self {
             choices: RememberedChoices::open(store.remembered().to_owned()),
-            writer: RememberedWriter::open(store.writer().to_owned()),
-            mode: DefaultMode::open(store.defaults().to_owned()),
+            writer: Kept::open(store.writer().to_owned(), "who writes text for the user"),
+            mode: Kept::open(store.defaults().to_owned(), "the permission mode for new threads"),
             list,
         }
     }
@@ -47,13 +47,13 @@ impl Remembered {
 
     /// For new threads.
     pub(crate) fn default_mode(&self) -> RuntimeMode {
-        self.mode.get()
+        self.mode.get().mode
     }
 
     /// The list's number that holds the mode, the one it is now at where nothing changed. The agent last used is told
     /// with it, read under its own lock, which a choice remembered meanwhile holds as it is told.
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) -> u64 {
-        let set = self.mode.set(mode, || {
+        let set = self.mode.set(ModeFile { mode }, || {
             let choices = self.choices.lock();
             self.list.send(ListChange::NewThreads(mode, choices.last.clone()))
         });
@@ -142,39 +142,43 @@ impl RememberedChoices {
     }
 }
 
-struct DefaultMode {
-    path: PathBuf,
-    mode: Mutex<RuntimeMode>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ModeFile {
     #[serde(default)]
     mode: RuntimeMode,
 }
 
-impl DefaultMode {
-    fn open(path: PathBuf) -> Self {
-        let ModeFile { mode } = read(&path, "the permission mode for new threads").unwrap_or_default();
-        Self { path, mode: Mutex::new(mode) }
+struct Kept<T> {
+    path: PathBuf,
+    what: &'static str,
+    held: Mutex<T>,
+}
+
+impl<T: Clone + Default + PartialEq + Serialize + DeserializeOwned> Kept<T> {
+    fn open(path: PathBuf, what: &'static str) -> Self {
+        let value = read(&path, what).unwrap_or_default();
+        Self { path, what, held: Mutex::new(value) }
     }
 
-    fn get(&self) -> RuntimeMode {
-        *self.mode.lock().expect("the default mode is consistent")
+    fn get(&self) -> T {
+        self.lock().clone()
     }
 
-    /// Where the file cannot keep it, the daemon holds it until it stops. `tell` is told under the lock.
-    fn set(&self, mode: RuntimeMode, tell: impl FnOnce() -> u64) -> Option<u64> {
-        let mut held = self.mode.lock().expect("the default mode is consistent");
-        if *held == mode {
+    fn set(&self, value: T, tell: impl FnOnce() -> u64) -> Option<u64> {
+        let mut held = self.lock();
+        if *held == value {
             return None;
         }
-        *held = mode;
-        let bytes = serde_json::to_vec(&ModeFile { mode }).expect("the default mode is JSON");
+        let bytes = serde_json::to_vec(&value).expect("what is remembered is JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("lithiumd: the permission mode for new threads cannot be kept: {error}");
+            eprintln!("lithiumd: {} cannot be kept: {error}", self.what);
         }
+        *held = value;
         Some(tell())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.held.lock().expect("what is remembered is consistent")
     }
 }
 
@@ -188,40 +192,5 @@ fn read<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
             eprintln!("lithiumd: cannot read {what}, which the daemon takes as unset: {error}");
             None
         }
-    }
-}
-
-struct RememberedWriter {
-    path: PathBuf,
-    writer: Mutex<Writer>,
-}
-
-impl RememberedWriter {
-    /// A file that cannot be read is replaced by the next choice.
-    fn open(path: PathBuf) -> Self {
-        let writer = read(&path, "who writes text for the user").unwrap_or_default();
-        Self { path, writer: Mutex::new(writer) }
-    }
-
-    fn get(&self) -> Writer {
-        self.lock().clone()
-    }
-
-    /// `tell` is told under the lock.
-    fn set(&self, writer: Writer, tell: impl FnOnce() -> u64) -> Option<u64> {
-        let mut held = self.lock();
-        if *held == writer {
-            return None;
-        }
-        let bytes = serde_json::to_vec(&writer).expect("who writes is JSON");
-        if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("lithiumd: who writes text for the user cannot be kept: {error}");
-        }
-        *held = writer;
-        Some(tell())
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
-        self.writer.lock().expect("who writes is consistent")
     }
 }

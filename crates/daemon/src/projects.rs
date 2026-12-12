@@ -8,7 +8,7 @@
 
 use crate::git::Git;
 use crate::machines::Standing;
-use crate::store::{Worktree, replace};
+use crate::store::Worktree;
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::machines::MachineKind;
 use lithium_protocol::request::CarriedProject;
@@ -45,25 +45,13 @@ impl Projects {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
     /// holds.
     pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
-        let held = match std::fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() }
-            }
-            Err(error) => return Err(error),
-            Ok(bytes) => {
-                let unreadable = |why: String| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("projects.json cannot be read: {why}"))
-                };
-                let held: ProjectsFile =
-                    serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if held.version != VERSION {
-                    let why =
-                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
-                    return Err(unreadable(why));
-                }
-                held
-            }
-        };
+        let held = crate::store::read_versioned(
+            &path,
+            "projects.json",
+            VERSION,
+            |file: &ProjectsFile| file.version,
+            || ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() },
+        )?;
         Ok(Self { path, held: Mutex::new(held), list, standing })
     }
 
@@ -188,36 +176,58 @@ impl Projects {
         .await
     }
 
+    async fn modify(
+        self: &Arc<Self>,
+        doing: &'static str,
+        id: ProjectId,
+        settable_what: Option<&'static str>,
+        keep_err: &'static str,
+        change: impl FnOnce(&Self, &mut Project) -> Result<(), String> + Send + 'static,
+    ) -> Result<u64, String> {
+        self.off(doing, move |projects| {
+            let mut held = projects.lock();
+            let at = match settable_what {
+                Some(what) => projects.settable(&held, id, what)?,
+                None => held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?,
+            };
+            let was = held.projects[at].clone();
+            if let Err(err) = change(projects, &mut held.projects[at]) {
+                held.projects[at] = was;
+                return Err(err);
+            }
+            if let Err(error) = projects.write(&held) {
+                held.projects[at] = was;
+                return Err(format!("the daemon cannot keep {keep_err}: {error}"));
+            }
+            Ok(projects.list.send(ListChange::Project(projects.listed_as(&held.projects[at]))))
+        })
+        .await
+    }
+
     /// The list's number of the change.
     pub(crate) async fn rename(self: &Arc<Self>, id: ProjectId, title: String) -> Result<u64, String> {
-        self.off("renaming the project", move |projects| {
-            let title = title.trim();
-            if title.is_empty() {
-                return Err("a project's name cannot be empty".to_owned());
-            }
-            let mut held = projects.lock();
-            let at = projects.settable(&held, id, "a project's name")?;
-            let was = std::mem::replace(&mut held.projects[at].title, title.to_owned());
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].title = was;
-                return Err(format!("the daemon cannot keep the new name: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Err("a project's name cannot be empty".to_owned());
+        }
+        self.modify("renaming the project", id, Some("a project's name"), "the new name", move |_, project| {
+            project.title = title;
+            Ok(())
         })
         .await
     }
 
     pub(crate) async fn set_defaults(self: &Arc<Self>, id: ProjectId, defaults: Defaults) -> Result<u64, String> {
-        self.off("setting the project's defaults", move |projects| {
-            let mut held = projects.lock();
-            let at = projects.settable(&held, id, "what a project's new threads start on")?;
-            let was = std::mem::replace(&mut held.projects[at].defaults, defaults);
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].defaults = was;
-                return Err(format!("the daemon cannot keep the project's defaults: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
-        })
+        self.modify(
+            "setting the project's defaults",
+            id,
+            Some("what a project's new threads start on"),
+            "the project's defaults",
+            move |_, project| {
+                project.defaults = defaults;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -226,17 +236,17 @@ impl Projects {
         id: ProjectId,
         actions: Vec<ProjectAction>,
     ) -> Result<u64, String> {
-        self.off("setting the project's actions", move |projects| {
-            kept_as_actions(&actions)?;
-            let mut held = projects.lock();
-            let at = projects.settable(&held, id, "a project's actions")?;
-            let was = std::mem::replace(&mut held.projects[at].actions, actions);
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].actions = was;
-                return Err(format!("the daemon cannot keep the project's actions: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
-        })
+        kept_as_actions(&actions)?;
+        self.modify(
+            "setting the project's actions",
+            id,
+            Some("a project's actions"),
+            "the project's actions",
+            move |_, project| {
+                project.actions = actions;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -247,47 +257,33 @@ impl Projects {
         id: ProjectId,
         carried: Option<CarriedProject>,
     ) -> Result<u64, String> {
-        self.off("keeping the project", move |projects| {
-            if let Some(carried) = &carried {
-                if carried.title.trim().is_empty() {
-                    return Err("a project's name cannot be empty".to_owned());
-                }
-                kept_as_actions(&carried.actions)?;
+        if let Some(carried) = &carried {
+            if carried.title.trim().is_empty() {
+                return Err("a project's name cannot be empty".to_owned());
             }
-            let mut held = projects.lock();
-            let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
+            kept_as_actions(&carried.actions)?;
+        }
+        self.modify("keeping the project", id, None, "the project", move |projects, kept| {
             if projects.of_a_worker() {
                 return Err(format!(
                     "this machine is a worker, which keeps no projects, so {} stays a checkout",
-                    held.projects[at].folder
+                    kept.folder
                 ));
             }
-            let was = held.projects[at].clone();
-            let kept = &mut held.projects[at];
             kept.checkout = false;
             if let Some(CarriedProject { title, defaults, actions }) = carried {
                 (kept.title, kept.defaults, kept.actions) = (title.trim().to_owned(), defaults, actions);
             }
-            if let Err(error) = projects.write(&held) {
-                held.projects[at] = was;
-                return Err(format!("the daemon cannot keep the project: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(held.projects[at].clone())))
+            Ok(())
         })
         .await
     }
 
     /// The folder is a checkout from here on, with its record kept as it is.
     pub(crate) async fn make_checkout(self: &Arc<Self>, id: ProjectId) -> Result<u64, String> {
-        self.off("keeping the checkout", move |projects| {
-            let mut held = projects.lock();
-            let at = held.projects.iter().position(|project| project.id == id).ok_or_else(|| no_such_project(id))?;
-            let was = std::mem::replace(&mut held.projects[at].checkout, true);
-            if let Err(error) = projects.write(&held) {
-                held.projects[at].checkout = was;
-                return Err(format!("the daemon cannot keep the folder as a checkout: {error}"));
-            }
-            Ok(projects.list.send(ListChange::Project(projects.listed_as(&held.projects[at]))))
+        self.modify("keeping the checkout", id, None, "the folder as a checkout", |_, project| {
+            project.checkout = true;
+            Ok(())
         })
         .await
     }
@@ -345,9 +341,7 @@ impl Projects {
     }
 
     fn write(&self, held: &ProjectsFile) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
-        bytes.push(b'\n');
-        replace(&self.path, &bytes)
+        crate::store::replace_json_line(&self.path, held)
     }
 
     fn lock(&self) -> MutexGuard<'_, ProjectsFile> {

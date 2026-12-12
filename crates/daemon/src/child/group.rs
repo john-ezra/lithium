@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 pub(crate) const ASKED_TO_END: Duration = Duration::from_secs(2);
@@ -39,6 +39,22 @@ pub(crate) struct CapturedOutput {
     /// Printed more than was kept, so `stdout` is only the first of it.
     pub(crate) cut: bool,
     pub(crate) stderr: Vec<u8>,
+}
+
+/// Increments a `watch::Sender<usize>` on creation and decrements it on drop.
+pub(crate) struct ActiveCount(Arc<watch::Sender<usize>>);
+
+impl ActiveCount {
+    pub(crate) fn new(count: &Arc<watch::Sender<usize>>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for ActiveCount {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 #[derive(Clone, Default)]

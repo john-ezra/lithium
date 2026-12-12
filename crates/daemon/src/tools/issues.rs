@@ -161,9 +161,7 @@ pub(super) const LIST_THREAD: Tool = Tool {
     call: list_thread,
 };
 
-fn invalid(message: impl Into<String>) -> Failure {
-    Failure { code: "invalid_request", message: message.into() }
-}
+use super::arguments::{invalid, one_of, text as body};
 
 fn refused(operation: &str, refusal: Refusal) -> Failure {
     match refusal.reason {
@@ -194,15 +192,6 @@ fn trimmed(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<O
             Ok(Some(text.trim().to_owned()))
         }
         Some(_) => Err(invalid(format!("`{name}` must be a string of 1 to {limit} characters."))),
-    }
-}
-
-/// Not trimmed: a body's leading spaces may open a block of code.
-fn body(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
-    match arguments.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if text.chars().count() <= limit => Ok(Some(text.clone())),
-        Some(_) => Err(invalid(format!("`{name}` must be a string of at most {limit} characters."))),
     }
 }
 
@@ -368,13 +357,7 @@ fn calling(
 
 fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let state = match arguments.get("state") {
-            None | Some(Value::Null) => "open",
-            Some(given) => match given.as_str() {
-                Some(state @ ("all" | "open" | "closed")) => state,
-                _ => return Err(invalid("`state` must be one of all, open, closed.")),
-            },
-        };
+        let state = one_of(arguments, "state", &["all", "open", "closed"])?.unwrap_or("open");
         let query = trimmed(arguments, "query", QUERY_LIMIT)?;
         let limit = number(arguments, "limit")?.unwrap_or(LIST_LIMIT);
         if !(1..=LONGEST_LIST).contains(&limit) {

@@ -6,7 +6,7 @@ use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::daemon::{Launch, LaunchFailure};
 use crate::delegation::{self, mode_name};
 use crate::setup::AskedBy;
-use lithium_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
+use lithium_protocol::{NewWorktree, ProjectId, RuntimeMode};
 use serde_json::{Map, Value, json};
 
 /// In characters.
@@ -67,7 +67,6 @@ fn input() -> Value {
 
 fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
         let model = object(&arguments, "modelSelection")?;
         let strategy = object(&arguments, "workspaceStrategy")?;
         let message = text(&arguments, "message", MESSAGE_LIMIT)?.filter(|message| !message.trim().is_empty());
@@ -103,15 +102,17 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         }
         let mode = runtime_mode(&arguments)?.unwrap_or(held.mode);
         let plan = interaction_mode(&arguments)?.unwrap_or(held.plan);
-        delegation::within(&held, mode, plan).map_err(refused)?;
+        delegation::within(&held, mode, plan)?;
         let asked_by = AskedBy::agent(&held);
-        // The caller's options go with its model, which they were chosen for.
-        let (model, options) = match text(&model, "model", usize::MAX)? {
-            Some(id) => (Some(id), Options::new()),
-            None if agent == caller_agent => (held.model, held.options),
-            None => (None, Options::new()),
-        };
-        let selection = caller.daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
+        let selection = delegation::inherited_selection(
+            &caller_agent,
+            held,
+            &agent,
+            text(&model, "model", usize::MAX)?,
+            mode,
+            plan,
+            caller.daemon.agents().chooses(&agent),
+        );
         let unnamed = |error: std::io::Error| Failure {
             code: "internal_error",
             message: format!("Lithium could not name the launch: {error}"),

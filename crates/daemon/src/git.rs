@@ -8,7 +8,7 @@ mod checkpoint;
 pub(crate) mod diff;
 mod upstream;
 
-use crate::child::group::{CapturedOutput, Groups, OutputLimits};
+use crate::child::group::{ActiveCount, CapturedOutput, Groups, OutputLimits};
 use crate::store::Worktree;
 use lithium_protocol::{Head, UncommittedCounts};
 use std::collections::{HashMap, HashSet};
@@ -153,24 +153,9 @@ impl Default for Git {
     }
 }
 
-pub(crate) struct InFlightStart(Arc<watch::Sender<usize>>);
-
 impl CreatedWorktree {
     pub(crate) fn commit(&self) -> &str {
         &self.made.commit
-    }
-}
-
-impl InFlightStart {
-    fn new(starts: &Arc<watch::Sender<usize>>) -> Self {
-        starts.send_modify(|starts| *starts += 1);
-        Self(starts.clone())
-    }
-}
-
-impl Drop for InFlightStart {
-    fn drop(&mut self) {
-        self.0.send_modify(|starts| *starts -= 1);
     }
 }
 
@@ -180,7 +165,7 @@ pub(crate) struct CreatedWorktree {
     pub worktree: Worktree,
     made: WorktreeRollback,
     /// Held until the start is done with the worktree.
-    _starting: InFlightStart,
+    _starting: ActiveCount,
 }
 
 /// All a failed start may take away: a folder and a branch that did not exist before it.
@@ -312,7 +297,7 @@ impl Git {
         base: Option<&str>,
         worktrees: &Path,
     ) -> Result<CreatedWorktree, String> {
-        let starting = InFlightStart::new(&self.starts);
+        let starting = ActiveCount::new(&self.starts);
         // Else read as an option; Git refuses every other name it would not give a branch.
         if branch.into_iter().chain(base).any(|name| name.starts_with('-')) {
             return Err("a branch's name cannot start with -".to_owned());
@@ -589,20 +574,16 @@ impl Git {
         if let Some(input) = input {
             command.stdin(input);
         }
-        let git = groups.start_session(NAMED, &mut command).map_err(cannot)?;
-        let ended = AtomicBool::new(false);
-        let limit = async {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-            ended.store(true, Ordering::Relaxed);
-        };
-        let written = git.output_when(limit, OutputLimits { stdout: printed, stderr: SAID }).await;
-        if ended.load(Ordering::Relaxed) {
-            return Err(overran());
-        }
-        written.map_err(cannot)
+        run_bounded(
+            groups,
+            NAMED,
+            &mut command,
+            deadline,
+            OutputLimits { stdout: printed, stderr: SAID },
+            cannot,
+            overran,
+        )
+        .await
     }
 
     /// Run at once as the daemon starts, without a read's limit: Git reads only the directory's settings.
@@ -645,6 +626,32 @@ impl Git {
         }
         command
     }
+}
+
+/// Runs `command` in its own session until it exits or `deadline` passes.
+pub(super) async fn run_bounded(
+    groups: &Groups,
+    name: &'static str,
+    command: &mut Command,
+    deadline: Option<Instant>,
+    limits: OutputLimits,
+    cannot: impl Fn(io::Error) -> String,
+    overran: impl FnOnce() -> String,
+) -> Result<CapturedOutput, String> {
+    let started = groups.start_session(name, command).map_err(&cannot)?;
+    let ended = AtomicBool::new(false);
+    let limit = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+        ended.store(true, Ordering::Relaxed);
+    };
+    let written = started.output_when(limit, limits).await;
+    if ended.load(Ordering::Relaxed) {
+        return Err(overran());
+    }
+    written.map_err(cannot)
 }
 
 impl CommandOutput {

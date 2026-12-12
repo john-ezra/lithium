@@ -1,6 +1,6 @@
 use super::Caller;
 use super::arguments::text;
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::{mode_name, remote};
 use lithium_protocol::{Model, ModelList, RuntimeMode};
 use serde_json::{Map, Value, json};
@@ -35,9 +35,7 @@ const UNLISTED: &str = "Lithium has not listed this agent's models yet: name one
 fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let machine = text(&arguments, "environmentId", usize::MAX)?;
-        let Some(thread) = caller.daemon.thread(caller.thread) else {
-            return Err(Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() });
-        };
+        let thread = caller.own()?;
         let (agent, _) = thread.runs_on();
         let held = thread.selection().unwrap_or_default();
         let modes: Vec<&str> = RuntimeMode::ALL.into_iter().map(mode_name).collect();
@@ -78,8 +76,7 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 }
 
 async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Value>, Failure> {
-    let refused = |refusal: crate::delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
-    let unreached = |unreached: remote::ReachFailure| refused(unreached.refusal());
+    let unreached = |unreached: remote::ReachFailure| Failure::from(unreached.refusal());
     let dropped = |_| Failure { code: "orchestration_error", message: format!("The link to {machine} dropped.") };
     let mut far = remote::reach(&caller.daemon.machines, machine).await.map_err(unreached)?;
     let (agents, choosing, _) = far.list().await.map_err(dropped)?;

@@ -1,7 +1,7 @@
 //! A link's making waits for nothing of GitHub: [`crate::sync`] reads a newly linked pull request once it is linked.
 
 use super::Caller;
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
 use crate::github::Target;
 use crate::pull_requests::agent_link;
@@ -139,11 +139,10 @@ impl LinkArguments {
 }
 
 fn thread_of(caller: &Caller, id: Option<u64>) -> Result<Arc<Thread>, Failure> {
-    let id = id.map_or(caller.thread, ThreadId);
-    caller.daemon.thread(id).ok_or_else(|| match id == caller.thread {
-        true => Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() },
-        false => Failure { code: "thread_not_found", message: format!("Lithium has no thread {}.", id.0) },
-    })
+    match id.map(ThreadId) {
+        Some(id) if id != caller.thread => caller.thread(id),
+        _ => caller.own(),
+    }
 }
 
 pub(super) async fn target(caller: &Caller, thread: &Thread, named: &LinkArguments) -> Result<Target, Failure> {

@@ -240,16 +240,7 @@ pub(crate) fn unwatch(thread: &Thread, target: &Target) -> Result<bool, &'static
 }
 
 pub(crate) fn agent_link(target: &Target) -> PullRequestLink {
-    PullRequestLink {
-        host: target.host.clone(),
-        repository: target.repository(),
-        number: target.number,
-        url: target.url.clone(),
-        source: LinkSource::Agent,
-        snapshot: None,
-        watch: None,
-        linked: None,
-    }
+    target.link(LinkSource::Agent)
 }
 
 /// What the user asks from the interface, and where it changed a thread before it was done: a merge in each thread

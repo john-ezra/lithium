@@ -1,6 +1,6 @@
 use super::Caller;
 use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
-use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
+use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation::{self, DelegationRequest, mode_name, remote, status_name};
 use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
@@ -144,24 +144,20 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         };
         let machine = text(&target, "environmentId", usize::MAX)?;
         let project = number(&target, "projectId", 0)?.map(|project| ProjectId(project as u64));
-        let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
         let task = match machine {
             Some(machine) => {
-                let gone =
-                    || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-                let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
-                remote::delegate(&caller.daemon, parent, machine, project, asked).await.map_err(refused)?
+                let parent = caller.own()?;
+                remote::delegate(&caller.daemon, parent, machine, project, asked).await?
             }
             None => {
                 let parent = caller.daemon.thread(caller.thread).map(|parent| parent.project());
                 if project.is_some() && project != parent {
                     return Err(invalid(
                         "A task on this machine runs in this thread's project. Omit target.projectId, or pass \
-                         target.environmentId to run it in that machine's project."
-                            .to_owned(),
+                         target.environmentId to run it in that machine's project.",
                     ));
                 }
-                delegation::delegate(&caller.daemon, caller.thread, asked).await.map_err(refused)?
+                delegation::delegate(&caller.daemon, caller.thread, asked).await?
             }
         };
         let waited = match waits {
@@ -194,8 +190,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         // Read only to refuse one too long; only a task on another machine is told the reason.
         let reason = text(&arguments, "reason", REASON_LIMIT)?;
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
-        let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-        let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
+        let parent = caller.own()?;
         // A subagent its provider runs is no task the thread delegated.
         let Some(task) = parent.tasks().get(id).filter(|task| !task.is_native()) else {
             return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
@@ -210,8 +205,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 }
 
 async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failure> {
-    let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
-    let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
+    let parent = caller.own()?;
     let Some(task) = parent.tasks().get(id) else {
         return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
     };

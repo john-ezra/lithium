@@ -384,8 +384,8 @@ impl Action<'_> {
         draft: bool,
     ) -> Result<CreatedPullRequest, String> {
         let scratch = Scratch::new().map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
-        let body_file = scratch.0.join("body.md");
-        std::fs::write(&body_file, body).map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
+        let body_file =
+            scratch.write("body.md", body).map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
         progress("Creating pull request...");
         github::create(self.git, self.folder, base, branch, title, &body_file, draft).await?;
         // The pull request is open by now, so a failed lookup loses only its number.
@@ -451,18 +451,7 @@ pub(crate) struct CreatedPullRequest {
 }
 
 pub(crate) fn link_to(url: &str, source: LinkSource) -> Option<PullRequestLink> {
-    let target = github::Target::parse(url)?;
-    let repository = target.repository();
-    Some(PullRequestLink {
-        host: target.host,
-        repository,
-        number: target.number,
-        url: target.url,
-        source,
-        snapshot: None,
-        watch: None,
-        linked: None,
-    })
+    github::Target::parse(url).map(|target| target.link(source))
 }
 
 fn summary(

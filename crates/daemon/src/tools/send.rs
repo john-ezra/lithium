@@ -1,4 +1,5 @@
 use super::Caller;
+use super::arguments::invalid;
 use super::delegate::NEXT;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use crate::delegation;
@@ -35,7 +36,6 @@ pub(super) const TOOL: Tool = Tool {
 
 fn send(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
-        let invalid = |message: &str| Failure { code: "invalid_request", message: message.to_owned() };
         let id = arguments.get("threadId").and_then(Value::as_u64).map(ThreadId);
         let id = id.ok_or_else(|| invalid("`threadId` must be the number of a thread."))?;
         let message = match arguments.get("message") {
