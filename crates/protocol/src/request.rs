@@ -49,6 +49,14 @@ pub struct Fork {
     pub send_id: SendId,
 }
 
+/// Starts a fresh conversation in the source thread's workspace, with its agent, choices and links.
+/// Opens the new thread's stream as a start does. The client sends the edited briefing separately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    pub thread: ThreadId,
+    pub send_id: SendId,
+}
+
 /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended whole,
 /// or of nothing where none has, that shows none of its items and is told, with its first message, what `thread` has
 /// done since. Opens the new thread's stream as a start does, `send_id` included.

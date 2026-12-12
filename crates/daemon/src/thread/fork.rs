@@ -28,6 +28,7 @@ pub(crate) enum ForkAt {
     /// Through the end of the turn this reply of the agent's came in.
     Reply(ItemId),
     SideChat,
+    Handoff,
 }
 
 /// What a fork shows ahead of its own, as [`ForkSource`] says: the items, the turns they make up, and the ends of those
@@ -67,6 +68,9 @@ impl ForkPoint {
 
     /// What the fork's agent takes up.
     pub(crate) fn conversation(&self) -> Conversation {
+        if self.from.is_handoff() {
+            return Conversation::New;
+        }
         let history = self.from.turn.map(|_| crate::handoff::history(self));
         let note = self.since.as_deref().map(|since| crate::handoff::side_chat(self.from.thread, since));
         Conversation::Forked(Forked { native: self.native.clone(), history, note })
@@ -235,6 +239,12 @@ impl Forks<'_> {
                 let from = fork_from(&holder, reply)?;
                 (holder, from)
             }
+            ForkAt::Handoff => {
+                let state = record.peek();
+                let thread = state.log.thread();
+                let title = format!("{} handoff", thread.title());
+                (record.clone(), ForkedFrom { thread: thread.id, turn: None, title, side_chat: false })
+            }
             ForkAt::SideChat => (record.clone(), side_chat_from(record)?),
         };
         point(&holder, from).ok_or_else(|| "that thread has been deleted".to_owned())
@@ -243,6 +253,9 @@ impl Forks<'_> {
     /// Where the fork forked from this thread as `from` says carries on from now; `None` once the thread is deleted or
     /// where it no longer has the turn forked at, as after a rewind.
     pub(crate) fn point_of(&self, from: &ForkedFrom) -> Option<ForkPoint> {
+        if from.is_handoff() {
+            return None;
+        }
         point(&self.0.record, from.clone())
     }
 

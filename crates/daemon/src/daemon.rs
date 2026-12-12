@@ -380,8 +380,7 @@ impl Daemon {
         self.once(send_id, StartKind::Thread { agent, folder, worktree, first, asked_by }).await
     }
 
-    /// Starts a thread that carries on `thread`'s conversation, as [`lithium_protocol::ClientMessage::Fork`] and
-    /// [`lithium_protocol::ClientMessage::SideChat`] say, once for each `send_id` as a start is.
+    /// Starts a fork, side chat or handoff in the source's workspace, once for each `send_id` as a start is.
     pub(crate) async fn fork(&self, send_id: SendId, thread: ThreadId, at: ForkAt) -> Result<Arc<Thread>, String> {
         self.once(send_id, StartKind::Fork { thread, at }).await
     }
@@ -539,7 +538,18 @@ impl Daemon {
         let mut threads = self.lock();
         let account = self.accounts.of(&stored.thread.agent, agent.as_ref(), launching);
         let served = ServedThread::taken_up(stored, agent, chooses, account, self.serving(), false);
-        served.thread.fork().carry_on_from(&point, remake);
+        if point.from.is_handoff() {
+            // A watch still wakes the original thread alone.
+            for mut link in source.pull_requests().links() {
+                link.watch = None;
+                served.thread.pull_requests().link(link)?;
+            }
+            for link in source.issues().links() {
+                served.thread.issues().link(link).ok_or("Lithium is stopping, so the link was not kept.")?;
+            }
+        } else {
+            served.thread.fork().carry_on_from(&point, remake);
+        }
         if let Some(selection) = point.selection.take() {
             served.thread.select(selection);
         }

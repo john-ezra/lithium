@@ -457,7 +457,11 @@ impl Client {
         self.asked += 1;
         let id = RequestId(self.asked);
         match message {
-            ClientMessage::Start(_) | ClientMessage::Open(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_) => {
+            ClientMessage::Start(_)
+            | ClientMessage::Open(_)
+            | ClientMessage::Fork(_)
+            | ClientMessage::Handoff(_)
+            | ClientMessage::SideChat(_) => {
                 _ = self.threads.insert(id, None);
             }
             ClientMessage::Workspace(_) => _ = self.follows.insert(id, Follows::Workspace),

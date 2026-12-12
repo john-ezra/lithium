@@ -108,6 +108,7 @@ pub struct MenuContext {
     pub renames: bool,
     /// A conversation to compact and nothing running or asking, which `/compact` needs.
     pub compacts: bool,
+    pub handoff: bool,
     /// A thread a side chat can be started beside, which `/side` and `/btw` need.
     pub side_chats: bool,
     /// An agent whose plan's limits Lithium follows, which `/usage` needs.

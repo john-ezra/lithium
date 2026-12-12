@@ -251,6 +251,7 @@ pub fn build(
             visibility,
             keys,
             asked: HashMap::new(),
+            handoffs: HashMap::new(),
             queued: Vec::new(),
             removal_asked: false,
             turn: 0,
@@ -646,6 +647,7 @@ struct Screen {
     keys: Rc<RefCell<Keys>>,
     /// What was asked of a daemon and awaits its answer, by the ticket the answer comes back under.
     asked: HashMap<Ticket, PendingRequest>,
+    handoffs: HashMap<ThreadAt, SendId>,
     /// What the dialog lent out asked of the screen, carried out once it is given back.
     queued: Vec<Ask>,
     /// Whether the dialog lent out asked for a project's removal, which the projects list shows once it is given back.
@@ -1713,6 +1715,7 @@ impl Screen {
                     self.note(said);
                     self.marks.page(app);
                 }
+                Ask::Handoff => self.request_handoff(app),
                 Ask::Start { then_new } => self.start_new(app, then_new),
                 Ask::UseProject => self.use_project(),
                 Ask::ClearNotes => self.page.notes.clear(),
@@ -1757,6 +1760,7 @@ impl Screen {
     /// here decides for a view whether it moved: a view's own comparison is the only one, as what moved may be the
     /// screen's own (the page, a pane, the dialog on top, what has the keys) with nothing moved in the library.
     fn refresh(&mut self, app: &App) {
+        self.finish_handoffs(app);
         self.daemons.show(self.shown());
         self.views_catch_up(app);
     }
@@ -1788,10 +1792,10 @@ impl Screen {
         }
     }
 
-    /// What the library follows for the screen: the page's thread, or its new thread's machine, and each child's pane.
+    /// A pending briefing still needs the source's events after the user leaves its page.
     fn shown(&self) -> Shown {
         let page = self.shown_id().map_or(daemons::Page::New(self.on), daemons::Page::Thread);
-        Shown { page, panes: self.companions.children().keys().copied().collect() }
+        Shown { page, panes: self.companions.children().keys().chain(self.handoffs.keys()).copied().collect() }
     }
 
     /// What the page draws of the library beyond its views, each against what it last drew: notes that waited on the
@@ -2100,7 +2104,7 @@ impl Screen {
 
     fn shown_folder(&self) -> Option<String> {
         let new = self.new_shown()?;
-        (!new.folder.is_empty()).then(|| new.folder.clone())
+        (!new.folder.is_empty()).then(|| new.working_folder().to_owned())
     }
 
     fn ask_branches(&mut self) {
@@ -2122,10 +2126,10 @@ impl Screen {
     /// repository is the daemon's to refuse.
     fn start_waits(&self, app: &App) -> Option<String> {
         let new = self.new_shown()?;
-        if self.list.is_checkout(self.on, &new.folder) {
+        if new.handoff.is_none() && self.list.is_checkout(self.on, &new.folder) {
             return Some(crate::list::NO_START_IN_CHECKOUT.to_owned());
         }
-        if let Some(branch) = self.daemons.switching(self.on, &new.folder) {
+        if let Some(branch) = self.daemons.switching(self.on, new.working_folder()) {
             return Some(still_switching(&branch));
         }
         let unknown = matches!(self.daemons.head(self.on, &new.folder), None | Some(GitStanding::At(_)));
@@ -2151,7 +2155,7 @@ impl Screen {
         if new.folder.is_empty() || self.alone() {
             return;
         }
-        self.daemons.ask_head(self.on, new.folder.clone());
+        self.daemons.ask_head(self.on, new.working_folder().to_owned());
         // Asked again only while unknown, as where the link dropped before the branches came.
         self.ask_branches_unknown();
     }
@@ -2624,6 +2628,58 @@ impl Screen {
         }
     }
 
+    fn request_handoff(&mut self, app: &App) {
+        let Some(id) = self.shown_id() else { return };
+        match self.daemons.request_briefing(id, crate::handoff::REQUEST.to_owned()) {
+            Ok(request) => {
+                self.handoffs.insert(id, request);
+                self.empty_box(app);
+            }
+            Err(error) => self.note(format!("Cannot request a briefing: {error}")),
+        }
+        self.marks.page(app);
+    }
+
+    fn finish_handoffs(&mut self, app: &App) {
+        use crate::handoff::Briefing;
+        for (id, request) in self.handoffs.clone() {
+            let Some(thread) = self.daemons.thread(id) else {
+                self.handoffs.remove(&id);
+                continue;
+            };
+            if self.daemons.unsettled(id) || thread.waiting.iter().any(|item| item.send_id == Some(request)) {
+                continue;
+            }
+            let result = crate::handoff::briefing(&thread, request);
+            if matches!(result, Briefing::Waiting) {
+                continue;
+            }
+            self.handoffs.remove(&id);
+            let Briefing::Ready(text) = result else {
+                self.tell(id, "No briefing was completed. No new thread was started.");
+                continue;
+            };
+            let project = self
+                .list
+                .on(id.machine)
+                .project(thread.project)
+                .map_or_else(|| thread.folder.clone(), |project| project.folder.clone());
+            let (new, input) = crate::handoff::draft(&thread, project, text);
+            let draft = self.list.park(Parked { machine: id.machine, new: Arc::new(new), input: Arc::new(input) });
+            if self.shown_id() == Some(id)
+                && !self.stack().covered()
+                && self.stack().pane() == Some(Pane::Thread)
+                && !self.daemons.unsent().holds(id)
+            {
+                self.open_draft(app, draft);
+                self.note("Review the briefing before sending it to the new thread.".to_owned());
+            } else {
+                self.tell(id, "The briefing is ready in a new draft in the thread list.");
+                self.list_changed(app);
+            }
+        }
+    }
+
     fn open_draft(&mut self, app: &App, id: DraftId) {
         let Some(leave) = self.page.shown.leave() else { return };
         let Some(Parked { machine, new, input }) = self.list.take_draft(id) else {
@@ -2901,7 +2957,17 @@ impl Screen {
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         };
         let parent = thread.delegated_from.as_ref().and_then(|from| related(from.thread, "parent"));
-        let source = thread.forked_from.as_ref().and_then(|from| related(from.thread, "forked from"));
+        let source = thread
+            .forked_from
+            .as_ref()
+            .and_then(|from| related(from.thread, if from.is_handoff() { "handoff ←" } else { "forked from" }));
+        let handoffs = listed
+            .threads
+            .iter()
+            .filter_map(|(at, summary)| {
+                (at.machine == self.on && summary.handed_off_from == Some(thread.id)).then_some(at.id)
+            })
+            .filter_map(|id| related(id, "handoff →"));
         // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
         let side_chats = listed.side_chats(ThreadAt::new(self.on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
@@ -2937,7 +3003,10 @@ impl Screen {
         });
         Some((
             thread.title().into_owned(),
-            Lineage::new(parent.into_iter().chain(source).chain(side_chats).collect(), children.collect()),
+            Lineage::new(
+                parent.into_iter().chain(source).chain(handoffs).chain(side_chats).collect(),
+                children.collect(),
+            ),
         ))
     }
 
@@ -3512,7 +3581,7 @@ impl Screen {
             Showing::Thread(conversation) => PageContents::Thread(conversation),
             Showing::New(new) => {
                 // A new thread in a project starts on its home, wherever it was asked for.
-                let home = self.list.home_of_checkout(machine, &new.folder, &self.daemons.avoided());
+                let home = self.home_for_new(machine, &new);
                 self.daemons.open_new_thread(*new);
                 if let Some((home, folder)) = home {
                     self.daemons.move_new(home, folder);
@@ -3930,10 +3999,17 @@ impl Screen {
     /// on a worker, goes to that home with what was typed.
     fn leave_checkout(&mut self, app: &App) {
         let Some(new) = self.new_shown() else { return };
-        let home = self.list.home_of_checkout(self.on, &new.folder, &self.daemons.avoided());
+        let home = self.home_for_new(self.on, &new);
         if let Some((machine, folder)) = home {
             self.move_new(app, machine, folder);
         }
+    }
+
+    fn home_for_new(&self, machine: Machine, new: &NewThread) -> Option<(Machine, String)> {
+        if new.handoff.is_some() {
+            return None;
+        }
+        self.list.home_of_checkout(machine, &new.folder, &self.daemons.avoided())
     }
 
     fn find_home(&mut self, app: &App) {

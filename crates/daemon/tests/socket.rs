@@ -1078,6 +1078,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         head: None,
         worktree: false,
         parent: None,
+        handed_off_from: None,
         side_chat: false,
         unseen: false,
         place: Default::default(),

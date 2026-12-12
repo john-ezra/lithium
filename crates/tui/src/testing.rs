@@ -61,7 +61,11 @@ pub(crate) fn besides_leaving(sent: &[ClientMessage]) -> Vec<ClientMessage> {
 fn opens_a_thread(asked: &ClientMessage) -> bool {
     matches!(
         asked,
-        ClientMessage::Open(_) | ClientMessage::Start(_) | ClientMessage::Fork(_) | ClientMessage::SideChat(_)
+        ClientMessage::Open(_)
+            | ClientMessage::Start(_)
+            | ClientMessage::Fork(_)
+            | ClientMessage::Handoff(_)
+            | ClientMessage::SideChat(_)
     )
 }
 
@@ -941,6 +945,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         head,
         worktree,
         parent,
+        handed_off_from: None,
         side_chat: false,
         place,
         unseen,
