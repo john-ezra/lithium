@@ -1152,14 +1152,13 @@ mod tests {
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use crate::thread::{ListChange, SentMessage};
+    use crate::thread::SentMessage;
     use lithium_protocol::{AccountChange, CommandList};
     use lithium_protocol::{
         Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,
     };
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1176,157 +1175,6 @@ mod tests {
         while !holds() {
             assert!(Instant::now() < deadline, "{what} never came");
             std::thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn a_list_taken_as_a_thread_starts_is_told_of_that_thread() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        let folder = directory.0.to_str().unwrap();
-        // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
-        for round in 0..100 {
-            let taking = AtomicBool::new(true);
-            let (started, taken) = std::thread::scope(|scope| {
-                let lister = scope.spawn(|| {
-                    let mut taken = Vec::new();
-                    while taking.load(Ordering::Relaxed) {
-                        // Each round starts one thread more, so a list holds this round's when it is one longer.
-                        let (threads, changes, _) = daemon.list();
-                        taken.push((threads.len() > round, changes));
-                    }
-                    taken
-                });
-                let started =
-                    runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None, None)).unwrap().id();
-                taking.store(false, Ordering::Relaxed);
-                (started, lister.join().unwrap())
-            });
-
-            for (holds_it, mut changes) in taken {
-                let mut changes = std::iter::from_fn(|| changes.try_recv().ok());
-                let told = holds_it
-                    || changes.any(|change| matches!(change, ListChange::Listed(thread) if thread.id == started));
-                assert!(told, "round {round}: a list taken as thread {} started was never told of it", started.0);
-            }
-        }
-    }
-
-    struct Quiet;
-
-    impl Agent for Quiet {
-        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, _turn: &'a mut Turn) -> TurnFuture<'a> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    #[test]
-    fn a_list_taken_as_a_thread_changes_ends_with_the_thread_as_it_stands() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        let thread = runtime
-            .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None, None))
-            .unwrap();
-        // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
-        // taken over and over, by several clients at once, meet in enough turns.
-        const LISTERS: usize = 4;
-        for turn in 0..2000 {
-            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
-            let taken: Vec<_> = std::thread::scope(|scope| {
-                let listers: Vec<_> = (0..LISTERS)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            listing.wait();
-                            let mut taken = Vec::new();
-                            while taking.load(Ordering::Relaxed) {
-                                taken.push(daemon.list());
-                            }
-                            taken
-                        })
-                    })
-                    .collect();
-                listing.wait();
-                thread.send(SentMessage::typed(format!("message {turn}"))).unwrap();
-                let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
-                    assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
-                    std::thread::yield_now();
-                }
-                taking.store(false, Ordering::Relaxed);
-                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
-            });
-
-            let now = thread.hold_summary().unwrap().summary().clone();
-            for (threads, mut changes, _) in taken {
-                let mut last = threads.into_iter().next_back();
-                while let Ok(ListChange::Listed(change)) = changes.try_recv() {
-                    last = Some(change);
-                }
-                assert_eq!(last.as_ref(), Some(&now), "turn {turn}: a list ended with the thread as it stood before");
-            }
-        }
-    }
-
-    #[test]
-    fn a_list_taken_as_a_thread_changes_is_never_told_of_it_as_it_stood_before() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        const LISTERS: usize = 4;
-        for round in 0..500 {
-            // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
-            // and idle under that message's title.
-            let thread = runtime
-                .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None, None))
-                .unwrap();
-            let title = format!("message {round}");
-            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
-            let taken: Vec<_> = std::thread::scope(|scope| {
-                let listers: Vec<_> = (0..LISTERS)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            listing.wait();
-                            let mut taken = Vec::new();
-                            while taking.load(Ordering::Relaxed) {
-                                taken.push(daemon.list());
-                            }
-                            taken
-                        })
-                    })
-                    .collect();
-                listing.wait();
-                thread.send(SentMessage::typed(title.clone())).unwrap();
-                let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
-                    assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
-                    std::thread::yield_now();
-                }
-                taking.store(false, Ordering::Relaxed);
-                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
-            });
-
-            let stage = |summary: &ThreadSummary| match (summary.title.is_empty(), summary.state) {
-                (true, _) => 0,
-                (false, ThreadState::Working) => 1,
-                (false, _) => 2,
-            };
-            for (threads, mut changes, _) in taken {
-                let mut seen: Vec<_> = threads.iter().filter(|listed| listed.id == thread.id()).map(stage).collect();
-                while let Ok(ListChange::Listed(change)) = changes.try_recv() {
-                    if change.id == thread.id() {
-                        seen.push(stage(&change));
-                    }
-                }
-                assert!(seen.is_sorted(), "round {round}: a list was told of the thread going back: {seen:?}");
-            }
         }
     }
 

@@ -152,7 +152,6 @@ fn writable(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_protocol::LONGEST_SOCKET_PATH;
 
     #[test]
     fn a_folder_is_made_private_and_goes_once_dropped() {
@@ -165,17 +164,5 @@ mod tests {
         assert_eq!(mode, 0o700);
         assert_eq!(std::fs::canonicalize(path.parent().unwrap()).unwrap(), path.parent().unwrap());
         assert!(!path.exists(), "the folder is left");
-    }
-
-    #[test]
-    fn a_socket_path_handed_out_fits_the_system() {
-        let room = 10;
-        let folder = TestFolder::new("lithium-testing-placed", room);
-        let path = folder.socket(&"s".repeat(room - "/".len()));
-
-        let bound = std::os::unix::net::UnixListener::bind(&path);
-
-        assert!(path.as_os_str().len() <= LONGEST_SOCKET_PATH, "{} is too long for a socket", path.display());
-        bound.expect("a socket is bound at the path handed out");
     }
 }

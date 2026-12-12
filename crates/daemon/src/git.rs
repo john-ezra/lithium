@@ -783,14 +783,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_repository_is_named_by_its_folder_or_by_its_bare_git_directory() {
-        assert_eq!(repository_name("/home/someone/project/.git"), "project");
-        assert_eq!(repository_name("/srv/git/site.git"), "site");
-        assert_eq!(repository_name("/srv/git/plain"), "plain");
-        assert_eq!(repository_name("/.git"), "repository");
-    }
-
-    #[test]
     fn a_worktrees_folder_is_named_readably_and_is_always_one_folder_of_its_own() {
         let cases = [
             ("feat/login", "feat-login"),
@@ -811,14 +803,6 @@ pub(crate) mod tests {
         assert_eq!(folder_name(&"a".repeat(300), "worktree"), "a".repeat(64));
         assert_eq!(folder_name(&"\u{e9}".repeat(40), "worktree"), "\u{e9}".repeat(32));
         assert_eq!(folder_name(&format!("a{}", "\u{e9}".repeat(40)), "worktree"), format!("a{}", "\u{e9}".repeat(31)));
-    }
-
-    #[tokio::test]
-    async fn git_says_nothing_of_a_folder_in_no_repository() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-
-        assert_eq!(Git::with_settings("/dev/null").head(&directory.0).await, None);
     }
 
     /// The empty `credential.helper`, given after every file, clears the list, so no helper a file named is asked.

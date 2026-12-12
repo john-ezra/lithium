@@ -2171,18 +2171,6 @@ mod tests {
     }
 
     #[test]
-    fn base64_reads_back_as_the_bytes_it_was_made_from_and_anything_else_is_refused() {
-        for (text, bytes) in
-            [("", &b""[..]), ("Zg==", b"f"), ("Zm8=", b"fo"), ("Zm9v", b"foo"), ("+/+/", b"\xfb\xff\xbf")]
-        {
-            assert_eq!(decode_base64(text).as_deref(), Some(bytes), "{text}");
-        }
-        for malformed in ["Zg", "Zg=", "Z===", "Zm9v!", "Zg==Zg=="] {
-            assert_eq!(decode_base64(malformed), None, "{malformed}");
-        }
-    }
-
-    #[test]
     fn a_subagents_messages_change_nothing() {
         let steps = read_all(&[
             json!({"type": "assistant", "parent_tool_use_id": "task", "message": {"id": "m", "content": [

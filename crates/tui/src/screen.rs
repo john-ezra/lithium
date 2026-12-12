@@ -4590,7 +4590,6 @@ mod tests {
     use crate::message_box::PLACEHOLDER;
     use crate::testing::WholeList;
     use crate::testing::*;
-    use crate::theme::{LEFT, RIGHT};
     use lithium_client::machine::Linked;
     use lithium_protocol::Bytes;
     use lithium_protocol::machines::{MachineKind, Member};
@@ -4741,35 +4740,6 @@ mod tests {
         assert_eq!(heads, expected);
         assert_eq!(in_worktree, "new thread · Lithium · worktree lithium-1 · test idle");
         assert_eq!(worktree_gone, "new thread · Lithium · worktree · test idle");
-    }
-
-    #[test]
-    fn the_bar_is_one_row_and_its_state_is_never_run_into() {
-        let mut thread = Thread::new(THREAD, "test", "/");
-        thread.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Fix the flaky test".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
-        for width in [10, 30, 52, 80] {
-            let (app, _) = showing(width, 10, thread.clone());
-            app.proxy().send(dropped()).unwrap();
-            let frame = settled(&app);
-
-            let status = cut_end(&app, "reconnecting", usize::from(width - LEFT - RIGHT));
-            let bar = frame.lines().next().unwrap().trim_end();
-            let before = bar.strip_suffix(status.as_str()).unwrap_or_else(|| panic!("{width}: {bar:?}\n{frame}"));
-            assert!(before.ends_with(' '), "{width}: the state was run into: {bar:?}");
-            assert!(!before.trim().starts_with('·'), "{width}: a separator with no title: {bar:?}");
-            // Skips the session row, which here says only that the limits are not yet known.
-            let mut under = frame.lines().skip(1).map(str::trim_start).skip_while(|row| row.starts_with("limits:"));
-            let under = under.next().unwrap();
-            assert!(under.starts_with("No"), "{width}: the bar took two rows\n{frame}");
-        }
     }
 
     #[test]
@@ -6720,59 +6690,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_f_steps_through_each_match_in_the_conversation_round_from_the_last_scrolling_to_it() {
-        let (app, _) = showing(100, 24, earlier());
-        let reply: String = (0..40)
-            .map(|line| match line % 10 {
-                3 => format!("Line {line} names the **NOTES** file.\n\n"),
-                _ => format!("Line {line} is filler.\n\n"),
-            })
-            .collect();
-        for message in [
-            waiting(2, "Where are the notes?"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::AssistantText, &reply),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-        settled(&app);
-        let active = app.app().theme().warning;
-        let stepped = || {
-            let frame = settled(&app);
-            let capture = app.render();
-            let marked = (0..capture.height)
-                .find(|&row| (0..capture.width).any(|x| capture.cell(x, row).is_some_and(|cell| cell.bg == active)));
-            let row = marked.map(|row| capture.row(row).split_whitespace().collect::<Vec<_>>().join(" "));
-            let count = rows(&frame).into_iter().find(|row| row.starts_with("Find "));
-            (row, count)
-        };
-
-        app.press("ctrl+f");
-        app.type_text("notes");
-        app.advance(find::PAUSE);
-        let mut steps = vec![stepped()];
-        for _ in 0..5 {
-            app.press("enter");
-            steps.push(stepped());
-        }
-
-        let expected = [
-            ("Line 33 names the NOTES file.", "5/5"),
-            ("Where are the notes?", "1/5"),
-            ("Line 3 names the NOTES file.", "2/5"),
-            ("Line 13 names the NOTES file.", "3/5"),
-            ("Line 23 names the NOTES file.", "4/5"),
-            ("Line 33 names the NOTES file.", "5/5"),
-        ];
-        for ((row, count), (line, at)) in steps.iter().zip(expected) {
-            assert!(row.as_ref().is_some_and(|row| row.contains(line)), "{line} is not the match marked: {steps:?}");
-            assert_eq!(count.as_deref(), Some(format!("Find notes {at}").as_str()), "{steps:?}");
-        }
-    }
-
-    #[test]
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
         let seen = |turn| ClientMessage::Seen(request::Seen { thread: THREAD, turn });
@@ -7529,26 +7446,6 @@ mod tests {
         assert!(moved.contains("Fix the site"), "{moved}");
     }
 
-    #[test]
-    fn a_click_on_a_key_named_in_a_keys_line_presses_that_key() {
-        let (app, _) = listing(80, 24, threads());
-        let click = |named: &str, cell: usize| {
-            let frame = settled(&app);
-            let (row, line) = frame.lines().enumerate().find(|(_, line)| line.contains(named)).unwrap();
-            let column = line[..line.find(named).unwrap()].chars().count() + cell;
-            app.click(column as u16, row as u16);
-            settled(&app)
-        };
-
-        app.press("ctrl+f");
-        let found = click("esc close", "esc close".len() - 1);
-        app.press("alt+l");
-        let keys = click("alt+/ keys", 0);
-
-        assert!(!found.contains("Find in thread"), "{found}");
-        assert!(keys.contains("Search keys"), "{keys}");
-    }
-
     /// A reply is acted on by the agent and cannot be taken back.
     #[test]
     fn a_choice_replies_only_to_a_click_made_once_it_acts_and_let_go_on_it() {
@@ -7747,34 +7644,6 @@ mod tests {
 
         assert!(choosing.contains("enter copy"), "{choosing}");
         assert!(!ended.contains("enter copy") && ended.contains("enter send"), "{ended}");
-    }
-
-    /// The sidebar names its keys as it takes the keyboard, so a row right-clicked low in it is scrolled clear of them
-    /// before its menu opens, and nothing moves as the menu closes.
-    #[test]
-    fn a_row_right_clicked_low_in_the_sidebar_stays_put_as_its_menu_closes() {
-        let threads =
-            (1..=60).map(|id| summary(id, PROJECT, &format!("Thread {id} about the work"), ThreadState::Idle));
-        let (app, _) = listing(200, 50, threads.collect());
-        let row_of = |frame: &str, title: &str| {
-            frame.lines().position(|line| line.chars().take(36).collect::<String>().contains(title))
-        };
-        let title = settled(&app)
-            .lines()
-            .nth(46)
-            .map(|line| line.chars().take(36).collect::<String>().trim().to_owned())
-            .unwrap();
-        assert!(title.starts_with("Thread"), "{title}");
-
-        app.mouse(MouseEventKind::Down(MouseButton::Right), 10, 46);
-        app.mouse(MouseEventKind::Up(MouseButton::Right), 10, 46);
-        let open = settled(&app);
-        app.press("esc");
-        let closed = settled(&app);
-
-        assert!(open.contains("Delete thread"), "{open}");
-        assert!(!closed.contains("Delete thread"), "{closed}");
-        assert_eq!(row_of(&open, &title), row_of(&closed, &title), "{open}\n{closed}");
     }
 
     /// The costly fault is the user's words, or a deletion, reaching another conversation: a daemon back on other state

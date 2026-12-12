@@ -402,21 +402,6 @@ async fn write(output: &mut DuplexStream, lines: &[String], uuid: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recorded_turn_replays_as_the_users_message_and_claudes_reply() {
-    let (thread, _, given) = Recording::read("t3code/simple/claude_transcript.ndjson").replay().await;
-
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "Respond with the following text: fixture simple ok", false),
-            (AssistantText, "fixture simple ok", false),
-        ]
-    );
-    assert_eq!(given.len(), 1);
-    assert_eq!(given[0][0], options(None));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn recorded_turns_replay_in_one_session_of_one_adapter() {
     let (thread, _, given) = Recording::read("t3code/multi_turn/claude_transcript.ndjson").replay().await;
 

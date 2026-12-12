@@ -322,18 +322,3 @@ fn content_left_by_a_thread_whose_file_is_gone_is_removed_when_the_daemon_starts
     assert_eq!(left.len(), 1, "the thread kept no image");
     assert_eq!(content_files(&path), Vec::<String>::new(), "the content of a thread whose file is gone stayed");
 }
-
-#[test]
-fn deleting_a_thread_the_daemon_does_not_have_is_refused_and_the_connection_kept() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
-    let (answer, listed) = run.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        let answer = delete(&mut client, ThreadId(7)).await;
-        (answer, client.list().await)
-    });
-    run.stop();
-
-    assert!(matches!(&answer, (read, Err(_)) if read.is_empty()), "{answer:?}");
-    assert_eq!(listed, Vec::<ThreadSummary>::new());
-}

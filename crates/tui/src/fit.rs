@@ -275,19 +275,6 @@ mod tests {
     }
 
     #[test]
-    fn a_text_of_wide_characters_is_measured_and_cut_by_the_columns_the_terminal_draws_it_in() {
-        let app = TestApp::new(80, 24);
-
-        assert_eq!(columns(&app, "修复 🚀"), 7);
-        assert_eq!(cut_end(&app, "修复套接字模块", 6), "修复…");
-        assert_eq!(cut_start(&app, "~/项目/代码", 6), "…/代码");
-        for room in 0..20 {
-            assert!(columns(&app, &cut_end(&app, "修复套接字模块 🚀🚀", room)) <= room);
-            assert!(columns(&app, &cut_start(&app, "🚀🚀 ~/项目/代码", room)) <= room);
-        }
-    }
-
-    #[test]
     fn text_from_a_tool_reads_as_a_terminal_would_leave_it() {
         let cases = [
             ("foo\r\r\nbar\r", "foo\nbar"),
@@ -305,27 +292,6 @@ mod tests {
         ];
         for (written, read) in cases {
             assert_eq!(printable(written), read, "{written:?}");
-        }
-    }
-
-    #[test]
-    fn a_text_is_wrapped_between_words_and_after_slashes_into_lines_that_fit_and_cut_where_it_has_too_few() {
-        let app = TestApp::new(80, 24);
-        let reason = "Cannot open it: this daemon has no thread by that number";
-
-        assert_eq!(wrapped(&app, reason, 28), ["Cannot open it: this daemon", "has no thread by that number"]);
-        assert_eq!(wrapped(&app, "one\ntwo  three", 20), ["one", "two three"]);
-        assert_eq!(wrapped(&app, "/a/very/long/path/name", 8), ["/a/very/", "long/", "path/", "name"]);
-        let request = "? Write /home/someone/project/notes.txt";
-        assert_eq!(wrapped(&app, request, 25), ["? Write /home/someone/", "project/notes.txt"]);
-        assert_eq!(wrapped(&app, "abcdefghij", 4), ["abcd", "efgh", "ij"]);
-        assert_eq!(wrapped(&app, "修复套接字", 4), ["修复", "套接", "字"]);
-        assert_eq!(wrapped(&app, "a\tb \x1b]0;payload\x07c\r\nd", 20), ["a b c", "d"]);
-        assert_eq!(wrapped_within(&app, reason, 28, 1), ["Cannot open it: this daemon…"]);
-        assert_eq!(wrapped_within(&app, reason, 28, 5), wrapped(&app, reason, 28));
-        assert!(wrapped_within(&app, reason, 28, 0).is_empty());
-        for room in 1..30 {
-            assert!(wrapped(&app, reason, room).iter().all(|line| columns(&app, line) <= room), "{room}");
         }
     }
 

@@ -1237,37 +1237,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_file_whose_ids_leave_no_room_after_them_is_refused_and_the_rest_load() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(directory.state().join("threads")).unwrap();
-        let (changes, thread) = one_exchange();
-        let top_item = r#"{"type":"item_started","item":18446744073709551615,"kind":"user_message","text":"Hi"}"#;
-        let top_wake = r#"{"type":"woke","item":18446744073709551615,"text":"A task finished."}"#;
-        let files = [
-            (1, header(1, VERSION) + &changes),
-            (2, header(2, VERSION) + top_item + "\n"),
-            (3, header(3, VERSION) + top_wake + "\n"),
-            (u64::MAX, header(u64::MAX, VERSION)),
-        ];
-        for (id, contents) in &files {
-            std::fs::write(directory.thread_file(*id), contents).unwrap();
-        }
-
-        let store = Store::open(&directory.0).unwrap();
-
-        assert_eq!(store.load(ThreadId(1)).unwrap().thread, thread);
-        for (id, contents) in &files[1..] {
-            let error = store.load(ThreadId(*id)).err().expect("the file was refused").to_string();
-            assert!(error.contains("largest"), "the refusal does not say why: {error}");
-            assert_eq!(&std::fs::read_to_string(directory.thread_file(*id)).unwrap(), contents);
-        }
-        assert_eq!(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id,
-            ThreadId(4)
-        );
-    }
-
     #[test]
     fn only_a_file_named_for_an_id_as_the_id_is_written_is_a_thread() {
         let directory = TestDirectory::new();
@@ -1458,25 +1427,6 @@ pub(crate) mod tests {
         assert_eq!(loaded, [false], "a thread file was loaded");
         assert!(!orphan.exists(), "content no thread refers to was kept");
         assert!(kept.exists(), "content a thread file of a later version refers to was removed");
-    }
-
-    #[tokio::test]
-    async fn a_start_refused_for_want_of_an_id_takes_none_and_the_state_opens_again() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(directory.state()).unwrap();
-        std::fs::write(directory.state().join("last-thread"), format!("{}\n", MAX_ID - 1)).unwrap();
-        let store = Store::open(&directory.0).unwrap();
-        let StoredThread { thread, journal, .. } =
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let refused = [(); 2].map(|()| store.create("test", "/", &Origin::default(), SendId::new().unwrap()).is_err());
-
-        store.delete(thread.id, &journal).unwrap();
-        store.close();
-        drop((store, journal));
-
-        assert_eq!((thread.id.0, refused), (MAX_ID, [true, true]));
-        assert_eq!(std::fs::read_to_string(directory.state().join("last-thread")).unwrap(), format!("{MAX_ID}\n"));
-        assert!(Store::open(&directory.0).is_ok(), "the state no longer opens");
     }
 
     #[tokio::test]

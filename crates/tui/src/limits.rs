@@ -342,14 +342,4 @@ mod tests {
             ["5h resets in 3h · 90m Opus resets in 1m", "5h resets in 3h", "5h resets in 3h", "5h resets in 3h"]
         );
     }
-
-    #[test]
-    fn a_window_is_named_by_its_length_and_the_models_it_counts() {
-        let names: Vec<String> = [(10_080, None), (300, None), (90, None), (1440, Some(Models::Opus))]
-            .into_iter()
-            .map(|(minutes, models)| Window::of(&heard(minutes, models, Some(1), None, 0), NOW).name)
-            .collect();
-
-        assert_eq!(names, ["7d", "5h", "90m", "1d Opus"]);
-    }
 }

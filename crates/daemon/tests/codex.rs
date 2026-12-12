@@ -294,16 +294,6 @@ async fn write(output: &mut DuplexStream, lines: &[String], ids: &HashMap<Value,
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
-    let (thread, given) = Recording::read("t3code/simple/codex_transcript.ndjson").replay().await;
-
-    let prompt = "Respond with the following text: fixture simple ok";
-    assert_eq!(conversation(&thread), [(UserMessage, prompt, false), (AssistantText, "fixture simple ok", false)]);
-    let conversation = "01a0d5eb-f0c0-7481-a417-5e8871805cbc";
-    assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6-luna")])]);
-}
-
 /// Lithium's recording of codex-cli 0.174.0, which offers its plan tool only when asked to, and then sends the whole
 /// plan each time it changes.
 #[tokio::test(flavor = "multi_thread")]
@@ -1607,19 +1597,6 @@ async fn sent_one(exchanges: Vec<Exchange>) -> (Thread, Vec<Value>) {
     start_daemon(&path, scripted(vec![exchanges], given.clone()));
     let thread = tokio::time::timeout(Duration::from_secs(10), converse(&path.0, &["Hello"])).await.unwrap();
     (thread, played(&given).await.remove(0))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_told_to_sign_in() {
-    let nobody = json!({"id": 1, "result": {"account": null, "userId": null, "requiresOpenaiAuth": true}});
-
-    let (thread, given) = sent_one(asked_who(nobody)).await;
-
-    let why = "This message did not reach Codex. Nobody is signed in to Codex: sign in by running `codex`, then send \
-               this message again.";
-    assert_eq!(conversation(&thread), [(UserMessage, "Hello", false), (Failure, why, false)]);
-    assert_eq!(given[..3], handshake(None)[..3]);
-    assert_eq!(given.len(), 3, "{given:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

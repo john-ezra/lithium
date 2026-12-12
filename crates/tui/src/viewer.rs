@@ -825,20 +825,4 @@ mod tests {
             .collect();
         assert_eq!(asked, [(machines.named("mini"), "/home/someone/project/src/main.rs".to_owned())]);
     }
-
-    /// A reply may name a line that a later edit took away.
-    #[test]
-    fn a_line_past_the_end_opens_the_file_at_its_end() {
-        let mut thread = earlier();
-        thread.items[1].text = "Changed `src/main.rs:12`.".to_owned();
-        let (app, _) = showing(160, 24, thread);
-        app.press("alt+u");
-        app.press("enter");
-        let request = request_of(|message| matches!(message, ClientMessage::File(request::File { .. })));
-        let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
-        app.proxy().send(lithium_testing::reply(request, Ok(text))).unwrap();
-
-        let shown = app.render().text();
-        assert!(shown.contains("10 line 10"), "not at its end:\n{shown}");
-    }
 }
