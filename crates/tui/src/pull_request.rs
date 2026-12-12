@@ -5,11 +5,11 @@
 
 use crate::actions::Line as Row;
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{self, CompanionPane, PaneDrawFacts};
+use crate::companions::{self, CompanionPane, PaneBar, PaneDrawFacts};
 use crate::conversation::said_colors;
 use crate::diff_view::DiffView;
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
-use crate::fit::{columns, cut_end, one_line, shown_reason};
+use crate::fit::{capitalized, columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach};
 use crate::keys_line::KeysLine;
@@ -136,9 +136,7 @@ impl<'de> Deserialize<'de> for PullRequestId {
 pub struct PullRequestPane {
     pub view: View,
     id: PullRequestId,
-    bar: View,
-    title: Text,
-    status: Text,
+    bar: PaneBar,
     scroll: ScrollBox,
     column: View,
     changes: DiffView,
@@ -193,16 +191,6 @@ pub struct PullRequestPane {
 enum Face {
     Summary,
     Changes,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum PullRequestPaneRequest {
-    /// The pull request, and its changes if they have been read.
-    Read,
-    /// Its changes, shown for the first time.
-    Changes,
-    Close,
-    Act(PullRequestAct),
 }
 
 enum PullRequestPrompt {
@@ -263,10 +251,7 @@ struct BuildInputs {
 
 impl PullRequestPane {
     pub fn new(app: &App, id: PullRequestId, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, "").wrap(WrapMode::None);
-        let status = Text::new(app, "").wrap(WrapMode::None);
-        let bar =
-            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
+        let bar = PaneBar::new(app, false);
         let column = View::new(app).column().gap(1).padding_x(1);
         let scroll = ScrollBox::new(app).grow(1.0).focusable(false);
         scroll.add(&column);
@@ -287,7 +272,7 @@ impl PullRequestPane {
         named.clicked_in(&keys);
         let view = View::new(app)
             .column()
-            .child(&bar)
+            .child(&bar.view)
             .child(&scroll)
             .child(&changes.view)
             .child(&said_text)
@@ -301,8 +286,6 @@ impl PullRequestPane {
             view,
             id,
             bar,
-            title,
-            status,
             scroll,
             column,
             changes,
@@ -466,77 +449,9 @@ impl PullRequestPane {
         self.read.as_ref().map(|read| read.title.as_str())
     }
 
-    /// Its own keys: the rest, the screen's, but for those a box being written in takes, which the `bool` says are
-    /// not taken. `watch` is whether the thread's agent watches it, where the thread can say; `None` where it cannot.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, watch: Option<bool>) -> (bool, Option<PullRequestPaneRequest>) {
-        if self.asking.is_some() {
-            return self.asking_key(app, key);
-        }
-        if key.matches("escape") {
-            // A mark shows only on the summary.
-            let unmarked = self.face == Face::Summary && self.marked.take().is_some();
-            return (true, (!unmarked).then_some(PullRequestPaneRequest::Close));
-        }
-        if key.matches("r") {
-            return (true, Some(PullRequestPaneRequest::Read));
-        }
-        if key.matches("c") {
-            self.face = match self.face {
-                Face::Summary => Face::Changes,
-                Face::Changes => Face::Summary,
-            };
-            return (
-                true,
-                (self.face == Face::Changes && !self.reads_changes()).then_some(PullRequestPaneRequest::Changes),
-            );
-        }
-        if self.face == Face::Changes {
-            self.changes.key(app, key);
-            return (!key.matches("ctrl+c"), None);
-        }
-        let offered = self.offered(watch);
-        let read = self.read.as_ref();
-        let act = |act| (true, Some(PullRequestPaneRequest::Act(act)));
-        match () {
-            () if key.matches("tab") || key.matches("shift+tab") => self.mark_next(key.matches("tab")),
-            () if key.matches("h") && offered.hidden.is_some() => self.all = !self.all,
-            () if key.matches("enter") && offered.write => self.write(app, self.marked.clone()),
-            () if key.matches("m") && offered.merge => {
-                let Some((head, methods)) =
-                    read.and_then(|read| Some((read.head.clone()?, read.merge_methods.clone())))
-                else {
-                    return (true, None);
-                };
-                let last = LAST_METHOD.get().and_then(|last| methods.iter().position(|method| *method == last));
-                self.asking = Some(PullRequestPrompt::Merge { head, methods, at: last.unwrap_or(0) });
-            }
-            () if key.matches("x") && offered.close == Some(true) => self.asking = Some(PullRequestPrompt::Close),
-            () if key.matches("x") && offered.close == Some(false) => return act(PullRequestAct::Open { open: true }),
-            () if key.matches("d")
-                && let Some(ready) = offered.ready =>
-            {
-                return act(PullRequestAct::Ready { ready });
-            }
-            () if key.matches("f") && offered.rerun => return act(PullRequestAct::Rerun),
-            () if key.matches("w")
-                && let Some(watching) = offered.watch =>
-            {
-                return act(PullRequestAct::Watch { watching });
-            }
-            () if key.matches("s")
-                && let Some(resolved) = offered.resolve =>
-            {
-                let discussion = self.marked.clone().expect("a review thread is marked");
-                return act(PullRequestAct::Resolve { discussion, resolved });
-            }
-            () => self.scroll_key(key),
-        }
-        (!key.matches("ctrl+c"), None)
-    }
-
-    fn asking_key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<PullRequestPaneRequest>) {
+    fn asking_key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> bool {
         let idle = self.acting.is_none();
-        let Some(asking) = &mut self.asking else { return (false, None) };
+        let Some(asking) = &mut self.asking else { return false };
         if key.matches("escape") {
             if let PullRequestPrompt::Write(on) = asking {
                 let text = self.writing.text();
@@ -547,14 +462,14 @@ impl PullRequestPane {
                 app.blur();
             }
             self.asking = None;
-            return (true, None);
+            return true;
         }
         let act = match asking {
             PullRequestPrompt::Merge { methods, at, .. } if key.matches("up") || key.matches("down") => {
                 let count = methods.len();
                 *at = if key.matches("down") { (*at + 1) % count } else { (*at + count - 1) % count };
                 LAST_METHOD.set(Some(methods[*at]));
-                return (true, None);
+                return true;
             }
             PullRequestPrompt::Merge { head, methods, at } if key.matches("enter") && idle => {
                 LAST_METHOD.set(Some(methods[*at]));
@@ -564,7 +479,7 @@ impl PullRequestPane {
             PullRequestPrompt::Write(on) if key.matches("enter") => {
                 let body = self.writing.text();
                 if !idle || body.trim().is_empty() {
-                    return (true, None);
+                    return true;
                 }
                 // As T3 Code locks its box while posting, since a post clears it.
                 app.blur();
@@ -574,14 +489,15 @@ impl PullRequestPane {
                 }
             }
             // The rest are the box's to take, but while it posts.
-            PullRequestPrompt::Write(_) => return (!idle && !key.matches("ctrl+c"), None),
-            _ => return (!key.matches("ctrl+c"), None),
+            PullRequestPrompt::Write(_) => return !idle && !key.matches("ctrl+c"),
+            _ => return !key.matches("ctrl+c"),
         };
         // A box being written in stays until what it holds is posted, so that a failure loses none of it.
         if !matches!(act, PullRequestAct::Comment { .. } | PullRequestAct::Reply { .. }) {
             self.asking = None;
         }
-        (true, Some(PullRequestPaneRequest::Act(act)))
+        self.act(app, act, around);
+        true
     }
 
     fn write(&mut self, app: &App, on: Option<String>) {
@@ -741,14 +657,9 @@ impl PullRequestPane {
     pub fn draw(&mut self, app: &App, around: PullRequestSurroundings) {
         let PullRequestSurroundings { title, status, lit, others: [threads, next], now, watch } = around;
         let theme = app.theme();
-        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, _) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.bar.bg(fill);
-        let status = cut_end(app, status, inside);
-        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
-        self.title.fg(words).set_text(cut_end(app, title, room));
-        self.status.fg(words).set_text(status);
+        self.bar.draw(app, width, lit, title, status, false);
         self.scroll.visible(self.face == Face::Summary);
         self.changes.view.visible(self.face == Face::Changes);
         self.draw_asking(app, inside);
@@ -1257,11 +1168,6 @@ fn plural(count: usize, noun: &str) -> String {
     if count == 1 { noun.to_owned() } else { format!("{noun}s") }
 }
 
-fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}
-
 impl CompanionPane for PullRequestPane {
     fn view(&self) -> &View {
         &self.view
@@ -1292,19 +1198,93 @@ impl CompanionPane for PullRequestPane {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut companions::PaneSurroundings) -> Keyed {
-        let watch = self.watch(&around.model());
-        let (took, asked) = PullRequestPane::key(self, app, key, watch);
-        match asked {
-            Some(PullRequestPaneRequest::Read) => self.read_again(app, around),
-            Some(PullRequestPaneRequest::Changes) => self.read_changes(app, None, around),
-            Some(PullRequestPaneRequest::Close) => {
+        if self.asking.is_some() {
+            let took = self.asking_key(app, key, around);
+            if self.acting.is_none() {
+                self.read_more(app, around);
+            }
+            return Keyed::of(took);
+        }
+        if key.matches("escape") {
+            // A mark shows only on the summary.
+            let unmarked = self.face == Face::Summary && self.marked.take().is_some();
+            if !unmarked {
                 around.close();
+            } else {
+                self.read_more(app, around);
+            }
+            return Keyed::Took;
+        }
+        if key.matches("r") {
+            self.read_again(app, around);
+            return Keyed::Took;
+        }
+        if key.matches("c") {
+            self.face = match self.face {
+                Face::Summary => Face::Changes,
+                Face::Changes => Face::Summary,
+            };
+            if self.face == Face::Changes && !self.reads_changes() {
+                self.read_changes(app, None, around);
+            } else {
+                self.read_more(app, around);
+            }
+            return Keyed::Took;
+        }
+        if self.face == Face::Changes {
+            self.changes.key(app, key);
+            self.read_more(app, around);
+            return Keyed::of(!key.matches("ctrl+c"));
+        }
+        let watch = self.watch(&around.model());
+        let offered = self.offered(watch);
+        let read = self.read.as_ref();
+        match () {
+            () if key.matches("tab") || key.matches("shift+tab") => self.mark_next(key.matches("tab")),
+            () if key.matches("h") && offered.hidden.is_some() => self.all = !self.all,
+            () if key.matches("enter") && offered.write => self.write(app, self.marked.clone()),
+            () if key.matches("m") && offered.merge => {
+                if let Some((head, methods)) =
+                    read.and_then(|read| Some((read.head.clone()?, read.merge_methods.clone())))
+                {
+                    let last = LAST_METHOD.get().and_then(|last| methods.iter().position(|method| *method == last));
+                    self.asking = Some(PullRequestPrompt::Merge { head, methods, at: last.unwrap_or(0) });
+                }
+                self.read_more(app, around);
                 return Keyed::Took;
             }
-            Some(PullRequestPaneRequest::Act(act)) => self.act(app, act, around),
-            None => self.read_more(app, around),
+            () if key.matches("x") && offered.close == Some(true) => self.asking = Some(PullRequestPrompt::Close),
+            () if key.matches("x") && offered.close == Some(false) => {
+                self.act(app, PullRequestAct::Open { open: true }, around);
+                return Keyed::Took;
+            }
+            () if key.matches("d")
+                && let Some(ready) = offered.ready =>
+            {
+                self.act(app, PullRequestAct::Ready { ready }, around);
+                return Keyed::Took;
+            }
+            () if key.matches("f") && offered.rerun => {
+                self.act(app, PullRequestAct::Rerun, around);
+                return Keyed::Took;
+            }
+            () if key.matches("w")
+                && let Some(watching) = offered.watch =>
+            {
+                self.act(app, PullRequestAct::Watch { watching }, around);
+                return Keyed::Took;
+            }
+            () if key.matches("s")
+                && let Some(resolved) = offered.resolve =>
+            {
+                let discussion = self.marked.clone().expect("a review thread is marked");
+                self.act(app, PullRequestAct::Resolve { discussion, resolved }, around);
+                return Keyed::Took;
+            }
+            () => self.scroll_key(key),
         }
-        Keyed::of(took)
+        self.read_more(app, around);
+        Keyed::of(!key.matches("ctrl+c"))
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut companions::PaneSurroundings) -> Option<PointerAction> {

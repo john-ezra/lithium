@@ -2,7 +2,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature};
-use crate::fit::{columns, cut_end, folder_as_shown, one_line};
+use crate::fit::{capitalized, columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{self, Command, CommandPlace, Hint, Keys, entry_of};
 use crate::keys_line::KeysLine;
@@ -81,11 +81,6 @@ const PLACES: [(CommandPlace, &str); 4] = [
     (CommandPlace::PageOrList, "On the page and in the list"),
     (CommandPlace::List, "In the projects list"),
 ];
-
-pub fn capitalized(text: &str) -> String {
-    let mut letters = text.chars();
-    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
-}
 
 /// The keys of where the view was asked for, then every command's, by where it works.
 fn keys_listed(from: &KeysOrigin, bindings: &Keys) -> Vec<Section> {

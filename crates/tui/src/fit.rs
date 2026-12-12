@@ -3,6 +3,11 @@
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
 
+pub fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
 pub fn columns(app: &App, text: &str) -> usize {
     let measured = app.session().context().text_width(text, app.width_method());
     // Text the terminal's own measure fails on is taken as a column a character.

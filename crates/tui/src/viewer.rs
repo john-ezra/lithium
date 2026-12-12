@@ -5,10 +5,10 @@
 //! and keeps no list of matches.
 
 use crate::click::Clicks;
-use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneBar, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
 use crate::find::{self, FindStyles};
-use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
+use crate::fit::{broken, columns, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::highlight;
 use crate::keys::{Command, Hint, Reach};
@@ -68,14 +68,6 @@ impl<'de> Deserialize<'de> for FileId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         String::deserialize(deserializer).map(|path| Self::of(&path))
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ViewerRequest {
-    Close,
-    Read,
-    /// In the user's editor, at this line, counted from one.
-    Edit(u32),
 }
 
 enum State {
@@ -203,9 +195,7 @@ struct Finding {
 pub struct FilePane {
     pub view: View,
     id: FileId,
-    bar: View,
-    title: Text,
-    status: Text,
+    bar: PaneBar,
     rows: View,
     finding_line: Text,
     keys: Text,
@@ -228,15 +218,13 @@ pub struct FilePane {
 
 impl FilePane {
     pub fn new(app: &App, id: FileId, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, "").wrap(WrapMode::None);
-        let status = Text::new(app, "").wrap(WrapMode::None);
-        let bar =
-            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
+        let bar = PaneBar::new(app, false);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let finding_line = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
-        let view = View::new(app).column().child(&bar).child(&rows).child(&finding_line).child(&keys).visible(false);
+        let view =
+            View::new(app).column().child(&bar.view).child(&rows).child(&finding_line).child(&keys).visible(false);
         let wheeled = Rc::new(Cell::new(0));
         clicks.wheel(&rows, {
             let wheeled = wheeled.clone();
@@ -246,8 +234,6 @@ impl FilePane {
             view,
             id,
             bar,
-            title,
-            status,
             rows,
             finding_line,
             keys,
@@ -329,45 +315,31 @@ impl FilePane {
         self.search(app);
     }
 
-    /// Its own keys: the rest, the screen's.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<ViewerRequest> {
-        if self.finding.is_some() {
-            let typed = match key.code {
-                KeyCode::Char(character)
-                    if ![Modifiers::CTRL, Modifiers::ALT, Modifiers::SUPER]
-                        .iter()
-                        .any(|held| key.modifiers.contains(*held)) =>
-                {
-                    Some(character)
-                }
-                _ => None,
-            };
-            let query = self.finding.as_mut().map(|finding| &mut finding.query);
-            match (query, typed) {
-                _ if key.matches("escape") => self.finding = None,
-                _ if key.matches("enter") => self.step(app, true),
-                _ if key.matches("shift+enter") => self.step(app, false),
-                (Some(query), _) if key.matches("backspace") => {
-                    query.pop();
-                    self.search(app);
-                }
-                (Some(query), Some(typed)) => {
-                    query.push(typed);
-                    self.search(app);
-                }
-                _ => self.scroll_key(app, key),
+    fn finding_key(&mut self, app: &App, key: &KeyEvent) {
+        let typed = match key.code {
+            KeyCode::Char(character)
+                if ![Modifiers::CTRL, Modifiers::ALT, Modifiers::SUPER]
+                    .iter()
+                    .any(|held| key.modifiers.contains(*held)) =>
+            {
+                Some(character)
             }
-            return None;
-        }
-        match () {
-            () if key.matches("escape") => Some(ViewerRequest::Close),
-            () if key.matches("r") => Some(ViewerRequest::Read),
-            // As T3 Code opens any file in the editor, those its viewer will not show included.
-            () if key.matches("e") => Some(ViewerRequest::Edit(self.line_in_sight())),
-            () => {
-                self.scroll_key(app, key);
-                None
+            _ => None,
+        };
+        let query = self.finding.as_mut().map(|finding| &mut finding.query);
+        match (query, typed) {
+            _ if key.matches("escape") => self.finding = None,
+            _ if key.matches("enter") => self.step(app, true),
+            _ if key.matches("shift+enter") => self.step(app, false),
+            (Some(query), _) if key.matches("backspace") => {
+                query.pop();
+                self.search(app);
             }
+            (Some(query), Some(typed)) => {
+                query.push(typed);
+                self.search(app);
+            }
+            _ => self.scroll_key(app, key),
         }
     }
 
@@ -522,15 +494,9 @@ impl FilePane {
         others: [Option<Hint>; 3],
     ) {
         let theme = app.theme();
-        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let width = usize::from(self.room.width());
-        let inside = width.saturating_sub(2);
-        self.bar.bg(fill);
         let status = status.map_or_else(|| self.status_word(), str::to_owned);
-        let status = cut_end(app, &status, inside);
-        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
-        self.title.fg(words).set_text(crate::fit::cut_start(app, title, room));
-        self.status.fg(words).set_text(status);
+        self.bar.draw(app, self.room.width(), lit, title, &status, true);
         let [threads, find, next] = others;
         let read = matches!(self.state, State::Read(_));
         let hints = match &self.finding {
@@ -555,7 +521,7 @@ impl FilePane {
         let keys = self.named.row(app, hints.into_iter().flatten().collect(), width);
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
-        self.draw_finding(app, &theme, inside);
+        self.draw_finding(app, &theme, width.saturating_sub(2));
         self.draw_rows(app, &theme);
     }
 
@@ -741,20 +707,22 @@ impl CompanionPane for FilePane {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
-        match FilePane::key(self, app, key) {
-            Some(ViewerRequest::Close) => {
-                around.close();
+        if self.finding.is_some() {
+            self.finding_key(app, key);
+        } else if key.matches("escape") {
+            around.close();
+            return Keyed::Took;
+        } else if key.matches("r") {
+            self.read(app, around);
+        } else if key.matches("e") {
+            // As T3 Code opens any file in the editor, those its viewer will not show included.
+            if around.model().thread_shown().is_none() {
                 return Keyed::Took;
             }
-            Some(ViewerRequest::Read) => self.read(app, around),
-            Some(ViewerRequest::Edit(line)) => {
-                if around.model().thread_shown().is_none() {
-                    return Keyed::Took;
-                }
-                let target = Target::File { path: self.id.path(), line: Some(line) };
-                around.queue(Ask::Follow { target, elsewhere: true });
-            }
-            None => {}
+            let target = Target::File { path: self.id.path(), line: Some(self.line_in_sight()) };
+            around.queue(Ask::Follow { target, elsewhere: true });
+        } else {
+            self.scroll_key(app, key);
         }
         Keyed::of(!key.matches("ctrl+c"))
     }

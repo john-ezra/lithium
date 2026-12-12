@@ -8,7 +8,9 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::feature::{Answer, Ask, Context, Feature, Model};
-use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
+use crate::fit::{
+    capitalized, columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
+};
 use crate::frame::Room;
 use crate::group::{self, Group};
 use crate::home::HomePlan;
@@ -2616,11 +2618,6 @@ fn organizing(change: &OrganizeAction) -> (&'static str, &'static str) {
         OrganizeAction::Archive => ("archive", "archived"),
         OrganizeAction::Unarchive => ("unarchive", "unarchived"),
     }
-}
-
-fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 fn asks(list: &ThreadList, family: &Family, id: ThreadAt) -> bool {

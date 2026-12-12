@@ -1,7 +1,7 @@
 //! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneBar, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Ask, Context, Keyed, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
@@ -40,8 +40,7 @@ impl Aside {
 
 pub struct Launcher {
     pub view: View,
-    bar: View,
-    title: Text,
+    bar: PaneBar,
     list: View,
     room: Room,
     offered: Vec<(Companion, Aside)>,
@@ -51,20 +50,17 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
-        let title = Text::new(app, "").bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).height(1).child(&title);
+        let bar = PaneBar::new(app, true);
         let list = View::new(app).column().grow(1.0).justify(Justify::Center).align_items(Align::Center);
         let window = Window::over(clicks, &list);
-        let view = View::new(app).column().child(&bar).child(&list).visible(false);
-        Self { view, bar, title, list, room: room.clone(), offered: Vec::new(), mark: 0, window }
+        let view = View::new(app).column().child(&bar.view).child(&list).visible(false);
+        Self { view, bar, list, room: room.clone(), offered: Vec::new(), mark: 0, window }
     }
 
     pub fn draw(&mut self, app: &App, offers: Vec<Offer>, lit: bool) {
         let theme = app.theme();
-        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
-        self.bar.bg(fill);
-        self.title.fg(words).set_text(cut_end(app, "New pane", usize::from(width).saturating_sub(2)));
+        self.bar.draw(app, width, lit, "New pane", "", false);
         self.mark = self.mark.min(offers.len().saturating_sub(1));
         let longest = offers.iter().map(|offer| columns(app, &offer.name) + 1 + offer.aside.said().len());
         let row = (longest.max().unwrap_or_default() + 2).clamp(ROW, usize::from(width).saturating_sub(2).max(ROW));

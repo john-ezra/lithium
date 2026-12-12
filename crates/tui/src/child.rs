@@ -4,11 +4,11 @@
 //! never the thread shown.
 
 use crate::click::{PointerAction, RowClick};
-use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneBar, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::feature::{Answer, Ask, At, Context, Feature, Keyed, Model};
-use crate::fit::{columns, cut_end, one_line};
+use crate::fit::one_line;
 use crate::frame::Room;
 use crate::keys::{Command, Hint, Reach, entry_of};
 use crate::keys_line::KeysLine;
@@ -30,9 +30,7 @@ const OPENING: &str = "Opening…";
 pub struct ChildPane {
     pub view: View,
     id: ThreadAt,
-    bar: View,
-    title: Text,
-    status: Text,
+    bar: PaneBar,
     body: View,
     said: Text,
     keys: Text,
@@ -60,10 +58,7 @@ const WRITING_LINES: u16 = 6;
 
 impl ChildPane {
     pub fn new(app: &App, id: ThreadAt, named: KeysLine) -> Self {
-        let title = Text::new(app, "").wrap(WrapMode::None);
-        let status = Text::new(app, "").wrap(WrapMode::None);
-        let bar =
-            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
+        let bar = PaneBar::new(app, false);
         let said = Text::new(app, OPENING).padding_x(1).wrap(WrapMode::Word);
         let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
         let keys = Text::new(app, "").wrap(WrapMode::None);
@@ -73,7 +68,7 @@ impl ChildPane {
         let question = Text::new(app, DELETE).wrap(WrapMode::Word);
         let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
         let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
-        let view = View::new(app).column().child(&bar).child(&body).child(&writing_box).child(&keys);
+        let view = View::new(app).column().child(&bar.view).child(&body).child(&writing_box).child(&keys);
         let view = view.child(&asking).visible(false);
         let room = Room::new(0, 0);
         let (conversation, side_chat, deleting) = (None, false, None);
@@ -81,8 +76,6 @@ impl ChildPane {
             view,
             id,
             bar,
-            title,
-            status,
             body,
             said,
             keys,
@@ -158,14 +151,8 @@ impl ChildPane {
 
     pub fn draw(&self, app: &App, title: &str, status: &str, lit: bool, hints: Vec<Hint>) {
         let theme = app.theme();
-        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
-        let inside = usize::from(width).saturating_sub(2);
-        self.bar.bg(fill);
-        let status = cut_end(app, status, inside);
-        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
-        self.title.fg(words).set_text(cut_end(app, title, room));
-        self.status.fg(words).set_text(status);
+        self.bar.draw(app, width, lit, title, status, false);
         self.said.fg(theme.muted);
         let hints = if self.deleting.is_some() { DELETE_KEYS.to_vec() } else { hints };
         self.asking.visible(self.deleting.is_some()).bg(theme.warning);

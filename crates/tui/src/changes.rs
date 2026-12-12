@@ -2,7 +2,7 @@
 //! thread's next message.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneBar, PaneDrawFacts, PaneSurroundings};
 use crate::diff_view::{DiffView, MarkRequest};
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end};
@@ -65,19 +65,9 @@ struct Asked {
     quietly: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChangesRequest {
-    Back,
-    Read,
-    Comment(Comment),
-    Uncomment(Comment),
-}
-
 pub struct Changes {
     pub view: View,
-    bar: View,
-    title: Text,
-    status: Text,
+    bar: PaneBar,
     diff: DiffView,
     /// Where a comment on the lines marked is written.
     writing: View,
@@ -97,9 +87,7 @@ pub struct Changes {
 
 impl Changes {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, "").bold().wrap(WrapMode::None);
-        let status = Text::new(app, "").wrap(WrapMode::None);
-        let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
+        let bar = PaneBar::new(app, true);
         let diff = DiffView::new(app, room, &named, clicks).marks_lines();
         // Enter is the pane's, which adds the comment, as Enter sends a message.
         let comment =
@@ -113,14 +101,12 @@ impl Changes {
             .child(&comment)
             .visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&diff.view).child(&writing).child(&keys);
+        let view = View::new(app).column().grow(1.0).child(&bar.view).child(&diff.view).child(&writing).child(&keys);
         view.visible(false);
         named.clicked_in(&keys);
         Self {
             view,
             bar,
-            title,
-            status,
             diff,
             writing,
             comment,
@@ -171,54 +157,37 @@ impl Changes {
         self.diff.leave_below(0);
     }
 
-    /// Says whether it took the key: one it does not, while a comment is written, is the comment's to type.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
-        if self.writes() {
-            return self.write_key(key);
+    fn read_if_reachable(&mut self, app: &App, around: &mut PaneSurroundings) {
+        let model = around.model();
+        if let Some(thread) = model.shown().filter(|_| model.reachable()) {
+            self.read(app, thread, false, around);
         }
-        if key.matches("escape") && self.diff.marking() {
-            self.diff.stop_marking();
-            return (true, None);
-        }
-        if key.matches("escape") {
-            return (true, Some(ChangesRequest::Back));
-        }
-        match self.diff.mark_key(app, key) {
-            Some(Some(MarkRequest::Write)) => {
-                self.writing.visible(true);
-                self.diff.leave_below(usize::from(WRITING_ROWS));
-                self.comment.focus();
-                return (true, None);
-            }
-            Some(Some(MarkRequest::Remove(comment))) => return (true, Some(ChangesRequest::Uncomment(comment))),
-            Some(None) => return (true, None),
-            None => {}
-        }
-        (true, self.move_key(app, key))
     }
 
-    fn write_key(&mut self, key: &KeyEvent) -> (bool, Option<ChangesRequest>) {
+    fn write_key(&mut self, key: &KeyEvent, around: &mut PaneSurroundings) -> bool {
         if key.matches("escape") {
             self.stop_writing();
-            return (true, None);
+            return true;
         }
         if !key.matches("enter") {
-            return (false, None);
+            return false;
         }
         let text = self.comment.text();
         let Some(comment) =
             Some(text.trim()).filter(|text| !text.is_empty()).and_then(|text| self.diff.comment(&self.section(), text))
         else {
-            return (true, None);
+            return true;
         };
         self.stop_writing();
         self.diff.stop_marking();
-        (true, Some(ChangesRequest::Comment(comment)))
+        let page = around.model().page();
+        around.daemons().add_comment(page, comment);
+        true
     }
 
-    fn move_key(&mut self, app: &App, key: &KeyEvent) -> Option<ChangesRequest> {
+    fn move_key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) {
         if key.matches("r") {
-            return Some(ChangesRequest::Read);
+            return self.read_if_reachable(app, around);
         }
         if key.matches("left") || key.matches("right") {
             let at = self.turn.and_then(|turn| self.turns.iter().position(|opened| *opened == turn));
@@ -228,15 +197,14 @@ impl Changes {
                 (false, Some(at)) => self.turns.get(at + 1).copied(),
                 (false, None) => None,
             };
-            if chosen == self.turn {
-                return None;
+            if chosen != self.turn {
+                self.turn = chosen;
+                self.diff.forget();
+                self.read_if_reachable(app, around);
             }
-            self.turn = chosen;
-            self.diff.forget();
-            return Some(ChangesRequest::Read);
+            return;
         }
         self.diff.key(app, key);
-        None
     }
 
     /// While a comment is written the change holds still, so that the comment stays on the lines it is written on.
@@ -272,13 +240,7 @@ impl Changes {
                 self.comment.focus();
             }
         }
-        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
-        self.bar.bg(fill);
-        self.title.fg(words);
-        self.status.fg(words);
         self.keys.fg(theme.muted);
-        let width = self.room.width();
-        let inside = usize::from(width).saturating_sub(2);
         let title = match self.diff.since() {
             None => "Changes".to_owned(),
             Some(Since::Started(commit)) => format!("Changes since the thread started, at {commit}"),
@@ -287,10 +249,7 @@ impl Changes {
             Some(Since::PullRequest) => "The pull request's changes".to_owned(),
         };
         let status = down.map_or_else(|| self.diff.status(), str::to_owned);
-        let status = cut_end(app, &status, inside);
-        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
-        self.title.set_text(cut_end(app, &title, room));
-        self.status.set_text(status);
+        self.bar.draw(app, self.room.width(), lit, &title, &status, false);
         let [threads, terminal, panes] = others;
         let turns = !self.turns.is_empty();
         let (writes, marking) = (self.writes(), self.diff.marking());
@@ -366,26 +325,31 @@ impl CompanionPane for Changes {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
-        let (took, asked) = Changes::key(self, app, key);
-        match asked {
-            Some(ChangesRequest::Back) => around.close(),
-            Some(ChangesRequest::Read) => {
-                let model = around.model();
-                if let Some(thread) = model.shown().filter(|_| model.reachable()) {
-                    self.read(app, thread, false, around);
+        let took = if self.writes() {
+            self.write_key(key, around)
+        } else if key.matches("escape") {
+            if self.diff.marking() {
+                self.diff.stop_marking();
+            } else {
+                around.close();
+            }
+            true
+        } else {
+            match self.diff.mark_key(app, key) {
+                Some(Some(MarkRequest::Write)) => {
+                    self.writing.visible(true);
+                    self.diff.leave_below(usize::from(WRITING_ROWS));
+                    self.comment.focus();
                 }
+                Some(Some(MarkRequest::Remove(comment))) => {
+                    let page = around.model().page();
+                    around.daemons().remove_comment(page, comment);
+                }
+                Some(None) => {}
+                None => self.move_key(app, key, around),
             }
-            // The thread shown is the one whose changes show.
-            Some(ChangesRequest::Comment(comment)) => {
-                let page = around.model().page();
-                around.daemons().add_comment(page, comment);
-            }
-            Some(ChangesRequest::Uncomment(comment)) => {
-                let page = around.model().page();
-                around.daemons().remove_comment(page, comment);
-            }
-            None => {}
-        }
+            true
+        };
         Keyed::of(took && !key.matches("ctrl+c"))
     }
 

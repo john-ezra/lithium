@@ -3,7 +3,7 @@
 //! terminal takes.
 
 use crate::click::Clicks;
-use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
+use crate::companions::{CompanionPane, PaneBar, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::feature::{Answer, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
@@ -65,9 +65,7 @@ const CLOSE_KEYS: [(&str, &str); 2] = [("ctrl+y close", "ctrl+y"), ("any other k
 pub struct TerminalPage {
     pub view: View,
     number: TerminalNumber,
-    bar: View,
-    title: Text,
-    status: Text,
+    bar: PaneBar,
     named: NamedKeys,
     area: View,
     said: Text,
@@ -138,25 +136,20 @@ impl PendingInput {
 
 impl TerminalPage {
     pub fn new(app: &App, number: TerminalNumber, clicks: &Clicks, home: Option<String>) -> Self {
-        let title = Text::new(app, "").wrap(WrapMode::None);
-        let status = Text::new(app, "").wrap(WrapMode::None);
+        let bar = PaneBar::new(app, false);
         let named = NamedKeys::new(clicks);
-        named.clicked_in(&status);
-        let bar =
-            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
+        named.clicked_in(&bar.status);
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
         let question = Text::new(app, "").wrap(WrapMode::Word);
         // Below the bar.
         let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
         let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
         let area = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).child(&asking).visible(false);
+        let view = View::new(app).column().grow(1.0).child(&bar.view).child(&area).child(&asking).visible(false);
         Self {
             view,
             number,
             bar,
-            title,
-            status,
             named,
             area,
             said,
@@ -481,9 +474,7 @@ impl TerminalPage {
             Some(left @ 2..) => format!("{name} · {}", cut_start(app, &folder, left)),
             _ => cut_end(app, &name, room),
         };
-        self.bar.bg(background);
-        self.title.fg(foreground).set_text(title);
-        self.status.fg(quiet).set_text(lit);
+        self.bar.draw_styled(background, foreground, quiet, title, lit);
         let (said, color) = match shown.map(|shown| &shown.stage) {
             Some(Stage::Opening(_)) => ("Opening the terminal…".to_owned(), theme.muted),
             Some(Stage::Failed(reason)) => (format!("No terminal: {}", one_line(app, reason)), theme.error),

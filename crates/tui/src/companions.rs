@@ -9,6 +9,7 @@ use crate::child::ChildPane;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::conversation::Conversation;
 use crate::feature::{Ask, Context, Feature, Keyed, Model};
+use crate::fit::{columns, cut_end, cut_start};
 use crate::frame::Room;
 use crate::keys::{self, Command, Hint, Keys, Reach};
 use crate::keys_line::KeysLine;
@@ -23,11 +24,51 @@ use lithium_client::daemons::Daemons;
 use lithium_client::data::TerminalNumber;
 use lithium_client::machine::{Machine, ThreadAt};
 use opentui::input::KeyEvent;
+use opentui::native::WrapMode;
 use opentui::prelude::*;
+use opentui::style::{Color, Span};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+
+/// One-row header bar shared by companion panes.
+pub struct PaneBar {
+    pub view: View,
+    title: Text,
+    pub status: Text,
+}
+
+impl PaneBar {
+    pub fn new(app: &App, bold_title: bool) -> Self {
+        let mut title = Text::new(app, "").wrap(WrapMode::None);
+        if bold_title {
+            title = title.bold();
+        }
+        let status = Text::new(app, "").wrap(WrapMode::None);
+        let view =
+            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
+        Self { view, title, status }
+    }
+
+    pub fn draw(&self, app: &App, width: u16, lit: bool, title: &str, status: &str, cut_title_start: bool) {
+        let theme = app.theme();
+        let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
+        let inside = usize::from(width).saturating_sub(2);
+        let status = cut_end(app, status, inside);
+        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
+        let title = if cut_title_start { cut_start(app, title, room) } else { cut_end(app, title, room) };
+        self.view.bg(fill);
+        self.title.fg(words).set_text(title);
+        self.status.fg(words).set_text(status);
+    }
+
+    pub fn draw_styled(&self, bg: Color, title_fg: Color, status_fg: Color, title: String, status: Vec<Span<'static>>) {
+        self.view.bg(bg);
+        self.title.fg(title_fg).set_text(title);
+        self.status.fg(status_fg).set_text(status);
+    }
+}
 
 pub trait CompanionPane: Feature {
     fn view(&self) -> &View;
