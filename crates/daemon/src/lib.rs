@@ -138,3 +138,41 @@ fn client(stream: impl AsyncRead + AsyncWrite + Send + 'static, daemon: &Arc<Dae
         }
     });
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::agents::Agents;
+    use crate::daemon::Daemon;
+    use crate::git::Git;
+    use crate::store::Store;
+    use crate::store::tests::TestDirectory;
+    use crate::terminal::Terminals;
+    use crate::test_agent::TestAgent;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    pub(crate) fn write_executable(path: &Path, script: &str) {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    pub(crate) fn git_with_bin(bin: &Path) -> Git {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))])
+    }
+
+    pub(crate) fn no_terminals() -> Terminals {
+        Terminals::with_shell(["/bin/false"])
+    }
+
+    pub(crate) fn open_test_daemon(directory: &TestDirectory, agents: Agents, git: Git) -> Arc<Daemon> {
+        let store = Store::open(&directory.0).unwrap();
+        Arc::new(Daemon::open(store, agents, git, no_terminals()).unwrap())
+    }
+
+    pub(crate) fn default_agents() -> Agents {
+        Agents::new().register("test", |_, _| Box::new(TestAgent::default()))
+    }
+}

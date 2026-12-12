@@ -865,8 +865,7 @@ pub(crate) mod tests {
             "#!/bin/sh\nperl -e '{leaves}' '{held_name}' '{folder_name}' &\n\
              while [ ! -e '{held_name}' ]; do sleep 0.01; done\necho said; echo also >&2\n"
         );
-        std::fs::write(&holds, script).unwrap();
-        std::fs::set_permissions(&holds, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&holds, &script);
         let alias = format!("alias.hold=!{}", holds.display());
         let git_runs = Git::with_settings("/dev/null");
 
@@ -920,8 +919,7 @@ pub(crate) mod tests {
             answering.display(),
             beside.display()
         );
-        std::fs::write(&waits, script).unwrap();
-        std::fs::set_permissions(&waits, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&waits, &script);
         git(&clone, &["config", "remote.origin.uploadpack", waits.to_str().unwrap()]);
         clone
     }
@@ -990,12 +988,16 @@ pub(crate) mod tests {
         git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, "partial"]);
         let partial = beside.join("partial");
         let (asks, asked) = (beside.join("asks.sh"), beside.join("asked"));
-        std::fs::write(&asks, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho secret\n", asked.display())).unwrap();
-        std::fs::set_permissions(&asks, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(
+            &asks,
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\necho secret\n", asked.display()),
+        );
         git(&partial, &["config", "core.askPass", asks.to_str().unwrap()]);
         let helper = beside.join("helper.sh");
-        std::fs::write(&helper, "#!/bin/sh\nif [ -n \"$SSH_ASKPASS\" ]; then \"$SSH_ASKPASS\" helper; fi\n").unwrap();
-        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(
+            &helper,
+            "#!/bin/sh\nif [ -n \"$SSH_ASKPASS\" ]; then \"$SSH_ASKPASS\" helper; fi\n",
+        );
         git(&partial, &["config", "credential.helper", helper.to_str().unwrap()]);
         let unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
                             Content-Length: 0\r\nConnection: close\r\n\r\n";

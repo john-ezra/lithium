@@ -112,17 +112,12 @@ mod tests {
     use crate::Agents;
     use crate::agent::{Agent, ItemInput, Turn, TurnFuture, TurnStart};
     use crate::daemon::Daemon;
-    use crate::git::Git;
     use crate::git::tests::git;
-    use crate::store::Store;
     use crate::store::tests::TestDirectory;
-    use crate::terminal::Terminals;
-    use crate::test_agent::TestAgent;
+    use crate::test_support::{default_agents, git_with_bin, open_test_daemon, write_executable};
     use crate::thread::{SentMessage, Thread};
     use crate::watch;
     use lithium_protocol::{ItemKind, SendId, ThreadEvent};
-    use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -160,13 +155,9 @@ esac
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         git(&folder, &["init", "--quiet"]);
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&bin.join("gh"), GH);
         std::fs::write(bin.join("pull.json"), pull("OPEN", running(), json!([]))).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
-        let store = Store::open(&directory.0).unwrap();
-        let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
+        let daemon = open_test_daemon(directory, agents, git_with_bin(&bin));
         let thread = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None).await.unwrap();
         let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
         let Value::Object(arguments) = json!({"url": URL}) else { unreachable!() };
@@ -182,8 +173,7 @@ esac
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watched_pull_request_wakes_its_thread_once_for_each_change() {
         let directory = TestDirectory::new();
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-        let (daemon, thread, said, bin) = watching(&directory, agents).await;
+        let (daemon, thread, said, bin) = watching(&directory, default_agents()).await;
         let reads = || std::fs::read_to_string(bin.join("gh.log")).unwrap().matches("api graphql").count();
 
         let failed = json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});

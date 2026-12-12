@@ -581,9 +581,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
+    use crate::test_support::{git_with_bin, write_executable};
     use lithium_protocol::SendId;
-    use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     #[test]
@@ -592,12 +591,6 @@ mod tests {
         assert_eq!(unused_feature_branch(&existing, "Add login!"), "feature/add-login-3");
         assert_eq!(unused_feature_branch(&existing, "fix/x"), "fix/x-2");
         assert_eq!(feature_branch_name("  Fix the 'parser'.  "), "feature/fix-the-parser");
-    }
-
-    fn program(folder: &Path, name: &str, script: &str) {
-        let path = folder.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -621,9 +614,8 @@ mod tests {
         std::fs::write(clone.join("b.txt"), "Left out\n").unwrap();
         let first = git(&remote, &["rev-parse", "main"]);
 
-        program(
-            &bin,
-            "codex",
+        write_executable(
+            &bin.join("codex"),
             concat!(
                 "#!/bin/sh\nout=\"\"; previous=\"\"\n",
                 "for argument in \"$@\"; do [ \"$previous\" = --output-last-message ] && out=\"$argument\"; previous=\"$argument\"; done\n",
@@ -635,9 +627,8 @@ mod tests {
                 "esac\n",
             ),
         );
-        program(
-            &bin,
-            "gh",
+        write_executable(
+            &bin.join("gh"),
             concat!(
                 "#!/bin/sh\necho \"$*\" >> \"$0.log\"\n",
                 "case \"$1 $2\" in\n",
@@ -649,8 +640,7 @@ mod tests {
                 "esac\n",
             ),
         );
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let git_runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
+        let git_runs = git_with_bin(&bin);
         let store = Store::open(&directory.0).unwrap();
         let list = crate::thread::ListSender::new(16);
         let stored = store.create("test", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();

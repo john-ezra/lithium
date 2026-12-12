@@ -803,17 +803,10 @@ fn rerun(caller: Caller, given: Map<String, Value>) -> CallFuture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Agents;
-    use crate::daemon::Daemon;
-    use crate::git::Git;
     use crate::git::tests::git;
-    use crate::store::Store;
     use crate::store::tests::TestDirectory;
-    use crate::terminal::Terminals;
-    use crate::test_agent::TestAgent;
+    use crate::test_support::{default_agents, git_with_bin, open_test_daemon, write_executable};
     use lithium_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, SendId};
-    use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     const HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
@@ -851,13 +844,8 @@ esac
         std::fs::write(clone.join("a.txt"), "Hello\n").unwrap();
         git(&clone, &["add", "a.txt"]);
         git(&clone, &["commit", "--quiet", "-m", "Greet"]);
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-        let store = Store::open(&directory.0).unwrap();
-        let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
+        write_executable(&bin.join("gh"), GH);
+        let daemon = open_test_daemon(directory, default_agents(), git_with_bin(&bin));
         let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None, None).await.unwrap();
         (Caller { daemon, thread: thread.id() }, thread, remote, bin)
     }

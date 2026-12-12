@@ -1125,7 +1125,8 @@ mod tests {
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use crate::thread::{ListChange, SentMessage};
+    use crate::test_support::{default_agents, git_with_bin, no_terminals, open_test_daemon, write_executable};
+    use crate::thread::{ListChange, ListChanges, SentMessage};
     use lithium_protocol::{AccountChange, CommandList};
     use lithium_protocol::{
         Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,
@@ -1140,10 +1141,6 @@ mod tests {
         Git::with_settings("/dev/null")
     }
 
-    fn no_terminals() -> Terminals {
-        Terminals::with_shell(["/bin/false"])
-    }
-
     fn until(what: &str, holds: &dyn Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !holds() {
@@ -1152,13 +1149,68 @@ mod tests {
         }
     }
 
+    fn list_during_turn(
+        daemon: &Daemon,
+        thread: &Thread,
+        message: String,
+    ) -> Vec<(Vec<ThreadSummary>, ListChanges, Vec<Project>)> {
+        const LISTERS: usize = 4;
+        let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
+        std::thread::scope(|scope| {
+            let listers: Vec<_> = (0..LISTERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        listing.wait();
+                        let mut taken = Vec::new();
+                        while taking.load(Ordering::Relaxed) {
+                            taken.push(daemon.list());
+                        }
+                        taken
+                    })
+                })
+                .collect();
+            listing.wait();
+            thread.send(SentMessage::typed(message)).unwrap();
+            until("the turn to end", &|| thread.hold_summary().unwrap().summary().state == ThreadState::Idle);
+            taking.store(false, Ordering::Relaxed);
+            listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
+        })
+    }
+
+    fn test_provider(
+        name: &str,
+        hears_limits: bool,
+        takes_arguments: bool,
+        takes_key: bool,
+        make: impl Fn(LaunchSetup) -> Box<dyn Agent> + Send + Sync + 'static,
+    ) -> Provider {
+        let make = Arc::new(make);
+        let agent = Arc::new(move |launching: LaunchSetup| {
+            let make = make.clone();
+            let constructor: Constructor = Arc::new(move |_: &Path, _| make(launching.clone()));
+            let commander: Commander = Arc::new(|_: &Path| {
+                Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
+                    as crate::agent::CommandsFuture
+            });
+            ProviderParts {
+                constructor,
+                lister: TestAgent::lister(),
+                commander,
+                asker: None,
+                changed: None,
+                live: false,
+                writer: None,
+            }
+        });
+        Provider { name: name.to_owned(), hears_limits, takes_arguments, takes_key, agent }
+    }
+
     #[test]
     fn a_list_taken_as_a_thread_starts_is_told_of_that_thread() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        let daemon = open_test_daemon(&directory, default_agents(), isolated());
         let folder = directory.0.to_str().unwrap();
         // A thread joins in a window of a few instructions, which a list taken over and over meets in enough rounds.
         for round in 0..100 {
@@ -1202,39 +1254,14 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        let daemon = open_test_daemon(&directory, agents, isolated());
         let thread = runtime
             .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None, None))
             .unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
-        const LISTERS: usize = 4;
         for turn in 0..2000 {
-            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
-            let taken: Vec<_> = std::thread::scope(|scope| {
-                let listers: Vec<_> = (0..LISTERS)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            listing.wait();
-                            let mut taken = Vec::new();
-                            while taking.load(Ordering::Relaxed) {
-                                taken.push(daemon.list());
-                            }
-                            taken
-                        })
-                    })
-                    .collect();
-                listing.wait();
-                thread.send(SentMessage::typed(format!("message {turn}"))).unwrap();
-                let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
-                    assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
-                    std::thread::yield_now();
-                }
-                taking.store(false, Ordering::Relaxed);
-                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
-            });
-
+            let taken = list_during_turn(&daemon, &thread, format!("message {turn}"));
             let now = thread.hold_summary().unwrap().summary().clone();
             for (threads, mut changes, _) in taken {
                 let mut last = threads.into_iter().next_back();
@@ -1252,40 +1279,14 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        const LISTERS: usize = 4;
+        let daemon = open_test_daemon(&directory, agents, isolated());
         for round in 0..500 {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
             // and idle under that message's title.
             let thread = runtime
                 .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None, None))
                 .unwrap();
-            let title = format!("message {round}");
-            let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
-            let taken: Vec<_> = std::thread::scope(|scope| {
-                let listers: Vec<_> = (0..LISTERS)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            listing.wait();
-                            let mut taken = Vec::new();
-                            while taking.load(Ordering::Relaxed) {
-                                taken.push(daemon.list());
-                            }
-                            taken
-                        })
-                    })
-                    .collect();
-                listing.wait();
-                thread.send(SentMessage::typed(title.clone())).unwrap();
-                let ended = Instant::now() + Duration::from_secs(10);
-                while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
-                    assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
-                    std::thread::yield_now();
-                }
-                taking.store(false, Ordering::Relaxed);
-                listers.into_iter().flat_map(|lister| lister.join().unwrap()).collect()
-            });
-
+            let taken = list_during_turn(&daemon, &thread, format!("message {round}"));
             let stage = |summary: &ThreadSummary| match (summary.title.is_empty(), summary.state) {
                 (true, _) => 0,
                 (false, ThreadState::Working) => 1,
@@ -1336,8 +1337,7 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
         std::io::Write::write_all(&mut file, lines.concat().as_bytes()).unwrap();
 
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        let daemon = open_test_daemon(&directory, default_agents(), isolated());
 
         let thread = daemon.thread(ThreadId(1)).expect("the thread was not loaded").subscribe().unwrap().0;
         let kinds: Vec<_> = thread.items.iter().map(|item| item.kind).collect();
@@ -1512,35 +1512,11 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let started = started.clone();
-            let agent = Arc::new(move |launching: LaunchSetup| {
-                let started = started.clone();
-                let constructor: Constructor = Arc::new(move |_: &Path, _| {
-                    started.lock().unwrap().push(launching.now().variables);
-                    Box::new(TestAgent::default()) as Box<dyn Agent>
-                });
-                let commander: Commander = Arc::new(|_: &Path| {
-                    Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
-                        as crate::agent::CommandsFuture
-                });
-                ProviderParts {
-                    constructor,
-                    lister: TestAgent::lister(),
-                    commander,
-                    asker: None,
-                    changed: None,
-                    live: false,
-                    writer: None,
-                }
+            let provider = test_provider("Claude", true, true, false, move |launching| {
+                started.lock().unwrap().push(launching.now().variables);
+                Box::new(TestAgent::default())
             });
-            let provider = Provider {
-                name: "Claude".to_owned(),
-                hears_limits: true,
-                takes_arguments: true,
-                takes_key: false,
-                agent,
-            };
-            let agents = Agents::new().provide("claude", provider);
-            let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+            let daemon = open_test_daemon(&directory, Agents::new().provide("claude", provider), isolated());
             act(&runtime, &daemon);
         };
         let secret = "a value no client is told";
@@ -1592,32 +1568,8 @@ mod tests {
         let _entered = runtime.enter();
         let directory = TestDirectory::new();
         let folder = directory.0.to_str().unwrap().to_owned();
-        let agent = Arc::new(|launching: LaunchSetup| {
-            let constructor: Constructor =
-                Arc::new(move |_: &Path, _| Box::new(Echoing(launching.clone())) as Box<dyn Agent>);
-            let commander: Commander = Arc::new(|_: &Path| {
-                Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
-                    as crate::agent::CommandsFuture
-            });
-            ProviderParts {
-                constructor,
-                lister: TestAgent::lister(),
-                commander,
-                asker: None,
-                changed: None,
-                live: false,
-                writer: None,
-            }
-        });
-        let provider = Provider {
-            name: "Antigravity".to_owned(),
-            hears_limits: false,
-            takes_arguments: false,
-            takes_key: true,
-            agent,
-        };
-        let agents = Agents::new().provide("antigravity", provider);
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        let provider = test_provider("Antigravity", false, false, true, |launching| Box::new(Echoing(launching)));
+        let daemon = open_test_daemon(&directory, Agents::new().provide("antigravity", provider), isolated());
         let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).map(|(id, _)| id);
         let add = AccountChange::Add { provider: "antigravity".to_owned(), name: "Work".to_owned() };
         let account = change(add).unwrap();
@@ -1826,12 +1778,8 @@ mod tests {
         let answer = json!({"data": {"repository": {"pullRequest": pull}}});
         std::fs::write(bin.join("pull.json"), answer.to_string()).unwrap();
         let gh = "#!/bin/sh\ncase \"$1 $2\" in\n  'api graphql') cat \"$(dirname \"$0\")/pull.json\";;\n  *) exit 1;;\nesac\n";
-        std::fs::write(bin.join("gh"), gh).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = isolated().with_variables(&[("PATH", std::ffi::OsStr::new(&path))]);
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, runs, no_terminals()).unwrap());
+        write_executable(&bin.join("gh"), gh);
+        let daemon = open_test_daemon(&directory, default_agents(), git_with_bin(&bin));
         let started = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None);
         let thread = runtime.block_on(started).unwrap().id();
 

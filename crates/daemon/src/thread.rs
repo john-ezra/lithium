@@ -1142,6 +1142,38 @@ mod tests {
         ListSender::new(1)
     }
 
+    fn start_test(store: &Store, agent: impl Agent + 'static) -> Thread {
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false))
+    }
+
+    fn open_thread(agent: impl Agent + 'static) -> (TestDirectory, Store, Thread, Changes) {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let thread = start_test(&store, agent);
+        let (_, events) = thread.subscribe().unwrap();
+        (directory, store, thread, events)
+    }
+
+    async fn wait_turns(events: &mut Changes, count: usize) {
+        let mut completed = 0;
+        while completed < count {
+            completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
+        }
+    }
+
+    async fn reopen_store(directory: &TestDirectory) -> Store {
+        let reopening = async {
+            loop {
+                match Store::open(&directory.0) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                    reopened => break reopened.unwrap(),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reopening).await.expect("the state was kept")
+    }
+
     /// Its first turn starts a tool call and never ends, heeding no interrupt; its later turns answer at once.
     struct Stuck {
         turns: u32,
@@ -1199,8 +1231,7 @@ mod tests {
     async fn a_fork_is_not_given_what_its_source_said_after_the_turn_it_was_forked_at() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let source = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
+        let source = start_test(&store, Keeps);
         exchange(&source, "Before the fork").await;
         let reply = source.subscribe().unwrap().0.items[1].id;
         let point = source.fork().point(ForkAt::Reply(reply)).unwrap();
@@ -1230,11 +1261,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_says_a_terminal_of_a_number_runs_while_any_of_that_number_does() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) = open_thread(Slow);
         let (one, two) = (TerminalNumber(1), TerminalNumber(2));
 
         // The first of number 1 says it ended after the second of that number began.
@@ -1253,17 +1280,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_turn_whose_agent_stops_late_but_in_time_ends_as_the_agent_ends_it() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) = open_thread(Slow);
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::AssistantText, .. }) {}
 
         let asked = Instant::now();
         thread.interrupt(ItemId(0));
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        wait_turns(&mut events, 1).await;
         let ended = asked.elapsed();
 
         assert_eq!(ended, STOP_WITHIN - Duration::from_secs(1), "the turn did not end when the agent stopped");
@@ -1281,17 +1304,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_turn_whose_agent_does_not_stop_when_interrupted_is_ended_by_the_daemon_in_time() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let agent = Box::new(Stuck { turns: 0 });
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            agent,
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) = open_thread(Stuck { turns: 0 });
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
         thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
@@ -1299,9 +1312,9 @@ mod tests {
         let asked = Instant::now();
         thread.interrupt(ItemId(0));
         let turns_end = async {
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            wait_turns(&mut events, 1).await;
             let ended = asked.elapsed();
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            wait_turns(&mut events, 1).await;
             ended
         };
         let ended = tokio::time::timeout(STOP_WITHIN * 2, turns_end).await.expect("the stuck turn never ended");
@@ -1375,17 +1388,7 @@ mod tests {
     fn gated(store: &Store) -> (Thread, Arc<tokio::sync::Notify>, Arc<Mutex<Vec<String>>>) {
         let (gate, prompts) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let agent = Gated { gate: gate.clone(), prompts: prompts.clone() };
-        (
-            Thread::start(
-                store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-                store.clone(),
-                Box::new(agent),
-                unlisted(),
-                Account::new(false),
-            ),
-            gate,
-            prompts,
-        )
+        (start_test(store, agent), gate, prompts)
     }
 
     async fn waits(events: &mut Changes, text: &str) -> ItemId {
@@ -1420,15 +1423,7 @@ mod tests {
         let id = thread.id();
         // A closed store keeps the directory until the daemon is gone, which here is once the thread is.
         drop((thread, events, store));
-        let reopening = async {
-            loop {
-                match Store::open(&directory.0) {
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
-                    reopened => break reopened.unwrap(),
-                }
-            }
-        };
-        let reopened = tokio::time::timeout(Duration::from_secs(5), reopening).await.expect("the state was kept");
+        let reopened = reopen_store(&directory).await;
         let waiting = reopened.load(id).unwrap().thread.waiting;
         assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["Second"]);
     }
@@ -1472,17 +1467,7 @@ mod tests {
     fn ringing(store: &Store) -> (Thread, [Arc<tokio::sync::Notify>; 2], Opened) {
         let (gate, bell, opened) = (Arc::default(), Arc::default(), Arc::default());
         let agent = Ringing { gate: Arc::clone(&gate), bell: Arc::clone(&bell), opened: Arc::clone(&opened) };
-        (
-            Thread::start(
-                store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-                store.clone(),
-                Box::new(agent),
-                unlisted(),
-                Account::new(false),
-            ),
-            [gate, bell],
-            opened,
-        )
+        (start_test(store, agent), [gate, bell], opened)
     }
 
     #[tokio::test]
@@ -1564,13 +1549,7 @@ mod tests {
             thread.send(SentMessage::typed("Second".to_owned())).unwrap();
             waits(&mut events, "Second").await;
             gate.notify_one();
-            let three_turns = async {
-                let mut completed = 0;
-                while completed < 3 {
-                    completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
-                }
-            };
-            let ended = tokio::time::timeout(Duration::from_secs(5), three_turns).await;
+            let ended = tokio::time::timeout(Duration::from_secs(5), wait_turns(&mut events, 3)).await;
 
             assert!(ended.is_ok(), "the turns did not all run: {:?}", opened.lock().unwrap());
             assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("Second")"#]);
@@ -1633,18 +1612,8 @@ mod tests {
     #[tokio::test]
     async fn an_agent_that_panics_waiting_to_wake_still_answers_and_is_asked_again_only_after_a_turn() {
         use std::sync::atomic::Ordering::SeqCst;
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
         let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
-        let agent = Panicking { asked: Arc::clone(&asked) };
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            Box::new(agent),
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) = open_thread(Panicking { asked: Arc::clone(&asked) });
         let asked_at_least = |times| {
             let asked = Arc::clone(&asked);
             async move {
@@ -1659,7 +1628,7 @@ mod tests {
         let before = asked_at_least(1).await;
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
         let answered = async {
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            wait_turns(&mut events, 1).await;
             asked_at_least(2).await
         };
         let after = tokio::time::timeout(Duration::from_secs(5), answered).await;
@@ -1693,23 +1662,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            Box::new(Flooding),
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) = open_thread(Flooding);
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
-        let answered = async { while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {} };
-
-        assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), wait_turns(&mut events, 1)).await.is_ok(),
+            "the message was never answered"
+        );
     }
 
     /// Takes a message into the turn as soon as it is offered one; its turns run until the user interrupts them.
@@ -1744,9 +1705,7 @@ mod tests {
 
     async fn steering(store: &Store) -> (Thread, Arc<Mutex<Vec<String>>>, Changes, ItemId) {
         let given = Arc::new(Mutex::new(Vec::new()));
-        let agent = Steered { given: Arc::clone(&given) };
-        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        let thread = start_test(store, Steered { given: Arc::clone(&given) });
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
         let mut turn = None;
@@ -1885,13 +1844,10 @@ mod tests {
     }
 
     async fn answer_and_interrupt_at_once(fails_when_interrupted: bool) {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let agent = Listening { heard: heard.clone(), fails_when_interrupted };
-        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let thread = Arc::new(Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false)));
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) =
+            open_thread(Listening { heard: heard.clone(), fails_when_interrupted });
+        let thread = Arc::new(thread);
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
         for _ in 0..3000 {
@@ -1963,18 +1919,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_replies_that_fit_reach_questions_and_only_answers_reach_requests() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let agent = Box::new(Questioning { heard: heard.clone() });
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            agent,
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (_directory, _store, thread, mut events) = open_thread(Questioning { heard: heard.clone() });
         let asked = async |events: &mut Changes| {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
         };
@@ -1999,11 +1945,11 @@ mod tests {
         // A second reply that would fit, to a question replied to already.
         thread.reply(questions, 0, vec![Reply::Chose(vec![0])]);
         thread.interrupt(ItemId(0));
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        wait_turns(&mut events, 1).await;
         thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         asked(&mut events).await;
         thread.interrupt(ItemId(4));
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        wait_turns(&mut events, 1).await;
 
         assert_eq!(open, 2, "something the user did not mean was answered");
         let replied = FromUser::Reply { questions, replies: vec![Reply::Chose(vec![1])] };
@@ -2040,10 +1986,7 @@ mod tests {
 
             gate.notify_one();
             thread.interrupt(second);
-            let mut completed = 0;
-            while completed < 2 {
-                completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
-            }
+            wait_turns(&mut events, 2).await;
 
             let items = thread.subscribe().unwrap().0.items;
             let kinds: Vec<_> = items.iter().map(|item| (item.kind, item.state)).collect();
@@ -2073,18 +2016,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_deleted_as_its_turn_runs_stops_its_agent_and_takes_no_more_changes() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
         let (dropped, is_dropped) = oneshot::channel();
-        let agent = Box::new(Running { dropped: Some(dropped) });
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            agent,
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
+        let (directory, store, thread, mut events) = open_thread(Running { dropped: Some(dropped) });
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
@@ -2108,22 +2041,11 @@ mod tests {
     async fn a_follower_hears_the_thread_after_another_leaves_and_so_does_one_who_follows_once_all_have_left() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            Box::new(crate::TestAgent::new(Duration::ZERO)),
-            unlisted(),
-            Account::new(false),
-        );
+        let thread = start_test(&store, crate::TestAgent::new(Duration::ZERO));
         let reply = async |events: &mut Changes| {
-            loop {
-                let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
-                if let ThreadEvent::TurnCompleted { .. } =
-                    event.expect("the follower heard no end of the turn").unwrap()
-                {
-                    break;
-                }
-            }
+            tokio::time::timeout(Duration::from_secs(5), wait_turns(events, 1))
+                .await
+                .expect("the follower heard no end of the turn");
         };
         let ((_, first), (_, mut second)) = (thread.subscribe().unwrap(), thread.subscribe().unwrap());
 
@@ -2142,13 +2064,7 @@ mod tests {
     async fn a_conversation_set_aside_once_no_one_follows_comes_back_whole_and_carries_on() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            Box::new(crate::TestAgent::new(Duration::ZERO)),
-            unlisted(),
-            Account::new(false),
-        );
+        let thread = start_test(&store, crate::TestAgent::new(Duration::ZERO));
         let said = |thread: &Snapshot| thread.items.iter().map(|item| item.text.clone()).collect::<Vec<_>>();
         let reply = crate::test_agent::REPLY;
 
@@ -2283,10 +2199,7 @@ mod tests {
 
         let waiting = thread.subscribe().unwrap().0.waiting;
         gate.notify_one();
-        let mut completed = 0;
-        while completed < 2 {
-            completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
-        }
+        wait_turns(&mut events, 2).await;
 
         assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["First"]);
         assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
@@ -2310,7 +2223,7 @@ mod tests {
 
         thread.interrupt(ItemId(0));
         gate.notify_one();
-        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        wait_turns(&mut events, 1).await;
 
         assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#]);
         assert_eq!(
@@ -2333,10 +2246,7 @@ mod tests {
 
         std::fs::remove_dir(&folder.0).unwrap();
         gate.notify_one();
-        let mut completed = 0;
-        while completed < 2 {
-            completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
-        }
+        wait_turns(&mut events, 2).await;
 
         assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
         let answered = |text: &str| (ItemKind::AssistantText, text.to_owned());
@@ -2366,15 +2276,7 @@ mod tests {
             gate.notify_one();
             drop((thread, store));
 
-            let reopening = async {
-                loop {
-                    match Store::open(&directory.0) {
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
-                        reopened => break reopened.unwrap(),
-                    }
-                }
-            };
-            let store = tokio::time::timeout(Duration::from_secs(5), reopening).await.expect("the state was kept");
+            let store = reopen_store(&directory).await;
             let loaded = store.load(id).unwrap();
             let read = crate::store::read_thread(id, &std::fs::read(directory.thread_file(id.0)).unwrap()).unwrap();
             assert_eq!((read.worktree, &read), (worktree.is_some(), &loaded.thread), "in a worktree: {worktree:?}");

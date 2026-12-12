@@ -189,16 +189,11 @@ async fn pull_request_of(git: &Git, folder: &Path, branch: &str) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Agents;
     use crate::git::tests::git;
-    use crate::store::Store;
     use crate::store::tests::TestDirectory;
-    use crate::terminal::Terminals;
-    use crate::test_agent::TestAgent;
+    use crate::test_support::{default_agents, git_with_bin, open_test_daemon, write_executable};
     use crate::watch::now;
     use lithium_protocol::{PullRequestStanding, SendId};
-    use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
 
     /// The branch `work` has one pull request, open, or, while a file `gh.earlier` is beside it, merged long before any
     /// thread a test makes.
@@ -220,13 +215,8 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         git(&clone, &["commit", "--quiet", "--allow-empty", "-m", "First"]);
         git(&clone, &["remote", "add", "origin", "https://github.com/Owner/Repo.git"]);
         git(&clone, &["update-ref", "refs/remotes/origin/work", "HEAD"]);
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-        let store = Store::open(&directory.0).unwrap();
-        let daemon = Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();
+        write_executable(&bin.join("gh"), GH);
+        let daemon = open_test_daemon(&directory, default_agents(), git_with_bin(&bin));
         let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None, None).await.unwrap();
         thread.set_head(Some(Head::Branch("work".to_owned())));
         let kept = || {
