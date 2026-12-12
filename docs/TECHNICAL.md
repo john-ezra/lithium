@@ -74,10 +74,11 @@ lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
 lithium update [--yes]
 lithiumd [--login]
+lithiumd (--help | --version)
 lithiumd service (install | restart | uninstall)
 ```
 
-`lithium --help` prints every form with what it does. In short:
+`lithium --help` lists the interface's commands. `lithiumd --help` lists the daemon's commands and `lithiumd --version` prints its version. In short:
 
 - `lithium` shows a new thread in the project you last sent a message in from this machine, on whichever machine of the group has it, or else in the project the group had at work most recently. Given `<folder>`, it shows that folder's project, which the daemon adds if it has none. `--thread <id>` opens a thread the daemon already has, and `--agent <name>` starts the new thread on that agent.
 - `--on <machine>` does the same on another machine of the group, by the name this machine knows it by, as [Pairing machines](#pairing-machines) says. The folder is then a folder there, named by its absolute path.

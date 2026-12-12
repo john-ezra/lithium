@@ -809,6 +809,8 @@ impl Conversation {
             self.starting.set_text(vec![call_mark(ItemState::Open, &theme), format!(" {starting}").into()]);
         }
         self.starting.visible(live.is_some());
+        // A task started before the first turn has no preceding item, even on replay.
+        self.add_cards(app);
         while let Some(item) = thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
             if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
@@ -820,14 +822,14 @@ impl Conversation {
             self.at.insert(id, self.drawn);
             self.drawn += 1;
             self.draw(app, id);
-            self.add_cards(app, Some(id));
+            self.add_cards(app);
         }
-        self.add_cards(app, None);
     }
 
-    fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
+    fn add_cards(&mut self, app: &App) {
         let theme = self.theme(app);
-        let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
+        let new =
+            |task: &&Task| !self.cards.contains_key(&task.id) && task.after.is_none_or(|id| self.at.contains_key(&id));
         let tasks: Vec<(u32, Option<ItemId>)> =
             self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
         let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread.read()) };
@@ -897,7 +899,8 @@ impl Conversation {
             Some(_) => self.children.model(task).unwrap_or_else(|| "its default model".to_owned()),
             None => "its own defaults".to_owned(),
         };
-        let mut runs_on = format!("{} · {}", one_line(app, &task.agent), one_line(app, &on));
+        let mut runs_on =
+            format!("{} · {}", one_line(app, crate::accounts::provider_name(&task.agent)), one_line(app, &on));
         if let Some(machine) = &task.machine {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }
@@ -905,8 +908,10 @@ impl Conversation {
         card.standing.set_text(format!("{kind} · {state}{ran}"));
         card.heading.set_text([one_line(app, &task.title), runs_on].join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
-            Attachment::Inline { text, .. } => printable(text),
-            Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
+            Attachment::Inline { text, .. } => printable(&blocks::preview(text)),
+            Attachment::Stored { preview, .. } => {
+                preview.as_deref().map(|text| printable(&blocks::preview(text))).unwrap_or_default()
+            }
             Attachment::File { .. } => String::new(),
         });
         let progress = task.progress.as_deref().map(|progress| one_line(app, progress));
@@ -977,8 +982,9 @@ impl Conversation {
             tasks.iter().any(|task| task.ended.as_ref().is_some_and(|ended| ended.status == TaskStatus::Failed));
         let mut agents: Vec<&str> = Vec::new();
         for task in &tasks {
-            if !agents.contains(&task.agent.as_str()) {
-                agents.push(&task.agent);
+            let name = crate::accounts::provider_name(&task.agent);
+            if !agents.contains(&name) {
+                agents.push(name);
             }
         }
         let what = format!("{} subagents · {}", tasks.len(), agents.join(", "));
@@ -2012,7 +2018,7 @@ impl Conversation {
 
     /// In the order they read.
     fn marks(&self) -> Vec<Mark> {
-        let mut marks = Vec::new();
+        let mut marks = self.card_marks(None);
         for item in &self.thread.read().items {
             if let Some(line) = self.run_lines.get(&item.id) {
                 marks.push(Mark::Run(item.id));
@@ -2036,7 +2042,6 @@ impl Conversation {
             }
             marks.extend(self.card_marks(Some(item.id)));
         }
-        marks.extend(self.card_marks(None));
         let waiting = self.waiting_messages.iter().map(|row| Hangs::Waiting(row.id));
         marks.extend(waiting.flat_map(|hangs| self.picture_marks(hangs)));
         marks

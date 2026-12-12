@@ -75,7 +75,7 @@ impl Fork {
         if !thread.allows(Action::Fork) {
             return Vec::new();
         }
-        thread.fork_replies().map(|item| (item.id, item.text.clone())).collect()
+        thread.fork_replies().map(|item| (item.id, crate::blocks::preview(&item.text))).collect()
     }
 
     pub fn show(&mut self, app: &App, thread: &Thread) {

@@ -14,10 +14,26 @@ use tokio::signal::unix::{SignalKind, signal};
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
+const USAGE: &str = "\
+usage: lithiumd [--login]
+       lithiumd service (install | restart | uninstall)
+       lithiumd --help
+       lithiumd --version
+
+Run the daemon in the foreground. With --login, use the login shell's PATH.";
+
 /// `lithiumd tools` starts no runtime.
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
+        Some(flag) if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some(flag) if flag == "--version" || flag == "-V" => {
+            println!("lithiumd {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some(mode) if mode == TOOLS_MODE => bridge(),
         Some(command) if command == SERVICE_COMMAND => service(args),
         first => {

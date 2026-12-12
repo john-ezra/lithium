@@ -188,7 +188,7 @@ fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
     let (on, command) = match thread_command::command(args) {
         Ok(asked) => asked,
         Err(error) => {
-            eprintln!("{}\n\n{}", failure(&error), usage());
+            eprintln!("{}\n\nusage: {}", failure(&error), thread_command::SYNOPSIS.trim_start());
             return ExitCode::FAILURE;
         }
     };

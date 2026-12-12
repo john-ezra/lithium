@@ -670,7 +670,7 @@ mod tests {
         let stored = store.create("test", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();
         let agent = Box::new(TestAgent::new(Duration::ZERO));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list, Account::new(false)));
-        let heads = Heads::follow(&thread, git_runs.clone());
+        let heads = Heads::follow(&thread, git_runs.clone(), Default::default());
         let unlisted = Arc::new(|| -> crate::agent::ListFuture {
             Box::pin(async { lithium_protocol::ModelList::Unavailable { reason: String::new() } })
         });

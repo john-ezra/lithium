@@ -620,7 +620,9 @@ impl Search {
                 [Span::raw(indent), Span::raw(field).fg(theme.muted)].into_iter().chain(marked).collect()
             }
             _ => {
-                let parts = [project.as_str(), branch.as_str(), &one_line(app, &summary.agent)].map(str::to_owned);
+                let parts =
+                    [project.as_str(), branch.as_str(), &one_line(app, crate::accounts::provider_name(&summary.agent))]
+                        .map(str::to_owned);
                 let description = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 vec![Span::raw(indent), Span::raw(description).fg(theme.muted)]
             }

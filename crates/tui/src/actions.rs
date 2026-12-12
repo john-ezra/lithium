@@ -539,7 +539,7 @@ impl Actions {
                     |at: usize| status.is_some_and(|status| menu(status).get(at).is_some_and(|item| item.1.is_none()));
                 [
                     (idle && quick.act.is_some()).then_some(quick_key(&quick)),
-                    (idle && enabled(0)).then_some(Hint::own("c", "commit")),
+                    (idle && enabled(0)).then_some(Hint::own("c", "review commit")),
                     (idle && enabled(1)).then_some(Hint::own("p", "push")),
                     (idle && enabled(2)).then_some(Hint::own("r", "create pr")),
                     Some(Hint::own("esc", "back")),
@@ -688,7 +688,8 @@ fn open_pull_request(status: &GitStatus) -> bool {
 fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
     let (branch, behind) = (status.branch.is_some(), status.behind > 0);
     let pushes_somewhere = status.upstream.is_some() || status.primary_remote;
-    let commit = ("Commit", (!status.has_changes()).then_some("Worktree is clean. Make changes before committing."));
+    let commit =
+        ("Review commit…", (!status.has_changes()).then_some("Worktree is clean. Make changes before committing."));
     if !status.primary_remote {
         return vec![commit];
     }

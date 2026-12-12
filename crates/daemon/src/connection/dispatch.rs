@@ -317,8 +317,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 })
             }
             ClientMessage::Head(asked) => {
-                let (reply, git) = (asked.replier(request), daemon.git().clone());
-                Replying::read(reply, async move { Ok(git.standing(Path::new(&asked.folder)).await) })
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::read(reply, async move { Ok(daemon.standing(Path::new(&asked.folder)).await) })
             }
             ClientMessage::Branches(asked) => {
                 let (reply, git) = (asked.replier(request), daemon.git().clone());
@@ -446,11 +446,15 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Switch(asked) => {
                 let reply = asked.replier(request);
                 let request::Switch { folder, branch, create } = asked;
-                let (git, at_work) = (daemon.git().clone(), daemon.at_work());
+                let daemon = daemon.clone();
                 Replying::run(reply, async move {
-                    git.switch_unless_at_work(Path::new(&folder), &branch, create, at_work)
+                    let folder = Path::new(&folder);
+                    daemon
+                        .git()
+                        .switch_unless_at_work(folder, &branch, create, daemon.at_work())
                         .await
-                        .map_err(Failure::refused)
+                        .map_err(Failure::refused)?;
+                    Ok(daemon.standing(folder).await)
                 })
             }
             // A change cut off part way would leave the key or the teams as no one asked.
