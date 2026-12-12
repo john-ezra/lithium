@@ -65,7 +65,9 @@ const PULL_REQUEST_LINKING: &str = "<pull_request_linking>\n\
     URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, \
     loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When \
     pull_request_* tools are listed, use them, not gh, to read, list, open, edit, review, reply on, close, or merge \
-    PRs, and ci_logs and ci_rerun for their checks. pull_request_create links for you.\n\
+    PRs, and ci_logs and ci_rerun for their checks. pull_request_create links for you. When working in another checkout or \
+    worktree, pass its root as `folder` to pull_request_create and pull_request_list. For later calls, pass the \
+    returned `repository` and `number`.\n\
     If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n\
     </pull_request_linking>";
 

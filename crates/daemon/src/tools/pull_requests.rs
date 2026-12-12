@@ -1,5 +1,4 @@
-//! Every tool goes through the user's own `gh`. Without a `number`, a tool acts on the pull request of the thread's
-//! branch.
+//! Every tool goes through the user's own `gh`. Tools that take a number default to the thread's branch.
 
 use super::Caller;
 use super::mcp::{Access, CallFuture, Failure, NOT_ACTIVE, Tool};
@@ -44,14 +43,20 @@ pub(super) const READ: Tool = Tool {
     call: read,
 };
 
+fn checkout_schema() -> Value {
+    json!({"type": "string", "minLength": 1, "description": "Root of another Git checkout or worktree, \
+        absolute or relative to the thread's folder. Defaults to the thread's folder."})
+}
+
 pub(super) const LIST: Tool = Tool {
     name: "pull_request_list",
     title: "List pull requests",
-    description: "Lists the pull requests of this thread's repository, the most recently updated first.",
+    description: "Lists the pull requests of the selected repository, the most recently updated first.",
     input: || {
         json!({
             "type": "object",
             "properties": {
+                "folder": checkout_schema(),
                 "state": {"type": "string", "enum": ["all", "open", "closed", "merged"], "description": "Defaults \
                     to open."},
                 "involvement": {"type": "string", "enum": ["all", "reviewing", "authored"]},
@@ -70,12 +75,13 @@ pub(super) const LIST: Tool = Tool {
 pub(super) const CREATE: Tool = Tool {
     name: "pull_request_create",
     title: "Create pull request",
-    description: "Pushes this thread's branch, then opens its pull request and links it to this thread; or returns \
-                  the one open for the branch already.",
+    description: "Pushes the selected checkout's branch, then opens its pull request and links it to this thread, or \
+                  returns the one open for the branch already.",
     input: || {
         json!({
             "type": "object",
             "properties": {
+                "folder": checkout_schema(),
                 "title": {"type": "string", "minLength": 1},
                 "body": {"type": "string"},
                 "base": {"type": "string", "minLength": 1},
@@ -243,13 +249,23 @@ pub(super) fn identity(target: &Target) -> Value {
     json!({"host": target.host, "repository": target.repository(), "number": target.number, "url": target.url})
 }
 
-fn thread_of(caller: &Caller) -> Result<(Arc<Thread>, PathBuf), Failure> {
-    let thread = caller
-        .daemon
-        .thread(caller.thread)
-        .ok_or_else(|| Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() })?;
-    let folder = PathBuf::from(thread.folder());
-    Ok((thread, folder))
+fn thread_of(caller: &Caller) -> Result<Arc<Thread>, Failure> {
+    caller.daemon.thread(caller.thread).ok_or_else(inactive)
+}
+
+fn inactive() -> Failure {
+    Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() }
+}
+
+fn checkout(thread: &Thread, folder: Option<&str>) -> Result<PathBuf, Failure> {
+    let home = PathBuf::from(thread.folder());
+    let Some(folder) = folder else { return Ok(home) };
+    let path = home.join(folder);
+    // Git would otherwise walk up from an empty submodule to the enclosing repository.
+    if folder.trim().is_empty() || !path.join(".git").exists() {
+        return Err(invalid("Pass the root of a Git checkout or worktree as `folder`."));
+    }
+    Ok(path)
 }
 
 #[derive(Clone, Copy)]
@@ -259,7 +275,7 @@ struct PullRequestRef<'a> {
 }
 
 async fn locate(caller: &Caller, named: PullRequestRef<'_>) -> Result<(PathBuf, Target), Failure> {
-    let (_, folder) = thread_of(caller)?;
+    let folder = PathBuf::from(thread_of(caller)?.folder());
     let git = caller.daemon.git();
     let branch = match named.number {
         Some(_) => None,
@@ -495,6 +511,7 @@ fn patch_page(patch: &str, from: usize) -> (String, Option<usize>) {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListAsked {
+    folder: Option<String>,
     state: Option<String>,
     involvement: Option<String>,
     query: Option<String>,
@@ -519,7 +536,8 @@ fn list(caller: Caller, given: Map<String, Value>) -> CallFuture {
                 .map_err(|_| invalid("This cursor is not from this tool. Pass a nextCursor from its last result."))?,
             None => 0,
         };
-        let (_, folder) = thread_of(&caller)?;
+        let thread = thread_of(&caller)?;
+        let folder = checkout(&thread, asked.folder.as_deref())?;
         let listing = PullRequestQuery { state, involvement, query: asked.query.as_deref(), most: from + limit + 1 };
         let listed = pulls::list(caller.daemon.git(), &folder, &listing).await.map_err(failed)?;
         let more = listed.len() > from + limit;
@@ -531,6 +549,7 @@ fn list(caller: Caller, given: Map<String, Value>) -> CallFuture {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateAsked {
+    folder: Option<String>,
     title: String,
     body: String,
     base: Option<String>,
@@ -552,24 +571,22 @@ fn create(caller: Caller, given: Map<String, Value>) -> CallFuture {
                     .to_owned(),
             ));
         }
-        let (thread, _) = thread_of(&caller)?;
-        let acting = caller.daemon.acting(caller.thread).ok_or_else(|| Failure {
-            code: NOT_ACTIVE,
-            message: "The thread this call comes from is gone.".to_owned(),
-        })?;
+        let acting = caller.daemon.acting(caller.thread).ok_or_else(inactive)?;
+        let folder = checkout(&acting.thread, asked.folder.as_deref())?;
+        let delegated = acting.thread.delegated_from().is_some();
         let given = NewPullRequest {
             title: asked.title.trim(),
             body: &asked.body,
             base: asked.base.as_deref(),
             draft: asked.draft,
         };
-        let opened = git_actions::open_given(acting, given).await.map_err(failed)?;
+        let opened = git_actions::open_given(acting, &folder, given).await.map_err(failed)?;
         let target = opened.url.as_deref().and_then(Target::parse).ok_or_else(|| {
             failed("The host accepted the PR but does not list it yet. Find it with pull_request_list.".to_owned())
         })?;
         let mut said = identity(&target);
         said["created"] = json!(opened.created);
-        if thread.delegated_from().is_some() {
+        if delegated {
             said["next"] = json!(CHILD_REPORT);
         }
         Ok(said)
@@ -842,13 +859,11 @@ case "$1 $2" in
 esac
 "#;
 
-    async fn served(directory: &TestDirectory) -> (Caller, Arc<Thread>, PathBuf, PathBuf) {
-        let root = directory.beside("pulls");
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        let (remote, clone, bin) = (root.join("remote.git"), root.join("clone"), root.join("bin"));
-        git(&root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
-        git(&root, &["clone", "--quiet", remote.to_str().unwrap(), clone.to_str().unwrap()]);
+    fn repository(root: &Path) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(root).unwrap();
+        let (remote, clone) = (root.join("remote.git"), root.join("clone"));
+        git(root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+        git(root, &["clone", "--quiet", remote.to_str().unwrap(), clone.to_str().unwrap()]);
         git(&clone, &["config", "user.name", "Test"]);
         git(&clone, &["config", "user.email", "test@example.com"]);
         std::fs::write(clone.join("README.md"), "A project\n").unwrap();
@@ -859,6 +874,15 @@ esac
         std::fs::write(clone.join("a.txt"), "Hello\n").unwrap();
         git(&clone, &["add", "a.txt"]);
         git(&clone, &["commit", "--quiet", "-m", "Greet"]);
+        (remote, clone)
+    }
+
+    async fn served(directory: &TestDirectory) -> (Caller, Arc<Thread>, PathBuf, PathBuf) {
+        let root = directory.beside("pulls");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let (remote, clone) = repository(&root);
+        let bin = root.join("bin");
         std::fs::write(bin.join("gh"), GH).unwrap();
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
@@ -945,5 +969,22 @@ esac
         assert_eq!(merged.map_err(|failure| failure.message).unwrap()["state"], "merged");
         let (shown, _) = thread.subscribe().unwrap();
         assert_eq!(shown.pull_requests[0].snapshot, Some(snapshot(PullRequestState::Merged)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_named_checkout_pushes_only_to_its_own_repository() {
+        let home = TestDirectory::new();
+        let (caller, thread, home_remote, _) = served(&home).await;
+        let (other_remote, clone) = repository(&home.beside("other"));
+        let checkout = PathBuf::from(thread.folder()).join("other worktree");
+        git(&clone, &["switch", "main"]);
+        git(&clone, &["worktree", "add", checkout.to_str().unwrap(), "work"]);
+
+        let arguments = json!({"folder": "other worktree", "title": "Add the greeting", "body": ""});
+        let opened = call(&CREATE, &caller, arguments).await.map_err(|failure| failure.message).unwrap();
+
+        assert_eq!(git(&other_remote, &["log", "-1", "--format=%s", "work"]), "Greet");
+        assert_eq!(git(&home_remote, &["branch", "--list", "work"]), "");
+        assert_eq!(thread.pull_requests().links()[0].url, opened["url"]);
     }
 }
