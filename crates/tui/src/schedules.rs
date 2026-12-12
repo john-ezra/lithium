@@ -842,14 +842,6 @@ impl Dialog for Schedules {
         let now = around.now().saturating_mul(1_000);
         Schedules::draw(self, app, &projects, machine.as_deref(), now, around.down());
     }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
 }
 
 /// It hears what came of each act it asked, a link dropped first among them.

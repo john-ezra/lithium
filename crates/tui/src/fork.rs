@@ -166,10 +166,6 @@ impl Dialog for Fork {
         }
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     /// The fork shows once the daemon answers, if the thread it was forked from still shows.
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Fork::key(self, app, key, back) {
@@ -195,14 +191,6 @@ impl Dialog for Fork {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Fork::draw(self, app);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

@@ -599,10 +599,6 @@ impl Dialog for Chooser {
         }
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Chooser::key(self, app, key, back) {
             Some(ChooserChoice::Took { agent, selection, part }) => {
@@ -652,14 +648,6 @@ impl Dialog for Chooser {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         Chooser::draw(self, app);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

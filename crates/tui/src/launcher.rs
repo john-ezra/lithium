@@ -155,3 +155,5 @@ impl CompanionPane for Launcher {
         Launcher::draw(self, app, drawing.offers.clone(), model.has_keys());
     }
 }
+
+impl crate::feature::Feature for Launcher {}

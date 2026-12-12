@@ -159,10 +159,6 @@ impl Dialog for Usage {
         self.draw(app, around);
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, _: &App, key: &KeyEvent, _: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         if key.matches("escape") { DialogOutcome::Close } else { DialogOutcome::Took }
     }
@@ -175,3 +171,5 @@ impl Dialog for Usage {
         Usage::draw(self, app, around);
     }
 }
+
+impl crate::feature::Feature for Usage {}

@@ -101,7 +101,7 @@ impl DialogOpen {
     }
 }
 
-pub trait Dialog {
+pub trait Dialog: Feature {
     fn view(&self) -> &View;
 
     /// Where the keys view says the keys are while this has them, and the dialog's own.
@@ -125,7 +125,9 @@ pub trait Dialog {
     /// Once it covers the page.
     fn shown(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
 
-    fn hide(&mut self);
+    fn hide(&mut self) {
+        self.view().visible(false);
+    }
 
     /// Once put away, after [`Dialog::hide`]: whatever it was waiting on and no longer will is let go.
     fn hidden(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
@@ -143,35 +145,40 @@ pub trait Dialog {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings);
-
-    /// Of a dialog that owns commands, or that says when what it draws from has moved.
-    fn feature(&self) -> Option<&dyn Feature> {
-        None
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        None
-    }
 }
 
 /// What a dialog reaches of the screen around it, and the context it acts through. Nothing here may reach the dialogs,
 /// since the one asking is lent out of them while it asks: what it asks of the screen is carried out once it is back.
 pub trait DialogSurroundings: Context {
     /// The machine of the page shown.
-    fn on(&self) -> Machine;
+    fn on(&self) -> Machine {
+        self.model().on()
+    }
     /// Whether the daemon of the page can be told of the thread shown.
-    fn reachable(&self) -> bool;
-    fn up(&self, machine: Machine) -> bool;
+    fn reachable(&self) -> bool {
+        self.model().reachable()
+    }
+    fn up(&self, machine: Machine) -> bool {
+        self.model().up(machine)
+    }
     /// What the page says of its daemon while the link to it is down.
-    fn down(&self) -> Option<&'static str>;
+    fn down(&self) -> Option<&'static str> {
+        self.model().down(self.model().on())
+    }
     /// Seconds since the Unix epoch.
-    fn now(&self) -> u64;
+    fn now(&self) -> u64 {
+        self.model().now()
+    }
     /// Whether the new thread shown is starting, holding its first message.
-    fn starting(&self) -> bool;
+    fn starting(&self) -> bool {
+        self.model().starting()
+    }
     /// Named only where there are several machines.
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String>;
     fn list(&self) -> &List;
-    fn thread(&self) -> Option<Arc<Thread>>;
+    fn thread(&self) -> Option<Arc<Thread>> {
+        self.model().thread_shown()
+    }
     /// The page's folder, its agent, and the project of the thread shown.
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>);
     /// The project the new thread shown is in.
@@ -180,7 +187,9 @@ pub trait DialogSurroundings: Context {
     /// The title of the thread shown, and the agents related to it.
     fn agents(&self) -> Option<(String, Lineage)>;
     /// The writer the daemon uses, and those it offers.
-    fn writer(&self, machine: Machine) -> Option<WriterOffer>;
+    fn writer(&self, machine: Machine) -> Option<WriterOffer> {
+        self.model().offered(machine).and_then(|offered| offered.writer)
+    }
     fn held(&self, app: &App) -> SettingsValues;
     fn bindings(&self) -> Ref<'_, Keys>;
     /// Of the machine of that name.
@@ -201,14 +210,6 @@ pub enum DialogOutcome {
     Settings(Option<&'static str>),
     /// Back to the projects list, which opened Settings.
     List,
-    /// A new thread in the folder, with this in its box.
-    New {
-        machine: Machine,
-        folder: String,
-        text: Option<String>,
-    },
-    /// The dialog goes, and the command runs where it was opened.
-    Run(Command),
     Act(Act),
     Apart(SeparatePage),
 }

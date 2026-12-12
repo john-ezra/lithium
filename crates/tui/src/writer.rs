@@ -263,10 +263,6 @@ impl Dialog for WriterPage {
         self.show(app, told, machine);
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let (agent, on) = (self.agent(), self.on);
         match WriterPage::key(self, app, key) {
@@ -290,14 +286,6 @@ impl Dialog for WriterPage {
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
         WriterPage::draw(self, app);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

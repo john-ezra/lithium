@@ -563,10 +563,10 @@ impl Issues {
                 DialogOutcome::Took
             }
             Some(IssuesRequest::Start { project, text }) => {
-                match around.list().on(self.on).project(project).map(|project| project.folder.clone()) {
-                    Some(folder) => DialogOutcome::New { machine: self.on, folder, text: Some(text) },
-                    None => DialogOutcome::Took,
+                if let Some(folder) = around.list().on(self.on).project(project).map(|project| project.folder.clone()) {
+                    around.queue(crate::feature::Ask::New { machine: self.on, folder, text: Some(text) });
                 }
+                DialogOutcome::Took
             }
             None => DialogOutcome::Took,
         }
@@ -602,14 +602,6 @@ impl Dialog for Issues {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         self.send(Awaited::Status, LinearAsk::Status, around);
         Dialog::draw(self, app, around);
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 
     fn hide(&mut self) {

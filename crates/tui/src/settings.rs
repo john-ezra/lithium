@@ -714,10 +714,6 @@ impl Dialog for Settings {
         Dialog::draw(self, app, around);
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Settings::key(self, app, key, back) {
             Some(SettingsChoice::Act(Act::Remove(project))) => {
@@ -741,14 +737,6 @@ impl Dialog for Settings {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         Settings::draw(self, app, &around.held(app), around.list());
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 

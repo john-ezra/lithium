@@ -1343,14 +1343,6 @@ impl CompanionPane for PullRequestPane {
         );
     }
 
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
-
     /// Kept closed, it waits only on its act, whose answer shows once it opens again, and reads again then.
     fn released(&mut self, around: &mut companions::PaneSurroundings) {
         self.among = false;
