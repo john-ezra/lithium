@@ -481,7 +481,7 @@ impl Connection {
                 self.adapter.send(&rpc::refuse(id));
             }
             Ok(Incoming::Notification { method, params }) if method == "session/update" => {
-                self.hear_update(params.as_deref());
+                self.hear_update(params.as_deref(), None);
             }
             Ok(Incoming::Notification { .. }) => {}
             Ok(Incoming::Answer { .. } | Incoming::Stray) => {
@@ -491,8 +491,8 @@ impl Connection {
         }
     }
 
-    fn hear_update(&mut self, params: Option<&RawValue>) {
-        self.config.hear_update(&self.session, params);
+    fn hear_update(&mut self, params: Option<&RawValue>, turn: Option<&mut Translator>) -> Vec<Step> {
+        let steps = self.config.hear_update(&self.session, params, turn);
         if let Some(commands) = self.config.commands.take() {
             let mut offered = self.offered.lock().expect("the commands offered are consistent");
             let changed = offered.by_folder.get(&self.folder) != Some(&commands);
@@ -502,6 +502,7 @@ impl Connection {
                 let _ = offered.changed.send(self.folder.clone());
             }
         }
+        steps
     }
 
     /// Each of mode, model, and thinking is set only where the session runs on something else, and thinking only if the
@@ -918,9 +919,9 @@ impl AntigravityAgent {
                     return ended;
                 }
                 Ok(Incoming::Notification { method, params }) if method == "session/update" => {
-                    connection.hear_update(params.as_deref());
+                    let steps = connection.hear_update(params.as_deref(), Some(&mut translator));
                     turn.settings(connection.config.settings());
-                    apply(translator.update(params.as_deref()), turn, &mut items, &mut natives, &mut taken).await;
+                    apply(steps, turn, &mut items, &mut natives, &mut taken).await;
                 }
                 Ok(Incoming::Notification { .. }) => {
                     eprintln!("lithiumd: skipped a notification from Antigravity of a method Lithium does not know");

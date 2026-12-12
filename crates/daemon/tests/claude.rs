@@ -5,7 +5,7 @@ mod client;
 use ItemKind::{
     AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage, Wake,
 };
-use client::{Client, Run, SocketPath, temp_folder};
+use client::{Client, Run, SocketPath, conversation, ending, subagents, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, AccountChange, Answer, Attachment, Bytes, CommandList, DaemonLine, Item, ItemId, ItemKind,
@@ -53,10 +53,7 @@ async fn converse_in(path: &Path, mode: RuntimeMode, prompts: &[(String, usize)]
     let selection = Some(Selection { mode, ..Selection::default() });
     let mut events = Vec::new();
     for (prompt, turns) in prompts {
-        let (text, send_id, selection) = (prompt.clone(), SendId::new().unwrap(), selection.clone());
-        client
-            .send(request::Send { steer: None, attachments: Vec::new(), thread: thread.id, text, send_id, selection })
-            .await;
+        client.say_on(thread.id, prompt, selection.clone()).await;
         for _ in 0..*turns {
             for event in client.events_until_turn_completes(thread.id).await {
                 thread.apply(&event);
@@ -105,14 +102,6 @@ fn launched(launches: &Path) -> Vec<Value> {
 fn spawned(mut options: Value) -> Value {
     options["env"] = json!({"PATH": std::env::var("PATH").unwrap()});
     options
-}
-
-fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
-    assert!(
-        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
-        "{thread:#?}"
-    );
-    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
 }
 
 /// Stands, in a line a scripted adapter writes, for the identifier of the last message the daemon sent, as Claude
@@ -600,16 +589,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt.clone(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, &prompt).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -650,16 +630,7 @@ async fn replay_answered(path: &str, answer: Answer) -> (Thread, Item, Vec<Value
     start_daemon(&socket, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&socket.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt,
-            send_id: SendId::new().unwrap(),
-            selection,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, &prompt, selection).await;
     let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
     client.follow_until(&mut thread, asked).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().clone();
@@ -791,16 +762,7 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
     start_daemon(&path, scripted(vec![vec![partial(), vec![stopped.to_string()], reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -882,16 +844,7 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     start_daemon(&path, stand_in(&launches, "hangs"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -1034,16 +987,7 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
     );
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "First".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: None,
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say(thread.id, "First").await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });
     let started = started_by(&launches);
@@ -1058,16 +1002,7 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
 
 async fn partly_replied(path: &Path) -> (Client, Thread) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     (client, thread)
 }
@@ -1440,16 +1375,7 @@ async fn turns_claude_starts_by_itself_between_the_users_show_why_as_their_own_a
     start_daemon(&path, scripted(vec![vec![first, reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     for _ in 0..4 {
         client.events_until_turn_completes(thread.id).await.iter().for_each(|event| thread.apply(event));
     }
@@ -1482,16 +1408,7 @@ async fn converse_settled(path: &Path, prompts: &[&str]) -> Thread {
     let conversing = async {
         let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
         for &prompt in prompts {
-            client
-                .send(request::Send {
-                    steer: None,
-                    thread: thread.id,
-                    text: prompt.to_owned(),
-                    send_id: SendId::new().unwrap(),
-                    selection: None,
-                    attachments: Vec::new(),
-                })
-                .await;
+            client.say(thread.id, prompt).await;
             let answered = |thread: &Thread| {
                 let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == prompt);
                 sent && thread.running_turn.is_none() && thread.waiting.is_empty()
@@ -1819,16 +1736,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt.clone(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, &prompt).await;
     let asking = |thread: &Thread| thread.items.iter().find(|item| item.kind == Question).map(|item| item.id);
     client.follow_until(&mut thread, |thread| asking(thread).is_some()).await;
     let replies = vec![Reply::Chose(vec![0]), Reply::Chose(vec![0, 1])];
@@ -2037,16 +1945,7 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
     start_daemon(&path, claude);
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     go.send(()).unwrap();
@@ -2081,16 +1980,7 @@ async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
     start_daemon(&path, scripted(vec![vec![first, reply("Two")]], Arc::default()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     for _ in 0..2 {
         client.events_until_turn_completes(thread.id).await.iter().for_each(|event| thread.apply(event));
     }
@@ -2138,16 +2028,7 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
     start_daemon(&path, scripted(vec![vec![first, ran, reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
     client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
@@ -2187,16 +2068,7 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
     start_daemon(&path, scripted(vec![vec![first, vec![stopped.to_string()], reply("Two")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let woken = thread.running_turn.unwrap();
     client.send(request::Interrupt { thread: thread.id, turn: woken }).await;
@@ -2512,16 +2384,7 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
     let id = first.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         client.exchange(&mut thread, "First").await;
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "Second".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: None,
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say(thread.id, "Second").await;
         thread.id
     });
     told.recv_timeout(Duration::from_secs(10)).expect("Claude was never sent the second message");
@@ -2659,16 +2522,7 @@ async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thre
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompts[0].clone(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, &prompts[0]).await;
     allow_the_request(&mut client, &mut thread).await;
     let answered =
         |thread: &Thread| thread.items.iter().any(|item| item.request.as_ref().is_some_and(|r| r.answer.is_some()));
@@ -3006,29 +2860,6 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
     assert_eq!(lists, [models.clone(), models]);
 }
 
-async fn subagents(path: &SocketPath, thread: &Thread, count: usize) -> Vec<(lithium_protocol::Task, Thread)> {
-    let mut client = Client::join(&path.0).await;
-    let mut parent = client.open(thread.id).await;
-    let ended = |thread: &Thread| {
-        thread.tasks.len() == count && thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some())
-    };
-    client.follow_until(&mut parent, ended).await;
-    let mut shown = Vec::new();
-    for task in parent.tasks.clone() {
-        let mut client = Client::join(&path.0).await;
-        let mut child = client.open(task.child).await;
-        client.settle(&mut child).await;
-        shown.push((task, child));
-    }
-    shown
-}
-
-fn ending(task: &lithium_protocol::Task) -> (TaskStatus, &str) {
-    let ended = task.ended.as_ref().expect("the task ended");
-    let Attachment::Inline { text, .. } = &ended.result else { panic!("{:?} kept its result in a file", task.title) };
-    (ended.status, text)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
     let path = SocketPath::new();
@@ -3036,7 +2867,7 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
 
     let calls: Vec<_> = conversation(&thread).into_iter().filter(|(kind, _, _)| *kind == ToolCall).collect();
     assert_eq!(calls, [], "a subagent showed as a call");
-    let subagents = subagents(&path, &thread, 2).await;
+    let subagents = subagents(&path, thread.id, 2).await;
     let titles: Vec<_> = subagents.iter().map(|(task, _)| task.title.as_str()).collect();
     assert_eq!(titles, ["Read package.json", "Read tsconfig.json"]);
     for (task, child) in &subagents {
@@ -3058,7 +2889,7 @@ async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let recording = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
-    let subagents = subagents(&path, &thread, 2).await;
+    let subagents = subagents(&path, thread.id, 2).await;
     let shown: Vec<_> = subagents
         .iter()
         .map(|(task, child)| {
@@ -3085,7 +2916,7 @@ async fn a_subagent_in_the_background_ends_as_reported_and_runs_again_when_sent_
     let recording = Recording::read("t3code/claude_background_subagent_lifecycle/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
-    let subagents = subagents(&path, &thread, 3).await;
+    let subagents = subagents(&path, thread.id, 3).await;
     let shown: Vec<_> = subagents.iter().map(|(task, _)| (task.title.as_str(), task.child, ending(task))).collect();
     let (a, b) = (subagents[0].1.id, subagents[1].1.id);
     assert_eq!(
@@ -3183,7 +3014,7 @@ async fn a_forked_skill_runs_as_a_subagent_that_ends_with_its_last_reply() {
         let thread = converse_in_time(&path.0, &["/fork-probe go"]).await;
 
         let shown =
-            tokio::time::timeout(Duration::from_secs(5), subagents(&path, &thread, 1)).await.expect("it never ended");
+            tokio::time::timeout(Duration::from_secs(5), subagents(&path, thread.id, 1)).await.expect("it never ended");
         let [(task, child)] = &shown[..] else { panic!("{} subagents", shown.len()) };
         assert_eq!(ending(task), (TaskStatus::Completed, result));
         let read =
@@ -3277,7 +3108,7 @@ async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work
     let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
-    let subagents = subagents(&path, &thread, 1).await;
+    let subagents = subagents(&path, thread.id, 1).await;
     let [(task, child)] = subagents.as_slice() else { panic!("{} subagents", subagents.len()) };
     assert_eq!(ending(task), (TaskStatus::Completed, "SUB_FINAL_REPORT"));
     let steps = [
@@ -3297,7 +3128,7 @@ async fn a_subagent_claude_runs_again_from_another_adapter_goes_on_in_the_child_
     let recording = Recording::read("t3code/claude_subagent_resume_after_restart/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
-    let subagents = subagents(&path, &thread, 2).await;
+    let subagents = subagents(&path, thread.id, 2).await;
     let [(first, _), (again, child)] = subagents.as_slice() else { panic!("{} subagents", subagents.len()) };
     assert_eq!((first.child, again.native.as_deref()), (again.child, Some("a44c0ed810da9e4f3")));
     let sent = thread.items.iter().find(|item| Some(item.id) == again.after).expect("the card follows an item");

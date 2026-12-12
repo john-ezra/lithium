@@ -7,7 +7,7 @@ use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
 use lithium_protocol::{CommandList, Model, ModelList};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use tokio::sync::broadcast;
@@ -29,22 +29,39 @@ pub struct Agents {
 
 #[derive(Default)]
 struct Registry {
-    constructors: BTreeMap<String, Constructor>,
-    /// Only the agents that take the user's choice of what they run on.
-    listers: BTreeMap<String, Lister>,
-    commanders: BTreeMap<String, Commander>,
-    /// Only the accounts whose provider can be asked outside any turn.
-    askers: BTreeMap<String, Asker>,
-    /// For each agent whose provider says when its commands change, the folders they changed in.
-    changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
-    /// Their providers learn the models they offer as they go, so their lists are not held.
-    live: BTreeSet<String>,
-    /// Only the agents that are the user's accounts.
-    launchings: BTreeMap<String, LaunchSetup>,
-    /// Each with its provider's name.
-    writers: BTreeMap<String, (String, WriteFn)>,
+    agents: BTreeMap<String, RegisteredAgent>,
     /// Starts a thread whose start names no agent.
     first: Option<String>,
+}
+
+#[derive(Default)]
+struct RegisteredAgent {
+    constructor: Option<Constructor>,
+    /// Only the agents that take the user's choice of what they run on.
+    lister: Option<Lister>,
+    commander: Option<Commander>,
+    /// Only the accounts whose provider can be asked outside any turn.
+    asker: Option<Asker>,
+    /// For an agent whose provider says when its commands change, the folders they changed in.
+    changing: Option<broadcast::Receiver<PathBuf>>,
+    /// Its provider learns the models it offers as it goes, so its list is not held.
+    live: bool,
+    /// Only the agents that are the user's accounts.
+    launching: Option<LaunchSetup>,
+    /// With its provider's name.
+    writer: Option<(String, WriteFn)>,
+}
+
+impl Registry {
+    fn runnable(&self) -> impl Iterator<Item = &String> {
+        self.agents.iter().filter(|(_, entry)| entry.constructor.is_some()).map(|(name, _)| name)
+    }
+}
+
+impl RegisteredAgent {
+    fn listing(&self) -> (Option<Lister>, bool) {
+        (self.lister.clone(), self.live)
+    }
 }
 
 impl Agents {
@@ -56,6 +73,10 @@ impl Agents {
         self.tools.clone()
     }
 
+    fn entry_mut(&mut self, name: String) -> &mut RegisteredAgent {
+        self.registry.get_mut().expect("the agents are consistent").agents.entry(name).or_default()
+    }
+
     pub fn register(
         mut self,
         name: impl Into<String>,
@@ -64,7 +85,7 @@ impl Agents {
         let name = name.into();
         let registry = self.registry.get_mut().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| name.clone());
-        registry.constructors.insert(name, Arc::new(constructor));
+        registry.agents.entry(name).or_default().constructor = Some(Arc::new(constructor));
         self
     }
 
@@ -75,12 +96,12 @@ impl Agents {
         lister: Lister,
     ) -> Self {
         let name = name.into();
-        self.registry.get_mut().expect("the agents are consistent").listers.insert(name.clone(), lister);
+        self.entry_mut(name.clone()).lister = Some(lister);
         self.register(name, constructor)
     }
 
     pub fn listing_commands(mut self, name: impl Into<String>, commander: Commander) -> Self {
-        self.registry.get_mut().expect("the agents are consistent").commanders.insert(name.into(), commander);
+        self.entry_mut(name.into()).commander = Some(commander);
         self
     }
 
@@ -101,81 +122,60 @@ impl Agents {
         let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
             (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
-        registry.launchings.insert(id.to_owned(), launching);
         registry.first.get_or_insert_with(|| id.to_owned());
-        registry.constructors.insert(id.to_owned(), constructor);
-        registry.listers.insert(id.to_owned(), lister);
-        registry.commanders.insert(id.to_owned(), commander);
-        if let Some(asker) = asker {
-            registry.askers.insert(id.to_owned(), asker);
-        }
-        if let Some(changed) = changed {
-            registry.changing.insert(id.to_owned(), changed);
-        }
-        if live {
-            registry.live.insert(id.to_owned());
-        }
-        if let Some(writer) = writer {
-            registry.writers.insert(id.to_owned(), (provider.name.clone(), writer));
-        }
+        registry.agents.insert(
+            id.to_owned(),
+            RegisteredAgent {
+                constructor: Some(constructor),
+                lister: Some(lister),
+                commander: Some(commander),
+                asker,
+                changing: changed,
+                live,
+                launching: Some(launching),
+                writer: writer.map(|write| (provider.name.clone(), write)),
+            },
+        );
     }
 
     pub(crate) fn remove(&self, id: &str) {
-        let mut registry = self.registry.write().expect("the agents are consistent");
-        registry.constructors.remove(id);
-        registry.listers.remove(id);
-        registry.commanders.remove(id);
-        registry.askers.remove(id);
-        registry.changing.remove(id);
-        registry.live.remove(id);
-        registry.launchings.remove(id);
-        registry.writers.remove(id);
+        self.registry.write().expect("the agents are consistent").agents.remove(id);
     }
 
     /// Tells the list of each change in the commands of an agent added since this was last called, until the daemon
     /// has gone.
     pub(crate) fn follow_commands(&self, list: &ListSender) {
         let mut registry = self.registry.write().expect("the agents are consistent");
-        let changing = std::mem::take(&mut registry.changing);
-        let commander = |agent: &String| registry.commanders.get(agent).cloned();
-        for (agent, changed) in changing {
-            if let Some(commander) = commander(&agent) {
-                tokio::spawn(tell_commands(agent, commander, changed, list.downgrade()));
+        for (agent, entry) in &mut registry.agents {
+            if let (Some(changed), Some(commander)) = (entry.changing.take(), &entry.commander) {
+                tokio::spawn(tell_commands(agent.clone(), commander.clone(), changed, list.downgrade()));
             }
         }
     }
 
-    fn live(&self, name: &str) -> bool {
-        self.read().live.contains(name)
-    }
-
     pub(crate) fn constructor(&self, name: &str) -> Option<Constructor> {
-        self.read().constructors.get(name).cloned()
+        self.read().agents.get(name)?.constructor.clone()
     }
 
     pub(crate) fn launching(&self, name: &str) -> LaunchSetup {
-        self.read().launchings.get(name).cloned().unwrap_or_default()
-    }
-
-    fn lister(&self, name: &str) -> Option<Lister> {
-        self.read().listers.get(name).cloned()
+        self.read().agents.get(name).and_then(|entry| entry.launching.clone()).unwrap_or_default()
     }
 
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
-        self.read().askers.iter().map(|(name, asker)| (name.clone(), asker.clone())).collect()
-    }
-
-    fn commander(&self, name: &str) -> Option<Commander> {
-        self.read().commanders.get(name).cloned()
+        self.read()
+            .agents
+            .iter()
+            .filter_map(|(name, entry)| entry.asker.clone().map(|asker| (name.clone(), asker)))
+            .collect()
     }
 
     pub(crate) fn chooses(&self, name: &str) -> bool {
-        self.read().listers.contains_key(name)
+        self.read().agents.get(name).is_some_and(|entry| entry.lister.is_some())
     }
 
     /// Those that take the user's choice of what they run on.
     pub(crate) fn choosing(&self) -> Vec<String> {
-        self.read().listers.keys().cloned().collect()
+        self.read().agents.iter().filter(|(_, entry)| entry.lister.is_some()).map(|(name, _)| name.clone()).collect()
     }
 
     pub(crate) fn first(&self) -> Option<String> {
@@ -184,27 +184,29 @@ impl Agents {
 
     /// Why a start naming `agent` starts nothing.
     pub(crate) fn none_named(&self, agent: &str) -> String {
-        let known: Vec<String> = self.read().constructors.keys().cloned().collect();
+        let registry = self.read();
+        let known: Vec<&str> = registry.runnable().map(String::as_str).collect();
         format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", "))
     }
 
-    fn write(&self, name: &str) -> Option<(String, WriteFn)> {
-        self.read().writers.get(name).cloned()
-    }
-
     pub(crate) fn writes(&self, name: &str) -> bool {
-        self.read().writers.contains_key(name)
+        self.read().agents.get(name).is_some_and(|entry| entry.writer.is_some())
     }
 
     pub(crate) fn writers(&self) -> Vec<String> {
-        self.read().writers.keys().cloned().collect()
+        self.read().agents.iter().filter(|(_, entry)| entry.writer.is_some()).map(|(name, _)| name.clone()).collect()
     }
 
     /// Writes as `chosen` says, with the models its agent offers.
     pub(crate) fn writer(&self, chosen: lithium_protocol::Writer) -> Writer {
-        let (provider, write) = self.write(&chosen.agent).unzip();
-        let (lister, models) = (self.lister(&chosen.agent), Arc::clone(&self.models));
-        let (agent, live) = (chosen.agent.clone(), self.live(&chosen.agent));
+        let (writer, (lister, live)) = self
+            .read()
+            .agents
+            .get(&chosen.agent)
+            .map(|entry| (entry.writer.clone(), entry.listing()))
+            .unwrap_or_default();
+        let (provider, write) = writer.unzip();
+        let (agent, models) = (chosen.agent.clone(), Arc::clone(&self.models));
         let listing = Arc::new(move || -> ListFuture {
             Box::pin(held_or_listed(agent.clone(), lister.clone(), live, Arc::clone(&models)))
         });
@@ -212,7 +214,7 @@ impl Agents {
     }
 
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static + use<> {
-        let (lister, live) = (self.lister(&agent), self.live(&agent));
+        let (lister, live) = self.read().agents.get(&agent).map(RegisteredAgent::listing).unwrap_or_default();
         held_or_listed(agent, lister, live, Arc::clone(&self.models))
     }
 
@@ -236,7 +238,7 @@ impl Agents {
     }
 
     pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
-        let commander = self.commander(agent);
+        let commander = self.read().agents.get(agent).and_then(|entry| entry.commander.clone());
         let folder = PathBuf::from(folder);
         async move {
             match commander {
@@ -251,7 +253,7 @@ impl Agents {
     }
 
     pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
-        self.registry.get_mut().expect("the agents are consistent").changing.insert(name.into(), changed);
+        self.entry_mut(name.into()).changing = Some(changed);
         self
     }
 
@@ -261,20 +263,21 @@ impl Agents {
     }
 
     pub fn listing_live(mut self, name: impl Into<String>) -> Self {
-        self.registry.get_mut().expect("the agents are consistent").live.insert(name.into());
+        self.entry_mut(name.into()).live = true;
         self
     }
 
     pub fn writing(mut self, name: impl Into<String>, write: WriteFn) -> Self {
         let name = name.into();
-        self.registry.get_mut().expect("the agents are consistent").writers.insert(name.clone(), (name, write));
+        let entry = self.entry_mut(name.clone());
+        entry.writer = Some((name, write));
         self
     }
 
     /// The first registered, then the others by name.
     pub(crate) fn names(&self) -> Vec<String> {
         let registry = self.read();
-        let others = registry.constructors.keys().filter(|name| registry.first.as_ref() != Some(*name));
+        let others = registry.runnable().filter(|name| registry.first.as_ref() != Some(*name));
         registry.first.iter().chain(others).cloned().collect()
     }
 

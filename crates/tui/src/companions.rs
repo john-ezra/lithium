@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
-pub trait CompanionPane {
+pub trait CompanionPane: Feature {
     fn view(&self) -> &View;
 
     fn room(&self) -> &Room;
@@ -68,15 +68,6 @@ pub trait CompanionPane {
     fn placed(&mut self, _around: &mut PaneSurroundings) {}
 
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts);
-
-    /// Of a pane that owns commands.
-    fn feature(&self) -> Option<&dyn Feature> {
-        None
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        None
-    }
 
     /// Once it is no longer among the panes.
     fn released(&mut self, _around: &mut PaneSurroundings) {}

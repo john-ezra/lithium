@@ -101,7 +101,7 @@ impl DialogOpen {
     }
 }
 
-pub trait Dialog {
+pub trait Dialog: Feature {
     fn view(&self) -> &View;
 
     /// Where the keys view says the keys are while this has them, and the dialog's own.
@@ -125,7 +125,9 @@ pub trait Dialog {
     /// Once it covers the page.
     fn shown(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
 
-    fn hide(&mut self);
+    fn hide(&mut self) {
+        self.view().visible(false);
+    }
 
     /// Once put away, after [`Dialog::hide`]: whatever it was waiting on and no longer will is let go.
     fn hidden(&mut self, _app: &App, _around: &mut dyn DialogSurroundings) {}
@@ -143,15 +145,6 @@ pub trait Dialog {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings);
-
-    /// Of a dialog that owns commands, or that says when what it draws from has moved.
-    fn feature(&self) -> Option<&dyn Feature> {
-        None
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        None
-    }
 }
 
 /// What a dialog reaches of the screen around it, and the context it acts through. Nothing here may reach the dialogs,

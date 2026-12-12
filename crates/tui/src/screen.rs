@@ -554,16 +554,6 @@ fn unheard(ticket: Ticket) {
 #[derive(PartialEq, Eq)]
 struct Onward(Option<ThreadAt>);
 
-/// What came of lending a feature a context.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reached {
-    Acted,
-    /// It is no longer on the screen, and what it was given goes nowhere.
-    Gone,
-    /// It is there but not yet a feature, so what it was given goes where it went before.
-    NotAFeature,
-}
-
 /// Which of a feature's kind answers: where the keys are, or what the page itself shows.
 #[derive(Clone, Copy)]
 enum Seat {
@@ -756,10 +746,8 @@ impl Screen {
             }
             None => return unheard(ticket),
         };
-        match self.heard_by(app, &by, ticket, machine, feature::Answer::Response(response)) {
-            Reached::Acted => {}
-            Reached::Gone => self.daemons.stop_reading(ticket),
-            Reached::NotAFeature => unheard(ticket),
+        if !self.heard_by(app, &by, ticket, machine, feature::Answer::Response(response)) {
+            self.daemons.stop_reading(ticket);
         }
     }
 
@@ -1560,20 +1548,15 @@ impl Screen {
             .standing(self.standing());
         match &instance {
             Instance::Conversation(conversation) => Some(read(&*conversation.upgrade()?.borrow(), &model)),
-            Instance::Pane(opened) => self.companions.there(*opened)?.feature().map(|feature| read(feature, &model)),
+            Instance::Pane(opened) => self.companions.there(*opened).map(|pane| read(pane, &model)),
             Instance::List => Some(read(&self.list, &model)),
             Instance::MessageBox => Some(read(&self.page.message_box, &model)),
-            Instance::Dialog(kind) => self.dialogs.borrow().get(*kind).feature().map(|feature| read(feature, &model)),
+            Instance::Dialog(kind) => Some(read(self.dialogs.borrow().get(*kind), &model)),
         }
     }
 
     /// Lends the feature a context, carries out what it asked of the screen, and marks what it shows to be drawn again.
-    fn act_in(
-        &mut self,
-        app: &App,
-        instance: &Instance,
-        act: impl FnOnce(&mut dyn Feature, &mut dyn Context),
-    ) -> Reached {
+    fn act_in(&mut self, app: &App, instance: &Instance, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) -> bool {
         self.lend_to(app, instance, |feature, cx| {
             act(feature, cx);
             true
@@ -1586,8 +1569,8 @@ impl Screen {
         app: &App,
         instance: &Instance,
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context) -> bool,
-    ) -> Reached {
-        let Some((on, _)) = self.placing(instance) else { return Reached::Gone };
+    ) -> bool {
+        let Some((on, _)) = self.placing(instance) else { return false };
         let (shown, has_keys, standing, alone) =
             (self.shown_id(), self.has_keys(instance), self.standing(), self.alone());
         let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone, &*self.now).standing(standing);
@@ -1595,22 +1578,16 @@ impl Screen {
             Instance::Conversation(conversation) => {
                 conversation.upgrade().map(|conversation| act(&mut *conversation.borrow_mut(), &mut cx))
             }
-            Instance::Pane(opened) => {
-                let feature = self.companions.there_mut(*opened).and_then(|pane| pane.feature_mut());
-                feature.map(|feature| act(feature, &mut cx))
-            }
+            Instance::Pane(opened) => self.companions.there_mut(*opened).map(|pane| act(pane, &mut cx)),
             Instance::List => Some(act(&mut self.list, &mut cx)),
             Instance::MessageBox => Some(act(&mut self.page.message_box, &mut cx)),
-            Instance::Dialog(kind) => {
-                let mut dialogs = self.dialogs.borrow_mut();
-                dialogs.get_mut(*kind).feature_mut().map(|feature| act(feature, &mut cx))
-            }
+            Instance::Dialog(kind) => Some(act(self.dialogs.borrow_mut().get_mut(*kind), &mut cx)),
         };
         let asks = cx.done();
         self.carry_out(app, instance, asks);
-        let Some(drew) = drew else { return Reached::NotAFeature };
+        let Some(drew) = drew else { return false };
         if !drew {
-            return Reached::Acted;
+            return true;
         }
         match instance {
             Instance::List => self.list_changed(app),
@@ -1619,7 +1596,7 @@ impl Screen {
             Instance::Pane(opened) => self.marks.pane(app, opened.companion),
             Instance::Conversation(_) | Instance::MessageBox => self.marks.page(app),
         }
-        Reached::Acted
+        true
     }
 
     /// Lends the list a context and carries out what it asked of the screen.
@@ -1878,7 +1855,7 @@ impl Screen {
         ticket: Ticket,
         machine: Machine,
         answer: feature::Answer,
-    ) -> Reached {
+    ) -> bool {
         let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
         self.act_in(app, by, hear)
     }

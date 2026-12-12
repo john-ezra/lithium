@@ -116,43 +116,27 @@ impl Translator {
         Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys, held }
     }
 
-    pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
-        let mut steps = Vec::new();
-        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
-            steps.push(Step::Skipped("an update that is not of the expected shape".to_owned()));
-            return steps;
-        };
-        if params.session_id != self.session {
-            steps.push(Step::Skipped("an update for another session".to_owned()));
-            return steps;
-        }
-        let update = match serde_json::from_str::<SessionUpdate>(params.update.get()) {
-            Ok(update) => update,
-            Err(_) => {
-                steps.push(Step::Skipped("an update of a known kind that is not of the expected shape".to_owned()));
-                return steps;
-            }
-        };
+    fn project(&mut self, update: SessionUpdate, steps: &mut Vec<Step>) {
         match update {
-            SessionUpdate::AgentMessageChunk { content } => self.chunk(ItemKind::AssistantText, content, &mut steps),
-            SessionUpdate::AgentThoughtChunk { content } => self.chunk(ItemKind::Thinking, content, &mut steps),
+            SessionUpdate::AgentMessageChunk { content } => self.chunk(ItemKind::AssistantText, content, steps),
+            SessionUpdate::AgentThoughtChunk { content } => self.chunk(ItemKind::Thinking, content, steps),
             SessionUpdate::ToolCall(call) => {
-                self.end_streaming(&mut steps);
-                self.call(call, &mut steps);
+                self.end_streaming(steps);
+                self.call(call, steps);
             }
             SessionUpdate::ToolCallUpdate(call) => {
                 if !self.calls.contains_key(&call.id) && !self.launches.contains_key(&call.id) {
-                    self.end_streaming(&mut steps);
+                    self.end_streaming(steps);
                 }
-                self.call(call, &mut steps);
+                self.call(call, steps);
             }
             SessionUpdate::Unknown => steps.push(Step::Skipped("an update of a kind Lithium does not know".to_owned())),
             // Each says something of the session that the conversation does not show.
             SessionUpdate::UserMessageChunk
             | SessionUpdate::Plan
-            | SessionUpdate::AvailableCommandsUpdate
-            | SessionUpdate::CurrentModeUpdate
-            | SessionUpdate::ConfigOptionUpdate
+            | SessionUpdate::AvailableCommandsUpdate { .. }
+            | SessionUpdate::CurrentModeUpdate { .. }
+            | SessionUpdate::ConfigOptionUpdate { .. }
             | SessionUpdate::SessionInfoUpdate => {}
             SessionUpdate::UsageUpdate { used, size } => {
                 if let Some(used) = used {
@@ -160,7 +144,6 @@ impl Translator {
                 }
             }
         }
-        steps
     }
 
     fn chunk(&mut self, kind: ItemKind, content: Block, steps: &mut Vec<Step>) {
@@ -587,19 +570,41 @@ impl Configurable {
         }
     }
 
-    pub(crate) fn hear_update(&mut self, session: &str, params: Option<&RawValue>) {
-        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else { return };
+    pub(crate) fn hear_update(
+        &mut self,
+        session: &str,
+        params: Option<&RawValue>,
+        turn: Option<&mut Translator>,
+    ) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
+            steps.push(Step::Skipped("an update that is not of the expected shape".to_owned()));
+            return steps;
+        };
         if params.session_id != session {
-            return;
+            steps.push(Step::Skipped("an update for another session".to_owned()));
+            return steps;
         }
-        match serde_json::from_str::<Configured>(params.update.get()) {
-            Ok(Configured::CurrentModeUpdate { current_mode_id }) => self.mode = Some(current_mode_id),
-            Ok(Configured::ConfigOptionUpdate { config_options }) => self.hear_options(config_options),
-            Ok(Configured::AvailableCommandsUpdate { available_commands }) => {
-                self.commands = Some(offered(available_commands));
+        let update = match serde_json::from_str::<SessionUpdate>(params.update.get()) {
+            Ok(update) => update,
+            Err(_) => {
+                steps.push(Step::Skipped("an update of a known kind that is not of the expected shape".to_owned()));
+                return steps;
             }
-            Ok(Configured::Other) | Err(_) => {}
+        };
+        match update {
+            SessionUpdate::CurrentModeUpdate { current_mode_id: Some(mode) } => self.mode = Some(mode),
+            SessionUpdate::ConfigOptionUpdate { config_options: Some(options) } => self.hear_options(options),
+            SessionUpdate::AvailableCommandsUpdate { available_commands: Some(commands) } => {
+                self.commands = Some(offered(commands));
+            }
+            other => {
+                if let Some(turn) = turn {
+                    turn.project(other, &mut steps);
+                }
+            }
         }
+        steps
     }
 
     fn hear_options(&mut self, options: Each<ConfigOption>) {
@@ -859,19 +864,6 @@ fn offered(available: Each<AvailableCommand>) -> Commands {
     offered
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
-enum Configured {
-    #[serde(rename_all = "camelCase")]
-    CurrentModeUpdate { current_mode_id: String },
-    #[serde(rename_all = "camelCase")]
-    ConfigOptionUpdate { config_options: Each<ConfigOption> },
-    #[serde(rename_all = "camelCase")]
-    AvailableCommandsUpdate { available_commands: Each<AvailableCommand> },
-    #[serde(other)]
-    Other,
-}
-
 /// Runs where a prompt starts with `/` and its name.
 #[derive(Deserialize)]
 struct AvailableCommand {
@@ -897,9 +889,10 @@ struct PromptAnswer {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UpdateParams {
+struct UpdateParams<'a> {
     session_id: String,
-    update: Box<RawValue>,
+    #[serde(borrow)]
+    update: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -915,9 +908,21 @@ enum SessionUpdate {
     ToolCallUpdate(CallUpdate),
     UserMessageChunk,
     Plan,
-    AvailableCommandsUpdate,
-    CurrentModeUpdate,
-    ConfigOptionUpdate,
+    #[serde(rename_all = "camelCase")]
+    AvailableCommandsUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        available_commands: Option<Each<AvailableCommand>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        current_mode_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        config_options: Option<Each<ConfigOption>>,
+    },
     SessionInfoUpdate,
     UsageUpdate {
         #[serde(default, deserialize_with = "lenient")]
@@ -1254,6 +1259,12 @@ mod tests {
                 said(None, None),
             ]
         );
+    }
+
+    impl Translator {
+        fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
+            Configurable::default().hear_update(&self.session.clone(), params, Some(self))
+        }
     }
 
     fn update(update: Value) -> Box<RawValue> {

@@ -407,14 +407,6 @@ impl CompanionPane for Changes {
             around.stop_hearing(asked.ticket);
         }
     }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
 }
 
 impl Feature for Changes {

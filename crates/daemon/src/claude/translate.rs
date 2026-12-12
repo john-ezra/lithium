@@ -329,11 +329,14 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// Claude Code begins each turn with the system's `init`, so that alone begins one; any other line of a turn's can only
 /// be of one that has ended.
 pub fn between(line: &str) -> BetweenTurns {
-    let Ok(Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tasks, .. }) =
-        serde_json::from_str(line)
-    else {
-        return BetweenTurns::Skipped("a line that is not a message");
-    };
+    match serde_json::from_str(line) {
+        Ok(parsed) => between_turns(parsed),
+        Err(_) => BetweenTurns::Skipped("a line that is not a message"),
+    }
+}
+
+fn between_turns(parsed: Kind) -> BetweenTurns {
+    let Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, id, tasks, .. } = parsed;
     match (kind.as_str(), subtype.as_deref()) {
         // A subagent's line is part of a task of Claude's, of which the conversation shows nothing.
         _ if parent_tool_use_id.is_some() => BetweenTurns::Nothing,
@@ -358,28 +361,24 @@ pub fn between(line: &str) -> BetweenTurns {
     }
 }
 
-/// `answers` is `None` for a turn Claude started by itself that has yet to name any. Claude Code names the message a
-/// turn answers in the lines of its turn and of its way through the queue; a turn Claude starts by itself names none.
-/// Only a turn's first line, or a turn re-run after a restart, names a message whose own turn has ended, as the Agent
-/// SDK declares; any other line naming one, and the line that queues a message, is of no turn.
-fn whose(line: &str, answers: Option<&[String]>) -> Whose {
-    let named = decode::<Names>(line).map(Names::all).unwrap_or_default();
-    if named.is_empty() {
+/// Claude Code names the message a turn answers both in the turn and on its way through the queue. A turn Claude
+/// starts by itself names none. Only a turn's first line or a turn re-run after a restart can name a message whose
+/// own turn has ended. Any other line naming one, and the line that queues a message, is of no turn.
+fn whose(parsed: &Kind, answers: impl Fn(&str) -> bool) -> Whose {
+    let named = || parsed.messages().chain(&parsed.command_uuid);
+    if named().next().is_none() {
         return Whose::Unnamed;
     }
-    let Ok(Kind { kind, subtype, state, resume_reason, .. }) = serde_json::from_str(line) else {
-        return Whose::Stray;
-    };
-    if state.as_deref() == Some("queued") {
+    if parsed.state.as_deref() == Some("queued") {
         return Whose::Stray;
     }
-    if answers.is_some_and(|answers| named.iter().any(|message| answers.contains(message))) {
+    if named().any(|id| answers(id)) {
         return Whose::This;
     }
-    match (kind.as_str(), subtype.as_deref()) {
-        ("system", Some("init")) => Whose::Another(named),
-        _ if resume_reason.is_some() => Whose::Another(named),
-        _ => Whose::Stray,
+    if (parsed.kind == "system" && parsed.subtype.as_deref() == Some("init")) || parsed.resume_reason.is_some() {
+        Whose::Another(named().cloned().collect())
+    } else {
+        Whose::Stray
     }
 }
 
@@ -398,19 +397,19 @@ enum Whose {
 /// reply, or another. Until a turn begins, a reply naming no message is the message's, and every other line is read as
 /// between turns, except a failure, which is the message's to hear whoever's the turn turns out to be.
 pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
-    match whose(line, Some(&[message.to_owned()])) {
+    let Ok(parsed) = serde_json::from_str::<Kind>(line) else {
+        return Taking::Between(BetweenTurns::Skipped("a line that is not a message"));
+    };
+    match whose(&parsed, |id| id == message) {
         Whose::This => return Taking::Up,
         Whose::Another(_) => return Taking::Another,
-        Whose::Stray => return Taking::Between(between(line)),
+        Whose::Stray => return Taking::Between(between_turns(parsed)),
         Whose::Unnamed => {}
     }
-    let Ok(Kind { kind, subtype, parent_tool_use_id, claude_code_version, event, .. }) = serde_json::from_str(line)
-    else {
-        return Taking::Between(between(line));
-    };
+    let Kind { kind, subtype, parent_tool_use_id, claude_code_version, event, .. } = &parsed;
     // A subagent's stream and messages are not the turn's own.
     let reply = match kind.as_str() {
-        "stream_event" => parent_tool_use_id.is_none() && event.is_some_and(|event| event.kind != "ping"),
+        "stream_event" => parent_tool_use_id.is_none() && event.as_ref().is_some_and(|event| event.kind != "ping"),
         "assistant" => parent_tool_use_id.is_none(),
         "result" => true,
         _ => false,
@@ -431,7 +430,7 @@ pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
         // Claude asks in a turn only once it has replied in it, so a request before then is one made in the
         // background, which cannot wait for the turn to say whose it is.
         _ if begun && kind != "permission_request" => Taking::Held,
-        _ => Taking::Between(between(line)),
+        _ => Taking::Between(between_turns(parsed)),
     }
 }
 
@@ -461,24 +460,7 @@ pub fn requests(line: &str) -> bool {
 }
 
 pub fn takes_up(line: &str, message: &str) -> bool {
-    whose(line, Some(&[message.to_owned()])) == Whose::This
-}
-
-/// Returns the messages Claude has taken up, and the one, if any, Claude Code dropped from its queue unread. Claude
-/// Code's word that a queued message is completed says nothing, since it says so of one it never started.
-fn steering(line: &str) -> (Vec<String>, Option<String>) {
-    let (Ok(Kind { kind, state, .. }), Ok(names)) = (serde_json::from_str(line), decode::<Names>(line)) else {
-        return (Vec::new(), None);
-    };
-    let Names { user_message_uuid, user_message_uuids, command_uuid } = names;
-    if kind != "command_lifecycle" {
-        return (user_message_uuids.into_iter().flatten().chain(user_message_uuid).collect(), None);
-    }
-    match (command_uuid, state.as_deref()) {
-        (Some(message), Some("started")) => (vec![message], None),
-        (Some(message), Some("cancelled" | "discarded" | "refused")) => (Vec::new(), Some(message)),
-        _ => (Vec::new(), None),
-    }
+    serde_json::from_str(line).is_ok_and(|parsed| whose(&parsed, |id| id == message) == Whose::This)
 }
 
 #[derive(Deserialize)]
@@ -527,6 +509,34 @@ struct Kind {
     /// On a system message of the subtype `status`.
     #[serde(default, deserialize_with = "lenient")]
     status: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    user_message_uuid: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    user_message_uuids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient")]
+    command_uuid: Option<String>,
+}
+
+impl Kind {
+    fn messages(&self) -> impl Iterator<Item = &String> {
+        self.user_message_uuids.iter().flatten().chain(&self.user_message_uuid)
+    }
+
+    /// Claude Code calls a queued message completed even when it never started it.
+    fn took(&self, id: &str) -> bool {
+        if self.kind == "command_lifecycle" {
+            self.state.as_deref() == Some("started") && self.command_uuid.as_deref() == Some(id)
+        } else {
+            self.messages().any(|message| message == id)
+        }
+    }
+
+    fn dropped(&self) -> Option<&str> {
+        match (self.kind.as_str(), self.state.as_deref()) {
+            ("command_lifecycle", Some("cancelled" | "discarded" | "refused")) => self.command_uuid.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -737,27 +747,19 @@ impl Translator {
         std::mem::take(&mut self.held)
     }
 
-    /// `None` for a turn Claude started by itself that has yet to name any and has had none sent into it.
-    fn answered(&self) -> Option<Vec<String>> {
-        if self.answers.is_none() && self.steers.is_empty() {
-            return None;
-        }
-        Some(self.answers.iter().flatten().chain(&self.steers).cloned().collect())
-    }
-
     /// A message Claude Code drops from its queue is said, in the turn, not to have been read. Once the last is
     /// dropped, a result held for it ends the turn.
-    fn hear_steers(&mut self, line: &str, steps: &mut Vec<Step>) {
+    fn hear_steers(&mut self, parsed: &Kind, steps: &mut Vec<Step>) {
         if self.unread.is_empty() {
             return;
         }
-        let (taken, dropped) = steering(line);
         let before = self.unread.len();
-        self.unread.retain(|message| !taken.contains(message));
+        self.unread.retain(|message| !parsed.took(message));
         if self.unread.len() < before {
             self.held = false;
         }
-        let Some(at) = dropped.and_then(|dropped| self.unread.iter().position(|message| *message == dropped)) else {
+        let Some(at) = parsed.dropped().and_then(|dropped| self.unread.iter().position(|message| message == dropped))
+        else {
             return;
         };
         self.unread.remove(at);
@@ -805,8 +807,10 @@ impl Translator {
             Ok(message) => message,
             Err(error) => return unreadable_request(line).map(|step| vec![step]).ok_or(error),
         };
-        self.hear_steers(line, &mut steps);
-        let unnamed = match whose(line, self.answered().as_deref()) {
+        let parsed: Kind = decode(line)?;
+        self.hear_steers(&parsed, &mut steps);
+        let answers = |id: &str| self.answers.iter().flatten().chain(&self.steers).any(|message| message == id);
+        let unnamed = match whose(&parsed, answers) {
             Whose::Unnamed => true,
             // A turn Claude started by itself answers the messages its first line naming any names.
             Whose::Another(answers) if self.answers.is_none() => {
@@ -819,7 +823,7 @@ impl Translator {
                 false
             }
             Whose::Another(_) | Whose::Stray => {
-                if let BetweenTurns::Skipped(what) = between(line) {
+                if let BetweenTurns::Skipped(what) = between_turns(parsed) {
                     steps.push(Step::Skipped(SkipReason::Line(what)));
                 }
                 return Ok(steps);
@@ -1310,25 +1314,6 @@ fn names_its_first_reply(version: &str) -> bool {
 fn dotted(version: &str) -> Option<Vec<u64>> {
     let number = |part: &str| part.bytes().all(|digit| digit.is_ascii_digit()).then(|| part.parse().ok()).flatten();
     version.split('.').map(number).collect()
-}
-
-/// A line of a turn names those the turn answers, the line that begins it among them; a line of a message's way through
-/// Claude Code's queue names that message.
-#[derive(Deserialize)]
-struct Names {
-    #[serde(default, deserialize_with = "lenient")]
-    user_message_uuid: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    user_message_uuids: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "lenient")]
-    command_uuid: Option<String>,
-}
-
-impl Names {
-    fn all(self) -> Vec<String> {
-        let Names { user_message_uuid, user_message_uuids, command_uuid } = self;
-        user_message_uuids.into_iter().flatten().chain(user_message_uuid).chain(command_uuid).collect()
-    }
 }
 
 const UNREADABLE_QUESTIONS: &str =

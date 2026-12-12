@@ -614,14 +614,6 @@ impl CompanionPane for TerminalPage {
     fn released(&mut self, around: &mut PaneSurroundings) {
         self.leave(around);
     }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
 }
 
 impl Feature for TerminalPage {

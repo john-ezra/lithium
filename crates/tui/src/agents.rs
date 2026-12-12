@@ -448,10 +448,6 @@ impl Dialog for Agents {
         self.show(app, &title, agents);
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Agents::key(self, key, back) {
             Some(AgentsChoice::Open(thread)) => {
@@ -482,14 +478,6 @@ impl Dialog for Agents {
             }
             _ => DialogOutcome::Took,
         }
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {

@@ -605,14 +605,6 @@ impl Dialog for Issues {
         Dialog::draw(self, app, around);
     }
 
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
-    }
-
     fn hide(&mut self) {
         self.view.visible(false);
         self.typed.clear();

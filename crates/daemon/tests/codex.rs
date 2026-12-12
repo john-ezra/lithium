@@ -3,12 +3,12 @@ mod client;
 use ItemKind::{
     AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
 };
-use client::{Client, Heard, Run, SocketPath, supervised, temp_folder};
+use client::{Client, Heard, Run, SocketPath, conversation, ending, subagents, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, Choice, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, OptionValue,
-    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Task, TaskStatus, Thread, ThreadId, Todo,
-    TodoState, UsedPercent, Window, WorkspaceUpdate,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, TaskStatus, Thread, ThreadId, Todo, TodoState,
+    UsedPercent, Window, WorkspaceUpdate,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -38,14 +38,6 @@ async fn converse(path: &Path, prompts: &[&str]) -> Thread {
         client.exchange_on(&mut thread, prompt, supervised()).await;
     }
     thread
-}
-
-fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
-    assert!(
-        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
-        "{thread:#?}"
-    );
-    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
 }
 
 fn handshake(conversation: Option<&str>) -> [Value; 4] {
@@ -552,16 +544,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt.clone(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, &prompt, supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == UserMessage)).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -591,16 +574,7 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt.clone(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, &prompt, supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -739,16 +713,7 @@ async fn answering(exchanges: Vec<Exchange>, prompts: &[&str], answer: Option<An
             client.exchange_on(&mut thread, prompt, supervised()).await;
             continue;
         };
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: (*prompt).to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: supervised(),
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, prompt, supervised()).await;
         let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
         client.follow_until(&mut thread, asked).await;
         let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
@@ -899,17 +864,7 @@ async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
             client.exchange_on(&mut thread, prompt, selection).await;
             continue;
         };
-        let send_id = SendId::new().unwrap();
-        client
-            .send(request::Send {
-                thread: thread.id,
-                text: prompt.to_owned(),
-                send_id,
-                selection,
-                steer: None,
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, prompt, selection).await;
         let open = |thread: &Thread| {
             thread.items.iter().any(|item| item.kind == PermissionRequest && item.state == ItemState::Open)
         };
@@ -989,16 +944,7 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
     start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "Tidy up".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "Tidy up", supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -1463,16 +1409,7 @@ async fn replying(recording: Recording, replies: Vec<Reply>) -> (Thread, Vec<Vec
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
     let selection = Some(Selection { plan: true, ..supervised().unwrap() });
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt,
-            send_id: SendId::new().unwrap(),
-            selection,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, &prompt, selection).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
     let item = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
     client.send(request::Reply { thread: thread.id, item, first: 0, replies }).await;
@@ -1551,16 +1488,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
     let running = Run::start(&path, agents(scripted(vec![first], given.clone())));
     let before = running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: prompts[0].clone(),
-                send_id: SendId::new().unwrap(),
-                selection: supervised(),
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, &prompts[0], supervised()).await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
         let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
         client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
@@ -1752,16 +1680,7 @@ async fn answering_recorded(path: &SocketPath, recording: Recording, answer: Ans
     start_daemon(path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt,
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, &prompt, supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
     client.send(request::Answer { thread: thread.id, item: asked, answer }).await;
@@ -1924,16 +1843,7 @@ async fn an_interrupt_while_codex_is_being_started_ends_the_turn_at_once_and_not
         start_daemon(&path, stand_in(&launches, first));
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "First".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: supervised(),
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, "First", supervised()).await;
         client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
         until("Codex was asked who is signed in to it", || sent_to(&launches, 1).len() == 3).await;
         let interrupted = std::time::Instant::now();
@@ -2001,16 +1911,7 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
     start_daemon(&path, stand_in(&launches, "waits"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "First", supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -2038,16 +1939,7 @@ async fn an_interrupt_before_codex_names_the_turn_ends_it_at_once_and_stops_the_
     start_daemon(&path, stand_in(&launches, "unanswering"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "First", supervised()).await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
     until("Codex was sent the message", || sent_to(&launches, 1).len() == 5).await;
     let interrupted = std::time::Instant::now();
@@ -2113,16 +2005,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     let launches = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, "ignores"));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "First", supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
 
@@ -2151,16 +2034,7 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
     let running = Run::start(&path, agents(codex.clone()));
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "First".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: supervised(),
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, "First", supervised()).await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });
     let started = started_by(&launches);
@@ -2179,29 +2053,6 @@ async fn replayed_at(at: &SocketPath, path: &str) -> Thread {
     }
     let prompts = recording.prompts();
     recording.replay_at(at, &prompts.iter().map(String::as_str).collect::<Vec<_>>()).await.0
-}
-
-async fn subagents(path: &SocketPath, thread: ThreadId, count: usize) -> Vec<(Task, Thread)> {
-    let mut client = Client::join(&path.0).await;
-    let mut parent = client.open(thread).await;
-    let ended = |thread: &Thread| {
-        thread.tasks.len() == count && thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some())
-    };
-    client.follow_until(&mut parent, ended).await;
-    let mut shown = Vec::new();
-    for task in parent.tasks.clone() {
-        let mut client = Client::join(&path.0).await;
-        let mut child = client.open(task.child).await;
-        client.settle(&mut child).await;
-        shown.push((task, child));
-    }
-    shown
-}
-
-fn ending(task: &Task) -> (TaskStatus, &str) {
-    let ended = task.ended.as_ref().expect("the task ended");
-    let Attachment::Inline { text, .. } = &ended.result else { panic!("{:?} kept its result in a file", task.title) };
-    (ended.status, text)
 }
 
 #[tokio::test(flavor = "multi_thread")]

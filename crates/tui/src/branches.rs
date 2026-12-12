@@ -229,10 +229,6 @@ impl Dialog for BranchPicker {
         true
     }
 
-    fn hide(&mut self) {
-        self.view.visible(false);
-    }
-
     fn shown(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
         let model = around.model();
         let new = model.unsent().new_thread();
@@ -269,14 +265,6 @@ impl Dialog for BranchPicker {
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
         BranchPicker::draw(self, app, listed(&around.model()).as_ref());
-    }
-
-    fn feature(&self) -> Option<&dyn Feature> {
-        Some(self)
-    }
-
-    fn feature_mut(&mut self) -> Option<&mut dyn Feature> {
-        Some(self)
     }
 }
 
