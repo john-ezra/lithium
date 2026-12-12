@@ -18,7 +18,9 @@ pub(crate) use link::{Channel, NoLink, carry};
 pub(crate) use reachable::{Standing, install_kind, stored_reachability};
 
 use crate::tailscale;
+use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
+use lithium_protocol::Favorites;
 use lithium_protocol::machines::{
     GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
     REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
@@ -49,6 +51,7 @@ const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Machines {
     directory: PathBuf,
+    list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
     codes: Mutex<Vec<Code>>,
@@ -121,9 +124,10 @@ struct Code {
 }
 
 impl Machines {
-    pub(crate) fn new(directory: PathBuf) -> Self {
+    pub(crate) fn new(directory: PathBuf, list: ListSender) -> Self {
         Self {
             directory,
+            list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
             coded: AtomicU64::default(),
@@ -333,8 +337,20 @@ impl Machines {
         Ok(key)
     }
 
+    pub(crate) fn favorites(&self) -> Favorites {
+        self.roster().map(|roster| roster.favorites).unwrap_or_default()
+    }
+
+    pub(crate) fn merge_favorites(&self, favorites: Favorites) -> Result<((), u64), String> {
+        self.rewrite(|roster| {
+            roster.favorites.merge(&favorites);
+            Ok(())
+        })?;
+        Ok(((), self.list.count()))
+    }
+
     fn roster(&self) -> Result<Roster, String> {
-        files::read_group(&self.directory).map(Roster::new).map_err(said)
+        files::read_group(&self.directory).map_err(said)
     }
 
     /// The one way the roster changes. Where `change` refuses, or the roster cannot be kept, nothing changes.
@@ -347,9 +363,12 @@ impl Machines {
             self.say_own(&mut roster)?;
             let changed = roster != before;
             if changed {
-                files::write_group(&self.directory, roster.kept()).map_err(said)?;
+                files::write_group(&self.directory, &roster).map_err(said)?;
             }
-            let revised = !roster.holds_exactly(&before.entries());
+            if roster.favorites != before.favorites {
+                self.list.send(ListChange::Favorites(roster.favorites.clone()));
+            }
+            let revised = !roster.holds_exactly(&before.shared());
             let present = if revised { self.exchanges.revise() } else { self.exchanges.present() };
             let members = roster.member_keys();
             let gone: Vec<PublicKey> = before.member_keys().into_iter().filter(|key| !members.contains(key)).collect();

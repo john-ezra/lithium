@@ -147,6 +147,7 @@ fn holding(project: ProjectId) -> Workspace {
         checkout: false,
     };
     Workspace {
+        favorites: Default::default(),
         agents: Vec::new(),
         choosing: Vec::new(),
         accounts: Vec::new(),

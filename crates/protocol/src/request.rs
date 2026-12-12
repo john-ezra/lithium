@@ -526,6 +526,12 @@ pub struct ChangeAccount {
     pub change: AccountChange,
 }
 
+/// Merges changes with the local daemon's copy, including those heard over an outgoing link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeFavorites {
+    pub favorites: crate::Favorites,
+}
+
 /// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`]. A writer whose agent
 /// cannot write is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-use crate::chooser::{ChooserLine, draw_choices};
+use crate::chooser::{ChooserLine, draw_choices, favorite_hint};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
@@ -168,7 +168,8 @@ impl WriterPage {
     fn listing(&self) -> (Vec<Model>, Option<String>, Vec<ModelOption>) {
         let Some(writer) = &self.writer else { return Default::default() };
         match self.list(&writer.agent) {
-            Some(ModelList::Listed { models, mut options, default, .. }) => {
+            Some(ModelList::Listed { mut models, mut options, default, .. }) => {
+                models.sort_by_key(|model| !self.models.favorite(self.on, &writer.agent, &model.id));
                 let current = writer.model.clone().or(default);
                 let offered = current.as_ref().and_then(|id| options.remove(id));
                 (models, current, offered.unwrap_or_default())
@@ -197,7 +198,11 @@ impl WriterPage {
             .as_ref()
             .map_or_else(|| "Text generation model".to_owned(), |on| format!("Text generation model on {on}"));
         self.title.set_text(cut_end(app, &title, inside));
-        self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
+        let mut keys = KEYS.to_vec();
+        if let (Some(writer), Some(Choice::Model(model))) = (&self.writer, &self.cursor) {
+            keys.insert(1, favorite_hint(self.models.favorite(self.on, &writer.agent, &model.id)));
+        }
+        self.keys.set_text(self.named.row(app, keys, usize::from(width)));
         let Some(writer) = &self.writer else {
             self.rows.clear();
             let said = Text::new(app, "Asking the daemon who writes.").fg(theme.muted).wrap(WrapMode::None);
@@ -226,7 +231,11 @@ impl WriterPage {
         let (models, current, options) = self.listing();
         for model in models {
             let chosen = current.as_ref() == Some(&model.id);
-            let (name, description) = (one_line(app, &model.name), one_line(app, &model.description));
+            let mut name = one_line(app, &model.name);
+            if self.models.favorite(self.on, &writer.agent, &model.id) {
+                name = format!("★ {name}");
+            }
+            let description = one_line(app, &model.description);
             lines.push(choice(Choice::Model(model), name, description, chosen));
         }
         for option in options {
@@ -265,6 +274,12 @@ impl Dialog for WriterPage {
 
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let (agent, on) = (self.agent(), self.on);
+        if key.matches("f")
+            && let (Some(agent), Some(Choice::Model(model))) = (&agent, &self.cursor)
+        {
+            around.daemons().toggle_favorite(on, agent, &model.id);
+            return DialogOutcome::Took;
+        }
         match WriterPage::key(self, app, key) {
             Some(WriterChoice::Chose(writer)) if around.up(on) => {
                 if agent.as_ref() != Some(&writer.agent) {

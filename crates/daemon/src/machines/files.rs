@@ -3,7 +3,7 @@
 //! came to know each machine.
 
 use super::noise::{PrivateKey, PublicKey};
-use super::roster::{Local, StoredMember};
+use super::roster::{Local, Roster};
 use lithium_protocol::machines::{MachineKind, ReachableBy};
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
@@ -37,7 +37,8 @@ struct KeyFile {
 struct GroupFile {
     format: String,
     version: u32,
-    members: Vec<StoredMember>,
+    #[serde(flatten)]
+    roster: Roster,
 }
 
 /// `None` if it is not there; an error if it is of another format or version.
@@ -82,15 +83,15 @@ pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
 }
 
 /// Where none is kept yet, what the lists of an earlier Lithium make of it.
-pub(super) fn read_group(directory: &Path) -> io::Result<Vec<StoredMember>> {
+pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
     match read::<GroupFile>(directory, GROUP, "lithium-group")? {
-        Some(file) => Ok(file.members),
+        Some(file) => Ok(file.roster),
         None => read_before(directory),
     }
 }
 
-pub(super) fn write_group(directory: &Path, members: &[StoredMember]) -> io::Result<()> {
-    let file = GroupFile { format: "lithium-group".to_owned(), version: VERSION, members: members.to_vec() };
+pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
+    let file = GroupFile { format: "lithium-group".to_owned(), version: VERSION, roster: roster.clone() };
     crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
 
@@ -179,7 +180,7 @@ struct ListFile<T> {
 }
 
 /// A name two machines had, one in each list, is taken by the one reached. Neither list is changed.
-fn read_before(directory: &Path) -> io::Result<Vec<StoredMember>> {
+fn read_before(directory: &Path) -> io::Result<Roster> {
     let reached =
         read::<ListFile<Reached>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines);
     let mut allowed =
@@ -195,7 +196,7 @@ fn read_before(directory: &Path) -> io::Result<Vec<StoredMember>> {
         let local = Local { name: allowed.name, off: false, last_connected: allowed.last_connected };
         roster.keep_before(allowed.key, Vec::new(), local);
     }
-    Ok(roster.into_kept())
+    Ok(roster)
 }
 
 fn hex(bytes: &[u8; 32]) -> String {

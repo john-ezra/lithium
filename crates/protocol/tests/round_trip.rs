@@ -707,6 +707,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let writer = Writer { agent: text.clone(), model: None, options: Options::new() };
     let whole = |workspace| WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) };
     round_trip(&whole(Workspace {
+        favorites: Default::default(),
         agents,
         choosing,
         accounts,
@@ -721,6 +722,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         not_loaded: Vec::new(),
     }));
     let empty = whole(Workspace {
+        favorites: Default::default(),
         agents: Vec::new(),
         choosing: Vec::new(),
         accounts: Vec::new(),

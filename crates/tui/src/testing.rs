@@ -283,6 +283,7 @@ impl WholeList {
 impl From<WholeList> for WorkspaceUpdate {
     fn from(WholeList { agents, choosing, accounts, remembered, projects, threads }: WholeList) -> Self {
         let workspace = Workspace {
+            favorites: Default::default(),
             agents,
             choosing,
             accounts,

@@ -1,8 +1,9 @@
 //! The models each machine's agents list. A selection holds a model's id alone, so every view takes the name from here.
 
+use crate::daemons::Offers;
 use crate::machine::Machine;
 use crate::revision::Revision;
-use lithium_protocol::ModelList;
+use lithium_protocol::{Favorites, ModelList};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -17,12 +18,38 @@ pub struct Catalog(Rc<RefCell<Held>>);
 #[derive(Debug, Default)]
 struct Held {
     lists: Lists,
+    offers: Offers,
+    favorites: Favorites,
     revision: Revision,
     /// Where each list was last listed, whether or not it differs from the one before.
     listed_at: BTreeMap<(Machine, String), Revision>,
 }
 
 impl Catalog {
+    pub(crate) fn new(offers: Offers) -> Self {
+        Self(Rc::new(RefCell::new(Held { offers, ..Held::default() })))
+    }
+
+    pub fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool {
+        let held = self.0.borrow();
+        held.favorites.contains(&held.offers.provider(machine, agent), id)
+    }
+
+    pub(crate) fn toggle(&self, machine: Machine, agent: &str, id: &str) -> Favorites {
+        let held = self.0.borrow();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        held.favorites.toggle(held.offers.provider(machine, agent), id.to_owned(), now.as_millis() as u64)
+    }
+
+    pub(crate) fn merge_favorites(&self, favorites: &Favorites) -> bool {
+        let mut held = self.0.borrow_mut();
+        if !held.favorites.merge(favorites) {
+            return false;
+        }
+        held.revision.bump();
+        true
+    }
+
     /// Whether the agent's models were asked for, answered or not.
     pub fn asked(&self, machine: Machine, agent: &str) -> bool {
         self.0.borrow().lists.contains_key(&(machine, agent.to_owned()))

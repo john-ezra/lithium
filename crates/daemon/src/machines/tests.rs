@@ -17,13 +17,14 @@ impl Daemon {
     fn new() -> Self {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let machines = Arc::new(Machines::new(store.machines().to_owned()));
+        let machines = Arc::new(Machines::new(store.machines().to_owned(), ListSender::new(8)));
         Self { machines, listening: None, _store: store, directory }
     }
 
     fn lasting(lifetime: Duration) -> Self {
         let mut daemon = Self::new();
-        daemon.machines = Arc::new(Machines { lifetime, ..Machines::new(daemon.machines.directory.clone()) });
+        daemon.machines =
+            Arc::new(Machines { lifetime, ..Machines::new(daemon.machines.directory.clone(), ListSender::new(8)) });
         daemon
     }
 
@@ -104,7 +105,7 @@ async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
 
     assert_eq!(target.list().await, [member("Framework", &[])]);
     assert_eq!(caller.list().await, [member("Mac mini", &[address])]);
-    let again = |daemon: &Daemon| Arc::new(Machines::new(daemon.machines.directory.clone()));
+    let again = |daemon: &Daemon| Arc::new(Machines::new(daemon.machines.directory.clone(), ListSender::new(8)));
     assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), [member("Framework", &[])]);
     assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), [member("Mac mini", &[address])]);
 }

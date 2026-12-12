@@ -6,6 +6,7 @@
 
 use super::noise::PublicKey;
 use super::since_epoch;
+use lithium_protocol::Favorites;
 use lithium_protocol::machines::MachineKind;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -138,45 +139,49 @@ pub(super) enum MemberName {
 pub(super) const TAKEN: &str =
     "another machine of this machine's group has that name: choose another, or remove that one first";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Roster(Vec<StoredMember>);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Roster {
+    members: Vec<StoredMember>,
+    #[serde(default, skip_serializing_if = "Favorites::is_empty")]
+    pub favorites: Favorites,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Shared {
+    members: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Favorites::is_empty")]
+    favorites: Favorites,
+}
 
 impl Roster {
-    pub fn new(kept: Vec<StoredMember>) -> Self {
-        Self(kept)
-    }
-
-    pub fn into_kept(self) -> Vec<StoredMember> {
-        self.0
-    }
-
-    pub fn kept(&self) -> &[StoredMember] {
-        &self.0
-    }
-
-    pub fn entries(&self) -> Vec<Entry> {
-        self.0.iter().map(|kept| kept.entry.clone()).collect()
+    pub fn shared(&self) -> Shared {
+        let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
+        Shared { members, favorites: self.favorites.clone() }
     }
 
     /// A machine held as removed is told only its own entry.
-    pub fn told_to(&self, key: &PublicKey) -> Vec<Entry> {
+    pub fn told_to(&self, key: &PublicKey) -> Shared {
         match self.of(key) {
-            Some(kept) if kept.entry.removed => vec![kept.entry.clone()],
-            _ => self.entries(),
+            Some(kept) if kept.entry.removed => {
+                Shared { members: vec![kept.entry.clone()], favorites: Favorites::default() }
+            }
+            _ => self.shared(),
         }
     }
 
-    pub fn holds_exactly(&self, entries: &[Entry]) -> bool {
-        self.0.len() == entries.len() && self.0.iter().all(|kept| entries.contains(&kept.entry))
+    pub fn holds_exactly(&self, shared: &Shared) -> bool {
+        self.favorites == shared.favorites
+            && self.members.len() == shared.members.len()
+            && self.members.iter().all(|kept| shared.members.contains(&kept.entry))
     }
 
     pub fn of(&self, key: &PublicKey) -> Option<&StoredMember> {
-        self.0.iter().find(|kept| kept.entry.key == *key)
+        self.members.iter().find(|kept| kept.entry.key == *key)
     }
 
     /// In the order this daemon came to know them.
     pub fn members(&self) -> impl Iterator<Item = (&Entry, &Local)> {
-        self.0.iter().filter_map(|kept| kept.here.as_ref().map(|local| (&kept.entry, local)))
+        self.members.iter().filter_map(|kept| kept.here.as_ref().map(|local| (&kept.entry, local)))
     }
 
     pub fn member(&self, name: &str) -> Option<(&Entry, &Local)> {
@@ -184,12 +189,12 @@ impl Roster {
     }
 
     pub fn member_mut(&mut self, name: &str) -> Option<(PublicKey, &mut Local)> {
-        let kept = self.0.iter_mut().find(|kept| kept.here.as_ref().is_some_and(|local| local.name == name))?;
+        let kept = self.members.iter_mut().find(|kept| kept.here.as_ref().is_some_and(|local| local.name == name))?;
         Some((kept.entry.key, kept.here.as_mut().expect("found by its local part")))
     }
 
     pub fn local_mut(&mut self, key: &PublicKey) -> Option<&mut Local> {
-        self.0.iter_mut().find(|kept| kept.entry.key == *key)?.here.as_mut()
+        self.members.iter_mut().find(|kept| kept.entry.key == *key)?.here.as_mut()
     }
 
     pub fn member_keys(&self) -> Vec<PublicKey> {
@@ -213,16 +218,16 @@ impl Roster {
     }
 
     fn entry_mut(&mut self, key: PublicKey) -> &mut Entry {
-        let at = match self.0.iter().position(|kept| kept.entry.key == key) {
+        let at = match self.members.iter().position(|kept| kept.entry.key == key) {
             Some(at) => at,
             None => {
                 let (found, listens, kind) = (Addresses::default(), Addresses::default(), Kind::default());
                 let entry = Entry { key, name: String::new(), joining: 0, removed: false, found, listens, kind };
-                self.0.push(StoredMember { entry, here: None });
-                self.0.len() - 1
+                self.members.push(StoredMember { entry, here: None });
+                self.members.len() - 1
             }
         };
-        &mut self.0[at].entry
+        &mut self.members[at].entry
     }
 
     /// A member already keeps its name. A typed name another member has is refused, changing nothing.
@@ -272,18 +277,18 @@ impl Roster {
     }
 
     fn set_local(&mut self, key: PublicKey, local: Option<Local>) {
-        if let Some(kept) = self.0.iter_mut().find(|kept| kept.entry.key == key) {
+        if let Some(kept) = self.members.iter_mut().find(|kept| kept.entry.key == key) {
             kept.here = local;
         }
     }
 
     /// Where this machine's own entry comes to be removed, it lets go of every entry, keeping a group of itself alone.
-    pub fn merge(&mut self, theirs: Vec<Entry>, own: &PublicKey) -> Removal {
-        for entry in theirs {
+    pub fn merge(&mut self, theirs: Shared, own: &PublicKey) -> Removal {
+        for entry in theirs.members {
             let key = entry.key;
-            match self.0.iter_mut().find(|kept| kept.entry.key == key) {
+            match self.members.iter_mut().find(|kept| kept.entry.key == key) {
                 Some(kept) => kept.entry.take(entry),
-                None => self.0.push(StoredMember { entry, here: None }),
+                None => self.members.push(StoredMember { entry, here: None }),
             }
             let kept = self.of(&key).expect("just held");
             let local = match (&kept.here, kept.entry.removed) {
@@ -295,9 +300,10 @@ impl Roster {
             self.set_local(key, local);
         }
         if self.of(own).is_some_and(|kept| kept.entry.removed) {
-            self.0.clear();
+            self.members.clear();
             return Removal::Here;
         }
+        self.favorites.merge(&theirs.favorites);
         Removal::NotHere
     }
 
@@ -306,7 +312,7 @@ impl Roster {
         let name = self.named_after(&local.name);
         let (found, listens, kind) = (Addresses { at: addresses, stamp: 1 }, Addresses::default(), Kind::default());
         let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens, kind };
-        self.0.push(StoredMember { entry, here: Some(Local { name, ..local }) });
+        self.members.push(StoredMember { entry, here: Some(Local { name, ..local }) });
     }
 }
 

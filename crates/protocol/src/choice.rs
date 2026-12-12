@@ -84,3 +84,65 @@ impl Default for Writer {
         }
     }
 }
+
+/// By provider and model ID. A removal has to outlive a machine that still holds the star.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorites(BTreeMap<String, BTreeMap<String, Star>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Star {
+    changed_ms: u64,
+    starred: bool,
+}
+
+impl Favorites {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn last(&self, provider: &str, model: &str) -> Option<Star> {
+        self.0.get(provider)?.get(model).copied()
+    }
+
+    pub fn contains(&self, provider: &str, model: &str) -> bool {
+        self.last(provider, model).is_some_and(|star| star.starred)
+    }
+
+    /// Only the change, later than any change to this model the user has seen.
+    pub fn toggle(&self, provider: String, model: String, now_ms: u64) -> Self {
+        let last = self.last(&provider, &model);
+        let changed_ms = last.map_or(now_ms, |star| now_ms.max(star.changed_ms + 1));
+        let star = Star { changed_ms, starred: !last.is_some_and(|star| star.starred) };
+        Self(BTreeMap::from([(provider, BTreeMap::from([(model, star)]))]))
+    }
+
+    /// At the same millisecond a removal wins, whichever machine hears it first.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (provider, models) in &other.0 {
+            for (model, &star) in models {
+                let rank = |s: Star| (s.changed_ms, !s.starred);
+                if self.last(provider, model).is_none_or(|held| rank(star) > rank(held)) {
+                    self.0.entry(provider.clone()).or_default().insert(model.clone(), star);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[test]
+fn offline_favorite_edits_survive_reconnection_without_restoring_removed_stars() {
+    let mut laptop = Favorites::default().toggle("codex".into(), "one".into(), 1);
+    let mut desktop = laptop.clone();
+    desktop.merge(&desktop.toggle("codex".into(), "one".into(), 2));
+    laptop.merge(&laptop.toggle("claude".into(), "two".into(), 3));
+
+    desktop.merge(&laptop);
+    laptop.merge(&desktop);
+    for favorites in [desktop, laptop] {
+        assert!(!favorites.contains("codex", "one"));
+        assert!(favorites.contains("claude", "two"));
+    }
+}
