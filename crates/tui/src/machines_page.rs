@@ -982,17 +982,22 @@ impl MachinesPage {
                 lines.said(&format!("{}: r asks again, and p pairs by code.", shown_reason(app, reason)), 4)
             }
             Some(Ok(_)) => {
-                let devices: Vec<&TailnetDevice> = self.outside().collect();
-                let width = devices.iter().map(|device| columns(app, &one_line(app, &device.name))).max().unwrap_or(0);
-                for device in &devices {
+                let devices: Vec<_> = self
+                    .outside()
+                    .map(|device| {
+                        let addresses = device.addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                        (device, one_line(app, &device.name), addresses)
+                    })
+                    .collect();
+                let width = devices.iter().map(|(_, name, _)| columns(app, name)).max().unwrap_or(0);
+                let address_width = devices.iter().map(|(_, _, addresses)| addresses.len()).max().unwrap_or(0);
+                for (device, name, addresses) in &devices {
                     let row = device.addresses.first().copied().map(Row::Device);
-                    let addresses: Vec<String> = device.addresses.iter().map(ToString::to_string).collect();
                     let online = match device.online {
                         true => ("online".to_owned(), Some(lines.theme.success)),
                         false => ("offline".to_owned(), Some(lines.theme.warning)),
                     };
-                    let parts =
-                        [(pad(app, &one_line(app, &device.name), width), None), (addresses.join(", "), muted), online];
+                    let parts = [(pad(app, name, width), None), (pad(app, addresses, address_width), muted), online];
                     lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, None);
                     if let Some(row) = row {
                         lines.on(Mark::Row(row));

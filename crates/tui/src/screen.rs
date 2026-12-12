@@ -2884,7 +2884,7 @@ impl Screen {
         let listed = self.list.read();
         let related = |id: ThreadId, state: &'static str| {
             let summary = listed.threads.get(&ThreadAt::new(self.on, id))?;
-            let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
+            let (title, runs_on) = (summary.title.clone(), crate::accounts::provider_name(&summary.agent).to_owned());
             let (thread, task, ran, stops, subagent) = (Some(ThreadAt::new(self.on, id)), None, None, false, false);
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         };
@@ -2915,7 +2915,8 @@ impl Screen {
                 (None, None) => ("starting", true),
             };
             let model = reached.model(task);
-            let mut runs_on = format!("{} · {}", task.agent, model.as_deref().unwrap_or("default"));
+            let mut runs_on =
+                format!("{} · {}", crate::accounts::provider_name(&task.agent), model.as_deref().unwrap_or("default"));
             if let Some(machine) = &task.machine {
                 runs_on = format!("{runs_on} · on {machine}");
             }

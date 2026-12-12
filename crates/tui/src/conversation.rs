@@ -899,7 +899,8 @@ impl Conversation {
             Some(_) => self.children.model(task).unwrap_or_else(|| "its default model".to_owned()),
             None => "its own defaults".to_owned(),
         };
-        let mut runs_on = format!("{} · {}", one_line(app, &task.agent), one_line(app, &on));
+        let mut runs_on =
+            format!("{} · {}", one_line(app, crate::accounts::provider_name(&task.agent)), one_line(app, &on));
         if let Some(machine) = &task.machine {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }
@@ -907,8 +908,10 @@ impl Conversation {
         card.standing.set_text(format!("{kind} · {state}{ran}"));
         card.heading.set_text([one_line(app, &task.title), runs_on].join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
-            Attachment::Inline { text, .. } => printable(text),
-            Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
+            Attachment::Inline { text, .. } => printable(&blocks::preview(text)),
+            Attachment::Stored { preview, .. } => {
+                preview.as_deref().map(|text| printable(&blocks::preview(text))).unwrap_or_default()
+            }
             Attachment::File { .. } => String::new(),
         });
         let progress = task.progress.as_deref().map(|progress| one_line(app, progress));
@@ -979,8 +982,9 @@ impl Conversation {
             tasks.iter().any(|task| task.ended.as_ref().is_some_and(|ended| ended.status == TaskStatus::Failed));
         let mut agents: Vec<&str> = Vec::new();
         for task in &tasks {
-            if !agents.contains(&task.agent.as_str()) {
-                agents.push(&task.agent);
+            let name = crate::accounts::provider_name(&task.agent);
+            if !agents.contains(&name) {
+                agents.push(name);
             }
         }
         let what = format!("{} subagents · {}", tasks.len(), agents.join(", "));
