@@ -102,10 +102,14 @@ enum Choosing {
 }
 
 impl Choosing {
-    fn among(&self) -> Vec<Self> {
+    fn among(&self, pairing: Option<&Asked>) -> Vec<Self> {
         match self {
             Choosing::Reach(_) => REACHES.into_iter().map(Choosing::Reach).collect(),
-            Choosing::Kind(machine, _) => KINDS.into_iter().map(|kind| Choosing::Kind(machine.clone(), kind)).collect(),
+            Choosing::Kind(machine, _) => KINDS
+                .into_iter()
+                .filter(|kind| *kind != MachineKind::Controller || !matches!(pairing, Some(Asked::Allow(_))))
+                .map(|kind| Choosing::Kind(machine.clone(), kind))
+                .collect(),
         }
     }
 }
@@ -121,7 +125,7 @@ const SWITCHES: [Switch; 3] = [Switch::On, Switch::Kind, Switch::Remove];
 
 const REACHES: [ReachableBy; 2] = [ReachableBy::Code, ReachableBy::Tailscale];
 
-const KINDS: [MachineKind; 3] = [MachineKind::Both, MachineKind::Controller, MachineKind::Worker];
+const KINDS: [MachineKind; 3] = [MachineKind::Controller, MachineKind::Worker, MachineKind::Both];
 
 /// The longest label under This machine.
 const LABEL: usize = "Listens for other machines at".len();
@@ -179,6 +183,7 @@ pub struct MachinesPage {
     window: Window<Mark>,
     opened: Option<(String, Switch)>,
     choosing: Option<Choosing>,
+    pairing: Option<Asked>,
     refused: Option<(Choosing, String)>,
     asking: Option<(MachinesPrompt, String)>,
     code: Option<Code>,
@@ -230,6 +235,7 @@ impl MachinesPage {
             cursor: None,
             opened: None,
             choosing: None,
+            pairing: None,
             refused: None,
             asking: None,
             code: None,
@@ -245,7 +251,7 @@ impl MachinesPage {
 
     pub fn open(&mut self) -> Option<MachinesPageChoice> {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
-        (self.choosing, self.refused) = (None, None);
+        (self.choosing, self.refused, self.pairing) = (None, None, None);
         self.cursor = self.rows_in_order().into_iter().next();
         self.view.visible(true);
         self.refresh()
@@ -294,6 +300,7 @@ impl MachinesPage {
     }
 
     pub fn daemon_lost(&mut self) {
+        self.pairing = None;
         (self.reachable, self.choosing, self.refused) = (None, None, None);
         self.keeping_cursor(|page| page.lost = true);
         self.asking.take_if(|(asking, _)| asking.confirms());
@@ -316,7 +323,7 @@ impl MachinesPage {
         self.listing.is_none().then_some(MachinesPageChoice::Ask(Asked::Refresh))
     }
 
-    pub fn answered(&mut self, app: &App, ticket: Ticket, response: Response) {
+    fn answered(&mut self, app: &App, ticket: Ticket, response: Response, cx: &mut dyn Context) {
         let answer = answered(response);
         if self.listing.take_if(|waits_on| *waits_on == ticket).is_some() {
             let listed = match answer {
@@ -356,6 +363,11 @@ impl MachinesPage {
             };
             match (set, &self.choosing) {
                 (Ok(said), _) => {
+                    if let Some(pairing) = self.pairing.take() {
+                        self.choosing = None;
+                        self.send(pairing, cx);
+                        return;
+                    }
                     // This machine's shows as the daemon tells of itself, and a member's as it tells of the group.
                     self.settling = match machine {
                         None => !self.reached_since_asked,
@@ -474,7 +486,7 @@ impl MachinesPage {
                 Some(Row::Member(name)) if self.member(&name).is_some() => self.opened = Some((name, Switch::On)),
                 Some(Row::Device(address)) => {
                     let device = address.to_string();
-                    return Some(self.ask(Asked::PairTailnet(device)));
+                    return self.pair(Asked::PairTailnet(device));
                 }
                 _ => {}
             },
@@ -518,10 +530,10 @@ impl MachinesPage {
 
     fn choice_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
         let on = self.choosing.clone()?;
-        let among = on.among();
+        let among = on.among(self.pairing.as_ref());
         let at = among.iter().position(|each| *each == on).unwrap_or(0);
         match () {
-            () if key.matches("escape") => (self.choosing, self.refused) = (None, None),
+            () if key.matches("escape") => (self.choosing, self.refused, self.pairing) = (None, None, None),
             () if key.matches("up") => self.choosing = among.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.choosing = among.get((at + 1).min(among.len() - 1)).cloned(),
             () if key.kind == KeyEventKind::Repeat || self.busy() => {}
@@ -535,7 +547,10 @@ impl MachinesPage {
     fn chosen_now(&self, choosing: &Choosing) -> Option<Choosing> {
         match choosing {
             Choosing::Reach(_) => self.reachable.as_ref()?.by.map(Choosing::Reach),
-            Choosing::Kind(None, _) => Some(Choosing::Kind(None, self.reachable.as_ref()?.kind)),
+            Choosing::Kind(None, _) => {
+                let here = self.reachable.as_ref()?;
+                (!here.needs_kind).then_some(Choosing::Kind(None, here.kind))
+            }
             Choosing::Kind(Some(name), _) => Some(Choosing::Kind(Some(name.clone()), self.member(name)?.kind)),
         }
     }
@@ -618,10 +633,10 @@ impl MachinesPage {
                         PairingCode::read(typed).map(|code| MachinesPrompt::Name(address, code)).map_err(str::to_owned)
                     }
                     MachinesPrompt::Name(address, code) => {
-                        return Some(self.ask(Asked::Pair { name: typed.to_owned(), address, code }));
+                        return self.pair(Asked::Pair { name: typed.to_owned(), address, code });
                     }
                     MachinesPrompt::Allowed => {
-                        return Some(self.ask(Asked::Allow(typed.to_owned())));
+                        return self.pair(Asked::Allow(typed.to_owned()));
                     }
                     MachinesPrompt::TurnOff(..) | MachinesPrompt::Controller(_) | MachinesPrompt::Revoke(..) => {
                         unreachable!("a question is confirmed before")
@@ -643,6 +658,22 @@ impl MachinesPage {
             }
             _ => {}
         }
+        None
+    }
+
+    fn pair(&mut self, asked: Asked) -> Option<MachinesPageChoice> {
+        let here = self.reachable.as_ref()?;
+        if matches!(asked, Asked::Allow(_)) && here.kind == MachineKind::Controller {
+            self.said =
+                Some(("Make the code on the other machine. A controller must initiate pairing.".to_owned(), true));
+            return None;
+        }
+        if !here.needs_kind {
+            return Some(self.ask(asked));
+        }
+        let kind = if matches!(asked, Asked::Allow(_)) { MachineKind::Worker } else { MachineKind::Controller };
+        self.pairing = Some(asked);
+        self.choosing = Some(Choosing::Kind(None, kind));
         None
     }
 
@@ -712,7 +743,7 @@ impl MachinesPage {
         let mut keys = Vec::new();
         if let Some(on) = &self.choosing {
             if !self.busy() && self.reachable.is_some() && self.chosen_now(on).as_ref() != Some(on) {
-                keys.push(Hint::own("enter", "set"));
+                keys.push(Hint::own("enter", if self.pairing.is_some() { "set and pair" } else { "set" }));
             }
             keys.extend(MOVE_KEYS.iter().cloned());
             return keys;
@@ -857,6 +888,14 @@ impl MachinesPage {
         let chosen = Some(self.cursor == Some(Row::Kind));
         let label = pad(app, "Kind", LABEL);
         match &self.reachable {
+            Some(Reachability { needs_kind: true, .. }) => {
+                lines.add(
+                    chosen,
+                    &[(label, None), ("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)],
+                    None,
+                );
+                lines.on(Mark::Row(Row::Kind));
+            }
             Some(Reachability { kind, .. }) => {
                 let parts =
                     [(label, None), (kind_title(*kind).to_owned(), None), (kind_shortly(*kind).to_owned(), muted)];
@@ -868,7 +907,7 @@ impl MachinesPage {
         let chosen = Some(self.cursor == Some(Row::Reachable));
         let label = pad(app, "Can be reached by", LABEL);
         match &self.reachable {
-            Some(Reachability { kind, by, listening }) => {
+            Some(Reachability { kind, by, listening, .. }) => {
                 let room = lines.inside.saturating_sub(4 + LABEL + 3);
                 let value = match (kind, by) {
                     (MachineKind::Controller, _) => ("No machine, as a controller".to_owned(), muted),
@@ -1021,6 +1060,9 @@ impl MachinesPage {
                 };
                 vec![("Can be reached by".to_owned(), None), (listens, muted)]
             }
+            Choosing::Kind(None, _) if self.pairing.is_some() => {
+                vec![("How will you use this machine?".to_owned(), None)]
+            }
             Choosing::Kind(None, _) => vec![("Kind of this machine".to_owned(), None)],
             Choosing::Kind(Some(name), _) => {
                 let set = "set by asking it, while it can be dialed".to_owned();
@@ -1030,7 +1072,7 @@ impl MachinesPage {
         lines.add(None, &heading, None);
         lines.text("");
         let now = self.chosen_now(on);
-        for choice in on.among() {
+        for choice in on.among(self.pairing.as_ref()) {
             let mark = if now.as_ref() == Some(&choice) { "●" } else { "○" };
             let (title, means) = match &choice {
                 Choosing::Reach(by) => (reachable_by(*by), lets_in(*by)),
@@ -1229,18 +1271,9 @@ fn kind_shortly(kind: MachineKind) -> &'static str {
 
 fn kind_means(kind: MachineKind) -> &'static str {
     match kind {
-        MachineKind::Controller => {
-            "Sat at, and sends work. Its daemon listens nowhere, the links other machines hold to it end, and no agent \
-             may be delegated to it. A new thread starts on another machine unless this one is picked."
-        }
-        MachineKind::Worker => {
-            "Takes work, and sends none. The agents of every other machine of its group work on it, and its own agents \
-             work on no other machine. A new thread starts on it only where it is picked."
-        }
-        MachineKind::Both => {
-            "Sat at, and takes work too. The other machines of its group link to it and run threads on it, and their \
-             agents work on it."
-        }
+        MachineKind::Controller => "Send work to other machines. This machine never listens for incoming connections.",
+        MachineKind::Worker => "Receive delegated work from the group. Start new conversations on another machine.",
+        MachineKind::Both => "Start conversations here, send work and receive work from the group.",
     }
 }
 
@@ -1304,9 +1337,9 @@ impl MachinesPage {
 
 /// It owns no command, and hears what it asked of the group.
 impl Feature for MachinesPage {
-    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
+    fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
         if let Answer::Response(response) = answer {
-            self.answered(app, ticket, response);
+            self.answered(app, ticket, response, cx);
         }
     }
 
@@ -1433,7 +1466,12 @@ mod tests {
         let (app, _) = starting(100, 24, StartPage::Home { agent: None });
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
-        let said = |by| GroupUpdate::Reachability { kind: MachineKind::Both, by: Some(by), listening: Vec::new() };
+        let said = |by| GroupUpdate::Reachability {
+            needs_kind: false,
+            kind: MachineKind::Both,
+            by: Some(by),
+            listening: Vec::new(),
+        };
         app.proxy().send(said(ReachableBy::Tailscale)).unwrap();
         let told = settled(&app);
         app.press("down");

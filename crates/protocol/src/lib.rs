@@ -474,6 +474,8 @@ pub enum GroupUpdate {
     /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
     /// as [`machines::MachinesAnswer::Reachability`] gives it.
     Reachability {
+        #[serde(default)]
+        needs_kind: bool,
         kind: machines::MachineKind,
         by: Option<machines::ReachableBy>,
         listening: Vec<std::net::SocketAddr>,

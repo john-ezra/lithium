@@ -357,6 +357,19 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     }
 }
 
+#[test]
+fn a_fresh_service_on_tailscale_is_local_until_the_user_chooses_a_kind() {
+    let path = SocketPath::new();
+    let tailnet = tailscale(&path, "laptop", Some(1), &[("desktop", 1, false)]);
+    let daemon = Daemon::start_asking(&path, "tailscale-after-kind", Some(&tailnet));
+    let answer = daemon.ask(&MachinesRequest::Reachability);
+    assert!(
+        matches!(&answer, MachinesAnswer::Reachability { needs_kind: true, by: None, listening, .. }
+        if listening.is_empty()),
+        "{answer:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_listen() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
@@ -369,7 +382,12 @@ async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_
     let caller = Daemon::start_asking(&caller_path, "", Some(&caller_tailscale));
     let made = |target: &Daemon, kind| target.ask(&MachinesRequest::SetKind { machine: None, kind });
     let (controller, both) = (MachineKind::Controller, MachineKind::Both);
-    let stands = |kind, listening| MachinesAnswer::Reachability { kind, by: Some(ReachableBy::Code), listening };
+    let stands = |kind, listening| MachinesAnswer::Reachability {
+        needs_kind: false,
+        kind,
+        by: Some(ReachableBy::Code),
+        listening,
+    };
 
     let code_only = target.ask(&MachinesRequest::SetReachability { by: ReachableBy::Code });
     assert_eq!(code_only, stands(both, vec![address]));

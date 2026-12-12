@@ -6767,7 +6767,12 @@ mod tests {
             let lists = [(framework, "/home/someone/app", 9), (mini, "/Users/someone/app", 1)];
             let first = usize::from(last.is_none());
             app.proxy()
-                .send(GroupUpdate::Reachability { kind: MachineKind::Both, by: None, listening: Vec::new() })
+                .send(GroupUpdate::Reachability {
+                    needs_kind: false,
+                    kind: MachineKind::Both,
+                    by: None,
+                    listening: Vec::new(),
+                })
                 .unwrap();
             app.proxy().send(list(None, 0)).unwrap();
             for (machine, folder, active) in [lists[first], lists[1 - first]] {
@@ -6815,7 +6820,9 @@ mod tests {
             last_used(last.0, last.1);
             let (app, machines, sent) = among_linked(100, 24, start, linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
-            app.proxy().send(GroupUpdate::Reachability { kind, by: None, listening: Vec::new() }).unwrap();
+            app.proxy()
+                .send(GroupUpdate::Reachability { needs_kind: false, kind, by: None, listening: Vec::new() })
+                .unwrap();
             app.proxy().send(list(here, 9)).unwrap();
             app.proxy().send(FromMachine { machine: mini, said: list(there, 1) }).unwrap();
             settled(&app);

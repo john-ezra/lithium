@@ -138,6 +138,7 @@ pub enum NotChanged {
 /// set and the daemon was started with no place to listen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reachability {
+    pub needs_kind: bool,
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
     pub listening: Vec<SocketAddr>,

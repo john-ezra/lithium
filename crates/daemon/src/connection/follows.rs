@@ -165,8 +165,8 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                     Err(_) => continue,
                 },
                 Ok(false) => {
-                    let (Standing { kind, by }, listening) = self.daemon.machines.reachability();
-                    return Streamed::Item(GroupUpdate::Reachability { kind, by, listening });
+                    let (Standing { needs_kind, kind, by }, listening) = self.daemon.machines.reachability();
+                    return Streamed::Item(GroupUpdate::Reachability { needs_kind, kind, by, listening });
                 }
             }
         }

@@ -15,7 +15,7 @@ mod tests;
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};
 pub(crate) use link::{Channel, NoLink, carry};
-pub(crate) use reachable::{Standing, stored_reachability};
+pub(crate) use reachable::{Standing, install_kind, stored_reachability};
 
 use crate::tailscale;
 use exchange::{Exchanges, GroupConnection};
@@ -559,8 +559,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum ListenAddress {
     At(SocketAddr),
     Tailscale { port: u16 },
+    TailscaleAfterKind,
 }
 
+pub(crate) const AFTER_KIND: &str = "tailscale-after-kind";
 pub(crate) const TAILSCALE: &str = "tailscale";
 
 impl From<SocketAddr> for ListenAddress {
@@ -577,13 +579,17 @@ impl ListenAddress {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
             }
-            Self::Tailscale { .. } => format!(
+            Self::Tailscale { .. } | Self::TailscaleAfterKind => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
         };
         let address = match self {
             Self::At(address) => address,
-            Self::Tailscale { port } => {
+            Self::Tailscale { .. } | Self::TailscaleAfterKind => {
+                let port = match self {
+                    Self::Tailscale { port } => port,
+                    _ => SHARED_PORT,
+                };
                 let status = tailscale::status().await.map_err(|why| cannot(&why))?;
                 let address = status.addresses.into_iter().find(IpAddr::is_ipv4);
                 SocketAddr::new(address.ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?, port)
@@ -597,6 +603,9 @@ impl ListenAddress {
 
 pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
+    if listen == AFTER_KIND {
+        return Ok(vec![ListenAddress::TailscaleAfterKind]);
+    }
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
     listen.split([' ', ',']).filter(|place| !place.is_empty()).map(listen_place).collect()
 }

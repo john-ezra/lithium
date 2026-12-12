@@ -38,6 +38,7 @@ pub enum MachinesResponse {
     },
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen.
     Reachability {
+        needs_kind: bool,
         kind: MachineKind,
         by: Option<ReachableBy>,
         listening: Vec<SocketAddr>,
@@ -66,8 +67,8 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
         }
         Ok(MachinesAnswer::Tailnet { devices }) => MachinesResponse::Tailnet(devices),
         Ok(MachinesAnswer::Paired { name, address }) => MachinesResponse::Paired { name, address },
-        Ok(MachinesAnswer::Reachability { kind, by, listening }) => {
-            MachinesResponse::Reachability { kind, by, listening }
+        Ok(MachinesAnswer::Reachability { needs_kind, kind, by, listening }) => {
+            MachinesResponse::Reachability { needs_kind, kind, by, listening }
         }
         Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,

@@ -29,6 +29,7 @@ const NOT_SERVING: &str = "the daemon does not serve other machines";
 /// listen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Standing {
+    pub needs_kind: bool,
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
 }
@@ -87,15 +88,38 @@ impl Listeners {
 
     /// With no way to be reached kept, naming places in `LITHIUM_LISTEN` means [`ReachableBy::Tailscale`], and naming
     /// none leaves this machine with none.
-    fn standing(&self, kept: Own) -> Standing {
-        let by = kept.by.or((!self.named.is_empty()).then_some(ReachableBy::Tailscale));
-        Standing { kind: kept.kind, by }
+    fn standing(&self, kept: Own, needs_kind: bool) -> Standing {
+        let by = kept.by.or((!needs_kind && !self.named.is_empty()).then_some(ReachableBy::Tailscale));
+        Standing { needs_kind, kind: kept.kind, by }
     }
+}
+
+pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
+    let directory = home.userdata().join("machines");
+    let mut own = files::read_reachable(&directory).map_err(|error| error.to_string())?.unwrap_or_default();
+    own.kind = kind;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .and_then(|()| files::write_reachable(&directory, own))
+        .map_err(|error| format!("cannot keep this machine's kind: {error}"))
+}
+
+fn initial(directory: &std::path::Path) -> std::io::Result<Option<Own>> {
+    // A machine could join a group before it was ever asked for its kind.
+    if let Some(own) = files::read_reachable(directory)? {
+        return Ok(Some(own));
+    }
+    let roster = Roster::new(files::read_group(directory)?);
+    Ok(roster.members().next().map(|_| Own::default()))
 }
 
 pub(crate) fn stored_reachability() -> Result<Option<Own>, String> {
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
-    files::read_reachable(&home.userdata().join("machines")).map_err(|error| error.to_string())
+    initial(&home.userdata().join("machines")).map_err(|error| error.to_string())
 }
 
 impl Machines {
@@ -106,18 +130,21 @@ impl Machines {
         named: Vec<ListenAddress>,
         serve: mpsc::UnboundedSender<DuplexStream>,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let kept = match files::read_reachable(&self.directory) {
-            Ok(kept) => kept.unwrap_or_default(),
+        let kept = match initial(&self.directory) {
+            Ok(kept) => kept,
             Err(error) => {
                 eprintln!(
                     "lithiumd: listens for no other machine, as a controller, since it cannot read this machine's \
                      kind: {error}"
                 );
-                Own { kind: MachineKind::Controller, by: None }
+                Some(Own { kind: MachineKind::Controller, by: None })
             }
         };
+        // Older services and explicit addresses already opted into listening.
+        let needs_kind = kept.is_none() && (named.is_empty() || named == [ListenAddress::TailscaleAfterKind]);
+        let kept = kept.unwrap_or_default();
         let mut listeners = Listeners { named, kept, serve, running: JoinSet::new(), stops: Vec::new() };
-        let standing = listeners.standing(kept);
+        let standing = listeners.standing(kept, needs_kind);
         self.reachable.standing.send_replace(standing);
         self.reachable.in_force.store(true, Ordering::Relaxed);
         let asked = lock(&self.reachable.asked).take();
@@ -147,8 +174,8 @@ impl Machines {
     }
 
     pub(super) fn reachability_answer(&self) -> MachinesAnswer {
-        let (Standing { kind, by }, listening) = self.reachability();
-        MachinesAnswer::Reachability { kind, by, listening }
+        let (Standing { needs_kind, kind, by }, listening) = self.reachability();
+        MachinesAnswer::Reachability { needs_kind, kind, by, listening }
     }
 
     pub(super) async fn set_reachability(&self, by: ReachableBy) -> Result<MachinesAnswer, String> {
@@ -223,7 +250,7 @@ impl Machines {
             Change::Kind(kind) => Own { kind, ..listeners.kept },
             Change::By(by) => Own { by: Some(by), ..listeners.kept },
         };
-        let standing = listeners.standing(kept);
+        let standing = listeners.standing(kept, false);
         let places = match change {
             _ if !standing.listens() || !listeners.running.is_empty() => None,
             Change::By(_) => Some(listeners.places()?),
