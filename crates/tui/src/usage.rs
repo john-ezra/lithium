@@ -1,18 +1,15 @@
-//! The plan's usage limits of the account the page's agent uses, as T3 Code's `/usage-limits` shows them: each window
-//! the provider reports, how much of it is used, and when it resets. What it shows is what the page's session row says,
-//! in the same figures.
-
-use crate::accounts::provider_name;
-use crate::click::{PointerAction, RowClick};
+use crate::accounts::{by_provider, provider_name};
+use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::Model;
-use crate::fit::{columns, wrapped};
+use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits::{self, Gauge, LimitGauges};
-use lithium_client::data::Limits;
+use crate::window::Window;
+use lithium_client::data::{Account, Limits};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -24,7 +21,7 @@ const NOT_YET_KNOWN: &str = "Not yet known. They show once the provider has said
 const NOT_AVAILABLE: &str = "Not available. The provider gives none for an API key, which no plan's limits apply \
                              to, or while it is not signed in.";
 const NONE_REPORTED: &str = "The provider reported none.";
-const NO_SOURCE: &str = "Lithium follows no limits for this agent.";
+const NO_SOURCE: &str = "No usage limits available on this machine.";
 
 /// As "100%".
 const PERCENT: usize = 4;
@@ -42,45 +39,27 @@ pub struct Usage {
     keys: Text,
     pub named: KeysLine,
     room: Room,
+    window: Window,
 }
 
-/// The account the page's agent uses, named as T3 Code names a provider's instance, and its limits as the session row
-/// has them.
-struct Whose {
-    account: String,
-    limits: Limits,
+fn follows_limits(account: &Account) -> bool {
+    account.limits != Limits::NoSource
 }
 
-fn whose(model: &Model) -> Option<Whose> {
-    let agent = model.agent()?;
-    let offered = model.offered(model.on());
-    let account = offered.and_then(|offered| offered.accounts.into_iter().find(|account| account.id == agent));
-    let limits = match model.shown() {
-        Some(_) => model.thread_shown()?.limits.clone(),
-        None => account.as_ref()?.limits.clone(),
-    };
-    let account = match account {
-        Some(account) if account.name == provider_name(&account.provider) => account.name,
-        Some(account) => format!("{} · {}", provider_name(&account.provider), account.name),
-        None => agent,
-    };
-    Some(Whose { account, limits })
-}
-
-/// Whether the page's agent has limits that Lithium follows, which `/usage` needs.
 pub fn follows(model: &Model) -> bool {
-    whose(model).is_some_and(|whose| whose.limits != Limits::NoSource)
+    model.offered(model.on()).is_some_and(|offer| offer.accounts.iter().any(follows_limits))
 }
 
 impl Usage {
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, TITLE).wrap(WrapMode::None);
         let aside = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, Some(&aside), &rows, &keys);
         named.clicked_in(&keys);
-        Self { view, title, aside, rows, keys, named, room: room.clone() }
+        let window = Window::over(clicks, &view);
+        Self { view, title, aside, rows, keys, named, room: room.clone(), window }
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
@@ -88,28 +67,56 @@ impl Usage {
         dialog::apply_theme(app, &self.title, Some(&self.aside), &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.keys.set_text(self.named.row(app, vec![Hint::own("esc", "close")], usize::from(width)));
+        let machine = around.machine_named(app, around.on());
         let model = around.model();
-        let whose = whose(&model);
+        let accounts = model.offered(model.on()).map(|offer| offer.accounts).unwrap_or_default();
+        let mut headings = Vec::new();
+        let now = around.now();
+        let mut lines = Vec::new();
         let said = |text: &str| wrapped(app, text, inside).into_iter().map(|line| vec![line.fg(theme.muted)]).collect();
-        let heard = whose.as_ref().map_or(&Limits::NoSource, |whose| &whose.limits);
-        let (lines, age): (Vec<Vec<Span<'static>>>, _) = match (heard, limits::gauges(heard, around.now(), &theme)) {
-            (_, LimitGauges::Heard { windows, age }) if !windows.is_empty() => {
-                (Self::windows(app, windows, inside, &theme), age)
+        for account in by_provider(accounts).into_iter().filter(follows_limits) {
+            let (rows, age): (Vec<Vec<Span<'static>>>, _) = match limits::gauges(&account.limits, now, &theme) {
+                LimitGauges::Heard { windows, age } if !windows.is_empty() => {
+                    (Self::windows(app, windows, inside, &theme), age)
+                }
+                LimitGauges::Heard { .. } => (said(NONE_REPORTED), None),
+                LimitGauges::Unknown(_) if account.limits == Limits::NotYetKnown => (said(NOT_YET_KNOWN), None),
+                LimitGauges::Unknown(_) => (said(NOT_AVAILABLE), None),
+            };
+            if !lines.is_empty() {
+                lines.push(vec![]);
             }
-            (_, LimitGauges::Heard { .. }) => (said(NONE_REPORTED), None),
-            (Limits::NotYetKnown, _) => (said(NOT_YET_KNOWN), None),
-            (Limits::Unavailable, _) => (said(NOT_AVAILABLE), None),
-            _ => (said(NO_SOURCE), None),
-        };
-        let on = around.machine_named(app, around.on()).map(|on| format!(" on {on}"));
-        let account = whose.map(|whose| format!("{}{}", whose.account, on.unwrap_or_default()));
-        let aside: Vec<String> = account.into_iter().chain(age).collect();
-        self.aside.set_text(aside.join(" · "));
+            let provider = provider_name(&account.provider);
+            let mut heading = provider.to_owned();
+            if account.name != provider {
+                heading.push_str(&format!(" · {}", account.name));
+            }
+            if let Some(age) = age {
+                heading.push_str(&format!(" · {age}"));
+            }
+            let start = lines.len();
+            let heading = one_line(app, &heading);
+            lines.extend(wrapped(app, &heading, inside).into_iter().map(|line| vec![line.fg(theme.foreground).bold()]));
+            lines.extend(rows);
+            headings.push((start + 1..lines.len(), heading));
+        }
+        if lines.is_empty() {
+            lines = said(NO_SOURCE);
+        }
+        let mut hints = vec![Hint::own("esc", "close")];
+        if lines.len() > usize::from(height).saturating_sub(4) {
+            hints.insert(0, Hint::own("↑↓", "scroll"));
+        }
+        self.keys.set_text(self.named.row(app, hints, usize::from(width)));
         self.rows.clear();
         let room = usize::from(height).saturating_sub(3 + self.named.rows());
-        for line in lines.into_iter().take(room) {
-            self.rows.add(&Text::new(app, line).padding_x(1).wrap(WrapMode::None));
+        let shown = self.window.show(lines.len(), room, None);
+        // Keep the account above its readings even when its heading has scrolled out of view.
+        let continued = headings.into_iter().find(|(range, _)| range.contains(&shown.start)).map(|(_, name)| name);
+        let aside = continued.into_iter().chain(machine).collect::<Vec<_>>().join(" · ");
+        self.aside.set_text(cut_end(app, &aside, inside.saturating_sub(TITLE.len() + 1)));
+        for line in lines.drain(shown) {
+            self.rows.add(&Text::new(app, line).height(1).padding_x(1).wrap(WrapMode::None));
         }
     }
 
@@ -155,12 +162,21 @@ impl Dialog for Usage {
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
+        self.window.to_first();
         self.view.visible(true);
         self.draw(app, around);
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, _: bool, _: &mut dyn DialogSurroundings) -> DialogOutcome {
-        if key.matches("escape") { DialogOutcome::Close } else { DialogOutcome::Took }
+        match () {
+            () if key.matches("escape") => return DialogOutcome::Close,
+            () if key.matches("up") => self.window.scroll(-1),
+            () if key.matches("down") => self.window.scroll(1),
+            () if key.matches("home") => self.window.to_first(),
+            () if key.matches("end") => self.window.scroll(isize::MAX),
+            _ => {}
+        }
+        DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, _: RowClick) -> Option<PointerAction> {
