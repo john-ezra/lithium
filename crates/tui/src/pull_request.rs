@@ -17,8 +17,9 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
-use lithium_client::commands::pull_request::PullRequestAt;
+use lithium_client::commands::PullRequestAt;
 use lithium_client::daemons::Ticket;
+use lithium_client::data::DiffPage;
 use lithium_client::data::{
     Action, CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
     PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
@@ -26,8 +27,7 @@ use lithium_client::data::{
 };
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::response::Response;
-use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
+use lithium_client::response::{PullRequestResponse, Response};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

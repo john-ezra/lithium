@@ -146,19 +146,11 @@ impl Machines {
     }
 
     pub(crate) fn told(&self) -> Result<lithium_protocol::GroupUpdate, String> {
-        match self.list()? {
-            MachinesAnswer::Machines { members, dialed_at, codes } => {
-                Ok(lithium_protocol::GroupUpdate::Machines { members, dialed_at, codes })
-            }
-            _ => unreachable!("a list answers with the group"),
-        }
+        self.list_data().map(lithium_protocol::GroupUpdate::Machines)
     }
 
     pub(crate) fn members(&self) -> Result<Vec<Member>, String> {
-        match self.list()? {
-            MachinesAnswer::Machines { members, .. } => Ok(members),
-            _ => unreachable!("a list answers with the group"),
-        }
+        self.list_data().map(|listed| listed.members)
     }
 
     pub(crate) fn going_off(&self, name: &str) -> bool {
@@ -294,6 +286,10 @@ impl Machines {
     }
 
     fn list(&self) -> Result<MachinesAnswer, String> {
+        self.list_data().map(MachinesAnswer::Machines)
+    }
+
+    fn list_data(&self) -> Result<lithium_protocol::machines::MachinesListed, String> {
         let roster = self.roster()?;
         let members = roster
             .members()
@@ -309,7 +305,7 @@ impl Machines {
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
         let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
-        Ok(MachinesAnswer::Machines { members, dialed_at, codes: self.unused() })
+        Ok(lithium_protocol::machines::MachinesListed { members, dialed_at, codes: self.unused() })
     }
 
     fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {

@@ -329,7 +329,7 @@ impl Client {
         let machines = self.streamed::<request::Group>(group).await;
         let reachability = self.streamed::<request::Group>(group).await;
         match (machines, reachability) {
-            (Streamed::Item(GroupUpdate::Machines { .. }), Streamed::Item(GroupUpdate::Reachability { .. })) => {}
+            (Streamed::Item(GroupUpdate::Machines(_)), Streamed::Item(GroupUpdate::Reachability(_))) => {}
             other => panic!("the group's stream did not begin as it does: {other:?}"),
         }
         workspace.threads

@@ -4,8 +4,8 @@
 use crate::fit::printable_line;
 use lithium_client::data::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Link;
+use lithium_client::response::MachinesResponse;
 use lithium_client::response::Response;
-use lithium_client::response::machines::MachinesResponse;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -408,14 +408,14 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
             Ok(switched(&name, on, told, not_told))
         }
         (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, address)),
-        (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening }) => {
-            Ok(reachability(kind, by, &listening))
+        (PairCommand::SetReachability(_), MachinesResponse::Reachability(r)) => {
+            Ok(reachability(r.kind, r.by, &r.listening))
         }
         (PairCommand::SetKind { machine: None, kind: asked }, MachinesResponse::Kind { machine: None, kind }) => {
             let set = kind_set(None, asked, kind)?;
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening } if kind != MachineKind::Controller => {
-                    Ok(format!("{set}\n{}", reachability(kind, by, &listening)))
+                MachinesResponse::Reachability(r) if r.kind != MachineKind::Controller => {
+                    Ok(format!("{set}\n{}", reachability(r.kind, r.by, &r.listening)))
                 }
                 _ => Ok(set),
             }
@@ -425,20 +425,19 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
         {
             kind_set(machine.as_deref(), asked, kind)
         }
-        (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
-            match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, .. } => Ok(kinds_listed(kind, &members)),
-                _ => Err(NOT_ASKED.to_owned()),
-            }
-        }
+        (PairCommand::Kinds, MachinesResponse::Machines(listed)) => match answered(link.read_reachability().await)? {
+            MachinesResponse::Reachability(r) => Ok(kinds_listed(r.kind, &listed.members)),
+            _ => Err(NOT_ASKED.to_owned()),
+        },
         (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
-        (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
+        (PairCommand::List, MachinesResponse::Machines(listed_machines)) => {
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening } => {
+                MachinesResponse::Reachability(r) => {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
-                    let unused = unused(&codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
-                    let reached = reachability(kind, by, &listening);
-                    Ok(format!("{}\n{unused}{reached}", listed(&members, &dialed_at)))
+                    let unused =
+                        unused(&listed_machines.codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
+                    let reached = reachability(r.kind, r.by, &r.listening);
+                    Ok(format!("{}\n{unused}{reached}", listed(&listed_machines.members, &listed_machines.dialed_at)))
                 }
                 _ => Err(NOT_ASKED.to_owned()),
             }

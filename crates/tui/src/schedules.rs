@@ -19,7 +19,6 @@ use lithium_client::data::{
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
-use lithium_client::response::schedule::ScheduleResponse;
 use lithium_client::schedules::ScheduledTasks;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -869,7 +868,7 @@ impl Feature for Schedules {
 
     fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
         let refused = match answer {
-            Answer::Response(Response::Schedule(ScheduleResponse::Acted(acted))) => acted.err(),
+            Answer::Response(Response::Schedule(acted)) => acted.err(),
             Answer::Dropped => Some(DROPPED.to_owned()),
             _ => return,
         };

@@ -12,8 +12,8 @@ use lithium_client::daemons::Ticket;
 use lithium_client::data::{CarriedProject, Defaults, Project};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::response::ProjectResponse;
 use lithium_client::response::Response;
-use lithium_client::response::project::ProjectResponse;
 use opentui::prelude::*;
 
 /// What the machine chosen is asked to keep.

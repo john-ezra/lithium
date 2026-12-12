@@ -4,11 +4,10 @@
 
 use super::streams::{Reading, reader};
 use super::{Daemons, Followed, NotReopened, NotSent, Notice, SubmittedMessage, ThreadCopy, ThreadStream, Ticket};
-use crate::catch_up::same;
 use crate::change::ThreadChange;
 use crate::link::Opened;
 use crate::machine::{Machine, ThreadAt};
-use crate::response::{self, Response};
+use crate::response::{Response, ThreadResponse};
 use lithium_protocol::{
     Ended, Failure, RequestId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, request,
 };
@@ -115,11 +114,7 @@ impl Daemons {
 
     /// Asked of the daemon again, as the copy held of it is followed no more.
     fn reopen(&mut self, id: ThreadAt) {
-        let asked = request::Open { thread: id.id };
-        if let Ok(ticket) = self.follow_thread(id.machine, asked, Opening::Again(id.id), false) {
-            let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
-            self.daemon(id.machine).threads.entry(id.id).or_default().stream = Some(stream);
-        }
+        self.open_with(id, Opening::Again(id.id), false);
     }
 
     /// The ticket of the thread's opening, asked now or before, by the app or by the library as it follows what the app
@@ -148,14 +143,14 @@ impl Daemons {
     }
 
     pub(super) fn ask_open(&mut self, id: ThreadAt, told: bool) -> Option<Ticket> {
-        if !self.up(id.machine) {
-            return None;
-        }
+        self.up(id.machine).then(|| self.open_with(id, Opening::Open, told)).flatten()
+    }
+
+    fn open_with(&mut self, id: ThreadAt, opening: Opening, told: bool) -> Option<Ticket> {
         self.daemon(id.machine);
-        let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, Opening::Open, told).ok()?;
+        let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, opening, told).ok()?;
         let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
-        let replaced = self.daemon(id.machine).threads.entry(id.id).or_default().stream.replace(stream);
-        if let Some(replaced) = replaced {
+        if let Some(replaced) = self.daemon(id.machine).threads.entry(id.id).or_default().stream.replace(stream) {
             self.leave_stream(id.machine, replaced.request);
         }
         Some(ticket)
@@ -236,7 +231,7 @@ impl Daemons {
         if let Some((_, Some(first))) = side_chat {
             self.hand(id, first);
         }
-        Some(Response::Thread(response::thread::ThreadResponse::Opened(thread.id)))
+        Some(ThreadResponse::Opened(thread.id).into())
     }
 
     /// Refused before it sent its thread.
@@ -316,5 +311,37 @@ impl Daemons {
         } else if followed.copy.is_some() {
             self.reopen(ThreadAt::new(machine, thread));
         }
+    }
+}
+
+/// A thread number names a thread only within one daemon's state: a thread is the one held only if it carries the same
+/// random start identifier (one kept before starts were named carries none, and is taken as the one held).
+fn same(held: &Thread, sent: &Thread) -> bool {
+    held.started_by.zip(sent.started_by).is_none_or(|(a, b)| a == b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same;
+    use lithium_protocol::{ItemId, SendId, Thread, ThreadEvent, ThreadId};
+
+    #[test]
+    fn a_thread_named_by_its_start_is_the_one_held_by_that_name_alone() {
+        let empty = Thread { started_by: Some(SendId::new().unwrap()), ..Thread::new(ThreadId(1), "test", "/srv/p") };
+        let elsewhere = Thread { started_by: Some(SendId::new().unwrap()), ..empty.clone() };
+        let mut sent_meanwhile = empty.clone();
+        sent_meanwhile.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "From elsewhere".to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+        });
+
+        assert!(same(&empty, &sent_meanwhile), "the thread held, sent its first message meanwhile");
+        assert!(same(&sent_meanwhile, &empty), "the thread held, as it came back after losing what it held");
+        assert!(!same(&empty, &elsewhere), "another state's thread of the same number, as empty");
     }
 }

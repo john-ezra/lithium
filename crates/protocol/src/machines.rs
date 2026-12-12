@@ -126,11 +126,7 @@ pub enum MachinesAnswer {
     },
     /// `members` leaves out this machine, in the order this daemon came to know them. `dialed_at` is empty where the
     /// group cannot dial this machine. `codes` are those still good and unused, oldest first.
-    Machines {
-        members: Vec<Member>,
-        dialed_at: Vec<SocketAddr>,
-        codes: Vec<UnusedCode>,
-    },
+    Machines(MachinesListed),
     /// In the order of their names.
     Tailnet {
         devices: Vec<TailnetDevice>,
@@ -141,11 +137,7 @@ pub enum MachinesAnswer {
     },
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen: it
     /// then listens nowhere, though it is no controller. For a controller it is what holds once it is one no longer.
-    Reachability {
-        kind: MachineKind,
-        by: Option<ReachableBy>,
-        listening: Vec<SocketAddr>,
-    },
+    Reachability(Reachability),
     /// `None` is this machine.
     Kind {
         machine: Option<String>,
@@ -160,6 +152,24 @@ pub enum MachinesAnswer {
     Unreachable {
         reason: String,
     },
+}
+
+/// The group as a daemon lists it. `members` leaves out this machine; `dialed_at` is empty where the group cannot dial
+/// it; `codes` are those still good and unused, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinesListed {
+    pub members: Vec<Member>,
+    pub dialed_at: Vec<SocketAddr>,
+    pub codes: Vec<UnusedCode>,
+}
+
+/// This machine's kind, how a machine pairs with it, and where its daemon listens. `by` is `None` where it was never
+/// set and the daemon was started with no place to listen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reachability {
+    pub kind: MachineKind,
+    pub by: Option<ReachableBy>,
+    pub listening: Vec<SocketAddr>,
 }
 
 /// What a machine of the group is for. The kinds of two machines alone decide whether the agents of one may work on the

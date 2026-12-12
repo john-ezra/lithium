@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-/// By machine and agent. `None` for an agent whose models are asked for and not yet answered.
-type Lists = BTreeMap<(Machine, String), Option<ModelList>>;
+/// By machine and agent. `None` for an agent whose models are asked for and not yet answered; `Some` holds the list
+/// and the revision where it was last listed.
+type Lists = BTreeMap<(Machine, String), Option<(ModelList, Revision)>>;
 
 /// Clones share the one catalog.
 #[derive(Clone, Debug, Default)]
@@ -18,8 +19,6 @@ pub struct Catalog(Rc<RefCell<Held>>);
 struct Held {
     lists: Lists,
     revision: Revision,
-    /// Where each list was last listed, whether or not it differs from the one before.
-    listed_at: BTreeMap<(Machine, String), Revision>,
 }
 
 impl Catalog {
@@ -34,9 +33,11 @@ impl Catalog {
 
     /// Asked of a connection that ended, so to be asked again unless listed meanwhile.
     pub(crate) fn unask(&self, machine: Machine, agent: &str) {
-        let unanswered = matches!(self.0.borrow().lists.get(&(machine, agent.to_owned())), Some(None));
-        if unanswered {
-            self.change(|lists| lists.remove(&(machine, agent.to_owned())));
+        let key = (machine, agent.to_owned());
+        let mut held = self.0.borrow_mut();
+        if matches!(held.lists.get(&key), Some(None)) {
+            held.revision.bump();
+            held.lists.remove(&key);
         }
     }
 
@@ -44,23 +45,21 @@ impl Catalog {
         let mut held = self.0.borrow_mut();
         held.revision.bump();
         let at = held.revision;
-        held.listed_at.insert((machine, agent.clone()), at);
-        held.lists.insert((machine, agent), Some(models));
+        held.lists.insert((machine, agent), Some((models, at)));
     }
 
     pub fn forget(&self, machine: Machine) {
-        self.0.borrow_mut().listed_at.retain(|(of, _), _| *of != machine);
         self.change(|lists| lists.retain(|(of, _), _| *of != machine));
     }
 
     pub fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
-        self.0.borrow().lists.get(&(machine, agent.to_owned()))?.clone()
+        self.0.borrow().lists.get(&(machine, agent.to_owned()))?.as_ref().map(|(list, _)| list.clone())
     }
 
     /// The id itself for a model the agent does not list, and until its models are listed.
     pub fn name(&self, machine: Machine, agent: &str, id: &str) -> String {
         let held = self.0.borrow();
-        let list = held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref);
+        let list = held.lists.get(&(machine, agent.to_owned())).and_then(|entry| entry.as_ref().map(|(list, _)| list));
         list.and_then(|list| list.model(id)).map_or(id, |model| &model.name).to_owned()
     }
 
@@ -70,7 +69,7 @@ impl Catalog {
 
     /// Where the agent's models were last listed, as a view that waits for them to be listed again compares.
     pub fn listed_at(&self, machine: Machine, agent: &str) -> Option<Revision> {
-        self.0.borrow().listed_at.get(&(machine, agent.to_owned())).copied()
+        self.0.borrow().lists.get(&(machine, agent.to_owned()))?.as_ref().map(|(_, at)| *at)
     }
 
     fn change<R>(&self, change: impl FnOnce(&mut Lists) -> R) -> R {

@@ -96,6 +96,13 @@ impl Field {
     fn ends_word(&self, end: usize) -> bool {
         end >= self.text.len() || self.starts[end] || !alphanumeric(self.text[end])
     }
+
+    fn alnum_end(&self, mut end: usize) -> usize {
+        while end < self.text.len() && alphanumeric(self.text[end]) {
+            end += 1;
+        }
+        end
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,10 +124,7 @@ fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_wo
     for index in places(&field.text, token) {
         if field.starts[index] || brings_boundary {
             let end = index + token.len();
-            let mut run_end = end;
-            while run_end < field.text.len() && alphanumeric(field.text[run_end]) {
-                run_end += 1;
-            }
+            let run_end = field.alnum_end(end);
             let score = match field.ends_word(end) {
                 true => WHOLE_WORD,
                 false => 0.7 + (0.2 * token.len() as f64) / (run_end - index) as f64,
@@ -152,18 +156,15 @@ fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_wo
         if !kept {
             continue;
         }
-        let mut run_end = index + 1;
-        while run_end < field.text.len() && alphanumeric(field.text[run_end]) {
-            run_end += 1;
-        }
+        let run_end = field.alnum_end(index + 1);
         let word = &field.text[index..run_end];
         // A short word forgives only a swap or one letter missing: any other edit of it matches too much.
         let short = token.len() <= 4;
-        let lengths = match short {
-            true => vec![token.len(), token.len() + 1],
-            false => vec![token.len(), token.len() - 1, token.len() + 1],
+        let lengths: &[usize] = match short {
+            true => &[token.len(), token.len() + 1],
+            false => &[token.len(), token.len() - 1, token.len() + 1],
         };
-        for length in lengths.into_iter().filter(|&length| length <= word.len()) {
+        for &length in lengths.iter().filter(|&&length| length <= word.len()) {
             if within_one_edit(token, &word[..length], short && length == token.len()) {
                 return Some(TokenMatch { score: TYPO, start: index, end: index + length, letters: None });
             }
@@ -272,6 +273,10 @@ fn exact_phrase(query: &str) -> Option<&str> {
     (query.chars().count() > 2 && query.starts_with('"') && query.ends_with('"')).then(|| &query[1..query.len() - 1])
 }
 
+fn split_tokens(text: &str) -> Vec<Vec<char>> {
+    text.split(' ').filter(|token| !token.is_empty()).map(|token| token.chars().collect()).collect()
+}
+
 /// The first of `fields` is the name.
 fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsMatch> {
     if query.is_empty() {
@@ -280,8 +285,7 @@ fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsM
     if let Some(phrase) = exact_phrase(query) {
         return match_exact_phrase(phrase, fields);
     }
-    let tokens: Vec<Vec<char>> =
-        query.split(' ').filter(|token| !token.is_empty()).map(|t| t.chars().collect()).collect();
+    let tokens = split_tokens(query);
     if tokens.is_empty() {
         return None;
     }
@@ -347,8 +351,7 @@ fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsM
 }
 
 fn match_exact_phrase(phrase: &str, fields: &[Weighted]) -> Option<FieldsMatch> {
-    let words: Vec<Vec<char>> =
-        phrase.split(' ').filter(|word| !word.is_empty()).map(|w| w.chars().collect()).collect();
+    let words = split_tokens(phrase);
     if words.is_empty() {
         return None;
     }

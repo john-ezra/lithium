@@ -6,8 +6,8 @@ use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
-    ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, decode, encode, request,
+    ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Subscription, Thread, ThreadId, ThreadSummary,
+    ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -55,7 +55,7 @@ pub struct Link {
     on: Option<String>,
     /// Lines that came before the link was carried and answered nothing it asked, such as a thread's events. The app is
     /// handed them first, in order.
-    held: Vec<DaemonLine>,
+    held: VecDeque<DaemonLine>,
     /// Each message sent and not yet replied to, by the request that sent it.
     sending: HashMap<RequestId, (ThreadId, SendId)>,
     numbering: StreamNumbers,
@@ -286,13 +286,16 @@ impl Link {
         Ok(Self::for_machines(path, LocalUser::current(), HELLO_WITHIN).await?)
     }
 
+    fn read_hello<H: serde::de::DeserializeOwned>(&mut self, line: &str) -> Result<H, ConnectFailure> {
+        self.received += 1;
+        decode(line).map_err(|error| ConnectFailure::Refused(unreadable(self.received, error)))
+    }
+
     async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
         let opening = encode(&MachinesHello::current());
         let mut link = Self::meet(path, user, hello_within, &opening).await?;
         let line = next_line(&mut link.lines).await.map_err(ConnectFailure::Unanswered)?;
-        link.received += 1;
-        let hello: MachinesHello =
-            decode(&line).map_err(|error| ConnectFailure::Refused(unreadable(link.received, error)))?;
+        let hello: MachinesHello = link.read_hello(&line)?;
         if !hello.is_compatible() {
             return Err(unmatched("the daemon", None, hello.machines, MACHINES_VERSION));
         }
@@ -326,8 +329,7 @@ impl Link {
                 ))
             })?
             .map_err(ConnectFailure::Unanswered)?;
-        link.received += 1;
-        let hello: Hello = decode(&line).map_err(|error| ConnectFailure::Refused(unreadable(link.received, error)))?;
+        let hello: Hello = link.read_hello(&line)?;
         if !hello.is_compatible() {
             return Err(unmatched(&format!("the daemon on {on}"), Some(on), hello.protocol, PROTOCOL_VERSION));
         }
@@ -422,14 +424,15 @@ impl Link {
             return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
         }
         let lines = reader.lines();
-        let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
+        let (held, sending, numbering) = (VecDeque::new(), HashMap::new(), StreamNumbers::default());
         Ok(Self { lines, received: 1, writer, on: None, held, sending, numbering })
     }
 
-    /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
-    /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
-    pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
-        let asked = asking(request::Open { thread });
+    async fn open_stream<S: Subscription>(
+        &mut self,
+        asked: S,
+    ) -> io::Result<(RequestId, u64, Streamed<S::Item, S::Outcome>)> {
+        let asked = asking(asked);
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -438,44 +441,40 @@ impl Link {
                 }
                 DaemonLine::Stream { stream, line } if stream == asked.id => {
                     let number = line.number().unwrap_or(0);
-                    return match line.read::<ThreadUpdate, ()>() {
-                        Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => {
-                            Ok(Opened { thread: *thread, stream, number })
-                        }
-                        Ok(Streamed::End(Ended::Failed(refused))) | Err(refused) => Err(refusal(&refused.message)),
-                        Ok(_) => Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "the daemon's stream of the thread did not begin with the thread",
-                        )),
-                    };
+                    let first = line.read::<S::Item, S::Outcome>().map_err(|refused| refusal(&refused.message))?;
+                    return Ok((stream, number, first));
                 }
-                line => self.held.push(line),
+                line => self.held.push_back(line),
             }
+        }
+    }
+
+    /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
+    /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
+    pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
+        let (stream, number, first) = self.open_stream(request::Open { thread }).await?;
+        match first {
+            Streamed::Item(ThreadUpdate::Snapshot { thread }) => Ok(Opened { thread: *thread, stream, number }),
+            Streamed::End(Ended::Failed(refused)) => Err(refusal(&refused.message)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the daemon's stream of the thread did not begin with the thread",
+            )),
         }
     }
 
     /// What the daemon lists, read whole from the workspace's stream, which is left at once: the app opens its own once
     /// the link is carried. Every other line before it is held for the app.
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let asked = asking(request::Workspace {});
-        self.writer.write_all(&encode(&asked)).await?;
-        let first = loop {
-            match self.read().await? {
-                DaemonLine::Reply(replied) if replied.request == asked.id => {
-                    replied.read::<()>().map_err(|refused| refusal(&refused.message))?;
-                }
-                DaemonLine::Stream { stream, line } if stream == asked.id => break line.read::<WorkspaceUpdate, ()>(),
-                line => self.held.push(line),
-            }
-        };
-        self.writer.write_all(&encode(&asking(request::LeaveStream { stream: asked.id }))).await?;
+        let (stream, _, first) = self.open_stream(request::Workspace {}).await?;
+        self.writer.write_all(&encode(&asking(request::LeaveStream { stream }))).await?;
         match first {
-            Ok(Streamed::Item(WorkspaceUpdate::Snapshot { workspace })) => {
+            Streamed::Item(WorkspaceUpdate::Snapshot { workspace }) => {
                 let Workspace { projects, threads, .. } = *workspace;
                 Ok((projects, threads))
             }
-            Ok(Streamed::End(Ended::Failed(refused))) | Err(refused) => Err(refusal(&refused.message)),
-            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon's workspace did not begin whole")),
+            Streamed::End(Ended::Failed(refused)) => Err(refusal(&refused.message)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon's workspace did not begin whole")),
         }
     }
 
@@ -497,7 +496,10 @@ impl Link {
     pub async fn follow(&mut self, opened: &mut Opened) -> io::Result<Followed> {
         let Opened { thread, stream, number } = opened;
         loop {
-            let line = if self.held.is_empty() { self.read().await? } else { self.held.remove(0) };
+            let line = match self.held.pop_front() {
+                Some(line) => line,
+                None => self.read().await?,
+            };
             match line {
                 DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
                     Ok(Streamed::Item(item)) => {
@@ -542,7 +544,7 @@ impl Link {
                 DaemonLine::Reply(replied) if replied.request == asked.id => {
                     return replied.read::<C::Reply>().map_err(|refused| refusal(&refused.message));
                 }
-                line => self.held.push(line),
+                line => self.held.push_back(line),
             }
         }
     }

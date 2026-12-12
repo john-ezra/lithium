@@ -16,24 +16,24 @@ use crate::link::{Disconnected, Heard, MachinesReply, Transport, next_request};
 use crate::machine::{FolderAt, Machine, Machines, ProjectAt, ThreadAt};
 use crate::models::Catalog;
 use crate::new_thread::{self, NewThread};
-use crate::response::{self, Response};
+use crate::response::{self, GitResponse, ProjectResponse, Response, ThreadResponse};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{
     Draft, DraftOf, Edit, EditEnd, EditTakenUp, KeptMessage, Start, StartChoice, Unsent, Whose, above,
 };
-use lithium_protocol::machines::{MachineKind, MachinesRequest, Member, ReachableBy, UnusedCode};
+use lithium_protocol::machines::MachinesRequest;
+pub use lithium_protocol::machines::{MachinesListed, Reachability};
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, GitStanding,
     ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId, RuntimeMode,
-    ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use streams::Following;
@@ -52,7 +52,7 @@ pub struct Daemons {
     inbox: Inbox,
     each: HashMap<Machine, Daemon>,
     offers: Offers,
-    models: Catalog,
+    pub(crate) models: Catalog,
     /// As each daemon last listed them, by folder and agent.
     commands: CommandLists,
     machines: Machines,
@@ -84,7 +84,7 @@ pub struct Daemons {
 }
 
 #[derive(Default)]
-struct Daemon {
+pub(crate) struct Daemon {
     down: Option<Disconnected>,
     heads: HashMap<String, GitStanding>,
     branches: HashMap<String, BranchList>,
@@ -93,7 +93,7 @@ struct Daemon {
     /// The current connection's stream of the workspace.
     workspace: Option<RequestId>,
     /// The current connection's stream of the scheduled tasks, where they are followed.
-    schedules: Option<RequestId>,
+    pub(crate) schedules: Option<RequestId>,
     /// By the stream of each side chat that has yet to send its thread, its parent and the message it is sent first,
     /// which goes back to the parent's box if it is not made.
     side_chats: HashMap<RequestId, (ThreadId, Option<SubmittedMessage>)>,
@@ -135,24 +135,6 @@ pub enum NotChanged {
     /// The edit is back in the thread's box.
     Edit(String),
     Removal(String),
-}
-
-/// This machine's kind, how a machine pairs with it, and where its daemon listens. `by` is `None` where it was never
-/// set and the daemon was started with no place to listen.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reachability {
-    pub kind: MachineKind,
-    pub by: Option<ReachableBy>,
-    pub listening: Vec<SocketAddr>,
-}
-
-/// The group as this machine's daemon last listed it. `members` leaves out this machine; `dialed_at` is empty where
-/// the group cannot dial it; `codes` are those still good and unused, oldest first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MachinesListed {
-    pub members: Vec<Member>,
-    pub dialed_at: Vec<SocketAddr>,
-    pub codes: Vec<UnusedCode>,
 }
 
 /// Why the daemon did not open again a thread followed when the link dropped.
@@ -253,44 +235,34 @@ impl Ticket {
     pub fn link(self) -> Option<Machine> {
         (!self.apart).then_some(self.machine)
     }
+
+    pub(crate) fn request_id(self) -> u64 {
+        self.request
+    }
 }
 
 /// A request still to be replied to.
 struct Asked {
-    awaited: Awaited,
+    read: Reader,
     /// Whether what it comes to is told under its ticket, and its ticket among those unanswered if the connection ends
     /// first.
     told: bool,
     /// Its reply, held until the copy has folded in every change it names.
     held: Option<Replied>,
-}
-
-impl Asked {
-    fn new(awaited: Awaited, told: bool) -> Self {
-        Self { awaited, told, held: None }
-    }
+    /// Present for in-flight requests queried by the app or cleaned up on disconnect.
+    pending: Option<Pending>,
 }
 
 /// Folds a call's reply into the copy, and says what to tell of it under the call's ticket.
 type Reader = Box<dyn FnOnce(&mut Daemons, Ticket, Replied) -> Option<Response>>;
 
-/// What a request is awaited for.
-enum Awaited {
-    /// The reply to a call, which the reader reads.
-    Call(Reader),
-    /// A switch of the folder, answered by where the folder then stands.
-    Switch {
-        folder: String,
-        /// The branch it moves to: of a remote branch, the local one it takes, as the branch list held said when asked.
-        to: String,
-    },
-    /// The page asks again only once this is replied to.
-    Head(String),
+/// What a tracked in-flight request is for.
+enum Pending {
+    Switch { folder: String, to: String },
+    Head,
     Branches(String),
     Models(String),
-    /// The thread shows as rewinding until this is replied to.
     Rewind(ThreadId),
-    /// The project shows as being removed until this is replied to.
     Removing(ProjectId),
 }
 
@@ -487,11 +459,6 @@ impl Offers {
         self.0.borrow().of.get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
     }
 
-    /// Whether `folder` is the one the machine's daemon keeps threads without a project in.
-    pub(crate) fn scratch_is(&self, machine: Machine, folder: &str) -> bool {
-        self.0.borrow().of.get(&machine).and_then(|offer| offer.scratch.as_deref()) == Some(folder)
-    }
-
     pub fn revision(&self) -> Revision {
         self.0.borrow().revision
     }
@@ -663,7 +630,7 @@ impl Daemons {
                 }
                 Heard::Machines(MachinesReply { request, answer }) => Notice::Response {
                     ticket: Ticket::apart(RequestId(request)),
-                    response: response::machines::read(answer),
+                    response: response::read_machines(answer),
                 },
             });
         }
@@ -677,7 +644,27 @@ impl Daemons {
         asked: C,
         read: impl FnOnce(&mut Daemons, Ticket, Result<C::Reply, Failure>) -> Option<Response> + 'static,
     ) -> Result<Ticket, NotSent> {
-        self.calling(machine, asked, true, read)
+        self.calling(machine, asked, true, None, read)
+    }
+
+    /// As [`Self::call`], mapping a reply via [`response::read`] into `Response` or `Response::Refused`.
+    pub(crate) fn call_map<C: Call + 'static, R: Into<Response>>(
+        &self,
+        machine: Machine,
+        asked: C,
+        map: impl FnOnce(C::Reply) -> R + 'static,
+    ) -> Result<Ticket, NotSent> {
+        self.call(machine, asked, |_, _, reply| Some(response::read(reply, map)))
+    }
+
+    /// As [`Self::call`], turning `Failure` into its message string and wrapping the `Result` into a `Response`.
+    pub(crate) fn call_result<C: Call + 'static, R: Into<Response>>(
+        &self,
+        machine: Machine,
+        asked: C,
+        map: impl FnOnce(Result<C::Reply, String>) -> R + 'static,
+    ) -> Result<Ticket, NotSent> {
+        self.call(machine, asked, |_, _, reply| Some(map(reply.map_err(|failure| failure.message)).into()))
     }
 
     /// As [`Self::call`], of one whose reply `fold` only folds into the copy, telling what it changed.
@@ -687,7 +674,7 @@ impl Daemons {
         asked: C,
         fold: impl FnOnce(&mut Daemons, Ticket, Result<C::Reply, Failure>) + 'static,
     ) -> Result<Ticket, NotSent> {
-        self.calling(machine, asked, false, |daemons, ticket, reply| {
+        self.calling(machine, asked, false, None, |daemons, ticket, reply| {
             fold(daemons, ticket, reply);
             None
         })
@@ -698,12 +685,19 @@ impl Daemons {
         machine: Machine,
         asked: C,
         told: bool,
+        pending: Option<Pending>,
         read: impl FnOnce(&mut Daemons, Ticket, Result<C::Reply, Failure>) -> Option<Response> + 'static,
     ) -> Result<Ticket, NotSent> {
         let reader: Reader =
             Box::new(move |daemons, ticket, replied| read(daemons, ticket, replied.read::<C::Reply>()));
-        let request = self.awaiting(machine, asked.into(), Asked::new(Awaited::Call(reader), told));
-        request.map(|request| Ticket::of(machine, request)).ok_or(NotSent::Down)
+        let id = self.sent(machine, asked.into()).ok_or(NotSent::Down)?;
+        self.offers.know(machine);
+        self.asked
+            .borrow_mut()
+            .entry(machine)
+            .or_default()
+            .insert(id, Asked { read: reader, told, held: None, pending });
+        Ok(Ticket::of(machine, id))
     }
 
     /// Applied, and told as a [`Response`] where it replies to a request or carries a stream whose ticket is read.
@@ -720,8 +714,8 @@ impl Daemons {
                         self.asked.get_mut().entry(machine).or_default().insert(request, asked);
                         return None;
                     }
-                    Some(Asked { awaited, told, .. }) => {
-                        self.replied(Ticket::of(machine, request), awaited, replied).filter(|_| told)
+                    Some(Asked { read, told, .. }) => {
+                        read(self, Ticket::of(machine, request), replied).filter(|_| told)
                     }
                     None => self.stream_replied(machine, replied),
                 };
@@ -745,57 +739,12 @@ impl Daemons {
                     .min_by_key(|(_, request)| *request)
             };
             let (machine, request) = reached?;
-            let Some(Asked { awaited, told, held: Some(replied) }) = self.answered(machine, request) else { continue };
+            let Some(Asked { read, told, held: Some(replied), .. }) = self.answered(machine, request) else {
+                continue;
+            };
             let ticket = Ticket::of(machine, request);
-            if let Some(response) = self.replied(ticket, awaited, replied).filter(|_| told) {
+            if let Some(response) = read(self, ticket, replied).filter(|_| told) {
                 return Some(Notice::Response { ticket, response });
-            }
-        }
-    }
-
-    /// What the reply folds into the copy, and what is told of it.
-    fn replied(&mut self, ticket: Ticket, awaited: Awaited, replied: Replied) -> Option<Response> {
-        let machine = ticket.machine;
-        match awaited {
-            Awaited::Call(read) => read(self, ticket, replied),
-            Awaited::Head(folder) => {
-                let standing: GitStanding = replied.read().ok()?;
-                let heads = &mut self.daemon(machine).heads;
-                heads.insert(folder, standing);
-                None
-            }
-            Awaited::Branches(folder) => {
-                // A refusal is kept as the list, so that nothing asks for it again on its own: the branch list asks as
-                // it opens.
-                let listed = replied.read().unwrap_or_else(|refused| BranchList::Unsaid { reason: refused.message });
-                self.daemon(machine).branches.insert(folder, listed);
-                None
-            }
-            Awaited::Models(agent) => {
-                match replied.read::<ModelList>() {
-                    Ok(models) => self.listed_models(machine, agent, models),
-                    // Kept as the list, so that nothing asks for it again on its own: the chooser asks as it opens.
-                    Err(refused) => {
-                        self.listed_models(machine, agent, ModelList::Unavailable { reason: refused.message })
-                    }
-                }
-                None
-            }
-            Awaited::Rewind(_) => Some(Response::Thread(match replied.read::<()>() {
-                Ok(()) => response::thread::ThreadResponse::Rewound,
-                Err(refused) => response::thread::ThreadResponse::NotRewound(refused.message),
-            })),
-            Awaited::Removing(_) => Some(response::read(replied.read::<()>(), |()| {
-                Response::Project(response::project::ProjectResponse::Removed)
-            })),
-            // The folder no longer shows as switching, and where it stands is its head, as a refused switch moves
-            // nothing.
-            Awaited::Switch { folder, .. } => {
-                let switched = replied.read::<GitStanding>().map(|standing| {
-                    self.daemon(machine).heads.insert(folder, standing);
-                });
-                let switched = switched.map_err(|refused| refused.message);
-                Some(Response::Git(response::git::GitResponse::Switched(switched)))
             }
         }
     }
@@ -827,56 +776,20 @@ impl Daemons {
         ticket
     }
 
-    /// Sent, and awaited until it is replied to or its last answer comes, or the connection ends.
-    fn await_answer(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> Option<RequestId> {
-        self.daemon(machine);
-        self.awaiting(machine, message, Asked::new(awaited, false))
-    }
-
-    /// As [`Self::await_answer`], of a request whose ticket is told what it comes to.
-    fn await_told(&mut self, machine: Machine, message: ClientMessage, awaited: Awaited) -> Option<RequestId> {
-        self.daemon(machine);
-        self.awaiting(machine, message, Asked::new(awaited, true))
-    }
-
-    fn awaiting(&self, machine: Machine, message: ClientMessage, asked: Asked) -> Option<RequestId> {
-        let id = self.sent(machine, message)?;
-        self.offers.know(machine);
-        self.asked.borrow_mut().entry(machine).or_default().insert(id, asked);
-        Some(id)
-    }
-
     /// What the request was awaited for, which it no longer is.
     fn answered(&mut self, machine: Machine, request: RequestId) -> Option<Asked> {
         self.asked.get_mut().get_mut(&machine)?.remove(&request)
     }
 
-    fn daemon(&mut self, machine: Machine) -> &mut Daemon {
+    pub(crate) fn daemon(&mut self, machine: Machine) -> &mut Daemon {
         self.offers.know(machine);
         self.each.entry(machine).or_default()
-    }
-
-    pub(crate) fn listed_models(&mut self, machine: Machine, agent: String, models: ModelList) {
-        self.models.listed(machine, agent, models);
-    }
-
-    pub(crate) fn listed_commands(&mut self, at: FolderAt, agent: String, commands: CommandList) {
-        self.commands.listed(at, agent, commands);
     }
 
     /// Whether the request is still asked of a connection that has not dropped.
     pub(crate) fn awaits(&self, ticket: Ticket) -> bool {
         let asked = self.asked.borrow();
         asked.get(&ticket.machine).is_some_and(|asked| asked.contains_key(&RequestId(ticket.request)))
-    }
-
-    /// The scheduled tasks are followed on the stream opened under `ticket`.
-    pub(crate) fn following_schedules(&mut self, ticket: Ticket) {
-        self.daemon(ticket.machine).schedules = Some(RequestId(ticket.request));
-    }
-
-    pub(crate) fn told_schedules(&mut self, machine: Machine, tasks: &[ScheduledTask], time_zone: &str) {
-        self.schedules.told(machine, tasks, time_zone);
     }
 
     pub(crate) fn refused_stop(&mut self, at: ThreadAt, task: u32, reason: String) {
@@ -889,16 +802,12 @@ impl Daemons {
         self.told.push_back(Notice::NotChanged { at, item });
     }
 
-    pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
-        self.list.change(|list| list.list_project(machine, project));
+    fn find_pending<T>(&self, machine: Machine, mut pick: impl FnMut(&Pending) -> Option<T>) -> Option<T> {
+        self.asked.borrow().get(&machine)?.values().find_map(|asked| pick(asked.pending.as_ref()?))
     }
 
-    pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
-        self.list.change(|list| list.unlist(machine, thread));
-    }
-
-    fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
-        self.list.change(|list| list.unlist_project(machine, project));
+    fn has_pending(&self, machine: Machine, mut matches: impl FnMut(&Pending) -> bool) -> bool {
+        self.find_pending(machine, |pending| matches(pending).then_some(())).is_some()
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
@@ -935,18 +844,12 @@ impl Daemons {
         let mut unanswered = Vec::new();
         let read = streams.into_iter().filter(|(_, following)| following.told);
         unanswered.extend(read.map(|(stream, _)| Ticket::of(machine, stream)));
-        for (id, Asked { awaited, told, .. }) in asked {
+        for (id, Asked { told, pending, .. }) in asked {
             if told {
                 unanswered.push(Ticket::of(machine, id));
             }
-            match awaited {
-                Awaited::Models(agent) => models.unask(machine, &agent),
-                Awaited::Call(_)
-                | Awaited::Switch { .. }
-                | Awaited::Head(_)
-                | Awaited::Branches(_)
-                | Awaited::Rewind(_)
-                | Awaited::Removing(_) => {}
+            if let Some(Pending::Models(agent)) = pending {
+                models.unask(machine, &agent);
             }
         }
         unanswered.sort();
@@ -967,13 +870,7 @@ impl Daemons {
 
     /// Back in the thread's box, above what it holds.
     fn give_back(&mut self, id: ThreadAt, unsent: Vec<SubmittedMessage>) {
-        let mut texts = Vec::new();
-        let (mut files, mut contexts) = (Vec::new(), Vec::new());
-        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
-            texts.push(text);
-            files.extend(sent_files);
-            contexts.extend(sent_contexts);
-        }
+        let (texts, files, contexts) = unpack_submitted(unsent);
         if !texts.is_empty() {
             self.unsent.put(DraftOf::Thread(id), texts, files, contexts);
         }
@@ -1043,13 +940,7 @@ impl Daemons {
         let unsent = daemon.submitted.remove(&id.id).unwrap_or_default();
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
         let Draft { text, files: typed_files, contexts: typed_contexts, edit } = self.unsent.remove(id);
-        let mut texts = Vec::new();
-        let (mut files, mut contexts) = (Vec::new(), Vec::new());
-        for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
-            texts.push(text);
-            files.extend(sent_files);
-            contexts.extend(sent_contexts);
-        }
+        let (mut texts, mut files, mut contexts) = unpack_submitted(unsent);
         texts.extend(edit.filter(Edit::changed).map(|edit| edit.typed));
         texts.push(text);
         files.extend(typed_files);
@@ -1148,8 +1039,7 @@ impl Daemons {
     fn new_defaults(&self, machine: Machine) -> Defaults {
         let folder = &self.unsent.new_thread().folder;
         let list = self.list.read();
-        let project = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == *folder);
-        project.map(|(_, project)| project.defaults.clone()).unwrap_or_default()
+        list.project_in(machine, folder).map(|project| project.defaults.clone()).unwrap_or_default()
     }
 
     /// Every machine's threads and projects as its daemon last listed them, shared with whoever reads them.
@@ -1177,7 +1067,7 @@ impl Daemons {
         if folder.is_empty() {
             return Vec::new();
         }
-        let mut machines: Vec<FolderAt> = match self.offers.scratch_is(machine, &folder) {
+        let mut machines: Vec<FolderAt> = match self.offers.is_scratch(machine, &folder) {
             true => {
                 let scratch = |machine| Some(FolderAt { machine, folder: self.offered(machine)?.scratch? });
                 self.machines.all().into_iter().filter(|machine| self.up(*machine)).filter_map(scratch).collect()
@@ -1195,8 +1085,8 @@ impl Daemons {
     /// where it is. A checkout is no project.
     fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
         let list = self.list.read();
-        let found = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
-        let Some((&at, _)) = found else { return Vec::new() };
+        let Some(project) = list.project_in(machine, folder) else { return Vec::new() };
+        let at = ProjectAt::new(machine, project.id);
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
             .filter(|(at, project)| !project.checkout && self.grouping.key_of(**at, &project.folder) == key)
@@ -1227,9 +1117,8 @@ impl Daemons {
     /// in the folder unasked.
     pub fn offers_worktree(&self, machine: Machine) -> bool {
         let new = self.unsent.new_thread();
-        let scratch = self.offered(machine).and_then(|offered| offered.scratch);
         let outside = self.head(machine, &new.folder) == Some(GitStanding::Outside);
-        !new.folder.is_empty() && scratch.as_ref() != Some(&new.folder) && (!outside || new.worktree)
+        !new.folder.is_empty() && !self.offers.is_scratch(machine, &new.folder) && (!outside || new.worktree)
     }
 
     /// The branch the new thread's worktree would start from, on `machine`.
@@ -1419,14 +1308,9 @@ impl Daemons {
         self.unsent.add_thread(of, thread, title);
     }
 
-    /// Words given back go into the box above what it holds.
-    pub fn put_back(&mut self, of: DraftOf, text: String) {
-        self.unsent.put(of, vec![text], Vec::new(), Vec::new());
-    }
-
     /// Empties the box of its words, files, and contexts; an edit under way stays.
     pub fn clear_draft(&mut self, of: DraftOf) {
-        self.unsent.clear(of);
+        self.unsent.take(of);
     }
 
     /// The oldest message kept goes into the box, saying whose it was.
@@ -1445,29 +1329,31 @@ impl Daemons {
     }
 
     pub fn choose_new_model(&mut self, agent: String, selection: Selection) {
-        self.unsent.choose_model(agent, selection);
+        self.unsent.change_new(|new| (new.named, new.choice) = (Some(agent), Some(selection)));
     }
 
     pub fn choose_new_mode(&mut self, mode: RuntimeMode) {
-        self.unsent.choose_mode(mode);
+        self.unsent.change_new(|new| new.mode = Some(mode));
     }
 
     pub fn choose_new_plan(&mut self, plan: bool) {
-        self.unsent.choose_plan(plan);
+        self.unsent.change_new(|new| new.plan = Some(plan));
     }
 
     /// The branch the new thread's worktree starts from.
     pub fn choose_new_base(&mut self, branch: String) {
-        self.unsent.choose_base(branch);
+        self.unsent.change_new(|new| new.base = Some(branch));
     }
 
     pub fn want_new_worktree(&mut self, worktree: bool) {
-        self.unsent.want_worktree(worktree);
+        self.unsent.change_new(|new| new.worktree = worktree);
     }
 
     /// Of each change to the new worktree's branch as typed.
     pub fn name_new_branch(&mut self, branch: String) {
-        self.unsent.name_branch(&branch);
+        if self.unsent.new_thread().branch != branch {
+            self.unsent.change_new(|new| new.branch = branch);
+        }
     }
 
     /// The user's waiting messages, oldest first, each with its text as the daemon holds it.
@@ -1511,7 +1397,7 @@ impl Daemons {
             let edited = move |daemons: &mut Daemons, _, edited: Result<(), Failure>| {
                 let Err(not_edited) = edited else { return };
                 // Its contexts went with the message as first sent.
-                daemons.put_back(DraftOf::Thread(id), comments::typed(&back));
+                daemons.unsent.put(DraftOf::Thread(id), vec![comments::typed(&back)], Vec::new(), Vec::new());
                 daemons.refused_change(id, item, NotChanged::Edit(not_edited.message));
             };
             let _ = self.call_quietly(id.machine, request::EditWaiting { thread, item, text }, edited);
@@ -1536,7 +1422,7 @@ impl Daemons {
 
     /// An edit whose message no longer waits ends, and the box holds the text returned: what it held before the edit,
     /// unless that was nothing and the edit was changed. `None` while the edit's message waits, or with no edit.
-    pub fn edit_gone(&mut self, id: ThreadAt) -> Option<String> {
+    fn edit_gone(&mut self, id: ThreadAt) -> Option<String> {
         let message = self.unsent.edit(id)?.message;
         if self.thread(id).is_none_or(|thread| thread.users_waiting(message)) {
             return None;
@@ -1589,18 +1475,20 @@ impl Daemons {
 
     /// The ticket the rewind is answered under, once handed to the daemon: [`ThreadResponse::Rewound`] once the thread
     /// shows it done, or why not.
-    ///
-    /// [`ThreadResponse::Rewound`]: response::thread::ThreadResponse::Rewound
     pub fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool) -> Option<Ticket> {
-        let rewind = request::Rewind { thread: id.id, message, files }.into();
-        let asked = self.await_told(id.machine, rewind, Awaited::Rewind(id.id))?;
-        Some(Ticket::of(id.machine, asked))
+        self.daemon(id.machine);
+        let asked = request::Rewind { thread: id.id, message, files };
+        self.calling(id.machine, asked, true, Some(Pending::Rewind(id.id)), |_, _, replied| {
+            Some(match replied {
+                Ok(()) => ThreadResponse::Rewound.into(),
+                Err(refused) => ThreadResponse::NotRewound(refused.message).into(),
+            })
+        })
+        .ok()
     }
 
     pub fn rewinding(&self, id: ThreadAt) -> bool {
-        let asked = self.asked.borrow();
-        let mut awaited = asked.get(&id.machine).into_iter().flat_map(HashMap::values);
-        awaited.any(|asked| matches!(asked.awaited, Awaited::Rewind(thread) if thread == id.id))
+        self.has_pending(id.machine, |pending| matches!(pending, Pending::Rewind(thread) if *thread == id.id))
     }
 
     /// Of a machine that went from the group, once the app has done what it does for it. Its number is never used
@@ -1698,12 +1586,19 @@ impl Daemons {
 
     /// Only an agent that takes the user's choice lists its models, and each is asked once.
     pub fn ask_models(&mut self, machine: Machine, agent: String) {
-        if self.offers.chooses(machine, &agent)
-            && !self.models.asked(machine, &agent)
-            && self
-                .await_answer(machine, request::Models { agent: agent.clone() }.into(), Awaited::Models(agent.clone()))
-                .is_some()
-        {
+        if !self.offers.chooses(machine, &agent) || self.models.asked(machine, &agent) {
+            return;
+        }
+        self.daemon(machine);
+        let named = agent.clone();
+        let listed = move |daemons: &mut Daemons, _, replied: Result<ModelList, Failure>| {
+            // A refusal is kept as the list, so that nothing asks for it again on its own: the chooser asks as it opens.
+            let models = replied.unwrap_or_else(|refused| ModelList::Unavailable { reason: refused.message });
+            daemons.models.listed(machine, named, models);
+            None
+        };
+        let asked = request::Models { agent: agent.clone() };
+        if self.calling(machine, asked, false, Some(Pending::Models(agent.clone())), listed).is_ok() {
             self.models.ask(machine, agent);
         }
     }
@@ -1719,7 +1614,7 @@ impl Daemons {
         let (machine, folder, named) = (at.machine, at.clone(), agent.clone());
         let listed = move |daemons: &mut Daemons, _, commands: Result<CommandList, Failure>| {
             let commands = commands.unwrap_or_else(|refused| CommandList::Unavailable { reason: refused.message });
-            daemons.listed_commands(folder, named, commands);
+            daemons.commands.listed(folder, named, commands);
         };
         if let Ok(ticket) = self.call_quietly(machine, asked, listed) {
             self.commands.asked(at, agent, ticket);
@@ -1736,13 +1631,26 @@ impl Daemons {
     }
 
     pub fn head_unasked(&self) -> bool {
-        !self.asked.borrow().values().flat_map(HashMap::values).any(|asked| matches!(asked.awaited, Awaited::Head(_)))
+        !self
+            .asked
+            .borrow()
+            .values()
+            .flat_map(HashMap::values)
+            .any(|asked| matches!(asked.pending, Some(Pending::Head)))
     }
 
     pub fn ask_head(&mut self, machine: Machine, folder: String) {
-        if self.up(machine) {
-            self.await_answer(machine, request::Head { folder: folder.clone() }.into(), Awaited::Head(folder));
+        if !self.up(machine) {
+            return;
         }
+        self.daemon(machine);
+        let asked = request::Head { folder: folder.clone() };
+        let _ = self.calling(machine, asked, false, Some(Pending::Head), move |daemons, _, replied| {
+            if let Ok(standing) = replied {
+                daemons.daemon(machine).heads.insert(folder, standing);
+            }
+            None
+        });
     }
 
     pub fn branches(&self, machine: Machine, folder: &str) -> Option<BranchList> {
@@ -1750,38 +1658,44 @@ impl Daemons {
     }
 
     pub fn ask_branches(&mut self, machine: Machine, folder: String) {
-        let asked = |asked: &Asked| matches!(&asked.awaited, Awaited::Branches(asked) if *asked == folder);
-        if !self.up(machine) || self.asked.get_mut().get(&machine).is_some_and(|awaited| awaited.values().any(asked)) {
+        if !self.up(machine)
+            || self.has_pending(machine, |pending| matches!(pending, Pending::Branches(asked) if *asked == folder))
+        {
             return;
         }
-        self.await_answer(machine, request::Branches { folder: folder.clone() }.into(), Awaited::Branches(folder));
+        self.daemon(machine);
+        let asked = request::Branches { folder: folder.clone() };
+        let stored = folder.clone();
+        let _ = self.calling(machine, asked, false, Some(Pending::Branches(folder)), move |daemons, _, replied| {
+            // A refusal is kept as the list, so that nothing asks for it again on its own: the branch list asks as it opens.
+            let listed = replied.unwrap_or_else(|refused| BranchList::Unsaid { reason: refused.message });
+            daemons.daemon(machine).branches.insert(stored, listed);
+            None
+        });
     }
 
     /// The branch the folder is moving to, until the daemon answers: of a remote branch, the local one it takes.
     pub fn switching(&self, machine: Machine, folder: &str) -> Option<String> {
-        self.asked.borrow().get(&machine)?.values().find_map(|asked| match &asked.awaited {
-            Awaited::Switch { folder: switching, to } if switching == folder => Some(to.clone()),
+        self.find_pending(machine, |pending| match pending {
+            Pending::Switch { folder: switching, to } if switching == folder => Some(to.clone()),
             _ => None,
         })
     }
 
     /// The project shows as being removed until the daemon replies, which is told under the ticket.
     pub fn remove_project(&self, project: ProjectAt) -> Option<Ticket> {
-        let remove = request::RemoveProject { project: project.id }.into();
-        let removing = Asked::new(Awaited::Removing(project.id), true);
-        self.awaiting(project.machine, remove, removing).map(|request| Ticket::of(project.machine, request))
+        let asked = request::RemoveProject { project: project.id };
+        self.calling(project.machine, asked, true, Some(Pending::Removing(project.id)), |_, _, replied| {
+            Some(response::read(replied, |()| ProjectResponse::Removed))
+        })
+        .ok()
     }
 
     pub fn removing(&self, project: ProjectAt) -> bool {
-        let asked = self.asked.borrow();
-        let awaited = asked.get(&project.machine).into_iter().flat_map(|asked| asked.values());
-        awaited.into_iter().any(|asked| matches!(asked.awaited, Awaited::Removing(id) if id == project.id))
+        self.has_pending(project.machine, |pending| matches!(pending, Pending::Removing(id) if *id == project.id))
     }
 
-    /// Moves the folder's checkout to `branch`, or with `create` to a new branch of that name at its commit. The
-    /// folder shows as switching to it until the daemon answers, which it does under the ticket once the switch is
-    /// done or refused, its head having changed with it. If the connection ends first, the folder no longer shows as
-    /// switching and the ticket is among those [`DroppedConnection`] says go unanswered.
+    /// Moves the folder's checkout to `branch`, or with `create` to a new branch of that name at its commit.
     pub fn switch(
         &mut self,
         machine: Machine,
@@ -1796,8 +1710,24 @@ impl Daemons {
             _ => None,
         };
         let to = to.unwrap_or_else(|| branch.clone());
-        let switch = request::Switch { folder: folder.clone(), branch, create }.into();
-        let request = self.await_told(machine, switch, Awaited::Switch { folder, to }).ok_or(NotSent::Down)?;
-        Ok(Ticket::of(machine, request))
+        self.daemon(machine);
+        let asked = request::Switch { folder: folder.clone(), branch, create };
+        let stored = folder.clone();
+        self.calling(machine, asked, true, Some(Pending::Switch { folder, to }), move |daemons, _, replied| {
+            let switched = replied.map(|standing| {
+                daemons.daemon(machine).heads.insert(stored, standing);
+            });
+            Some(GitResponse::Switched(switched.map_err(|refused| refused.message)).into())
+        })
     }
+}
+
+fn unpack_submitted(unsent: Vec<SubmittedMessage>) -> (Vec<String>, Vec<Upload>, Vec<MessageContext>) {
+    let (mut texts, mut files, mut contexts) = (Vec::new(), Vec::new(), Vec::new());
+    for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, .. } in unsent {
+        texts.push(text);
+        files.extend(sent_files);
+        contexts.extend(sent_contexts);
+    }
+    (texts, files, contexts)
 }

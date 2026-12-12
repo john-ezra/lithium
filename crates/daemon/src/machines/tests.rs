@@ -73,7 +73,7 @@ async fn said_of(machines: &Arc<Machines>, request: MachinesRequest) -> Machines
 
 fn listed(answer: MachinesAnswer) -> Vec<Member> {
     match answer {
-        MachinesAnswer::Machines { members, .. } => members,
+        MachinesAnswer::Machines(listed) => listed.members,
         other => panic!("no list: {other:?}"),
     }
 }
@@ -191,7 +191,8 @@ async fn made_a_controller_a_machine_ends_every_connection_it_accepted_and_keeps
     let _running =
         tokio::spawn(target.machines.keep_listening(vec![ListenAddress::At("127.0.0.1:0".parse().unwrap())], serve));
     let set = |by| target.ask(MachinesRequest::SetReachability { by });
-    let MachinesAnswer::Reachability { listening, .. } = set(ReachableBy::Code).await else { panic!("not listening") };
+    let MachinesAnswer::Reachability(reachability) = set(ReachableBy::Code).await else { panic!("not listening") };
+    let listening = reachability.listening;
     let code = target.allow("Framework").await;
     let own = PrivateKey::generate().unwrap();
     let mut pairing = TcpStream::connect(listening[0]).await.unwrap();

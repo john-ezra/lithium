@@ -8,9 +8,7 @@ use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
-use lithium_client::response::Response;
-use lithium_client::response::project::ProjectResponse;
-use lithium_client::response::thread::ThreadResponse;
+use lithium_client::response::{ProjectResponse, Response, ThreadResponse};
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::{
     Item, ItemId, ItemKind, ItemState, NewSchedule, OrganizeAction, Project, Schedule, ScheduleAct, Thread, ThreadId,

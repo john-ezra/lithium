@@ -5,9 +5,7 @@ use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Disconnected, Heard, Listener, Opened, Transport};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::response::Response;
-use lithium_client::response::project::ProjectResponse;
-use lithium_client::response::thread::ThreadResponse;
+use lithium_client::response::{ProjectResponse, Response, ThreadResponse};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     At, ClientLine, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, Project, ProjectId, RequestId, Source,

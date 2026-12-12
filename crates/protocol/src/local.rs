@@ -26,16 +26,19 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
     ))
 }
 
+fn env_non_empty(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
 /// The daemon and every local client must agree on this path and on [`LocalUser::check_peer`], which is why they live
 /// with the protocol. The `<uid>` is there because other accounts may share the temporary directory. Where that path
 /// is too long to bind, the socket is in the home, which no other account can write to; a shorter place in a shared
 /// `/tmp` is one another account could take first.
 pub fn local_socket_path() -> PathBuf {
-    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    if let Some(path) = variable("LITHIUM_SOCKET") {
+    if let Some(path) = env_non_empty("LITHIUM_SOCKET") {
         return PathBuf::from(path);
     }
-    let usual = match variable("XDG_RUNTIME_DIR") {
+    let usual = match env_non_empty("XDG_RUNTIME_DIR") {
         Some(runtime) => PathBuf::from(runtime).join("lithium"),
         None => std::env::temp_dir().join(format!("lithium-{}", LocalUser::current().0)),
     }
@@ -56,10 +59,9 @@ pub struct Home(PathBuf);
 
 impl Home {
     pub fn of_this_user() -> io::Result<Self> {
-        let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-        let home = variable("LITHIUM_HOME")
+        let home = env_non_empty("LITHIUM_HOME")
             .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".lithium")))
+            .or_else(|| Some(PathBuf::from(env_non_empty("HOME")?).join(".lithium")))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_HOME nor HOME is set"))?;
         Ok(Self(std::path::absolute(home)?))
     }
@@ -92,7 +94,7 @@ pub const RESTART_PENDING: &str = "restart-pending";
 /// `LITHIUM_STATE_DIR` is no longer read. A run that sets it to stay off the user's own state would otherwise land on
 /// the user's own home.
 pub fn refuse_unread_settings() -> Result<(), String> {
-    match std::env::var_os("LITHIUM_STATE_DIR").filter(|value| !value.is_empty()) {
+    match env_non_empty("LITHIUM_STATE_DIR") {
         None => Ok(()),
         Some(_) => Err("LITHIUM_STATE_DIR is set, and is no longer read. Lithium keeps everything in its home, with \
                         its state in userdata there: unset it, and set LITHIUM_HOME to keep the home elsewhere."

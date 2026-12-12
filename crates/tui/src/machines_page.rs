@@ -20,8 +20,8 @@ use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
 use lithium_client::data::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
+use lithium_client::response::MachinesResponse;
 use lithium_client::response::Response;
-use lithium_client::response::machines::MachinesResponse;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
@@ -330,7 +330,7 @@ impl MachinesPage {
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == ticket) else { return };
         if let Asked::SetReachability(by) = asked {
             let refused = match answer {
-                Ok(MachinesResponse::Reachability { .. }) => {
+                Ok(MachinesResponse::Reachability(_)) => {
                     self.settling = !self.reached_since_asked;
                     None
                 }
@@ -1401,7 +1401,11 @@ mod tests {
     }
 
     fn listed(members: Vec<Member>) -> GroupUpdate {
-        GroupUpdate::Machines { members, dialed_at: Vec::new(), codes: Vec::new() }
+        GroupUpdate::Machines(lithium_client::data::MachinesListed {
+            members,
+            dialed_at: Vec::new(),
+            codes: Vec::new(),
+        })
     }
 
     #[test]
@@ -1440,7 +1444,13 @@ mod tests {
         let (app, _) = starting(100, 24, StartPage::Home { agent: None });
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
-        let said = |by| GroupUpdate::Reachability { kind: MachineKind::Both, by: Some(by), listening: Vec::new() };
+        let said = |by| {
+            GroupUpdate::Reachability(lithium_client::data::Reachability {
+                kind: MachineKind::Both,
+                by: Some(by),
+                listening: Vec::new(),
+            })
+        };
         app.proxy().send(said(ReachableBy::Tailscale)).unwrap();
         let told = settled(&app);
         app.press("down");

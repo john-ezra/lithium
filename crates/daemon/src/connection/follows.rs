@@ -166,7 +166,11 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                 },
                 Ok(false) => {
                     let (Standing { kind, by }, listening) = self.daemon.machines.reachability();
-                    return Streamed::Item(GroupUpdate::Reachability { kind, by, listening });
+                    return Streamed::Item(GroupUpdate::Reachability(lithium_protocol::machines::Reachability {
+                        kind,
+                        by,
+                        listening,
+                    }));
                 }
             }
         }

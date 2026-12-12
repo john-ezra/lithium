@@ -32,8 +32,8 @@ use lithium_client::data::{
     TaskStatus, Thread, ThreadId, Todo,
 };
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
+use lithium_client::response::FilesResponse;
 use lithium_client::response::Response;
-use lithium_client::response::files::FilesResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
 use opentui::input::{KeyEvent, KeyEventKind};

@@ -18,7 +18,6 @@ use lithium_client::data::{
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
-use lithium_client::response::search::SearchResponse;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -707,7 +706,8 @@ impl Feature for Search {
             return;
         }
         match answer {
-            Answer::Response(Response::Search(SearchResponse::Found { threads, messages })) => {
+            Answer::Response(Response::Search(found)) => {
+                let (threads, messages) = (found.threads, found.messages);
                 self.asked = None;
                 self.answer = Some(SearchResults { threads, messages });
             }

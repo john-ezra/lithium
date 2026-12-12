@@ -148,7 +148,7 @@ impl Machines {
 
     pub(super) fn reachability_answer(&self) -> MachinesAnswer {
         let (Standing { kind, by }, listening) = self.reachability();
-        MachinesAnswer::Reachability { kind, by, listening }
+        MachinesAnswer::Reachability(lithium_protocol::machines::Reachability { kind, by, listening })
     }
 
     pub(super) async fn set_reachability(&self, by: ReachableBy) -> Result<MachinesAnswer, String> {

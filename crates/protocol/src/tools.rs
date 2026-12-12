@@ -6,8 +6,7 @@
 //! [`crate::machines::ConnectionHello`] is not answered: the daemon closes the connection.
 
 use crate::hex;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::io;
+use serde::{Deserialize, Serialize};
 
 /// Raised by any change a bridge of the previous version would misread.
 pub const TOOLS_VERSION: u32 = 1;
@@ -48,26 +47,12 @@ impl ToolsAnswer {
 pub struct ToolsToken([u8; 32]);
 
 impl ToolsToken {
-    pub fn new() -> io::Result<Self> {
-        let mut bytes = [0; 32];
-        // SAFETY: getentropy writes at most the length it is given, here the buffer's, which it fills whole or not at
-        // all, and asks for no more than the 256 bytes it allows.
-        if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(bytes))
-    }
-
     pub fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
-impl std::fmt::Display for ToolsToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        hex::write(&self.0, formatter)
-    }
-}
+hex::hex_bytes!(ToolsToken, secret 32, "not 64 lowercase hexadecimal digits");
 
 impl std::str::FromStr for ToolsToken {
     type Err = NotAToken;
@@ -79,23 +64,3 @@ impl std::str::FromStr for ToolsToken {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotAToken;
-
-/// What it is debugged into may reach a log.
-impl std::fmt::Debug for ToolsToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("ToolsToken").finish_non_exhaustive()
-    }
-}
-
-impl Serialize for ToolsToken {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for ToolsToken {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(|NotAToken| serde::de::Error::custom("not 64 lowercase hexadecimal digits"))
-    }
-}

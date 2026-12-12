@@ -11,6 +11,7 @@
 //! the whole may skip ahead, as one sent in place of changes a connection fell too far behind for does, so a change
 //! that goes missing is always noticed.
 
+use crate::reply::{raw, read_raw};
 use crate::{Call, DaemonLine, Failure, RequestId, ThreadId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -85,10 +86,6 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
     }
 }
 
-fn raw(value: &impl Serialize) -> Box<RawValue> {
-    serde_json::value::to_raw_value(value).expect("protocol messages have string keys and always encode")
-}
-
 /// One line of a stream, its values still to be read as the types its request names.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +126,7 @@ impl StreamLine {
     /// An item that is not an `I` is a failure of the daemon's.
     pub fn read<I: DeserializeOwned, O: DeserializeOwned>(&self) -> Result<Streamed<I, O>, Failure> {
         match self {
-            Self::Item { value, .. } | Self::Whole { value, .. } => read(value).map(Streamed::Item),
+            Self::Item { value, .. } | Self::Whole { value, .. } => read_raw(value, "it sent").map(Streamed::Item),
             Self::End(end) => Ok(Streamed::End(end.read())),
         }
     }
@@ -158,7 +155,14 @@ impl StreamLine {
 
 impl PartialEq for StreamLine {
     fn eq(&self, other: &Self) -> bool {
-        serde_json::to_string(self).ok() == serde_json::to_string(other).ok()
+        match (self, other) {
+            (Self::Item { number: a, value: av }, Self::Item { number: b, value: bv })
+            | (Self::Whole { number: a, value: av }, Self::Whole { number: b, value: bv }) => {
+                a == b && av.get() == bv.get()
+            }
+            (Self::End(a), Self::End(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -174,23 +178,29 @@ pub enum End {
     Failed(Failure),
 }
 
+impl PartialEq for End {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Left, Self::Left) | (Self::Deleted, Self::Deleted) => true,
+            (Self::Completed(a), Self::Completed(b)) => a.get() == b.get(),
+            (Self::Failed(a), Self::Failed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for End {}
+
 impl End {
     /// An outcome that is not an `O` is a failure of the daemon's.
     pub fn read<O: DeserializeOwned>(&self) -> Ended<O> {
         match self {
             Self::Left => Ended::Left,
             Self::Deleted => Ended::Deleted,
-            Self::Completed(outcome) => read(outcome).map_or_else(Ended::Failed, Ended::Completed),
+            Self::Completed(outcome) => read_raw(outcome, "it sent").map_or_else(Ended::Failed, Ended::Completed),
             Self::Failed(failure) => Ended::Failed(failure.clone()),
         }
     }
-}
-
-fn read<T: DeserializeOwned>(value: &RawValue) -> Result<T, Failure> {
-    serde_json::from_str(value.get()).map_err(|error| {
-        let error = crate::frame::described(&error);
-        Failure::failed(format!("the daemon answered with what was not asked: it sent {error}"))
-    })
 }
 
 /// Why a stream ended.

@@ -8,8 +8,8 @@ use crate::drafts::{Drafts, SavedDraft};
 use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
 use lithium_protocol::request;
-use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload};
-use std::collections::HashMap;
+use lithium_protocol::{Defaults, ItemId, NewWorktree, Selection, SendId, ThreadId, Upload};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Whose box a draft is.
@@ -159,7 +159,7 @@ pub struct Unsent {
     drafts: HashMap<ThreadAt, Held>,
     new: Arc<Draft>,
     new_thread: Arc<NewThread>,
-    kept: Vec<KeptMessage>,
+    kept: VecDeque<KeptMessage>,
     pub(crate) starting: Option<Start>,
     saved: Drafts,
 }
@@ -167,7 +167,7 @@ pub struct Unsent {
 impl Unsent {
     pub(crate) fn new(saved: Drafts) -> Self {
         let (new, new_thread) = (Arc::default(), Arc::default());
-        Self { drafts: HashMap::new(), new, new_thread, kept: Vec::new(), starting: None, saved }
+        Self { drafts: HashMap::new(), new, new_thread, kept: VecDeque::new(), starting: None, saved }
     }
 
     /// The draft as it stands, which no later change alters; empty for a thread no copy is held of. A change made
@@ -274,11 +274,6 @@ impl Unsent {
         self.change(of, |draft| draft.put(texts, files, contexts));
     }
 
-    /// Empties the box of its words, files, and contexts; an edit under way stays.
-    pub(crate) fn clear(&mut self, of: DraftOf) {
-        self.take(of);
-    }
-
     /// The box's words, files, and contexts, as they are sent; an edit under way stays.
     pub(crate) fn take(&mut self, of: DraftOf) -> Draft {
         self.change(of, |draft| Draft {
@@ -321,53 +316,26 @@ impl Unsent {
         change(Arc::make_mut(&mut self.new_thread));
     }
 
-    pub(crate) fn choose_model(&mut self, agent: String, selection: Selection) {
-        self.change_new(|new| (new.named, new.choice) = (Some(agent), Some(selection)));
-    }
-
-    pub(crate) fn choose_mode(&mut self, mode: RuntimeMode) {
-        self.change_new(|new| new.mode = Some(mode));
-    }
-
-    pub(crate) fn choose_plan(&mut self, plan: bool) {
-        self.change_new(|new| new.plan = Some(plan));
-    }
-
-    pub(crate) fn choose_base(&mut self, branch: String) {
-        self.change_new(|new| new.base = Some(branch));
-    }
-
-    pub(crate) fn want_worktree(&mut self, worktree: bool) {
-        self.change_new(|new| new.worktree = worktree);
-    }
-
-    /// Of each change to the new worktree's branch as typed.
-    pub(crate) fn name_branch(&mut self, branch: &str) {
-        if self.new_thread.branch != branch {
-            self.change_new(|new| branch.clone_into(&mut new.branch));
-        }
-    }
-
     /// What was typed and attached for the new thread while it started is the started thread's, and the new thread's
     /// box is empty for the next.
     pub(crate) fn carry_new(&mut self, id: ThreadAt) {
-        let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
-        if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
-            self.put(DraftOf::Thread(id), vec![text], files, contexts);
+        let draft = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
+        if !draft.is_empty() {
+            self.put(DraftOf::Thread(id), vec![draft.text], draft.files, draft.contexts);
         }
     }
 
     /// A new thread's page is left before the thread started, and what was typed on it is kept.
     pub(crate) fn leave_new(&mut self, machine: Machine, on: Option<String>, agent: Option<String>) {
-        let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
-        if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
+        let draft = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
+        if !draft.is_empty() {
             let whose = Whose::Unstarted { machine, on, folder: self.new_thread.folder.clone(), agent };
-            self.keep(KeptMessage { text, files, contexts, whose });
+            self.keep(KeptMessage { text: draft.text, files: draft.files, contexts: draft.contexts, whose });
         }
     }
 
     pub(crate) fn keep(&mut self, kept: KeptMessage) {
-        self.kept.push(kept);
+        self.kept.push_back(kept);
     }
 
     pub fn kept_count(&self) -> usize {
@@ -376,15 +344,12 @@ impl Unsent {
 
     /// Of the oldest kept.
     pub fn next_kept(&self) -> Option<Whose> {
-        self.kept.first().map(|kept| kept.whose.clone())
+        self.kept.front().map(|kept| kept.whose.clone())
     }
 
     /// The oldest kept goes into the box, saying whose it was.
     pub(crate) fn take_kept(&mut self, into: DraftOf) -> Option<Whose> {
-        if self.kept.is_empty() {
-            return None;
-        }
-        let KeptMessage { text, files, contexts, whose } = self.kept.remove(0);
+        let KeptMessage { text, files, contexts, whose } = self.kept.pop_front()?;
         self.put(into, vec![text], files, contexts);
         Some(whose)
     }

@@ -16,7 +16,7 @@ use lithium_client::data::{GitAct, GitAction, GitStatus, PullRequestState};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
-use lithium_client::response::git::{GitFailure, GitResponse};
+use lithium_client::response::{GitFailure, GitResponse};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

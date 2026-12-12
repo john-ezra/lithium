@@ -14,7 +14,7 @@ use lithium_client::data::{Action, ItemId, Thread, ThreadId};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
-use lithium_client::response::thread::ThreadResponse;
+use lithium_client::response::ThreadResponse;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;

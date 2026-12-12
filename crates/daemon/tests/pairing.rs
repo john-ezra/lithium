@@ -71,7 +71,7 @@ impl<'a> Daemon<'a> {
 
     fn listed(&self) -> Vec<Member> {
         match self.ask(&MachinesRequest::List) {
-            MachinesAnswer::Machines { members, .. } => members,
+            MachinesAnswer::Machines(listed) => listed.members,
             other => panic!("no list: {other:?}"),
         }
     }
@@ -369,13 +369,23 @@ async fn a_machine_made_a_controller_is_reached_by_none_though_started_again_to_
     let caller = Daemon::start_asking(&caller_path, "", Some(&caller_tailscale));
     let made = |target: &Daemon, kind| target.ask(&MachinesRequest::SetKind { machine: None, kind });
     let (controller, both) = (MachineKind::Controller, MachineKind::Both);
-    let stands = |kind, listening| MachinesAnswer::Reachability { kind, by: Some(ReachableBy::Code), listening };
+    let stands = |kind, listening| {
+        MachinesAnswer::Reachability(lithium_protocol::machines::Reachability {
+            kind,
+            by: Some(ReachableBy::Code),
+            listening,
+        })
+    };
 
     let code_only = target.ask(&MachinesRequest::SetReachability { by: ReachableBy::Code });
     assert_eq!(code_only, stands(both, vec![address]));
     let pair = MachinesRequest::PairTailnet { device: "framework".to_owned(), name: None, port: Some(address.port()) };
     assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
-    let nothing = MachinesAnswer::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() };
+    let nothing = MachinesAnswer::Machines(lithium_protocol::machines::MachinesListed {
+        members: Vec::new(),
+        dialed_at: Vec::new(),
+        codes: Vec::new(),
+    });
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
@@ -520,7 +530,7 @@ fn a_home_kept_as_reachable_by_nobody_starts_as_a_controller_and_listens_nowhere
 
     let controller = MachineKind::Controller;
     assert!(
-        matches!(&stands, MachinesAnswer::Reachability { kind, listening, .. } if *kind == controller && listening.is_empty()),
+        matches!(&stands, MachinesAnswer::Reachability(r) if r.kind == controller && r.listening.is_empty()),
         "{stands:?}"
     );
     assert!(refused);

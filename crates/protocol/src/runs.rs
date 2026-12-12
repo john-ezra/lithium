@@ -84,7 +84,10 @@ impl Thread {
     }
 
     pub fn status(&self) -> Option<RunStatus> {
-        let runs = self.runs();
+        self.status_of(&self.runs())
+    }
+
+    fn status_of(&self, runs: &[Run]) -> Option<RunStatus> {
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let queued = || runs.iter().find(|run| run.status == RunStatus::Queued);
         let latest = runs.iter().rfind(|run| run.status != RunStatus::Queued).map(|run| run.status);
@@ -107,13 +110,17 @@ impl Thread {
     }
 
     pub fn listed(&self) -> Value {
+        self.listed_with(&self.runs())
+    }
+
+    fn listed_with(&self, runs: &[Run]) -> Value {
         let selection = self.selection.as_ref();
         let model = selection.and_then(|selection| selection.model.as_deref());
         json!({
             "threadId": self.id.0,
             "projectId": self.project.0,
             "title": self.title(),
-            "status": self.status().map_or("idle", RunStatus::name),
+            "status": self.status_of(runs).map_or("idle", RunStatus::name),
             "blockedOnThreadWait": self.running_turn.is_some() && self.state() == ThreadState::Waiting,
             "providerInstanceId": self.agent,
             "model": model.or(self.settings.model.as_deref()),
@@ -124,14 +131,14 @@ impl Thread {
             "parentThreadId": self.delegated_from.as_ref().map(|from| from.thread.0),
             "relationshipToParent": self.delegated_from.as_ref().map(|_| "subagent"),
             "itemCount": self.items.len(),
-            "latestRunId": self.runs().last().map(|run| run.id.0),
+            "latestRunId": runs.last().map(|run| run.id.0),
         })
     }
 
     pub fn detail(&self) -> Value {
         let runs = self.runs();
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
-        let mut detail = self.listed();
+        let mut detail = self.listed_with(&runs);
         detail["activeRunId"] = json!(active.map(|run| run.id.0));
         detail["branch"] = json!(match &self.head {
             Some(Head::Branch(branch)) => Some(branch),

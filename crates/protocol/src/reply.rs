@@ -69,8 +69,15 @@ impl<T: Serialize> Replies for Replier<T, Commits> {
     }
 }
 
-fn raw(value: &impl Serialize) -> Box<RawValue> {
+pub(crate) fn raw(value: &impl Serialize) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("protocol messages have string keys and always encode")
+}
+
+pub(crate) fn read_raw<T: DeserializeOwned>(value: &RawValue, what: &str) -> Result<T, Failure> {
+    serde_json::from_str(value.get()).map_err(|error| {
+        let error = crate::frame::described(&error);
+        Failure::failed(format!("the daemon answered with what was not asked: {what} {error}"))
+    })
 }
 
 /// The reply to the request sent under `request`: the value its type names, still to be read as that type, or why it
@@ -88,18 +95,18 @@ pub struct Replied {
 impl Replied {
     /// A value that is not a `T` is a failure of the daemon's.
     pub fn read<T: DeserializeOwned>(&self) -> Result<T, Failure> {
-        let value = self.result.as_ref().map_err(Clone::clone)?;
-        serde_json::from_str(value.get()).map_err(|error| {
-            let error = crate::frame::described(&error);
-            Failure::failed(format!("the daemon answered with what was not asked: its reply is {error}"))
-        })
+        read_raw(self.result.as_ref().map_err(Clone::clone)?, "its reply is")
     }
 }
 
 impl PartialEq for Replied {
     fn eq(&self, other: &Self) -> bool {
-        let value = |replied: &Self| replied.result.as_ref().map(|value| value.get().to_owned()).map_err(Clone::clone);
-        self.request == other.request && value(self) == value(other) && self.at == other.at
+        let same_result = match (&self.result, &other.result) {
+            (Ok(a), Ok(b)) => a.get() == b.get(),
+            (Err(a), Err(b)) => a == b,
+            _ => false,
+        };
+        self.request == other.request && same_result && self.at == other.at
     }
 }
 

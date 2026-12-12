@@ -24,9 +24,9 @@ use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, ItemId, ThreadState};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
+use lithium_client::response::FilesResponse;
 use lithium_client::response::Response;
-use lithium_client::response::files::FilesResponse;
-use lithium_client::response::thread::ThreadResponse;
+use lithium_client::response::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent, Whose};
 use opentui::input::KeyEvent;
@@ -587,7 +587,8 @@ impl Feature for MessageBox {
     /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
-            if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {
+            if let Answer::Response(Response::Files(FilesResponse::Files(found))) = answer {
+                let entries = found.entries;
                 self.menu.found(ticket, entries);
             }
             return;

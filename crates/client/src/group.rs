@@ -47,7 +47,7 @@ impl Grouping {
 
     /// Of the project at `at`, whose folder is `folder`.
     pub fn key_of(&self, at: ProjectAt, folder: &str) -> GroupKey {
-        if self.offers.scratch_is(at.machine, folder) {
+        if self.offers.is_scratch(at.machine, folder) {
             return GroupKey::NoProject;
         }
         let record = self.record.borrow();

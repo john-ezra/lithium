@@ -19,7 +19,6 @@ use lithium_client::data::{
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
-use lithium_client::response::linear::LinearResponse;
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -682,7 +681,7 @@ impl Feature for Issues {
         let Some(awaited) = self.awaited(ticket) else { return };
         *self.latest(awaited) = None;
         match answer {
-            Answer::Response(Response::Linear(LinearResponse::Answered(answer))) => self.answered(awaited, answer, cx),
+            Answer::Response(Response::Linear(answer)) => self.answered(awaited, answer, cx),
             Answer::Response(_) => {}
             Answer::Dropped => self.failed = Some(DROPPED.to_owned()),
         }

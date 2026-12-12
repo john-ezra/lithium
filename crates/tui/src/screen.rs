@@ -56,7 +56,7 @@ use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::{Carried, NewThread};
 use lithium_client::response::Response;
-use lithium_client::response::thread::ThreadResponse;
+use lithium_client::response::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::{DraftOf, EditTakenUp};
 use opentui::input::{Event, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -6966,7 +6966,11 @@ mod tests {
             let lists = [(framework, "/home/someone/app", 9), (mini, "/Users/someone/app", 1)];
             let first = usize::from(last.is_none());
             app.proxy()
-                .send(GroupUpdate::Reachability { kind: MachineKind::Both, by: None, listening: Vec::new() })
+                .send(GroupUpdate::Reachability(lithium_client::data::Reachability {
+                    kind: MachineKind::Both,
+                    by: None,
+                    listening: Vec::new(),
+                }))
                 .unwrap();
             app.proxy().send(list(None, 0)).unwrap();
             for (machine, folder, active) in [lists[first], lists[1 - first]] {
@@ -7014,7 +7018,13 @@ mod tests {
             last_used(last.0, last.1);
             let (app, machines, sent) = among_linked(100, 24, start, linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
-            app.proxy().send(GroupUpdate::Reachability { kind, by: None, listening: Vec::new() }).unwrap();
+            app.proxy()
+                .send(GroupUpdate::Reachability(lithium_client::data::Reachability {
+                    kind,
+                    by: None,
+                    listening: Vec::new(),
+                }))
+                .unwrap();
             app.proxy().send(list(here, 9)).unwrap();
             app.proxy().send(FromMachine { machine: mini, said: list(there, 1) }).unwrap();
             settled(&app);
@@ -7565,7 +7575,11 @@ mod tests {
             .iter()
             .any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start(request::Start { .. })));
         app.proxy()
-            .send(GroupUpdate::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
+            .send(GroupUpdate::Machines(lithium_client::data::MachinesListed {
+                members: Vec::new(),
+                dialed_at: Vec::new(),
+                codes: Vec::new(),
+            }))
             .unwrap();
         let gone = settled(&app);
         // Back in the box, or kept aside for alt+r to put back.
@@ -7603,7 +7617,11 @@ mod tests {
                 connected: true,
                 last_connected: None,
             };
-            GroupUpdate::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
+            GroupUpdate::Machines(lithium_client::data::MachinesListed {
+                members: vec![b],
+                dialed_at: Vec::new(),
+                codes: Vec::new(),
+            })
         };
         app.proxy().send(reached("192.0.2.8:7300")).unwrap();
         app.press("alt+l");

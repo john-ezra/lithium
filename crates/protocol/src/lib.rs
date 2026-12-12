@@ -144,50 +144,27 @@ macro_rules! requests {
             $($streamed(request::$streamed),)*
         }
 
+        $(requests!(@call $committed, $committed_reply, Commits);)*
+        $(requests!(@call $replied, $reply, Reads);)*
         $(
-            impl Call for request::$streamed {
-                type Reply = ();
-                type Kind = Reads;
-            }
-
+            requests!(@call $streamed, (), Reads);
             impl Subscription for request::$streamed {
                 type Item = $item;
                 type Outcome = $outcome;
             }
-
-            impl From<request::$streamed> for ClientMessage {
-                fn from(asked: request::$streamed) -> Self {
-                    Self::$streamed(asked)
-                }
-            }
         )*
+    };
+    (@call $name:ident, $reply:ty, $kind:ty) => {
+        impl Call for request::$name {
+            type Reply = $reply;
+            type Kind = $kind;
+        }
 
-        $(
-            impl Call for request::$replied {
-                type Reply = $reply;
-                type Kind = Reads;
+        impl From<request::$name> for ClientMessage {
+            fn from(asked: request::$name) -> Self {
+                Self::$name(asked)
             }
-
-            impl From<request::$replied> for ClientMessage {
-                fn from(asked: request::$replied) -> Self {
-                    Self::$replied(asked)
-                }
-            }
-        )*
-
-        $(
-            impl Call for request::$committed {
-                type Reply = $committed_reply;
-                type Kind = Commits;
-            }
-
-            impl From<request::$committed> for ClientMessage {
-                fn from(asked: request::$committed) -> Self {
-                    Self::$committed(asked)
-                }
-            }
-        )*
-
+        }
     };
 }
 
@@ -470,14 +447,10 @@ pub enum GroupUpdate {
     /// Whenever a member comes, goes, or changes, a link with a member starts or ends, or a code is made, used, or
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
-    Machines { members: Vec<machines::Member>, dialed_at: Vec<std::net::SocketAddr>, codes: Vec<machines::UnusedCode> },
+    Machines(machines::MachinesListed),
     /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
     /// as [`machines::MachinesAnswer::Reachability`] gives it.
-    Reachability {
-        kind: machines::MachineKind,
-        by: Option<machines::ReachableBy>,
-        listening: Vec<std::net::SocketAddr>,
-    },
+    Reachability(machines::Reachability),
 }
 
 impl Sourced for ScheduleList {

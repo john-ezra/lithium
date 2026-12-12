@@ -3,7 +3,7 @@
 //! under their tickets, and each snapshot replaces what an earlier connection said.
 
 use super::streams::Reading;
-use super::{Daemons, Gone, MachinesListed, Notice, Reachability, WriterOffer};
+use super::{Daemons, Gone, Notice, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
 use lithium_protocol::{Account, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request};
 
@@ -56,15 +56,17 @@ impl Daemons {
                 self.offered_mut(machine, |offered| (offered.default_mode, offered.last_agent) = (mode, agent));
             }
             WorkspaceUpdate::Commands { agent, folder, commands } => {
-                self.listed_commands(FolderAt { machine, folder }, agent, commands);
+                self.commands.listed(FolderAt { machine, folder }, agent, commands);
             }
             WorkspaceUpdate::Listed { thread } => self.list.change(|list| list.list(machine, &thread)),
-            WorkspaceUpdate::Unlisted { thread } => self.unlist(machine, thread),
+            WorkspaceUpdate::Unlisted { thread } => self.list.change(|list| list.unlist(machine, thread)),
             WorkspaceUpdate::ProjectListed { project } => {
-                self.list_project(machine, &project);
+                self.list.change(|list| list.list_project(machine, &project));
                 self.ask_repositories(machine);
             }
-            WorkspaceUpdate::ProjectUnlisted { project } => self.unlist_project(machine, project),
+            WorkspaceUpdate::ProjectUnlisted { project } => {
+                self.list.change(|list| list.unlist_project(machine, project))
+            }
         }
     }
 
@@ -104,16 +106,16 @@ impl Daemons {
             offered.accounts = accounts;
             (offered.default_mode, offered.last_agent) = (default_mode, last_agent);
             offered.writer = Some(WriterOffer { writer, writers });
+            offered.scratch = scratch;
         });
         self.ask_repositories(machine);
-        self.offered_mut(machine, |offered| offered.scratch = scratch);
         self.list.change(|list| list.not_loaded(machine, &not_loaded));
     }
 
     fn group_changed(&mut self, update: GroupUpdate) {
         match update {
-            GroupUpdate::Machines { members, dialed_at, codes } => {
-                let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(&members));
+            GroupUpdate::Machines(listed) => {
+                let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(&listed.members));
                 let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
                 // A link that gave up is tried again each time the group is listed.
                 let refused = self.machines.all().into_iter().filter(|machine| {
@@ -127,12 +129,12 @@ impl Daemons {
                 }
                 self.told.extend(gone.iter().map(|gone| Notice::Went(gone.machine)));
                 self.went.extend(gone);
-                self.machines_listed = Some(MachinesListed { members, dialed_at, codes });
+                self.machines_listed = Some(listed);
                 self.group_told.0.bump();
             }
-            GroupUpdate::Reachability { kind, by, listening } => {
-                self.machines.here_is(kind);
-                self.reachability = Some(Reachability { kind, by, listening });
+            GroupUpdate::Reachability(reachability) => {
+                self.machines.here_is(reachability.kind);
+                self.reachability = Some(reachability);
                 self.group_told.1.bump();
             }
         }

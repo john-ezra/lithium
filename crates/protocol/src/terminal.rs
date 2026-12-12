@@ -59,6 +59,10 @@ impl Bytes {
     pub fn base64(&self) -> String {
         encode(&self.0)
     }
+
+    pub fn from_base64(text: &str) -> Option<Self> {
+        decode(text).map(Self)
+    }
 }
 
 impl From<&[u8]> for Bytes {

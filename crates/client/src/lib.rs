@@ -6,7 +6,6 @@
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, a waker that
 //! tells the app something was heard, and commands in.
 
-mod catch_up;
 pub mod change;
 mod command_lists;
 pub mod commands;
