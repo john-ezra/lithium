@@ -1722,8 +1722,13 @@ impl Screen {
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
                 Ask::DiscardDraft => {
-                    if self.new_shown().is_some() {
+                    if let Some(new) = self.new_shown() {
                         self.empty_box(app);
+                        if new.handoff.is_some() {
+                            self.daemons.open_new_thread(NewThread::named(None, new.folder.clone()));
+                            self.leave_checkout(app);
+                            self.ask_head();
+                        }
                         self.explicit_draft = false;
                         self.page.notes.clear();
                         self.marks.page(app);
@@ -2326,7 +2331,7 @@ impl Screen {
         }
         if let Some(new) = self.new_shown() {
             let input = self.daemons.replace_new_draft(Arc::default());
-            if !new.folder.is_empty() && (!input.is_empty() || self.explicit_draft) {
+            if !new.folder.is_empty() && (!input.is_empty() || (self.explicit_draft && new.handoff.is_none())) {
                 self.list.park(Parked { machine: self.on, new, input });
             }
         }
@@ -2697,7 +2702,7 @@ impl Screen {
             return;
         }
         if self.on == machine
-            && self.new_shown().is_some_and(|new| new.folder == folder)
+            && self.new_shown().is_some_and(|new| new.handoff.is_none() && new.folder == folder)
             && self.daemons.unsent().draft(DraftOf::New).is_empty()
         {
             self.explicit_draft = true;
