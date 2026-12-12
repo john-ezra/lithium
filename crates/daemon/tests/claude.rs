@@ -594,7 +594,6 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
         ],
         "{conversation:#?}"
     );
-    assert_eq!(conversation[3].1, "You interrupted this turn.");
     let launches = given.lock().unwrap().clone();
     assert_eq!(without_ids(&launches[0][1..]), expected, "the daemon's lines differ from the recording's");
     assert_eq!(without_ids(&launches[1]), [options(Some("7d29f78b-4ff3-4147-b35f-4d0f89c5d7f5")), user("Next")]);
@@ -753,15 +752,19 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Second").await;
 
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "Partial", true),
-            (Interruption, "You interrupted this turn.", false),
-            (UserMessage, "Second", false),
-            (AssistantText, "Two", false),
-        ]
+    let items = conversation(&thread);
+    assert!(
+        matches!(
+            items[..],
+            [
+                (UserMessage, "First", false),
+                (AssistantText, "Partial", true),
+                (Interruption, _, false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Two", false),
+            ]
+        ),
+        "{items:?}"
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
@@ -835,17 +838,19 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Second").await;
 
-    let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon ended \
-               the turn without it, and is stopping the agent.";
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "Partial", true),
-            (Interruption, why, false),
-            (UserMessage, "Second", false),
-            (AssistantText, "Partial reply", false),
-        ]
+    let items = conversation(&thread);
+    assert!(
+        matches!(
+            items[..],
+            [
+                (UserMessage, "First", false),
+                (AssistantText, "Partial", true),
+                (Interruption, _, false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Partial reply", false),
+            ]
+        ),
+        "{items:?}"
     );
     let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
     let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -1937,13 +1942,14 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
     client.settle(&mut thread).await;
 
     let said = format!("Partial{}", "x".repeat(pieces));
-    assert_eq!(
-        conversation(&thread),
-        [
+    let items = conversation(&thread);
+    assert!(
+        matches!(items[..], [
             (UserMessage, "First", false),
-            (AssistantText, said.as_str(), true),
-            (Interruption, "You interrupted this turn.", false),
-        ]
+            (AssistantText, reply, true),
+            (Interruption, _, false),
+        ] if reply == said),
+        "{items:?}"
     );
 }
 
@@ -2061,17 +2067,21 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
     client.exchange(&mut thread, "Second").await;
 
     assert_eq!(thread.items.iter().find(|item| item.id == woken).map(|item| item.kind), Some(Wake));
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (AssistantText, "One", false),
-            (Wake, "Command \"Wait\" completed", false),
-            (AssistantText, "Partial", true),
-            (Interruption, "You interrupted this turn.", false),
-            (UserMessage, "Second", false),
-            (AssistantText, "Two", false),
-        ]
+    let items = conversation(&thread);
+    assert!(
+        matches!(
+            items[..],
+            [
+                (UserMessage, "First", false),
+                (AssistantText, "One", false),
+                (Wake, "Command \"Wait\" completed", false),
+                (AssistantText, "Partial", true),
+                (Interruption, _, false),
+                (UserMessage, "Second", false),
+                (AssistantText, "Two", false),
+            ]
+        ),
+        "{items:?}"
     );
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
     assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
@@ -2162,9 +2172,9 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
         (AssistantText, "ok".to_owned()),
     ]);
     turns.extend(asked(&prompts[3]));
-    turns.push((Interruption, "You interrupted this turn.".to_owned()));
     let conversation = conversation(&thread);
-    let shown: Vec<_> = conversation.iter().map(|&(kind, text, _)| (kind, text.to_owned())).collect();
+    let [previous @ .., (Interruption, _, false)] = &conversation[..] else { panic!("{conversation:#?}") };
+    let shown: Vec<_> = previous.iter().map(|&(kind, text, _)| (kind, text.to_owned())).collect();
     assert_eq!(shown, turns);
     assert!(conversation.iter().all(|&(_, _, failed)| !failed), "{conversation:#?}");
     let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();

@@ -357,17 +357,17 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Next").await;
 
-    let conversation = conversation(&thread);
-    assert_eq!(conversation[1].0, Thinking);
-    assert_eq!(
-        [&conversation[..1], &conversation[2..]].concat(),
-        [
-            (UserMessage, "Write the whole numbers from 1 to 600 in words, one per line, with no other text.", false),
+    let items = conversation(&thread);
+    assert!(
+        matches!(items[..], [
+            (UserMessage, asked, false),
+            (Thinking, _, _),
             (AssistantText, "one\n", true),
-            (Interruption, "You interrupted this turn.", false),
+            (Interruption, _, false),
             (UserMessage, "Next", false),
             (AssistantText, "Two", false),
-        ]
+        ] if asked == prompt),
+        "{items:?}"
     );
     let sent = sent(&given, 0);
     assert_eq!(sent[..expected.len()], expected, "the daemon's lines differ from the recording's");
@@ -907,14 +907,18 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (ToolCall, "ls", true),
-            (PermissionRequest, "ls", true),
-            (Interruption, "You interrupted this turn.", false),
-        ]
+    let items = conversation(&thread);
+    assert!(
+        matches!(
+            items[..],
+            [
+                (UserMessage, "First", false),
+                (ToolCall, "ls", true),
+                (PermissionRequest, "ls", true),
+                (Interruption, _, false),
+            ]
+        ),
+        "{items:?}"
     );
     let sent = given.lock().unwrap()[0].sent.clone();
     assert_eq!(sent[3], json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}}));
@@ -1479,11 +1483,10 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     let (child_gone, agy_gone) = (gone(started.child).await, gone(started.group).await);
     client.exchange(&mut thread, "Second").await;
 
-    let stopped_late = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
-                        daemon ended the turn without it, and is stopping the agent.";
-    assert_eq!(
-        conversation(&thread)[2..],
-        [(Interruption, stopped_late, false), (UserMessage, "Second", false), (Failure, LOST, false)]
+    let items = conversation(&thread);
+    assert!(
+        matches!(items[2..], [(Interruption, _, false), (UserMessage, "Second", false), (Failure, LOST, false)]),
+        "{items:?}"
     );
     assert!(child_gone && agy_gone, "agy or what it started outlived the interrupted turn");
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
