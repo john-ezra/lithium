@@ -150,7 +150,6 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page and the list |
 | Stop thread | `thread.stop` | Ctrl+Alt+X | The page |
-| Put back what was kept | `composer.restoreKept` | Alt+R | The page and the list |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
 | Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |

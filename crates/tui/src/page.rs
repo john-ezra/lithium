@@ -265,7 +265,7 @@ impl PageFacts {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 5] = [Command::Project, Command::Kept, Command::Model, Command::Effort, Command::Mode];
+const NAMED: [Command; 4] = [Command::Project, Command::Model, Command::Effort, Command::Mode];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -338,7 +338,7 @@ impl Context for Around<'_> {
 
 /// What the page last drew of what features change without a word: its own draft, the new thread's choices where it
 /// starts one and the branch its folder is moving to, the model chosen for the thread shown and whether it is
-/// rewinding, and how many messages are kept.
+/// rewinding.
 #[derive(Default, PartialEq)]
 struct Unmarked {
     draft: Arc<Draft>,
@@ -346,7 +346,6 @@ struct Unmarked {
     switching: Option<String>,
     selection: Option<Selection>,
     rewinding: bool,
-    kept: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -413,7 +412,6 @@ enum PrimaryAction {
 
 impl Page {
     /// `room` is the thread's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: &App,
         shown: PageContents,
@@ -421,7 +419,6 @@ impl Page {
         lane: Room,
         clicks: &Clicks,
         named: impl Fn() -> KeysLine,
-        home: Option<String>,
     ) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -455,7 +452,7 @@ impl Page {
             .child(&aside);
         let footer = composer::Row::new(app, clicks);
         footer.view.padding_edge(Edge::Top, FOOTER_ROWS - 1);
-        let message_box = MessageBox::new(app, message.clone(), &lane, clicks, [&subagent_bar, &footer.view], home);
+        let message_box = MessageBox::new(app, message.clone(), &lane, clicks, [&subagent_bar, &footer.view]);
         let composer =
             View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box.view);
         let strip = composer::Row::new(app, clicks);
@@ -628,7 +625,6 @@ impl Page {
             new,
             selection: model.shown().and_then(|_| model.selection()),
             rewinding: self.rewinding(model),
-            kept: unsent.kept_count(),
         }
     }
 
@@ -1029,11 +1025,8 @@ impl Page {
             None if !model.reachable() => Some("Catching up with the daemon; nothing is sent until then.".to_owned()),
             None => None,
         };
-        let key = || facts.key(Command::Kept);
-        let kept = self.message_box.kept_said(app, model.unsent(), key);
         let not_listed = facts.not_listed.iter().cloned();
-        let about: Vec<String> =
-            link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).chain(kept).collect();
+        let about: Vec<String> = link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect();
         (!about.is_empty()).then(|| about.join("\n"))
     }
 

@@ -397,7 +397,7 @@ pub enum Ask {
     },
     /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
     Tell(ThreadAt, String),
-    /// What is kept for a thread deleted, named by the message that started it, goes: its draft and its panes.
+    /// What is kept for a thread deleted, named by the message that started it, goes: its saved panes.
     Forget(SendId),
     /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
     /// there, and else the page shows the project's newest thread, or a new thread in it.
@@ -424,6 +424,7 @@ pub enum Ask {
     },
     /// A new thread's page, in the project of the page shown.
     NewHere,
+    DiscardDraft,
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),

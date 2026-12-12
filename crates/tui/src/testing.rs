@@ -5,7 +5,6 @@ use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
 use crate::theme::Look;
 use crate::waker::AppWaker;
-use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 /// Sent by a test where a link would tell the app its connection is back.
 pub(crate) use lithium_client::link::Reconnected;
@@ -212,17 +211,8 @@ pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<R
 }
 
 pub(crate) fn starting(width: u16, height: u16, start: StartPage) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    starting_with(width, height, start, Drafts::none())
-}
-
-pub(crate) fn starting_with(
-    width: u16,
-    height: u16,
-    start: StartPage,
-    drafts: Drafts,
-) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let sent = Rc::new(RefCell::new(Vec::new()));
-    let app = built(width, height, start, drafts, Machines::here_only(), Machine::HERE, {
+    let app = built(width, height, start, Machines::here_only(), Machine::HERE, {
         let sent = sent.clone();
         move |_, message| sent.borrow_mut().push(message)
     });
@@ -251,7 +241,7 @@ pub(crate) fn among_linked(
 ) -> (TestApp, Machines, SentTo) {
     let machines = Machines::new(paired);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
+    let app = built(width, height, start, machines.clone(), on(&machines), {
         let sent = sent.clone();
         move |machine, message| sent.borrow_mut().push((machine, message))
     });
@@ -336,7 +326,6 @@ fn built(
     width: u16,
     height: u16,
     start: StartPage,
-    drafts: Drafts,
     machines: Machines,
     on: Machine,
     sent: impl FnMut(Machine, ClientMessage) + 'static,
@@ -358,7 +347,6 @@ fn built(
         start,
         home,
         machines,
-        drafts,
         notifications,
         crate::visibility::StoredVisibility::kept_nowhere(),
         Look::kept_nowhere(),

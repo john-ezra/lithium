@@ -1,10 +1,6 @@
-//! What the user typed that no daemon has taken: the draft of every box, on screen or not, the messages kept from
-//! threads no page can come back to, the new thread's choices, and its start, which holds its first message until the
-//! thread is made. An app's box tells [`Unsent::type_in`] of each change and reads a draft as its box comes on screen;
-//! whatever else changes a draft is done here, and the app puts the draft back in its box.
+//! Input belongs to its thread for the life of this client. A pending start holds its first message until the daemon answers.
 
 use crate::comments::{self, Comment, MessageContext, ThreadReference};
-use crate::drafts::{Drafts, SavedDraft};
 use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
 use lithium_protocol::request;
@@ -92,25 +88,6 @@ pub enum EditEnd {
     SentNow,
 }
 
-/// Oldest first, until the user takes each back into a box.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct KeptMessage {
-    pub text: String,
-    pub files: Vec<Upload>,
-    pub contexts: Vec<MessageContext>,
-    pub whose: Whose,
-}
-
-/// What a kept message was typed for, for the app to name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Whose {
-    /// A thread the daemon no longer has, for `why`, in words for the user. `on` names its machine where it is not
-    /// this one.
-    Gone { at: ThreadAt, on: Option<String>, title: String, folder: String, agent: String, why: String },
-    /// A new thread left before it started.
-    Unstarted { machine: Machine, on: Option<String>, folder: String, agent: Option<String> },
-}
-
 /// What a new thread starts with, as the user sent its first message.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StartChoice {
@@ -149,69 +126,35 @@ impl Start {
     }
 }
 
-struct Held {
-    draft: Arc<Draft>,
-    /// The start that made the thread, which names its draft's file.
-    saved_as: Option<SendId>,
-}
-
+#[derive(Default)]
 pub struct Unsent {
-    drafts: HashMap<ThreadAt, Held>,
+    drafts: HashMap<ThreadAt, Arc<Draft>>,
     new: Arc<Draft>,
     new_thread: Arc<NewThread>,
-    kept: Vec<KeptMessage>,
     pub(crate) starting: Option<Start>,
-    saved: Drafts,
 }
 
 impl Unsent {
-    pub(crate) fn new(saved: Drafts) -> Self {
-        let (new, new_thread) = (Arc::default(), Arc::default());
-        Self { drafts: HashMap::new(), new, new_thread, kept: Vec::new(), starting: None, saved }
-    }
-
     /// The draft as it stands, which no later change alters; empty for a thread no copy is held of. A change made
     /// while one is still held copies the draft, so one is read and let go rather than kept.
     pub fn draft(&self, of: DraftOf) -> Arc<Draft> {
         match of {
-            DraftOf::Thread(id) => self.drafts.get(&id).map(|held| held.draft.clone()).unwrap_or_default(),
+            DraftOf::Thread(id) => self.drafts.get(&id).cloned().unwrap_or_default(),
             DraftOf::New => self.new.clone(),
         }
     }
 
     /// Whether anything is typed or kept for the thread.
     pub fn holds(&self, id: ThreadAt) -> bool {
-        self.drafts.get(&id).is_some_and(|held| !held.draft.is_empty())
-    }
-
-    pub(crate) fn read(&mut self, id: ThreadAt, saved_as: Option<SendId>) {
-        if self.drafts.contains_key(&id) {
-            return;
-        }
-        let draft = match saved_as {
-            Some(saved_as) => {
-                let SavedDraft { text, comments } = self.saved.read(saved_as);
-                let contexts = comments.into_iter().map(MessageContext::Comment).collect();
-                Draft { text, contexts, ..Draft::default() }
-            }
-            None => Draft::default(),
-        };
-        self.drafts.insert(id, Held { draft: Arc::new(draft), saved_as });
+        self.drafts.get(&id).is_some_and(|held| !held.is_empty())
     }
 
     fn change<T>(&mut self, of: DraftOf, change: impl FnOnce(&mut Draft) -> T) -> T {
-        match of {
-            DraftOf::Thread(id) => {
-                let held = self.drafts.entry(id).or_insert_with(|| Held { draft: Arc::default(), saved_as: None });
-                let changed = change(Arc::make_mut(&mut held.draft));
-                if let Some(saved_as) = held.saved_as {
-                    // What the box held before an edit of a waiting message is the draft, rather than the edit.
-                    self.saved.keep(saved_as, &held.draft.text, &comments::of(&held.draft.contexts));
-                }
-                changed
-            }
-            DraftOf::New => change(Arc::make_mut(&mut self.new)),
-        }
+        let draft = match of {
+            DraftOf::Thread(id) => self.drafts.entry(id).or_default(),
+            DraftOf::New => &mut self.new,
+        };
+        change(Arc::make_mut(draft))
     }
 
     /// Of each change to the text of a box on screen.
@@ -228,7 +171,7 @@ impl Unsent {
 
     fn drafts_shown(&self, of: DraftOf) -> Option<String> {
         match of {
-            DraftOf::Thread(id) => self.drafts.get(&id).map(|held| held.draft.shown()),
+            DraftOf::Thread(id) => self.drafts.get(&id).map(|held| held.shown()),
             DraftOf::New => Some(self.new.shown()),
         }
     }
@@ -294,12 +237,11 @@ impl Unsent {
     }
 
     pub(crate) fn edit(&self, id: ThreadAt) -> Option<&Edit> {
-        self.drafts.get(&id)?.draft.edit.as_ref()
+        self.drafts.get(&id)?.edit.as_ref()
     }
 
-    /// What was typed for a thread the daemon no longer has, which no page can come back to.
-    pub(crate) fn remove(&mut self, id: ThreadAt) -> Draft {
-        self.drafts.remove(&id).map(|held| Arc::unwrap_or_clone(held.draft)).unwrap_or_default()
+    pub(crate) fn remove(&mut self, id: ThreadAt) {
+        self.drafts.remove(&id);
     }
 
     /// The choices as they stand, which no later change alters.
@@ -357,46 +299,8 @@ impl Unsent {
         }
     }
 
-    /// A new thread's page is left before the thread started, and what was typed on it is kept.
-    pub(crate) fn leave_new(&mut self, machine: Machine, on: Option<String>, agent: Option<String>) {
-        let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
-        if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
-            let whose = Whose::Unstarted { machine, on, folder: self.new_thread.folder.clone(), agent };
-            self.keep(KeptMessage { text, files, contexts, whose });
-        }
-    }
-
-    pub(crate) fn keep(&mut self, kept: KeptMessage) {
-        self.kept.push(kept);
-    }
-
-    pub fn kept_count(&self) -> usize {
-        self.kept.len()
-    }
-
-    /// Of the oldest kept.
-    pub fn next_kept(&self) -> Option<Whose> {
-        self.kept.first().map(|kept| kept.whose.clone())
-    }
-
-    /// The oldest kept goes into the box, saying whose it was.
-    pub(crate) fn take_kept(&mut self, into: DraftOf) -> Option<Whose> {
-        if self.kept.is_empty() {
-            return None;
-        }
-        let KeptMessage { text, files, contexts, whose } = self.kept.remove(0);
-        self.put(into, vec![text], files, contexts);
-        Some(whose)
-    }
-
-    /// Of a thread deleted.
-    pub(crate) fn forget(&mut self, saved_as: SendId) {
-        self.saved.forget(saved_as);
-    }
-
-    /// What waits to be written to disk is written now.
-    pub fn flush(&self) {
-        self.saved.flush();
+    pub(crate) fn replace_new(&mut self, draft: Arc<Draft>) -> Arc<Draft> {
+        std::mem::replace(&mut self.new, draft)
     }
 
     pub(crate) fn forget_machine(&mut self, machine: Machine) {

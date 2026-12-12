@@ -28,11 +28,13 @@ use lithium_client::family::Family;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
+use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::{ListCopy, ThreadList};
+use lithium_client::unsent::Draft;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -46,6 +48,7 @@ use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ListChoice {
+    Draft(DraftId),
     Open(ThreadAt),
     LeftArchive,
     /// The command runs as every feature's does, through the shell: the list's own, or another's its key ran.
@@ -54,6 +57,7 @@ pub enum ListChoice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
+    Draft(DraftId),
     Project(GroupKey),
     Thread(ThreadAt),
     Settled,
@@ -114,6 +118,15 @@ struct ThreadActionsMenu {
     on: Command,
 }
 
+pub struct Parked {
+    pub machine: Machine,
+    pub new: Arc<NewThread>,
+    pub input: Arc<Draft>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftId(u64);
+
 pub struct List {
     pub view: View,
     room: Room,
@@ -167,6 +180,9 @@ pub struct List {
     settled_open: bool,
     here: Option<ThreadAt>,
     drafting: Option<ProjectAt>,
+    show_draft: bool,
+    current: DraftId,
+    parked: Vec<(DraftId, Parked)>,
     page: Page,
     covered: bool,
     /// Seconds since the Unix epoch, by the machine's clock.
@@ -201,7 +217,7 @@ struct Deletion {
     /// As when the deletion was confirmed, since the daemon may unlist the thread before it answers.
     title: String,
     remove_worktree: bool,
-    /// Names the thread's draft; kept since the daemon may unlist the thread first.
+    /// Names the thread's saved panes; kept since the daemon may unlist the thread first.
     started_by: Option<SendId>,
 }
 
@@ -250,6 +266,7 @@ struct Confirmation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
+    Draft(DraftId),
     Thread(ThreadAt),
     Project(ProjectAt),
 }
@@ -313,6 +330,7 @@ pub const HOME_KEYS: &[Hint] = &[Hint::own("ctrl+y", "choose"), Hint::own("any o
 const ADD_FROM: &str = "~/";
 
 enum Row<'a> {
+    Draft(DraftId),
     Project(Group<'a>),
     Thread { machine: Machine, thread: &'a ThreadSummary, among: bool, project: Option<&'a str> },
     Settled { count: usize, open: bool },
@@ -321,6 +339,7 @@ enum Row<'a> {
 impl Row<'_> {
     fn spot(&self) -> Spot {
         match self {
+            Row::Draft(id) => Spot::Draft(*id),
             Row::Project(group) => Spot::Project(group.key),
             Row::Thread { machine, thread, .. } => Spot::Thread(ThreadAt::new(*machine, thread.id)),
             Row::Settled { .. } => Spot::Settled,
@@ -514,6 +533,7 @@ pub struct PickableProject {
 }
 
 pub struct PageContext<'a> {
+    pub draft: bool,
     pub machine: Machine,
     pub thread: Option<ThreadAt>,
     pub folder: &'a str,
@@ -644,6 +664,9 @@ impl List {
             settled_open: false,
             here: None,
             drafting: None,
+            show_draft: false,
+            current: DraftId(0),
+            parked: Vec::new(),
             page: Page { machine: Machine::HERE, project: None, folder: String::new() },
             covered: false,
             now: Box::new(now),
@@ -661,6 +684,26 @@ impl List {
         };
         list.set_column(false);
         list
+    }
+
+    pub fn park(&mut self, draft: Parked) {
+        self.parked.push((self.current, draft));
+        self.current.0 += 1;
+    }
+
+    pub fn take_draft(&mut self, id: DraftId) -> Option<Parked> {
+        let at = self.parked.iter().position(|(key, _)| *key == id)?;
+        Some(self.parked.remove(at).1)
+    }
+
+    pub fn empty_in(&self, machine: Machine, folder: &str) -> Option<DraftId> {
+        self.parked.iter().find_map(|(id, draft)| {
+            (draft.machine == machine && draft.new.folder == folder && draft.input.is_empty()).then_some(*id)
+        })
+    }
+
+    fn draft(&self, id: DraftId) -> Option<&Parked> {
+        self.parked.iter().find(|(key, _)| *key == id).map(|(_, draft)| draft)
     }
 
     pub fn set_column(&mut self, column: bool) {
@@ -709,9 +752,11 @@ impl List {
 
     /// Once the library has forgotten the machine.
     pub fn forget(&mut self, app: &App, machine: Machine, shown: Option<ThreadAt>) {
+        self.parked.retain(|(_, draft)| draft.machine != machine);
         self.deleting.retain(|at, _| at.machine != machine);
         self.down.remove(&machine);
         let of_it = |target: Target| match target {
+            Target::Draft(_) => true,
             Target::Thread(at) => at.machine == machine,
             Target::Project(at) => at.machine == machine,
         };
@@ -802,7 +847,7 @@ impl List {
             Some(Spot::Thread(at)) => {
                 list.threads.get(&at).map_or(Chosen::Nothing, |thread| Chosen::Thread(at, thread.place))
             }
-            Some(Spot::Project(_) | Spot::Settled) | None => Chosen::Nothing,
+            Some(Spot::Project(_) | Spot::Draft(_) | Spot::Settled) | None => Chosen::Nothing,
         }
     }
 
@@ -1145,10 +1190,11 @@ impl List {
         self.choose_for(here.thread);
     }
 
-    fn take_here(&mut self, here: &PageContext) {
+    pub fn take_here(&mut self, here: &PageContext) {
         self.here = here.thread;
         let list = self.copy.read();
         let drafting = here.thread.is_none().then(|| list.project_in(here.machine, here.folder)).flatten();
+        self.show_draft = here.draft;
         self.drafting = drafting.map(|project| ProjectAt::new(here.machine, project.id));
         self.page = Page { machine: here.machine, project: here.project, folder: here.folder.to_owned() };
     }
@@ -1334,8 +1380,16 @@ impl List {
         self.rows(&self.copy.read()).iter().map(Row::spot).collect()
     }
 
-    pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
-        self.thread_rows(here).get(usize::from(row).checked_sub(1)?).copied()
+    pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ListChoice> {
+        let list = self.copy.read();
+        let rows = rows(self, &list, &self.family(), false, self.row_shown(here), self.settled_open);
+        rows.iter()
+            .filter_map(|row| match row.spot() {
+                Spot::Thread(id) => Some(ListChoice::Open(id)),
+                Spot::Draft(id) => Some(ListChoice::Draft(id)),
+                _ => None,
+            })
+            .nth(usize::from(row).checked_sub(1)?)
     }
 
     /// Whether [`List::nth_thread`] finds one, counted as [`rows`] lists them without listing them, since it is asked
@@ -1348,7 +1402,12 @@ impl List {
             let shelved_away = place.settled.is_some() && !self.settled_open && Some(**at) != here;
             family.parent(**at).is_none() && place.archived.is_none() && in_project && !shelved_away
         };
-        usize::from(row).checked_sub(1).is_some_and(|nth| list.threads.iter().filter(listed).nth(nth).is_some())
+        let parked =
+            self.parked.iter().filter(|(_, draft)| list.project_in(draft.machine, &draft.new.folder).is_some());
+        let drafts = parked.count() + usize::from(self.show_draft && self.drafting.is_some());
+        usize::from(row)
+            .checked_sub(1)
+            .is_some_and(|nth| nth < drafts || list.threads.iter().filter(listed).nth(nth - drafts).is_some())
     }
 
     /// The thread the list takes the page to show, as it last saw the page.
@@ -1483,6 +1542,7 @@ impl List {
         }
         if key.matches("enter") && !self.archive {
             return match self.chosen(app) {
+                Some(Spot::Draft(id)) => Some(ListChoice::Draft(id)),
                 Some(Spot::Thread(id)) => Some(ListChoice::Open(id)),
                 Some(Spot::Project(_)) => Some(ListChoice::Run(Command::NewThread)),
                 Some(Spot::Settled) => {
@@ -1572,7 +1632,11 @@ impl List {
         let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
         match command {
             Command::NewThread => {
-                shown && (thread.is_some() || project || (chosen.is_none() && !self.page.folder.is_empty()))
+                shown
+                    && (thread.is_some()
+                        || project
+                        || matches!(chosen, Some(Spot::Draft(_)))
+                        || (chosen.is_none() && !self.page.folder.is_empty()))
             }
             Command::Rename => shown && (thread.is_some() || project),
             Command::Retitle => shown && thread.is_some(),
@@ -1587,7 +1651,7 @@ impl List {
                     |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
                 shown && self.chosen_thread(app, &list).is_some_and(moves)
             }
-            Command::Delete => thread.is_some() || (shown && project),
+            Command::Delete => thread.is_some() || (shown && (project || matches!(chosen, Some(Spot::Draft(_))))),
             Command::ThreadActions => thread.is_some(),
             Command::AddProject => shown,
             _ => false,
@@ -1641,6 +1705,7 @@ impl List {
         };
         let confirmation = Confirmation { target, offer, showing: None };
         let pending = match target {
+            Target::Draft(_) => false,
             Target::Thread(id) => self.deleting.contains_key(&id),
             Target::Project(id) => cx.model().removing(id),
         };
@@ -1854,6 +1919,10 @@ impl List {
         };
         if armed {
             return match confirmation.target {
+                Target::Draft(id) if id == self.current => cx.queue(Ask::DiscardDraft),
+                Target::Draft(id) => {
+                    self.take_draft(id);
+                }
                 Target::Thread(thread) => self.ask_deletion(thread, remove_worktree, cx),
                 Target::Project(project) => self.ask_removal(app, project, cx),
             };
@@ -1927,6 +1996,16 @@ impl List {
     /// None where too little of what it names fits to tell it by.
     fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<ConfirmQuestion> {
         match confirming.target {
+            Target::Draft(id) => {
+                let inside = self.asked_inside();
+                let title = self.draft(id).map_or("", |draft| draft.input.text.as_str());
+                let question = question(app, "Delete draft “", title, "”?", inside)
+                    .unwrap_or_else(|| wrapped(app, "Delete this draft?", inside));
+                Some(ConfirmQuestion {
+                    question,
+                    says: colored(app, "Its unsent input will be lost.", inside, app.theme().muted),
+                })
+            }
             Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
             Target::Project(project) => self.removal(app, project, self.asked_inside()),
         }
@@ -2093,7 +2172,7 @@ impl List {
             }
             return;
         }
-        let open = open.map(Spot::Thread);
+        let open = open.map(Spot::Thread).or_else(|| self.drafting.map(|_| Spot::Draft(self.current)));
         let mut lines: Vec<Option<&Row>> = Vec::new();
         for row in &rows {
             if self.column && matches!(row, Row::Project(..) | Row::Settled { .. }) && !lines.is_empty() {
@@ -2105,7 +2184,7 @@ impl List {
         let at = lines.iter().position(|line| line.is_some_and(|row| Some(row.spot()) == kept) && kept.is_some());
         let kept = kept.zip(at).map(|(kept, at)| {
             let from = match (at.checked_sub(1).and_then(|above| lines[above]), lines[at]) {
-                (Some(Row::Project(..)), Some(Row::Thread { .. })) => at - 1,
+                (Some(Row::Project(..)), Some(Row::Thread { .. } | Row::Draft(_))) => at - 1,
                 _ => at,
             };
             (kept, from..at + 1)
@@ -2138,6 +2217,15 @@ impl List {
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             view.add(&mark);
             match row {
+                Row::Draft(id) => {
+                    let input = self.draft(*id).map_or_else(|| model.draft(), |draft| draft.input.clone());
+                    let title = one_line(app, &input.text);
+                    let title = if title.is_empty() { "New thread" } else { &title };
+                    let (state, width) = if narrow { ("✎", MARK_COLUMNS) } else { ("draft", STATE_COLUMNS) };
+                    let title = cut_end(app, title, across.saturating_sub(width));
+                    view.add(&Text::new(app, state).width(width as u16).fg(theme.muted).wrap(WrapMode::None));
+                    view.add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
+                }
                 Row::Project(group) => {
                     let removing = group.members().any(|(at, _)| model.removing(at));
                     let removing = if removing { "  removing" } else { "" };
@@ -2310,10 +2398,10 @@ impl List {
     }
 
     fn end_unaskable(&mut self, app: &App) {
-        let machine = self.confirming.as_ref().map(|confirming| confirming.target.machine());
+        let machine = self.confirming.as_ref().and_then(|confirming| confirming.target.machine());
         let down = machine.is_some_and(|machine| self.down.contains_key(&machine));
         let list = self.copy.read();
-        let listed = machine.is_some_and(|machine| list.listed.contains(&machine));
+        let listed = machine.is_none_or(|machine| list.listed.contains(&machine));
         let ended = match &self.confirming {
             Some(confirming) if down => Some(format!("{}, as the daemon could not be reached.", confirming.not_done())),
             Some(confirming) if !listed => {
@@ -2400,7 +2488,9 @@ impl List {
                 let on = self.project_named(app, *id).map(|(_, on)| on.trim().to_owned()).filter(|on| !on.is_empty());
                 ("Rename project", on, RENAME_KEYS.to_vec())
             }
-            Some(ListPrompt::Name(Target::Thread(_))) => ("Rename thread", None, RENAME_KEYS.to_vec()),
+            Some(ListPrompt::Name(Target::Thread(_) | Target::Draft(_))) => {
+                ("Rename thread", None, RENAME_KEYS.to_vec())
+            }
             Some(ListPrompt::Actions(_)) | None => return,
         };
         let aside = aside.map(|aside| cut_end(app, &aside, inside.saturating_sub(columns(app, heading) + 1)));
@@ -2515,10 +2605,11 @@ impl List {
 }
 
 impl Target {
-    fn machine(&self) -> Machine {
+    fn machine(&self) -> Option<Machine> {
         match self {
-            Target::Thread(at) => at.machine,
-            Target::Project(at) => at.machine,
+            Target::Draft(_) => None,
+            Target::Thread(at) => Some(at.machine),
+            Target::Project(at) => Some(at.machine),
         }
     }
 }
@@ -2534,6 +2625,7 @@ impl Confirmation {
 
     fn keys(&self) -> &'static [Hint] {
         match (&self.target, &self.offer) {
+            (Target::Draft(_), _) => CONFIRM_KEYS,
             (Target::Project(_), _) => REMOVE_KEYS,
             (Target::Thread(_), Offer::Worktree(_)) => WORKTREE_KEYS,
             (Target::Thread(_), Offer::Asking | Offer::Nothing) => CONFIRM_KEYS,
@@ -2680,10 +2772,24 @@ fn rows<'a>(
             }
         }
         let drafted = group.members().any(|(at, _)| Some(at) == drafting);
-        if active.is_empty() && !drafted && !view.every_project {
+        let mut parked = view
+            .parked
+            .iter()
+            .rev()
+            .filter(|(_, draft)| {
+                group.members().any(|(at, project)| at.machine == draft.machine && project.folder == draft.new.folder)
+            })
+            .map(|(id, _)| Row::Draft(*id))
+            .peekable();
+        if active.is_empty() && !drafted && parked.peek().is_none() && !view.every_project {
             continue;
         }
-        folders.push(Row::Project(group));
+        let at = folders.len();
+        if drafted && view.show_draft {
+            folders.push(Row::Draft(view.current));
+        }
+        folders.extend(parked);
+        folders.insert(at, Row::Project(group));
         // A thread's number says which is newer only among its own daemon's, so those of a daemon that gives no time
         // show together, last.
         active.sort_unstable_by_key(|(machine, thread)| {
@@ -2754,6 +2860,7 @@ impl List {
 
     fn rename(&mut self, target: Target, title: String, cx: &mut dyn Context) {
         match target {
+            Target::Draft(_) => (),
             Target::Thread(thread) => {
                 if self.copy.read().threads.get(&thread).is_some_and(|listed| listed.title != title) {
                     self.organize_one(thread, OrganizeAction::Rename(title), cx);
@@ -2903,6 +3010,11 @@ impl List {
     /// one asked for in a checkout to its project's home.
     fn starts_in(&self, chosen: Option<Spot>, on: Machine, avoided: &[Machine]) -> Option<(Machine, String)> {
         match chosen {
+            Some(Spot::Draft(id)) if id != self.current => {
+                let draft = self.draft(id)?;
+                Some((draft.machine, draft.new.folder.clone()))
+            }
+            Some(Spot::Draft(_)) => Some((self.page.machine, self.page.folder.clone())),
             Some(Spot::Thread(id)) => {
                 let list = self.copy.read();
                 let thread = list.threads.get(&id)?;
@@ -3012,6 +3124,7 @@ impl Feature for List {
                 let title = project.title.clone();
                 self.ask(ListPrompt::Name(Target::Project(id)), &title);
             }
+            (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
             (Command::Delete, Some(Spot::Project(key))) => {
                 let list = self.copy.read();
                 let Some(group) = self.group(&list, key) else { return };

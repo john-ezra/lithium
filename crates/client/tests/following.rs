@@ -1,7 +1,6 @@
 //! The copy the library holds of a thread, as its streams are heard with no app around it.
 
 use lithium_client::daemons::{Daemons, Notice, Shown, Ticket};
-use lithium_client::drafts::Drafts;
 use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Disconnected, Heard, Listener, Opened, Transport};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
@@ -75,7 +74,7 @@ fn told(daemons: &mut Daemons, inbox: &Inbox, id: ThreadAt, heard: Heard) -> Vec
 fn pinning() -> (Daemons, Inbox, ThreadAt, RequestId, Ticket, RequestId) {
     let sent = Rc::new(RefCell::new(Vec::new()));
     let inbox = Inbox::new(Arc::new(Asleep));
-    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), Drafts::none());
+    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only());
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let stream = RequestId(1);
     daemons.follow(id, Opened { thread: Thread::new(id.id, "test", "/work/project"), stream, number: 1 });
@@ -122,7 +121,7 @@ fn said(item: u64, text: &str) -> ThreadUpdate {
 fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
     let sent = Rc::new(RefCell::new(Vec::new()));
     let inbox = Inbox::new(Arc::new(Asleep));
-    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), Drafts::none());
+    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only());
     sent.borrow_mut().clear();
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let thread = Thread::new(id.id, "test", "/work/project");
@@ -152,7 +151,7 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
 fn a_reply_at_a_streams_first_count_waits_for_its_opening() {
     let sent = Rc::new(RefCell::new(Vec::new()));
     let inbox = Inbox::new(Arc::new(Asleep));
-    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only(), Drafts::none());
+    let mut daemons = Daemons::new(Box::new(Sent(sent.clone())), inbox.clone(), Machines::here_only());
     let workspace = sent.borrow().iter().find(|line| matches!(line.message, ClientMessage::Workspace(_))).unwrap().id;
     let added = daemons.add_project(Machine::HERE, "/work/project".to_owned()).unwrap();
     let asked = sent.borrow().last().unwrap().id;

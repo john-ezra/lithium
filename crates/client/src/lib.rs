@@ -1,6 +1,6 @@
 //! What every Lithium client must know of the daemons it reaches, apart from drawing: the link to each machine's daemon
 //! and bringing it back after a drop, which answer is to which request, and the one copy of what the daemons hold that
-//! the client follows, with each event folded in once, and the drafts typed for each thread, kept on the app's machine.
+//! the client follows, with each event folded in once, and the drafts typed for each thread, kept in memory.
 //! An app holds views and input; it sends through [`daemons::Daemons`] and reads from it.
 //!
 //! The public surface is kept to what a binding generator can carry to Swift and Kotlin: plain data out, a waker that
@@ -13,7 +13,6 @@ pub mod commands;
 pub mod comments;
 pub mod daemons;
 pub mod data;
-pub mod drafts;
 pub mod family;
 pub mod files;
 pub mod group;

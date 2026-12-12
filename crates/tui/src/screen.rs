@@ -25,7 +25,7 @@ use crate::keys::{self, Command, CommandPlace, Hint, KeyResolution, Keys, Placed
 use crate::keys_line::KeysLine;
 use crate::launcher::{Aside, Offer};
 use crate::links::{self, Target};
-use crate::list::{List, ListChoice, PageContext, SPIN_EVERY};
+use crate::list::{DraftId, List, ListChoice, PageContext, Parked, SPIN_EVERY};
 use crate::marks::{self, Marked, Marks};
 use crate::message_box::{MessageBox, SendMode};
 use crate::notify::{Notifications, WatchedThread};
@@ -50,11 +50,10 @@ use lithium_client::data::{
     BranchList, GitStanding, ItemId, ProjectId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
     ThreadSummary,
 };
-use lithium_client::drafts::Drafts;
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{DROPPED, Disconnected, Opened, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
-use lithium_client::new_thread::{Carried, NewThread};
+use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
@@ -114,7 +113,6 @@ pub fn build(
     start: StartPage,
     home: Option<String>,
     machines: Machines,
-    kept: Drafts,
     notifications: Notifications,
     visibility: visibility::StoredVisibility,
     mut look: Look,
@@ -137,7 +135,7 @@ pub fn build(
     let keys = Rc::new(RefCell::new(keys));
     #[cfg(test)]
     let heard_in_tests = inbox.clone();
-    let mut daemons = Daemons::new(transport, inbox, machines.clone(), kept);
+    let mut daemons = Daemons::new(transport, inbox, machines.clone());
     let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
@@ -178,12 +176,8 @@ pub fn build(
             PageContents::New(UnstartedThread::default())
         }
     };
-    let mut page = Page::new(app, shown, room, lane, &clicks, named, home.clone());
+    let mut page = Page::new(app, shown, room, lane, &clicks, named);
     page.keep_readable(interface.keeps_readable());
-    if let PageContents::Thread(conversation) = &*page.shown {
-        let at = ThreadAt::new(on, conversation.borrow().thread().id);
-        page.message_box.show(&daemons.unsent().draft(DraftOf::Thread(at)).shown());
-    }
     let details = Details::new(app, &beside, &clicks);
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
@@ -217,6 +211,7 @@ pub fn build(
             daemons,
             list,
             new_in: None,
+            explicit_draft: false,
             panes: Panes::default(),
             laid: frame::PaneLayout::default(),
             companions,
@@ -606,6 +601,8 @@ struct Screen {
     list: List,
     /// The project the new thread shown is in, which tells whether a project gone took it.
     new_in: Option<ProjectAt>,
+    /// A user-created thread appears even when empty. The initial blank page does not.
+    explicit_draft: bool,
     panes: Panes,
     laid: frame::PaneLayout,
     companions: Companions,
@@ -835,9 +832,6 @@ impl Screen {
         }
         self.touch(app);
         self.refused.visible(false);
-        if key.matches("ctrl+c") {
-            self.daemons.unsent().flush();
-        }
         for (layer, ahead) in self.stack().walk() {
             for ahead in ahead {
                 match self.command_key(app, key, |command| ahead.holds(keys::entry_of(command))) {
@@ -1379,9 +1373,8 @@ impl Screen {
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
             Command::Jump(row) => {
-                if let Some(thread) = self.list.nth_thread(row, self.jumps_from()) {
-                    self.open(app, thread);
-                }
+                let choice = self.list.nth_thread(row, self.jumps_from());
+                self.list_chose(app, choice);
             }
             Command::ThreadActionsCurrent => {
                 if let Some(thread) = self.shown_id() {
@@ -1738,6 +1731,14 @@ impl Screen {
                 Ask::ClearNotes => self.page.notes.clear(),
                 Ask::Rename { thread, title } => self.list_acts(app, |list, cx| list.rename_thread(thread, title, cx)),
                 Ask::NewHere => self.new_in_project(app),
+                Ask::DiscardDraft => {
+                    if self.new_shown().is_some() {
+                        self.empty_box(app);
+                        self.explicit_draft = false;
+                        self.page.notes.clear();
+                        self.marks.page(app);
+                    }
+                }
                 Ask::ShowWorktree(on) => self.page.choice.show(on, &self.page.message_box.message),
                 Ask::MoveNew { machine, folder } => self.move_new(app, machine, folder),
                 Ask::OpenPane(companion) => self.open_pane(app, companion),
@@ -2307,9 +2308,11 @@ impl Screen {
         if let Some(left) = left {
             self.page.message_box.park_notes(left, notes);
         }
-        // Nothing else keeps a new thread's page, so what was typed on it is kept.
-        if matches!(*self.page.shown, PageContents::New(_)) {
-            self.daemons.leave_new(self.on);
+        if let Some(new) = self.new_shown() {
+            let input = self.daemons.replace_new_draft(Arc::default());
+            if !new.folder.is_empty() && (!input.is_empty() || self.explicit_draft) {
+                self.list.park(Parked { machine: self.on, new, input });
+            }
         }
         self.replace_shown(app, leave, machine, shown);
         let text = match showing {
@@ -2462,11 +2465,12 @@ impl Screen {
     }
 
     fn draw_list(&mut self, app: &App) {
-        if !self.threads_show() {
-            return;
-        }
         let (folder, _, project) = self.here();
         let here = self.list_here(&folder, project);
+        if !self.threads_show() {
+            self.list.take_here(&here);
+            return;
+        }
         self.list.ready(app, &here);
         let named = if self.stack().place() == CommandPlace::List { self.list_names(app) } else { Vec::new() };
         let model = Model::new(
@@ -2608,12 +2612,39 @@ impl Screen {
         }
     }
 
+    fn open_draft(&mut self, app: &App, id: DraftId) {
+        let Some(leave) = self.page.shown.leave() else { return };
+        let Some(Parked { machine, new, input }) = self.list.take_draft(id) else {
+            return self.reveal(app);
+        };
+        self.leave_for(app, leave, machine, Showing::New(Box::new(Arc::unwrap_or_clone(new))));
+        self.daemons.replace_new_draft(input);
+        self.explicit_draft = true;
+        self.show_page_draft(app);
+        self.marks.page(app);
+    }
+
     fn new_with(&mut self, app: &App, machine: Machine, folder: String, text: Option<String>) {
-        let (_, agent, _) = self.here();
-        let new = self.new_from_here(machine, agent, folder);
-        if self.show_page(app, machine, Showing::New(Box::new(new)))
-            && let Some(text) = text
+        if self.starting() {
+            return;
+        }
+        if self.on == machine
+            && self.new_shown().is_some_and(|new| new.folder == folder)
+            && self.daemons.unsent().draft(DraftOf::New).is_empty()
         {
+            self.explicit_draft = true;
+            self.reveal(app);
+        } else if let Some(id) = self.list.empty_in(machine, &folder) {
+            self.open_draft(app, id);
+        } else {
+            let (_, agent, _) = self.here();
+            let new = self.new_from_here(machine, agent, folder);
+            if !self.show_page(app, machine, Showing::New(Box::new(new))) {
+                return;
+            }
+            self.explicit_draft = true;
+        }
+        if let Some(text) = text {
             self.daemons.type_into(DraftOf::New, text);
             self.show_page_draft(app);
             self.marks.page(app);
@@ -2716,11 +2747,7 @@ impl Screen {
                 self.stack().keys() == Layer::Column(Column::Threads),
                 self.stack().dialog() == Some(DialogKind::Machines),
             );
-            let (named, carried) = match self.new_shown() {
-                Some(new) => (new.named.clone(), new.carried.clone()),
-                None => (None, None),
-            };
-            if self.show_home(app, None, named, carried) {
+            if self.show_home(app, None) {
                 self.find_home(app);
                 if machines {
                     self.cover(app, DialogKind::Machines);
@@ -3480,6 +3507,7 @@ impl Screen {
                 PageContents::New(UnstartedThread::default())
             }
         };
+        self.explicit_draft = false;
         self.page.show(leave, shown);
         self.page.fit_lane();
         self.on = machine;
@@ -3657,7 +3685,8 @@ impl Screen {
     }
 
     fn list_here<'a>(&self, folder: &'a str, project: Option<ProjectAt>) -> PageContext<'a> {
-        PageContext { machine: self.on, thread: self.shown_id(), folder, project }
+        let draft = self.explicit_draft || !self.daemons.unsent().draft(DraftOf::New).is_empty();
+        PageContext { machine: self.on, thread: self.shown_id(), folder, project, draft }
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -3702,6 +3731,7 @@ impl Screen {
     fn list_chose(&mut self, app: &App, chosen: Option<ListChoice>) {
         match chosen {
             Some(ListChoice::Open(id)) => self.open(app, id),
+            Some(ListChoice::Draft(id)) => self.open_draft(app, id),
             Some(ListChoice::LeftArchive) => return self.back_to_settings(app),
             Some(ListChoice::Run(command)) => return self.run(app, command),
             None => {}
@@ -3769,6 +3799,7 @@ impl Screen {
         if then_new {
             let new = self.new_from_here(machine, Some(agent), folder);
             if self.show_page(app, machine, Showing::New(Box::new(new))) {
+                self.explicit_draft = true;
                 self.note("Started in background.".to_owned());
             }
             self.marks.page(app);
@@ -3840,29 +3871,28 @@ impl Screen {
     }
 
     fn project_gone(&mut self, app: &App, id: ProjectAt) {
-        let Some(new) = self.new_shown().filter(|_| self.new_in == Some(id)) else { return };
-        let (named, carried) = (new.named.clone(), new.carried.clone());
         let listed = self.stack().keys() == Layer::Column(Column::Threads);
-        if self.show_home(app, Some(id), named, carried) && listed {
+        if self.show_home(app, Some(id)) && listed {
             self.show_list(app);
         }
     }
 
     #[must_use = "what follows showing a page must not run where the page was not left"]
-    fn show_home(
-        &mut self,
-        app: &App,
-        besides: Option<ProjectAt>,
-        named: Option<String>,
-        carried: Option<Carried>,
-    ) -> bool {
-        let home = self.home(besides);
-        let (machine, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
-        let left = self.show_page(app, machine, Showing::New(Box::new(NewThread::with(named, carried, folder))));
-        if left {
-            self.homing = home.is_none();
+    fn show_home(&mut self, app: &App, besides: Option<ProjectAt>) -> bool {
+        if self.starting() {
+            return false;
         }
-        left
+        let home = self.home(besides);
+        let homing = home.is_none();
+        let (machine, folder) = home.unwrap_or((Machine::HERE, String::new()));
+        // The old destination is gone. Keep a first message returned after a failed start in the visible box.
+        if self.new_shown().is_some() {
+            self.move_new(app, machine, folder);
+        } else if !self.show_page(app, machine, Showing::New(Box::new(NewThread::named(None, folder)))) {
+            return false;
+        }
+        self.homing = homing;
+        true
     }
 
     /// An unwritten new thread waiting on the machine that has just come to be the one no thread starts on unasked was
@@ -4002,7 +4032,6 @@ impl Screen {
 
     /// Of a thread deleted.
     fn forget(&mut self, started_by: SendId) {
-        self.daemons.forget_draft(started_by);
         self.interface.keep_panes(started_by, None);
     }
 
@@ -4069,9 +4098,8 @@ impl Screen {
     }
 
     fn new_in_project(&mut self, app: &App) {
-        let (folder, agent) = self.project_here();
-        let new = self.new_from_here(self.on, agent, folder);
-        _ = self.show_page(app, self.on, Showing::New(Box::new(new)));
+        let (folder, _) = self.project_here();
+        self.new_with(app, self.on, folder, None);
     }
 
     fn empty_box(&mut self, app: &App) {
@@ -4121,10 +4149,8 @@ impl Screen {
         }
     }
 
-    /// For a thread the daemon no longer has. `why` is in words for the user. What was typed for it, and what it had
-    /// yet to take, the library keeps.
     fn let_go(&mut self, app: &App, id: ThreadAt, why: String) {
-        self.daemons.let_go(id, why.clone());
+        self.daemons.let_go(id);
         match self.conversation_of(id).zip(self.page.shown.leave()) {
             Some((conversation, leave)) => {
                 let thread = conversation.borrow().thread();
@@ -4441,7 +4467,7 @@ impl Screen {
     fn flush(&mut self, app: &App) {
         self.refresh(app);
         let Marked { list, panes, over, page } = self.marks.take();
-        if list || over && self.stack().column() == Some(Column::Threads) {
+        if list || (page && self.new_shown().is_some()) || over && self.stack().column() == Some(Column::Threads) {
             self.draw_list(app);
         }
         match panes {
@@ -5149,18 +5175,11 @@ mod tests {
         back(&app, listed());
         app.proxy().send(thread_given(elsewhere())).unwrap();
         let let_go = settled(&app);
-        app.press("alt+r");
+        app.type_text("A new question");
         app.press("enter");
         let sent_then = besides_leaving(&sent.borrow());
 
         assert_eq!(rows(&let_go)[0], "new thread · project · test idle", "{let_go}");
-        let gone = "what it holds as thread 1 is another conversation, in /srv/other";
-        let said = format!(
-            "The daemon no longer has this thread: {gone}. Enter starts a new thread here. Kept: what you had typed \
-             for the thread “Earlier question”, in ~/project, which the daemon no longer has ({gone}). alt+r puts it \
-             in the box."
-        );
-        assert!(under_bar(&let_go).starts_with(&said), "{let_go}");
         assert!(!boxed(&let_go).contains("Typed for the earlier thread"), "{let_go}");
         assert!(!let_go.contains("Earlier answer") && !let_go.contains("Another store's"), "{let_go}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
@@ -5225,7 +5244,7 @@ mod tests {
 
         let said = "The daemon no longer has this thread: this daemon has no thread 1. Enter starts a new thread here.";
         assert!(under_bar(&forgotten).starts_with(said), "{forgotten}");
-        assert!(under_bar(&forgotten).contains("Kept: what you had typed for the thread “Earlier question”"));
+        assert!(!forgotten.contains("Typed for the earlier thread"));
         assert!(!forgotten.contains("Earlier answer"), "{forgotten}");
         assert!(!chosen.contains("Earlier answer"), "the thread forgotten showed for the daemon's:\n{chosen}");
         assert_eq!(rows(&opened)[0], "Made anew · test idle", "{opened}");
@@ -5252,7 +5271,7 @@ mod tests {
         back(&app, Vec::new());
         app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
         settled(&app);
-        app.press("alt+r");
+        app.type_text("A new question");
         app.press("enter");
         app.proxy().send(thread_given(Thread::new(THREAD, "test", PROJECT))).unwrap();
         settled(&app);
@@ -5260,7 +5279,7 @@ mod tests {
         back(&app, Vec::new());
         settled(&app);
 
-        let first = message(THREAD, "Typed for the earlier thread");
+        let first = message(THREAD, "A new question");
         assert_eq!(unnamed(&sent.borrow())[before - 2..before], [start(Some("test"), PROJECT), first]);
         assert_eq!(
             unnamed(&sent.borrow())[before..],
@@ -5269,40 +5288,6 @@ mod tests {
                 ClientMessage::Group(request::Group {}),
                 ClientMessage::Open(request::Open { thread: THREAD })
             ]
-        );
-    }
-
-    #[test]
-    fn what_was_typed_for_a_thread_not_shown_that_the_daemon_no_longer_has_is_kept_and_the_page_shown_says_so() {
-        let (app, sent) = listing(80, 30, threads());
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
-        settled(&app);
-        app.type_text("Typed for the notes");
-        app.press("alt+l");
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(thread_given(earlier())).unwrap();
-        settled(&app);
-        app.type_text("Typed here");
-        back(&app, threads());
-        app.proxy().send(thread_given(earlier())).unwrap();
-        app.proxy().send(refusing("this daemon has no thread 4")).unwrap();
-        let frame = settled(&app);
-        app.press("alt+r");
-        let taken = settled(&app);
-
-        assert_eq!(rows(&frame)[0], "Earlier question · project · test idle", "{frame}");
-        let said = "Kept: what you had typed for the thread “Write the notes”, in ~/project, which the daemon no longer \
-                    has (this daemon has no thread 4). alt+r puts it in the box.";
-        assert_eq!(under_bar(&frame), said, "{frame}");
-        assert!(!boxed(&frame).contains("Typed for the notes") && boxed(&frame).contains("Typed here"), "{frame}");
-        assert!(in_order(&boxed(&taken), &["Typed for the notes", "Typed here"]), "{taken}");
-        assert_eq!(
-            sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Send(request::Send { .. }))).count(),
-            0
         );
     }
 
@@ -5503,100 +5488,47 @@ mod tests {
     }
 
     #[test]
-    fn what_was_typed_for_a_thread_let_go_behind_the_list_is_kept_wherever_the_user_goes_next() {
-        let kept = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
-                    longer has (this daemon has no thread 1). alt+r puts it in the box.";
-        for next in ["enter", "n"] {
-            let (app, _) = screen();
-            app.type_text("Typed for the earlier thread");
-            app.press("alt+l");
-            back(&app, vec![summary(2, "/srv/site", "Deploy the site", ThreadState::Idle)]);
-            app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
-            settled(&app);
-            app.press(next);
-            if next == "enter" {
-                app.proxy().send(thread_given(asked_in(2, "/srv/site", "Deploy the site"))).unwrap();
-            }
-            let elsewhere = settled(&app);
-            app.press("alt+r");
-            let taken = settled(&app);
-
-            assert!(under_bar(&elsewhere).contains(kept), "{next}:\n{elsewhere}");
-            assert!(boxed(&taken).contains("Typed for the earlier thread"), "{next}:\n{taken}");
-            assert!(!taken.contains("Kept:"), "{next}:\n{taken}");
-            let said = "In the box: what you had typed for the thread “Earlier question”, in ~/project, which the \
-                        daemon no longer has (this daemon has no thread 1).";
-            assert!(under_bar(&taken).contains(said), "{next}:\n{taken}");
-        }
-    }
-
-    #[test]
-    fn each_text_kept_says_whose_it_was_for_as_long_as_it_is_kept_or_in_the_box() {
-        let (app, _) = listing(80, 30, threads());
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
-        settled(&app);
-        app.type_text("Typed for the notes");
-        app.press("alt+l");
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(thread_given(earlier())).unwrap();
-        settled(&app);
-        app.type_text("Typed for the earlier thread");
-        back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
-        app.proxy().send(refusing("this daemon has no thread 4")).unwrap();
-        let both = settled(&app);
-        app.press("alt+r");
-        app.press("alt+r");
-        let taken = settled(&app);
-
-        let said = rows(&both).join(" ");
-        assert!(said.contains("Kept: what you had typed for the thread “Earlier question”"), "{both}");
-        assert!(said.contains("1 more is kept after it."), "{both}");
-        let said = rows(&taken).join(" ");
-        assert!(said.contains("In the box: what you had typed for the thread “Earlier question”"), "{taken}");
-        assert!(said.contains("In the box: what you had typed for the thread “Write the notes”"), "{taken}");
-        assert!(in_order(&boxed(&taken), &["Typed for the notes", "Typed for the earlier thread"]), "{taken}");
-    }
-
-    #[test]
-    fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
-        let (app, _) = new_thread(Some("test"), PROJECT);
-        app.proxy()
-            .send(WholeList {
-                projects: projects_of(&threads()),
-                remembered: Default::default(),
+    fn returning_to_a_draft_after_visiting_another_machine_keeps_its_input_and_destination() {
+        let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        for (machine, title) in [(Machine::HERE, "Local notes"), (mini, "Remote notes")] {
+            let threads = vec![summary(1, PROJECT, title, ThreadState::Idle)];
+            let said = WholeList {
                 agents: vec!["test".to_owned()],
-                threads: threads(),
                 choosing: Vec::new(),
                 accounts: Vec::new(),
-            })
-            .unwrap();
+                remembered: Default::default(),
+                projects: projects_of(&threads),
+                threads,
+            };
+            app.proxy().send(FromMachine { machine, said }).unwrap();
+        }
+        settled(&app);
+        app.press("alt+l");
+        choose(&app, "Remote notes");
+        app.press("n");
         app.type_text("An idea for later");
         app.press("alt+l");
+        choose(&app, "Local notes");
         app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        app.proxy().send(FromMachine { machine: Machine::HERE, said: thread_given(earlier()) }).unwrap();
         let left = settled(&app);
-
-        let said = "Kept: what you had typed for a new thread in ~/project, on test, which was not started. alt+r \
-                    puts it in the box.";
-        assert!(rows(&left).join(" ").contains(said), "{left}");
-
-        let (app, _) = new_thread(Some("test"), PROJECT);
-        app.type_text("Hello");
+        assert!(!boxed(&left).contains("An idea for later"), "{left}");
+        app.press("alt+l");
+        choose(&app, "An idea for later");
         app.press("enter");
-        app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
-        settled(&app);
-        back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 7")).unwrap();
-        let gone = settled(&app);
-
-        let said = "Kept: what you had typed for the new thread in ~/project, on test, which the daemon no longer \
-                    has (this daemon has no thread 7).";
-        assert!(rows(&gone).join(" ").contains(said), "{gone}");
+        let back = settled(&app);
+        assert!(boxed(&back).contains("An idea for later"), "{back}");
+        app.press("enter");
+        let starts = sent
+            .borrow()
+            .iter()
+            .filter_map(|(on, message)| match message {
+                ClientMessage::Start(_) => Some(*on),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [mini]);
     }
 
     #[test]
@@ -6500,7 +6432,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_deleted_while_it_shows_is_let_go_and_what_was_typed_for_it_is_kept() {
+    fn deleting_a_thread_discards_its_input_and_unconfirmed_sends() {
         let (app, sent) = listing(80, 24, threads());
         app.type_text("Sent and not shown");
         app.press("enter");
@@ -6508,24 +6440,14 @@ mod tests {
         app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
         app.proxy().send(WorkspaceUpdate::Unlisted { thread: THREAD }).unwrap();
         let gone = settled(&app);
-        app.press("alt+r");
-        let taken = settled(&app);
         app.press("enter");
-
-        assert_eq!(rows(&gone)[0], "new thread · project · test idle", "{gone}");
-        let said = "The daemon no longer has this thread: this conversation was deleted. Enter starts a new thread \
-                    here. Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
-                    longer has (this conversation was deleted). alt+r puts it in the box.";
-        assert_eq!(under_bar(&gone), said, "{gone}");
-        assert!(!gone.contains("Earlier answer"), "the deleted conversation still shows:\n{gone}");
-        assert!(!boxed(&gone).contains("Typed for it"), "{gone}");
-        assert!(in_order(&boxed(&taken), &["Sent and not shown", "Typed for it"]), "{taken}");
-        let send = message(THREAD, "Sent and not shown");
-        assert_eq!(unnamed(&sent.borrow()), [send, start(Some("test"), PROJECT)]);
+        assert!(!gone.contains("Earlier answer"), "{gone}");
+        assert!(!boxed(&gone).contains("Typed for it") && !boxed(&gone).contains("Sent and not shown"), "{gone}");
+        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Sent and not shown")]);
     }
 
     #[test]
-    fn a_thread_followed_and_not_shown_that_is_deleted_is_let_go_and_its_draft_kept() {
+    fn a_deleted_thread_is_opened_afresh_even_if_its_number_is_reused() {
         let (app, sent) = listing(80, 24, threads());
         app.type_text("Draft for the earlier thread");
         app.press("alt+l");
@@ -6540,9 +6462,6 @@ mod tests {
         }
         app.press("enter");
 
-        let said = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
-                    longer has (this conversation was deleted). alt+r puts it in the box.";
-        assert!(under_bar(&gone).contains(said), "{gone}");
         assert!(gone.contains("Write the notes"), "the thread shown changed:\n{gone}");
         let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
         assert_eq!(unnamed(&sent.borrow()), [open(4), open(1)]);
@@ -7567,16 +7486,7 @@ mod tests {
         app.proxy()
             .send(GroupUpdate::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
             .unwrap();
-        let gone = settled(&app);
-        // Back in the box, or kept aside for alt+r to put back.
-        let back = match boxed(&gone).contains("Write it down") {
-            true => gone,
-            false => {
-                app.press("alt+r");
-                settled(&app)
-            }
-        };
-
+        let back = settled(&app);
         assert!(asked && !boxed(&starting).contains("Write it down"), "{starting}");
         assert!(boxed(&back).contains("Write it down"), "the first message was lost:\n{back}");
     }
