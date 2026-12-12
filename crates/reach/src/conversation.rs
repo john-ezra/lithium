@@ -149,7 +149,6 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
 }
 
 fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<ReachPolicy, String> {
-    let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let mut programs = places.programs.clone();
     programs.extend([canonical(&daemon_runs.shell)?, canonical(&daemon_runs.silent)?]);
     if let Some(claude) = claude {
@@ -188,7 +187,6 @@ fn failed(error: String) -> ExitCode {
 
 fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set, so the home directory is unknown")?;
-    let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let folder = scratch.0.join("folder");
     std::fs::create_dir(&folder).map_err(|error| format!("cannot make the thread's folder: {error}"))?;
     let socket = scratch.0.join(SOCKET);
@@ -210,10 +208,13 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
 /// Relative to the interface's own folder, with every link resolved, as the loader takes it.
 fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
     let folder = Path::new(env!("LITHIUM_OPENTUI_LIBRARY_DIR"));
-    let interface = std::fs::canonicalize(interface).map_err(|error| format!("{}: {error}", interface.display()))?;
+    let interface = canonical(interface)?;
     // An absolute folder takes the place of the interface's in the join.
-    let folder = interface.parent().expect("a program is a file in a folder").join(folder);
-    std::fs::canonicalize(&folder).map_err(|error| format!("{}: {error}", folder.display()))
+    canonical(&interface.parent().expect("a program is a file in a folder").join(folder))
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Records each program's run as it ends or, if the conversation fails, once it has been ended, so that what each
@@ -240,22 +241,22 @@ fn converse_with_the_test_agent(
     // The folder's branch shows once the daemon has listed the branches, which the first message waits for. Choosing
     // gives the message box the keyboard.
     terminal.wait_for("main", WAIT)?;
-    terminal.type_keys(ALT_W).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_W)?;
     terminal.wait_for("worktree on branch", WAIT)?;
-    terminal.type_keys(ALT_J).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_J)?;
     terminal.wait_for("current", WAIT)?;
-    terminal.type_keys(b"\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, b"\r")?;
     send(&mut terminal, MESSAGE)?;
     terminal.wait_for(reply_ends, WAIT)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
     let heard = format!("{HEARD}{TYPED}");
-    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_T)?;
     terminal.wait_for(PROMPT.trim_end(), WAIT)?;
     send(&mut terminal, TYPED)?;
     terminal.wait_for(&heard, WAIT)?;
-    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_T)?;
     terminal.wait_for("terminal open", WAIT)?;
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, CONTROL_C)?;
     starting.finish(connects())?;
     let (thread, kept) = file.found()?;
 
@@ -263,12 +264,12 @@ fn converse_with_the_test_agent(
     let coming_back =
         RunRecorder::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
     terminal.wait_for("terminal open", WAIT)?;
-    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_T)?;
     terminal.wait_for(&heard, WAIT)?;
     send(&mut terminal, EXIT)?;
     terminal.wait_for("shell exited", WAIT)?;
     // The shell has exited, so the terminal takes no more keys, and the interface quits on this one.
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, CONTROL_C)?;
     coming_back.finish(connects())?;
     first.signal(libc::SIGTERM)?;
     // Each run starts `git`: the first to make the worktree, and each to read where the thread's folder stands.
@@ -294,16 +295,16 @@ fn converse_with_the_test_agent(
     for word in drawn_words(lithiumd::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
-    terminal.type_keys(ALT_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_C)?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;
-    terminal.type_keys(ALT_L).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, ALT_L)?;
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
-    terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, b"d")?;
     // Drawn only once the key that confirms acts.
     terminal.wait_for("ctrl+y delete", WAIT)?;
-    terminal.type_keys(CONTROL_Y).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, CONTROL_Y)?;
     // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
     terminal.wait_for("Deleted “", WAIT)?;
     if std::fs::symlink_metadata(&kept).is_ok() {
@@ -312,7 +313,7 @@ fn converse_with_the_test_agent(
     if !worktree.join(README).is_file() {
         return Err(format!("the thread's worktree at {} went with the thread", worktree.display()));
     }
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, CONTROL_C)?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
     second.finish(keeps())?;
@@ -353,7 +354,7 @@ fn converse_with_claude(
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
     send(&mut terminal, DELEGATE)?;
     file.wait_until("the end of its turn, and of the turn the task's end woke", |thread| turns_ended(thread) == 6)?;
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, CONTROL_C)?;
     starting.finish(connects())?;
     started.signal(libc::SIGTERM)?;
     let (thread, kept) = file.found()?;
@@ -375,7 +376,7 @@ fn converse_with_claude(
     terminal.wait_for("idle", WAIT)?;
     send(&mut terminal, MESSAGE)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 7)?;
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    press(&mut terminal, CONTROL_C)?;
     opening.finish(connects())?;
     resumed.signal(libc::SIGTERM)?;
     resumed.finish(adapter())?;
@@ -417,8 +418,12 @@ const ALT_L: &[u8] = b"\x1bl";
 const ALT_T: &[u8] = b"\x1bt";
 const ALT_W: &[u8] = b"\x1bw";
 
+fn press(terminal: &mut Terminal, keys: &[u8]) -> Result<(), String> {
+    terminal.type_keys(keys).map_err(|error| format!("cannot type into the interface: {error}"))
+}
+
 fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
-    terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))
+    press(terminal, format!("{message}\r").as_bytes())
 }
 
 fn turns_ended(thread: &Thread) -> usize {
@@ -464,11 +469,8 @@ struct DaemonRuns {
 
 impl DaemonRuns {
     fn new(scratch: &Scratch, places: &Places, shell: &Path) -> Result<Self, String> {
-        let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
-        let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "git", &here));
-        let found = found.ok_or("no `git` is on PATH, and the daemon runs it")?;
-        let silent = std::env::var_os("PATH").and_then(|path| first_on(&path, "false", &here));
-        let silent = silent.ok_or("no `false` is on PATH, which the daemon is to run as `codex` and `agy`")?;
+        let found = find_on_path("git", "no `git` is on PATH, and the daemon runs it")?;
+        let silent = find_on_path("false", "no `false` is on PATH, which the daemon is to run as `codex` and `agy`")?;
         let bin = scratch.0.join("bin");
         std::fs::create_dir(&bin).map_err(|error| format!("cannot make a directory for PATH: {error}"))?;
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -495,7 +497,7 @@ impl DaemonRuns {
             .and_then(|()| std::fs::DirBuilder::new().mode(0o700).create(&state))
             .and_then(|()| std::fs::write(state.join("writer.json"), serde_json::to_vec(&writer)?));
         chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
-        let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
+        let shell = canonical(shell)?;
         let (git, git_programs) = (PathBuf::new(), PathBuf::new());
         let mut runs = Self { bin, path, git, git_programs, silent: silent.clone(), settings, shell };
         runs.git = runs.put(&found, "git")?;
@@ -567,11 +569,7 @@ impl Claude {
             runs.put(&runs.silent, "node")?;
             return Ok(None);
         }
-        let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
-        let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "node", &here));
-        let node = found.ok_or("the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
-        let canonical =
-            |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
+        let node = find_on_path("node", "the Agent SDK is installed, but no `node` is on PATH to run its adapter")?;
         let (node, claude) = (runs.put(&node, "node")?, runs.put(&canonical(stand_in)?, "claude")?);
         Ok(Some(Self { node, claude, sdk: canonical(&directory.join(SDK))?.join("sdk.mjs") }))
     }
@@ -604,9 +602,13 @@ fn version(text: &str, at: &[&str]) -> Option<String> {
     at.iter().try_fold(&value, |value, key| value.get(key))?.as_str().map(str::to_owned)
 }
 
-/// A relative folder on `path` is taken from `here`.
-fn first_on(path: &OsStr, name: &str, here: &Path) -> Option<PathBuf> {
-    std::env::split_paths(path).map(|folder| here.join(folder).join(name)).find(|program| is_executable(program))
+fn find_on_path(name: &str, missing: &str) -> Result<PathBuf, String> {
+    let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|folder| here.join(folder).join(name))
+        .find(|program| is_executable(program))
+        .ok_or_else(|| missing.to_owned())
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -708,7 +710,7 @@ impl ThreadFile {
             if !terminal.take(ANSWER_KEYS) {
                 return Ok(());
             }
-            terminal.type_keys(key).map_err(|error| format!("cannot type into the interface: {error}"))
+            press(terminal, key)
         };
         self.until("the request answered", press, answered)
     }
@@ -726,7 +728,7 @@ impl ThreadFile {
                 return Ok(());
             }
             pressed = Some(Instant::now());
-            terminal.type_keys(keys).map_err(|error| format!("cannot type into the interface: {error}"))
+            press(terminal, keys)
         };
         self.until(what, press, holds)
     }
