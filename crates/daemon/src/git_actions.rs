@@ -121,10 +121,13 @@ pub(crate) struct NewPullRequest<'a> {
 }
 
 /// The error is read by the agent.
-pub(crate) async fn open_given(acting: ActionContext, given: NewPullRequest<'_>) -> Result<CreatedPullRequest, String> {
+pub(crate) async fn open_given(
+    acting: ActionContext,
+    folder: &Path,
+    given: NewPullRequest<'_>,
+) -> Result<CreatedPullRequest, String> {
     let ActionContext { git, thread, heads, writer } = acting;
-    let folder = PathBuf::from(thread.folder());
-    let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
+    let mut action = Action { git: &git, folder, thread: &thread, writer: &writer, style: None };
     let opened = action.push_and_open(given).await;
     heads.read();
     opened
