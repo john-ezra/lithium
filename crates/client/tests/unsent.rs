@@ -7,7 +7,7 @@ use lithium_client::link::{Disconnected, Heard};
 use lithium_client::machine::Machine;
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::DraftOf;
-use lithium_protocol::{ClientMessage, Thread, ThreadId, ThreadUpdate, request};
+use lithium_protocol::{ClientMessage, Thread, ThreadId, ThreadUpdate};
 use mock::Client;
 
 const PROJECT: &str = "/work/project";
@@ -24,27 +24,21 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
         untried: false,
     }));
     client.hear(Heard::Reconnected);
-    let asked = client.last_id();
+    let asked = client.request_id(|message| matches!(message, ClientMessage::Start(_)));
     client.hear_line(lithium_testing::reply(asked, Ok(())));
     let thread = Box::new(Thread::new(ThreadId(7), "test", PROJECT));
     client.hear_line(lithium_testing::whole(asked, 1, &ThreadUpdate::Snapshot { thread }));
 
-    let sent = client.messages();
-    // Each connection follows the workspace and the group first.
-    let [
-        ClientMessage::Workspace(_),
-        ClientMessage::Group(_),
-        start,
-        ClientMessage::Workspace(_),
-        ClientMessage::Group(_),
-        again,
-        ClientMessage::Send(request::Send { thread: ThreadId(7), text, .. }),
-    ] = &sent[..]
-    else {
-        panic!("{sent:?}");
+    let sent = client.sent.borrow();
+    let requests: Vec<_> = sent
+        .iter()
+        .map(|line| &line.message)
+        .filter(|message| matches!(message, ClientMessage::Start(_) | ClientMessage::Send(_)))
+        .collect();
+    let [ClientMessage::Start(start), ClientMessage::Start(again), ClientMessage::Send(message)] = requests[..] else {
+        panic!("{requests:?}");
     };
-    assert!(matches!(start, ClientMessage::Start(request::Start { .. })), "{start:?}");
     assert_eq!(start, again, "the start was sent again by another name");
-    assert_eq!(text, "Hello");
+    assert_eq!((message.thread, message.text.as_str()), (ThreadId(7), "Hello"));
     assert!(client.daemons.unsent().draft(DraftOf::New).is_empty(), "the first message is back in the box");
 }

@@ -47,12 +47,8 @@ impl Client {
         Self { daemons, inbox, sent }
     }
 
-    pub fn last_id(&self) -> RequestId {
-        self.sent.borrow().last().unwrap().id
-    }
-
-    pub fn messages(&self) -> Vec<ClientMessage> {
-        self.sent.borrow().iter().map(|line| line.message.clone()).collect()
+    pub fn request_id(&self, asked: impl Fn(&ClientMessage) -> bool) -> RequestId {
+        self.sent.borrow().iter().rfind(|line| asked(&line.message)).expect("no such request was sent").id
     }
 
     pub fn hear(&mut self, heard: Heard) {
