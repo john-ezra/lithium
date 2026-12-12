@@ -28,13 +28,6 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::net::{IpAddr, SocketAddr};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum MachinesPageChoice {
-    Back,
-    /// Sent by the page through its context, its answer awaited under the ticket it is sent with.
-    Ask(Asked),
-}
-
 /// What the page asks of the group, by which it reads the answer. A machine held as `Option<String>` is as above.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -243,12 +236,12 @@ impl MachinesPage {
         }
     }
 
-    pub fn open(&mut self) -> Option<MachinesPageChoice> {
+    pub fn open(&mut self, around: &mut dyn DialogSurroundings) {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
         (self.choosing, self.refused) = (None, None);
         self.cursor = self.rows_in_order().into_iter().next();
         self.view.visible(true);
-        self.refresh()
+        self.refresh(around);
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
@@ -312,8 +305,10 @@ impl MachinesPage {
         }
     }
 
-    fn refresh(&mut self) -> Option<MachinesPageChoice> {
-        self.listing.is_none().then_some(MachinesPageChoice::Ask(Asked::Refresh))
+    fn refresh(&mut self, around: &mut dyn DialogSurroundings) {
+        if self.listing.is_none() {
+            self.send(Asked::Refresh, around);
+        }
     }
 
     pub fn answered(&mut self, app: &App, ticket: Ticket, response: Response) {
@@ -425,30 +420,33 @@ impl MachinesPage {
     }
 
     /// A key held down, where the terminal says so, is pressed once, but for the arrows.
-    pub fn key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
+    fn take_key(&mut self, key: &KeyEvent, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if key.kind == KeyEventKind::Release {
-            return None;
+            return DialogOutcome::Took;
         }
         if key.kind != KeyEventKind::Repeat {
             self.said = None;
         }
         if self.asking.is_some() {
-            return self.typed(key);
+            self.typed(key, around);
+            return DialogOutcome::Took;
         }
         if self.choosing.is_some() {
-            return self.choice_key(key);
+            self.choice_key(key, around);
+            return DialogOutcome::Took;
         }
         if self.opened.is_some() {
-            return self.view_key(key);
+            self.view_key(key, around);
+            return DialogOutcome::Took;
         }
         let rows = self.rows_in_order();
         let at = self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)).unwrap_or(0);
         match () {
-            () if key.matches("escape") => return Some(MachinesPageChoice::Back),
+            () if key.matches("escape") => return DialogOutcome::Settings(None),
             () if key.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if key.kind == KeyEventKind::Repeat => {}
-            () if key.matches("r") => return self.refresh(),
+            () if key.matches("r") => self.refresh(around),
             () if self.busy() => {}
             () if key.matches("p") => self.asking = Some((MachinesPrompt::Address, String::new())),
             () if key.matches("a") => self.asking = Some((MachinesPrompt::Allowed, String::new())),
@@ -472,15 +470,12 @@ impl MachinesPage {
                     self.asking = name.map(|name| (MachinesPrompt::Revoke(id, name), String::new()));
                 }
                 Some(Row::Member(name)) if self.member(&name).is_some() => self.opened = Some((name, Switch::On)),
-                Some(Row::Device(address)) => {
-                    let device = address.to_string();
-                    return Some(self.ask(Asked::PairTailnet(device)));
-                }
+                Some(Row::Device(address)) => self.ask(Asked::PairTailnet(address.to_string()), around),
                 _ => {}
             },
             () => {}
         }
-        None
+        DialogOutcome::Took
     }
 
     fn marked(&self) -> Option<Mark> {
@@ -491,8 +486,8 @@ impl MachinesPage {
         }
     }
 
-    fn view_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
-        let (named, on) = self.opened.clone()?;
+    fn view_key(&mut self, key: &KeyEvent, around: &mut dyn DialogSurroundings) {
+        let Some((named, on)) = self.opened.clone() else { return };
         let at = SWITCHES.iter().position(|switch| *switch == on).unwrap_or(0);
         let moved = |to: usize| SWITCHES[to.min(SWITCHES.len() - 1)];
         match () {
@@ -503,21 +498,20 @@ impl MachinesPage {
             () if key.matches("up") => self.opened = Some((named, moved(at.saturating_sub(1)))),
             () if key.matches("down") => self.opened = Some((named, moved(at + 1))),
             () if key.kind == KeyEventKind::Repeat => {}
-            () if key.matches("r") => return self.refresh(),
+            () if key.matches("r") => self.refresh(around),
             () if self.busy() => {}
             () if key.matches("p") || key.matches("a") => {
                 (self.opened, self.cursor) = (None, Some(Row::Member(named)));
                 let asking = if key.matches("p") { MachinesPrompt::Address } else { MachinesPrompt::Allowed };
                 self.asking = Some((asking, String::new()));
             }
-            () if key.matches("enter") => return self.turn(on),
+            () if key.matches("enter") => self.turn(on, around),
             () => {}
         }
-        None
     }
 
-    fn choice_key(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
-        let on = self.choosing.clone()?;
+    fn choice_key(&mut self, key: &KeyEvent, around: &mut dyn DialogSurroundings) {
+        let Some(on) = self.choosing.clone() else { return };
         let among = on.among();
         let at = among.iter().position(|each| *each == on).unwrap_or(0);
         match () {
@@ -525,10 +519,9 @@ impl MachinesPage {
             () if key.matches("up") => self.choosing = among.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.choosing = among.get((at + 1).min(among.len() - 1)).cloned(),
             () if key.kind == KeyEventKind::Repeat || self.busy() => {}
-            () if key.matches("enter") => return self.choose(on),
+            () if key.matches("enter") => self.choose(on, around),
             () => {}
         }
-        None
     }
 
     /// What is in force of what `choosing` chooses among; `None` where nothing is, or it is not known.
@@ -542,25 +535,23 @@ impl MachinesPage {
 
     /// Making a machine a controller is confirmed where it ends a link: of a member always, and of this machine where
     /// its group has another.
-    fn choose(&mut self, on: Choosing) -> Option<MachinesPageChoice> {
-        self.reachable.as_ref()?;
-        if self.chosen_now(&on).as_ref() == Some(&on) {
-            return None;
+    fn choose(&mut self, on: Choosing, around: &mut dyn DialogSurroundings) {
+        if self.reachable.is_none() || self.chosen_now(&on).as_ref() == Some(&on) {
+            return;
         }
         match on {
-            Choosing::Reach(by) => Some(self.ask(Asked::SetReachability(by))),
+            Choosing::Reach(by) => self.ask(Asked::SetReachability(by), around),
             Choosing::Kind(machine, MachineKind::Controller)
                 if machine.is_some() || self.members.as_ref().is_some_and(|members| !members.is_empty()) =>
             {
                 self.asking = Some((MachinesPrompt::Controller(machine), String::new()));
-                None
             }
-            Choosing::Kind(machine, kind) => Some(self.ask(Asked::SetKind { machine, kind })),
+            Choosing::Kind(machine, kind) => self.ask(Asked::SetKind { machine, kind }, around),
         }
     }
 
-    fn turn(&mut self, switch: Switch) -> Option<MachinesPageChoice> {
-        let member = self.shown_member()?;
+    fn turn(&mut self, switch: Switch, around: &mut dyn DialogSurroundings) {
+        let Some(member) = self.shown_member() else { return };
         let name = member.name.clone();
         let request = match switch {
             Switch::On => Asked::Switch { name, on: member.off },
@@ -569,21 +560,21 @@ impl MachinesPage {
                     true => (self.choosing, self.refused) = (Some(Choosing::Kind(Some(name), member.kind)), None),
                     false => self.said = Some((kind_set_there(&name), false)),
                 }
-                return None;
+                return;
             }
             Switch::Remove => Asked::Forget(name),
         };
         if is_on(member, switch) {
             self.asking = Some((MachinesPrompt::TurnOff(switch, request), String::new()));
-            return None;
+            return;
         }
-        Some(self.ask(request))
+        self.ask(request, around);
     }
 
     /// Only ctrl+y, which is never text, confirms a question; any other key drops it, but a repeat of the held key that
     /// asked it.
-    fn typed(&mut self, key: &KeyEvent) -> Option<MachinesPageChoice> {
-        let (asking, typed) = self.asking.as_mut()?;
+    fn typed(&mut self, key: &KeyEvent, around: &mut dyn DialogSurroundings) {
+        let Some((asking, typed)) = self.asking.as_mut() else { return };
         let confirmed = match asking {
             MachinesPrompt::TurnOff(_, off) => Some(off.clone()),
             MachinesPrompt::Controller(machine) => {
@@ -594,18 +585,21 @@ impl MachinesPage {
         };
         if let Some(confirmed) = confirmed {
             if key.kind == KeyEventKind::Repeat {
-                return None;
+                return;
             }
             self.asking = None;
-            return key.matches("ctrl+y").then(|| self.ask(confirmed));
+            if key.matches("ctrl+y") {
+                self.ask(confirmed, around);
+            }
+            return;
         }
         if dialog::edit_line(typed, key) {
-            return None;
+            return;
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => {
-                let (asking, typed) = self.asking.take()?;
+                let Some((asking, typed)) = self.asking.take() else { return };
                 let typed = typed.trim();
                 let next = match asking.clone() {
                     MachinesPrompt::Address if is_pairing_link(typed) => {
@@ -618,11 +612,9 @@ impl MachinesPage {
                         PairingCode::read(typed).map(|code| MachinesPrompt::Name(address, code)).map_err(str::to_owned)
                     }
                     MachinesPrompt::Name(address, code) => {
-                        return Some(self.ask(Asked::Pair { name: typed.to_owned(), address, code }));
+                        return self.ask(Asked::Pair { name: typed.to_owned(), address, code }, around);
                     }
-                    MachinesPrompt::Allowed => {
-                        return Some(self.ask(Asked::Allow(typed.to_owned())));
-                    }
+                    MachinesPrompt::Allowed => return self.ask(Asked::Allow(typed.to_owned()), around),
                     MachinesPrompt::TurnOff(..) | MachinesPrompt::Controller(_) | MachinesPrompt::Revoke(..) => {
                         unreachable!("a question is confirmed before")
                     }
@@ -643,12 +635,11 @@ impl MachinesPage {
             }
             _ => {}
         }
-        None
     }
 
-    fn ask(&mut self, asked: Asked) -> MachinesPageChoice {
+    fn ask(&mut self, asked: Asked, around: &mut dyn DialogSurroundings) {
         (self.listed_since_asked, self.reached_since_asked, self.refused) = (false, false, None);
-        MachinesPageChoice::Ask(asked)
+        self.send(asked, around);
     }
 
     fn member(&self, name: &str) -> Option<&Member> {
@@ -1278,20 +1269,6 @@ fn pad(app: &App, text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(columns(app, text))))
 }
 
-impl MachinesPage {
-    /// What the screen does once the page has asked something.
-    pub fn chose(&mut self, chosen: Option<MachinesPageChoice>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match chosen {
-            Some(MachinesPageChoice::Back) => DialogOutcome::Settings(None),
-            Some(MachinesPageChoice::Ask(asked)) => {
-                self.send(asked, around);
-                DialogOutcome::Took
-            }
-            None => DialogOutcome::Took,
-        }
-    }
-}
-
 /// It owns no command, and hears what it asked of the group.
 impl Feature for MachinesPage {
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
@@ -1331,8 +1308,7 @@ impl Dialog for MachinesPage {
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let chosen = MachinesPage::key(self, key);
-        self.chose(chosen, around)
+        self.take_key(key, around)
     }
 
     /// Not while the page asks for something, which enter would answer.

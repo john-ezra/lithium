@@ -23,13 +23,6 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum IssuesRequest {
-    Back,
-    Ask(Awaited, LinearAsk),
-    Start { project: ProjectId, text: String },
-}
-
 /// Which of the asks whose answers are taken an ask is the latest of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Awaited {
@@ -133,10 +126,6 @@ impl Issues {
         self.failed = None;
     }
 
-    pub fn shows_key(&self) -> bool {
-        self.stage == Stage::Key
-    }
-
     fn waiting(&self) -> bool {
         [self.asked, self.listing, self.linking].iter().any(Option::is_some)
     }
@@ -205,41 +194,27 @@ impl Issues {
         bindings.filter(|binding| binding.project == project).flat_map(|binding| binding.teams.clone()).collect()
     }
 
-    pub fn key(&mut self, key: &KeyEvent, here: &IssuesContext, reachable: bool, back: bool) -> Option<IssuesRequest> {
-        match self.stage {
-            Stage::Key => self.key_typed(key, reachable),
-            Stage::Teams { cursor } => self.team_key(key, here, cursor, reachable),
-            Stage::Issues => self.issue_key(key, here, reachable, back),
-        }
-    }
-
-    fn key_typed(&mut self, key: &KeyEvent, reachable: bool) -> Option<IssuesRequest> {
+    fn key_typed(&mut self, key: &KeyEvent, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if key.matches("escape") {
             self.typed.clear();
-            return Some(IssuesRequest::Back);
+            return DialogOutcome::Settings(None);
         }
         if key.matches("enter") {
-            if !reachable || self.typed.trim().is_empty() {
-                return None;
+            if around.reachable() && !self.typed.trim().is_empty() {
+                let key = std::mem::take(&mut self.typed).trim().to_owned();
+                self.send(Awaited::Status, LinearAsk::Connect { key }, around);
             }
-            let key = std::mem::take(&mut self.typed).trim().to_owned();
-            return Some(status_ask(LinearAsk::Connect { key }));
+            return DialogOutcome::Took;
         }
         dialog::edit_line(&mut self.typed, key);
-        None
+        DialogOutcome::Took
     }
 
-    fn team_key(
-        &mut self,
-        key: &KeyEvent,
-        here: &IssuesContext,
-        cursor: usize,
-        reachable: bool,
-    ) -> Option<IssuesRequest> {
+    fn team_key(&mut self, key: &KeyEvent, here: &IssuesContext, cursor: usize, around: &mut dyn DialogSurroundings) {
         let teams = self.said.as_ref().map_or(0, |said| said.teams.len());
         if key.matches("escape") || key.matches("enter") {
             self.stage = Stage::Issues;
-            return None;
+            return;
         }
         if key.matches("up") {
             self.stage = Stage::Teams { cursor: cursor.saturating_sub(1) };
@@ -247,8 +222,10 @@ impl Issues {
         if key.matches("down") {
             self.stage = Stage::Teams { cursor: (cursor + 1).min(teams.saturating_sub(1)) };
         }
-        let (Some((project, _)), true) = (here.project, key.matches("space") && reachable) else { return None };
-        let team = self.said.as_ref()?.teams.get(cursor)?.key.clone();
+        let (Some((project, _)), true) = (here.project, key.matches("space") && around.reachable()) else { return };
+        let Some(team) = self.said.as_ref().and_then(|said| said.teams.get(cursor)).map(|team| team.key.clone()) else {
+            return;
+        };
         let mut bound = self.bound(project);
         match bound.iter().position(|held| held.eq_ignore_ascii_case(&team)) {
             Some(at) => {
@@ -263,18 +240,18 @@ impl Issues {
                 said.bindings.push(Binding { project, teams: bound.clone() });
             }
         }
-        Some(status_ask(LinearAsk::Bind { project, teams: bound }))
+        self.send(Awaited::Status, LinearAsk::Bind { project, teams: bound }, around);
     }
 
     fn issue_key(
         &mut self,
         key: &KeyEvent,
         here: &IssuesContext,
-        reachable: bool,
         back: bool,
-    ) -> Option<IssuesRequest> {
+        around: &mut dyn DialogSurroundings,
+    ) -> DialogOutcome {
         if key.matches("escape") || back {
-            return Some(IssuesRequest::Back);
+            return DialogOutcome::Close;
         }
         let count = self.rows_listed().len();
         if key.matches("up") {
@@ -283,37 +260,43 @@ impl Issues {
         if key.matches("down") {
             self.cursor = (self.cursor + 1).min(count.saturating_sub(1));
         }
-        if !reachable {
-            return None;
+        if !around.reachable() {
+            return DialogOutcome::Took;
         }
         let connected = self.said.as_ref().is_some_and(|said| said.connected);
         match () {
-            () if key.matches("r") => return Some(status_ask(LinearAsk::Status)),
-            () if key.matches("x") && connected => return Some(status_ask(LinearAsk::Disconnect)),
+            () if key.matches("r") => self.send(Awaited::Status, LinearAsk::Status, around),
+            () if key.matches("x") && connected => self.send(Awaited::Status, LinearAsk::Disconnect, around),
             () if key.matches("t") && self.connected() && here.project.is_some() => {
                 self.stage = Stage::Teams { cursor: 0 };
                 self.window.to_first();
             }
-            () if key.matches("l") => return self.link(here),
+            () if key.matches("l") => self.link(here, around),
             () if key.matches("n") && here.starts => {
-                let (team, issue) = self.rows_listed().get(self.cursor).copied()?;
-                let text = format!("{} {}\n{}", issue.key, issue.title, issue.url);
-                return Some(IssuesRequest::Start { project: team.project, text });
+                if let Some(&(team, issue)) = self.rows_listed().get(self.cursor) {
+                    let project = team.project;
+                    let text = format!("{} {}\n{}", issue.key, issue.title, issue.url);
+                    if let Some(folder) =
+                        around.list().on(self.on).project(project).map(|project| project.folder.clone())
+                    {
+                        around.queue(crate::feature::Ask::New { machine: self.on, folder, text: Some(text) });
+                    }
+                }
             }
             () => {}
         }
-        None
+        DialogOutcome::Took
     }
 
-    fn link(&mut self, here: &IssuesContext) -> Option<IssuesRequest> {
-        let thread = here.thread?;
-        let (team, issue) = self.rows_listed().get(self.cursor).copied()?;
+    fn link(&mut self, here: &IssuesContext, around: &mut dyn DialogSurroundings) {
+        let Some(thread) = here.thread else { return };
+        let Some(&(team, issue)) = self.rows_listed().get(self.cursor) else { return };
         let (team, issue) = (team.clone(), issue.clone());
         let ask = match here.linked.iter().find(|link| link.names(&team.team, &issue.key)) {
             Some(link) => LinearAsk::Unlink { thread, team: link.team.clone(), key: link.key.clone() },
             None => LinearAsk::Link { thread, project: team.project, team: team.team, issue },
         };
-        Some(IssuesRequest::Ask(Awaited::Link, ask))
+        self.send(Awaited::Link, ask, around);
     }
 
     pub fn draw(
@@ -530,10 +513,6 @@ impl Issues {
     }
 }
 
-fn status_ask(ask: LinearAsk) -> IssuesRequest {
-    IssuesRequest::Ask(Awaited::Status, ask)
-}
-
 pub fn badge(links: &[IssueLink]) -> String {
     match links {
         [] => String::new(),
@@ -542,29 +521,8 @@ pub fn badge(links: &[IssueLink]) -> String {
     }
 }
 
-impl Issues {
-    /// What the screen does once the dialog has asked something, of the user's key or the daemon's answer.
-    fn asked(&mut self, asked: Option<IssuesRequest>, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match asked {
-            Some(IssuesRequest::Back) if self.shows_key() => DialogOutcome::Settings(None),
-            Some(IssuesRequest::Back) => DialogOutcome::Close,
-            Some(IssuesRequest::Ask(awaited, ask)) => {
-                self.send(awaited, ask, around);
-                DialogOutcome::Took
-            }
-            Some(IssuesRequest::Start { project, text }) => {
-                if let Some(folder) = around.list().on(self.on).project(project).map(|project| project.folder.clone()) {
-                    around.queue(crate::feature::Ask::New { machine: self.on, folder, text: Some(text) });
-                }
-                DialogOutcome::Took
-            }
-            None => DialogOutcome::Took,
-        }
-    }
-}
-
-/// The thread shown, the issues linked to it, and the project of the page.
-fn here_of(around: &dyn DialogSurroundings) -> (Option<ThreadId>, Vec<IssueLink>, Option<(ProjectId, String)>) {
+/// Runs `use_here` with the thread shown, the issues linked to it, and the project of the page.
+fn with_here<R>(around: &dyn DialogSurroundings, use_here: impl FnOnce(&IssuesContext) -> R) -> R {
     let (on, list) = (around.on(), around.list());
     let (folder, _, project) = around.here();
     let project = project.map(|project| project.id);
@@ -573,7 +531,14 @@ fn here_of(around: &dyn DialogSurroundings) -> (Option<ThreadId>, Vec<IssueLink>
     let project = project.and_then(|id| Some((id, on_machine.project_title(id)?)));
     let thread = around.thread();
     let linked = thread.as_ref().map(|thread| thread.issues.clone()).unwrap_or_default();
-    (thread.map(|thread| thread.id), linked, project)
+    let project_ref = project.as_ref().map(|(id, title)| (*id, title.as_str()));
+    let here = IssuesContext {
+        thread: thread.map(|thread| thread.id),
+        linked: &linked,
+        project: project_ref,
+        starts: !around.starting(),
+    };
+    use_here(&here)
 }
 
 impl Dialog for Issues {
@@ -608,11 +573,30 @@ impl Dialog for Issues {
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let (thread, linked, project) = here_of(around);
-        let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-        let here = IssuesContext { thread, linked: &linked, project, starts: !around.starting() };
-        let asked = Issues::key(self, key, &here, around.reachable(), back);
-        self.asked(asked, around)
+        if self.stage == Stage::Key {
+            return self.key_typed(key, around);
+        }
+        let (on, list) = (around.on(), around.list());
+        let (folder, _, project) = around.here();
+        let project = project.map(|project| project.id).or_else(|| list.read().project_in(on, &folder).map(|p| p.id));
+        let project = project.and_then(|id| Some((id, list.on(on).project_title(id)?)));
+        let thread = around.thread();
+        let linked = thread.as_ref().map(|thread| thread.issues.clone()).unwrap_or_default();
+        let project_ref = project.as_ref().map(|(id, title)| (*id, title.as_str()));
+        let here = IssuesContext {
+            thread: thread.map(|thread| thread.id),
+            linked: &linked,
+            project: project_ref,
+            starts: !around.starting(),
+        };
+        match self.stage {
+            Stage::Key => unreachable!(),
+            Stage::Teams { cursor } => {
+                self.team_key(key, &here, cursor, around);
+                DialogOutcome::Took
+            }
+            Stage::Issues => self.issue_key(key, &here, back, around),
+        }
     }
 
     /// On an issue it puts the mark and no more, since each of the keys named does something else with it; on a team it
@@ -638,11 +622,8 @@ impl Dialog for Issues {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        let (thread, linked, project) = here_of(around);
-        let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-        let here = IssuesContext { thread, linked: &linked, project, starts: !around.starting() };
         let machine = around.machine_named(app, self.on);
-        Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
+        with_here(around, |here| Issues::draw(self, app, here, machine.as_deref(), around.down(), around.reachable()));
     }
 }
 

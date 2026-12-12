@@ -2182,6 +2182,27 @@ impl Screen {
         self.page.shown.starting()
     }
 
+    fn conversation(
+        &self,
+        app: &App,
+        room: &Room,
+        thread: ThreadCopy,
+        reachable: bool,
+        machine: Machine,
+    ) -> Rc<RefCell<Conversation>> {
+        Conversation::new(
+            app,
+            room,
+            thread,
+            reachable,
+            self.children_on(machine),
+            &self.clicks,
+            self.now.clone(),
+            self.clipboard.clone(),
+            self.visibility.chosen(),
+        )
+    }
+
     /// Held, where the page cannot be left.
     fn show_thread(&mut self, app: &App, machine: Machine, thread: ThreadCopy) {
         let id = ThreadAt::new(machine, thread.read().id);
@@ -2189,20 +2210,9 @@ impl Screen {
             return self.show_child(app, id);
         };
         let reachable = self.daemons.follows(id);
-        let children = self.children_on(machine);
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here early.
-        let conversation = Conversation::new(
-            app,
-            &self.page.lane,
-            thread,
-            reachable,
-            children,
-            &self.clicks,
-            self.now.clone(),
-            self.clipboard.clone(),
-            self.visibility.chosen(),
-        );
+        let conversation = self.conversation(app, &self.page.lane, thread, reachable, machine);
         self.leave_for(app, leave, machine, Showing::Thread(conversation));
     }
 
@@ -2550,9 +2560,8 @@ impl Screen {
                 self.cover(app, DialogKind::Issues);
             }
             SeparatePage::Machines => {
-                let asked = self.dialogs.borrow_mut().machines.open();
                 self.cover(app, DialogKind::Machines);
-                self.drive(app, DialogKind::Machines, |dialogs, around| dialogs.machines.chose(asked, around));
+                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(around));
             }
             SeparatePage::Archived => {
                 self.show_list(app);
@@ -3157,26 +3166,14 @@ impl Screen {
                 }
             }
         }
-        match pane.conversation() {
-            Some(conversation) => {
-                let mut conversation = conversation.borrow_mut();
-                conversation.show(app, thread.clone());
-                conversation.set_reachable(app, reachable);
-            }
-            None => {
-                let children = ChildLocator::new(id.machine, self.machines.clone(), self.daemons.models().clone());
-                let (now, clipboard) = (self.now.clone(), self.clipboard.clone());
-                let shown = Conversation::new(
-                    app,
-                    pane.room(),
-                    thread.clone(),
-                    reachable,
-                    children,
-                    &self.clicks,
-                    now,
-                    clipboard,
-                    self.visibility.chosen(),
-                );
+        if let Some(conversation) = pane.conversation() {
+            let mut conversation = conversation.borrow_mut();
+            conversation.show(app, thread.clone());
+            conversation.set_reachable(app, reachable);
+        } else {
+            let room = pane.room().clone();
+            let shown = self.conversation(app, &room, thread.clone(), reachable, id.machine);
+            if let Some(pane) = self.companions.child_mut(id) {
                 pane.show(shown);
             }
         }
@@ -3666,18 +3663,7 @@ impl Screen {
         let agent = thread.read().agent.clone();
         let Some(EndedStart { then_new, leave }) = self.page.shown.end_start() else { return self.show_child(app, id) };
         let folder = self.daemons.unsent().new_thread().folder.clone();
-        let children = self.children_on(machine);
-        let conversation = Conversation::new(
-            app,
-            &self.page.lane,
-            thread,
-            true,
-            children,
-            &self.clicks,
-            self.now.clone(),
-            self.clipboard.clone(),
-            self.visibility.chosen(),
-        );
+        let conversation = self.conversation(app, &self.page.lane, thread, true, machine);
         self.replace_shown(app, leave, machine, Showing::Thread(conversation));
         self.reveal(app);
         if then_new {

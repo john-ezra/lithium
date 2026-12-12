@@ -22,12 +22,6 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::HashSet;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ActionsRequest {
-    Back,
-    Act(GitAct),
-}
-
 enum GitStatusRead {
     Reading,
     Known(Box<GitStatus>),
@@ -240,33 +234,25 @@ impl Actions {
         }
     }
 
-    /// A key the view does not take goes on to the message being typed.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, reachable: bool, back: bool) -> (bool, Option<ActionsRequest>) {
-        let asked = match &mut self.stage {
-            Stage::Menu => self.menu_key(key, reachable, back),
-            Stage::Commit(_) => return self.form_key(app, key, reachable),
-            Stage::Confirm(_) => self.confirm_key(key, reachable),
-        };
-        (true, asked)
-    }
-
     /// The latest reading must have answered, so that no action is taken on what the folder was.
     fn acts(&self, reachable: bool) -> bool {
         reachable && self.running.is_none() && !self.reading
     }
 
-    fn menu_key(&mut self, key: &KeyEvent, reachable: bool, back: bool) -> Option<ActionsRequest> {
+    fn menu_key(&mut self, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         if key.matches("escape") || back {
-            return Some(ActionsRequest::Back);
+            return DialogOutcome::Close;
         }
-        let idle = self.acts(reachable);
-        let status = self.status()?.clone();
+        let idle = self.acts(around.reachable());
+        let Some(status) = self.status().cloned() else { return DialogOutcome::Took };
         let menu = menu(&status);
         if key.matches("enter") && idle {
-            return match quick(Some(&status), false).act? {
-                QuickAct::Pull => self.run(GitAct::Pull),
-                QuickAct::Run(action) => self.run_checked(&status, action),
-            };
+            match quick(Some(&status), false).act {
+                Some(QuickAct::Pull) => self.run(GitAct::Pull, around),
+                Some(QuickAct::Run(action)) => self.run_checked(&status, action, around),
+                None => {}
+            }
+            return DialogOutcome::Took;
         }
         if key.matches("c") && idle && menu[0].1.is_none() {
             self.stage = Stage::Commit(Form { excluded: HashSet::new(), cursor: 0 });
@@ -275,61 +261,62 @@ impl Actions {
             self.message.focus();
         }
         if key.matches("p") && idle && menu.get(1).is_some_and(|item| item.1.is_none()) {
-            return self.run_checked(&status, GitAction::Push);
+            self.run_checked(&status, GitAction::Push, around);
+        } else if key.matches("r") && idle && menu.get(2).is_some_and(|item| item.1.is_none()) {
+            self.run_checked(&status, GitAction::CreatePr, around);
         }
-        if key.matches("r") && idle && menu.get(2).is_some_and(|item| item.1.is_none()) {
-            return self.run_checked(&status, GitAction::CreatePr);
-        }
-        None
+        DialogOutcome::Took
     }
 
-    fn run_checked(&mut self, status: &GitStatus, action: GitAction) -> Option<ActionsRequest> {
+    fn run_checked(&mut self, status: &GitStatus, action: GitAction, around: &mut dyn DialogSurroundings) {
         if status.default_branch
             && action != GitAction::Commit
             && let Some(branch) = &status.branch
         {
             let includes_commit = action.commits() && status.has_changes();
             self.stage = Stage::Confirm(Pending { action, branch: branch.clone(), includes_commit });
-            return None;
+            return;
         }
-        self.run(GitAct::Run { action, message: None, feature_branch: false, files: None })
+        self.run(GitAct::Run { action, message: None, feature_branch: false, files: None }, around);
     }
 
-    fn run(&mut self, act: GitAct) -> Option<ActionsRequest> {
+    fn run(&mut self, act: GitAct, around: &mut dyn DialogSurroundings) {
         self.said = None;
-        Some(ActionsRequest::Act(act))
+        if let Some(thread) = self.thread {
+            self.act(thread, act, around);
+        }
     }
 
-    fn confirm_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<ActionsRequest> {
-        let Stage::Confirm(pending) = &self.stage else { return None };
+    fn confirm_key(&mut self, key: &KeyEvent, around: &mut dyn DialogSurroundings) {
+        let Stage::Confirm(pending) = &self.stage else { return };
         let (action, unavailable) = (pending.action, feature_branch_unavailable(pending, self.status()));
         if key.matches("escape") {
             self.stage = Stage::Menu;
-            return None;
+            return;
         }
         let feature_branch = match () {
             () if key.matches("enter") => false,
             () if key.matches("f") && unavailable.is_none() => true,
-            () => return None,
+            () => return,
         };
-        if !self.acts(reachable) {
-            return None;
+        if !self.acts(around.reachable()) {
+            return;
         }
         self.stage = Stage::Menu;
-        self.run(GitAct::Run { action, message: None, feature_branch, files: None })
+        self.run(GitAct::Run { action, message: None, feature_branch, files: None }, around);
     }
 
-    fn form_key(&mut self, app: &App, key: &KeyEvent, reachable: bool) -> (bool, Option<ActionsRequest>) {
+    fn form_key(&mut self, app: &App, key: &KeyEvent, around: &mut dyn DialogSurroundings) -> bool {
         let files: Vec<String> =
             self.status().map(|status| status.files.iter().map(|file| file.path.clone()).collect()).unwrap_or_default();
-        let (acts, on_files) = (self.acts(reachable), self.on_files());
-        let Stage::Commit(form) = &mut self.stage else { return (false, None) };
+        let (acts, on_files) = (self.acts(around.reachable()), self.on_files());
+        let Stage::Commit(form) = &mut self.stage else { return false };
         if key.matches("escape") {
             self.stage = Stage::Menu;
             self.message_box.visible(false);
             self.message.set_text("");
             app.blur();
-            return (true, None);
+            return true;
         }
         if key.matches("tab") {
             if on_files {
@@ -337,13 +324,13 @@ impl Actions {
             } else {
                 app.blur()
             }
-            return (true, None);
+            return true;
         }
         let new_branch = key.matches("alt+n");
         if key.matches("enter") || new_branch {
             let selected: Vec<String> = files.iter().filter(|file| !form.excluded.contains(*file)).cloned().collect();
             if selected.is_empty() || !acts {
-                return (true, None);
+                return true;
             }
             let files = (!form.excluded.is_empty()).then_some(selected);
             let message = Some(self.message.text().trim().to_owned()).filter(|message| !message.is_empty());
@@ -352,10 +339,11 @@ impl Actions {
             self.message_box.visible(false);
             self.message.set_text("");
             app.blur();
-            return (true, self.run(act));
+            self.run(act, around);
+            return true;
         }
         if !on_files {
-            return (false, None);
+            return false;
         }
         let last = files.len().saturating_sub(1);
         match () {
@@ -373,7 +361,7 @@ impl Actions {
             }
             () => {}
         }
-        (true, None)
+        true
     }
 
     fn on_files(&self) -> bool {
@@ -874,21 +862,20 @@ impl Dialog for Actions {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let (took, asked) = Actions::key(self, app, key, around.reachable(), back);
-        match asked {
-            Some(ActionsRequest::Back) => return DialogOutcome::Close,
-            Some(ActionsRequest::Act(act)) => {
-                if let Some(thread) = self.thread {
-                    self.act(thread, act, around);
-                }
+        match &self.stage {
+            Stage::Menu => self.menu_key(key, back, around),
+            Stage::Confirm(_) => {
+                self.confirm_key(key, around);
+                DialogOutcome::Took
             }
-            None => {}
+            Stage::Commit(_) => {
+                if self.form_key(app, key, around) {
+                    return DialogOutcome::Took;
+                }
+                Dialog::draw(self, app, around);
+                DialogOutcome::Passed
+            }
         }
-        if took {
-            return DialogOutcome::Took;
-        }
-        Dialog::draw(self, app, around);
-        DialogOutcome::Passed
     }
 
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {

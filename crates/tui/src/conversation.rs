@@ -50,82 +50,6 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// What a key or a click did, carried out through the context at the conversation's edge.
-#[derive(Debug, PartialEq, Eq)]
-enum Did {
-    Passed,
-    Taken,
-    /// The content of each attachment, read for the call it was opened in.
-    Reads(Vec<ContentHash>),
-    /// The permission request `item` of `thread` answered.
-    Answers {
-        thread: ThreadId,
-        item: ItemId,
-        answer: Answer,
-    },
-    /// The questions of `item` of `thread` replied to in order from `first`.
-    Replies {
-        thread: ThreadId,
-        item: ItemId,
-        first: u32,
-        replies: Vec<Reply>,
-    },
-    /// The turn of `thread` interrupted.
-    Interrupts {
-        thread: ThreadId,
-        turn: ItemId,
-    },
-    /// As the thread shown.
-    Opens(ThreadAt),
-    OpensBeside(ThreadAt),
-    /// A link chosen: a file or a pull request to show beside the thread, or with `elsewhere` in the user's editor or
-    /// browser, or another address to open in the browser.
-    Follows {
-        target: Target,
-        elsewhere: bool,
-    },
-    /// Taken, with a note for the page.
-    Notes(String),
-    /// The pictures shown large.
-    Enlarges(large::Set),
-}
-
-impl Did {
-    /// Whether the key or click was the conversation's.
-    fn carried(self, cx: &mut dyn Context) -> bool {
-        match self {
-            Did::Passed => return false,
-            Did::Taken => {}
-            Did::Reads(attachments) => {
-                let on = cx.model().on();
-                for sha256 in attachments {
-                    if let Ok(ticket) = cx.daemons().read_attachment(on, sha256) {
-                        cx.hear(ticket);
-                    }
-                }
-            }
-            Did::Answers { thread, item, answer } => {
-                let at = ThreadAt::new(cx.model().on(), thread);
-                _ = cx.daemons().answer_request(at, item, answer);
-            }
-            Did::Replies { thread, item, first, replies } => {
-                let at = ThreadAt::new(cx.model().on(), thread);
-                _ = cx.daemons().reply_to_questions(at, item, first, replies);
-            }
-            Did::Interrupts { thread, turn } => {
-                let at = ThreadAt::new(cx.model().on(), thread);
-                _ = cx.daemons().interrupt_turn(at, turn);
-            }
-            Did::Opens(thread) => cx.open(thread),
-            Did::OpensBeside(thread) => cx.queue(Ask::OpenPane(Companion::Child(thread))),
-            Did::Follows { target, elsewhere } => cx.queue(Ask::Follow { target, elsewhere }),
-            Did::Notes(note) => cx.note(note),
-            Did::Enlarges(set) => cx.queue(Ask::OpenDialog(DialogOpen::Large(set))),
-        }
-        true
-    }
-}
-
 /// What stopping does from here: interrupt the turn it names, or stop the thread.
 enum Stopping {
     Interrupt(ThreadId, ItemId),
@@ -1766,36 +1690,29 @@ impl Conversation {
             model.unsent().draft(DraftOf::Thread(own)).carries()
         };
         let choosing = self.ending().is_some();
-        match self.did_key(app, key, carries).carried(cx) {
+        let took = if key.matches("enter") && !self.typed.trim().is_empty() && carries && self.takes_words() {
+            // A reply's words are sent alone, so they are not sent while the box holds more to go with them.
+            cx.note(WORDS_ALONE.to_owned());
+            true
+        } else if self.choose(app, key, cx) || self.scroll_key(key) {
+            true
+        } else {
+            match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
+                Some(RequestKind::Request) => self.request_key(app, key, cx),
+                // A question that asks here holds the keys while it can be answered, ahead of the box.
+                Some(RequestKind::Question(_)) => false,
+                None => ANSWER_KEYS.iter().any(|answer| key.matches(*answer)),
+            }
+        };
+        match took {
             false if choosing => Keyed::Changed,
             took => Keyed::of(took),
         }
     }
 
-    /// `carries` is whether this conversation's box holds files or contexts to go with what is typed.
-    fn did_key(&mut self, app: &App, key: &KeyEvent, carries: bool) -> Did {
-        // A reply's words are sent alone, so they are not sent while the box holds more to go with them.
-        if key.matches("enter") && !self.typed.trim().is_empty() && carries && self.takes_words() {
-            return Did::Notes(WORDS_ALONE.to_owned());
-        }
-        if let Some(did) = self.did_choose(app, key) {
-            return did;
-        }
-        if self.scroll_key(key) {
-            return Did::Taken;
-        }
-        match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
-            Some(RequestKind::Request) => self.request_key(app, key),
-            // A question that asks here holds the keys while it can be answered, ahead of the box.
-            Some(RequestKind::Question(_)) => Did::Passed,
-            None if ANSWER_KEYS.iter().any(|answer| key.matches(*answer)) => Did::Taken,
-            None => Did::Passed,
-        }
-    }
-
-    fn request_key(&mut self, app: &App, key: &KeyEvent) -> Did {
+    fn request_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
         let Some((&OpenRequest { thread, item: request, armed, .. }, item)) = self.asking_item() else {
-            return Did::Passed;
+            return false;
         };
         let takes = item.request.as_ref().map(|request| request.takes).unwrap_or_default();
         drop(item);
@@ -1804,87 +1721,90 @@ impl Conversation {
             () if key.matches("ctrl+y") => Answer::Allow,
             () if key.matches("ctrl+n") => Answer::Deny,
             () if key.matches("ctrl+s") && takes.session => Answer::AllowForSession,
-            () if key.matches("ctrl+s") => return Did::Taken,
+            () if key.matches("ctrl+s") => return true,
             () if words => Answer::DenyWith(self.typed.clone()),
-            () => return Did::Passed,
+            () => return false,
         };
         // A key pressed as a request comes, or held down since one was answered, is not yet an answer.
         if !armed {
             self.arm(app);
             self.draw_panel(app);
-            return Did::Taken;
+            return true;
         }
-        if key.kind == KeyEventKind::Repeat {
-            return Did::Taken;
+        if key.kind != KeyEventKind::Repeat {
+            let at = ThreadAt::new(cx.model().on(), thread);
+            _ = cx.daemons().answer_request(at, request, answer);
         }
-        Did::Answers { thread, item: request, answer }
+        true
     }
 
     /// The keys of the question that holds them, as [`Conversation::holds_keys`] says, and the keys that scroll. Says
     /// whether it took the key: one it does not goes on to the line of the user's own answer while it is written, and
     /// is neither text nor one of the question's.
     pub fn question_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        self.did_question_key(app, key).carried(cx)
-    }
-
-    fn did_question_key(&mut self, app: &App, key: &KeyEvent) -> Did {
         if !self.holds_keys() {
-            return Did::Passed;
+            return false;
         }
         if self.scroll_key(key) {
-            return Did::Taken;
+            return true;
         }
-        let Some((asking, item)) = self.asking_item() else { return Did::Passed };
-        let RequestKind::Question(call) = &asking.answering else { return Did::Passed };
-        let Some((_, questions)) = unanswered(&item) else { return Did::Passed };
+        let Some((asking, item)) = self.asking_item() else { return false };
+        let RequestKind::Question(call) = &asking.answering else { return false };
+        let Some((_, questions)) = unanswered(&item) else { return false };
         let (act, writing, armed) = (call.act_of(key, questions), call.writing(), asking.armed);
         drop(item);
         let Some(act) = act else {
             // Text never reaches the box the question stands in for; while the user's own answer is written, its line
             // takes what is typed.
-            return if !writing && question::typed_char(key).is_some() { Did::Taken } else { Did::Passed };
+            return !writing && question::typed_char(key).is_some();
         };
         // A key pressed as a question comes, or held down since, is not yet an answer.
         if !armed {
             self.arm(app);
             self.draw_panel(app);
-            return Did::Taken;
+            return true;
         }
-        if key.kind == KeyEventKind::Repeat {
-            return Did::Taken;
+        if key.kind != KeyEventKind::Repeat {
+            self.question_act(app, act, cx);
         }
-        self.question_act(app, act)
+        true
     }
 
     /// Replies are sent at once and change nothing here: the call shows until the thread holds them, and until then
     /// keeps its keys acting and its answers as given.
-    fn question_act(&mut self, app: &App, act: Act) -> Did {
+    fn question_act(&mut self, app: &App, act: Act, cx: &mut dyn Context) {
         let line = self.panel.own_line.value();
         let turn = self.asking_turn();
-        let Some((asking, item)) = self.asking_item() else { return Did::Taken };
-        let Some((first, questions)) = unanswered(&item) else { return Did::Taken };
+        let Some((asking, item)) = self.asking_item() else { return };
+        let Some((first, questions)) = unanswered(&item) else { return };
         let (questions, thread, id) = (questions.to_vec(), asking.thread, asking.item);
         drop(item);
         let Some(OpenRequest { answering: RequestKind::Question(call), .. }) = self.asking.as_mut() else {
-            return Did::Taken;
+            return;
         };
         let outcome = call.act(&questions, act, &line);
         let writing = call.writing();
-        let did = match outcome {
-            Outcome::Kept => Did::Taken,
+        match outcome {
+            Outcome::Kept => {}
             Outcome::Writes(words) => {
                 self.panel.own_line.set_value(words);
-                Did::Taken
             }
-            Outcome::Sends(replies) => Did::Replies { thread, item: id, first, replies },
+            Outcome::Sends(replies) => {
+                let at = ThreadAt::new(cx.model().on(), thread);
+                _ = cx.daemons().reply_to_questions(at, id, first, replies);
+            }
             // As opencode's form, dismissing ends the turn that asks.
-            Outcome::Dismisses => turn.map_or(Did::Taken, |turn| Did::Interrupts { thread, turn }),
-        };
+            Outcome::Dismisses => {
+                if let Some(turn) = turn {
+                    let at = ThreadAt::new(cx.model().on(), thread);
+                    _ = cx.daemons().interrupt_turn(at, turn);
+                }
+            }
+        }
         self.draw_panel(app);
         if writing {
             self.panel.own_line.focus();
         }
-        did
     }
 
     /// The turn that asks what is shown asking.
@@ -1899,52 +1819,33 @@ impl Conversation {
 
     /// Whether the click was the conversation's.
     pub fn point(&mut self, app: &App, row: RowClick, cx: &mut dyn Context) -> bool {
-        self.did_point(app, row).is_some_and(|did| did.carried(cx))
-    }
-
-    fn did_point(&mut self, app: &App, row: RowClick) -> Option<Did> {
         if let Some(mark @ (Mark::Message(_) | Mark::Code(..))) = self.steps.pointed(row) {
             // Marked, so that what was copied shows.
             self.put_mark(app, Some(mark));
-            return Some(self.copy(app, mark));
+            self.copy(app, mark);
+            return true;
         }
         if let Some(mark) = self.steps.pointed(row) {
-            return Some(self.open_or_close(app, mark));
+            self.open_or_close(app, mark, cx);
+            return true;
         }
-        let at = self.panel.rows.pointed(row)?;
+        let Some(at) = self.panel.rows.pointed(row) else { return false };
         let armed = self.asking.as_ref().is_some_and(|asking| asking.armed);
-        Some(if self.holds_keys() && armed { self.question_act(app, Act::Select(at)) } else { Did::Taken })
+        if self.holds_keys() && armed {
+            self.question_act(app, Act::Select(at), cx);
+        }
+        true
     }
 
     /// Only the keys that move through the conversation, none that answers what it asks.
     pub fn read(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        self.did_read(app, key).is_some_and(|did| did.carried(cx))
+        self.scroll_key(key) || self.steps_key(app, key, cx)
     }
 
     /// While choosing among the steps or the links, the choosing's own keys. Says whether it took the key; one it does
     /// not use ends the choosing.
     pub fn choose(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        self.did_choose(app, key).is_some_and(|did| did.carried(cx))
-    }
-
-    /// While choosing among the steps or the links, what the key does to the choosing. `None` while not choosing, or
-    /// where the key ended it and goes on.
-    fn did_choose(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
-        if let Some(did) = self.links_key(app, key) {
-            return Some(did);
-        }
-        // The steps chosen among stay chosen as the conversation scrolls.
-        if self.chooses_steps() && self.scroll_key(key) {
-            return Some(Did::Taken);
-        }
-        self.steps_key(app, key)
-    }
-
-    fn did_read(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
-        if self.scroll_key(key) {
-            return Some(Did::Taken);
-        }
-        self.steps_key(app, key)
+        self.links_key(app, key, cx) || (self.chooses_steps() && self.scroll_key(key)) || self.steps_key(app, key, cx)
     }
 
     /// Turns of the wheel beside the conversation, positive down.
@@ -1981,8 +1882,8 @@ impl Conversation {
         }
     }
 
-    fn steps_key(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
-        let marked = self.marked?;
+    fn steps_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+        let Some(marked) = self.marked else { return false };
         let marks = self.marks();
         let at = marks.iter().position(|mark| *mark == marked);
         match () {
@@ -1997,17 +1898,20 @@ impl Conversation {
                 }
             }
             () if key.matches("ctrl+enter") => {
-                let Mark::Card(task) = marked else { return Some(Did::Taken) };
-                return Some(self.child(task).map_or(Did::Taken, Did::Opens));
+                if let Mark::Card(task) = marked
+                    && let Some(thread) = self.child(task)
+                {
+                    cx.open(thread);
+                }
             }
-            () if key.matches("enter") || key.matches("space") => return Some(self.open_or_close(app, marked)),
+            () if key.matches("enter") || key.matches("space") => self.open_or_close(app, marked, cx),
             () if key.matches("escape") => self.mark(app, None),
             () => {
                 self.mark(app, None);
-                return None;
+                return false;
             }
         }
-        Some(Did::Taken)
+        true
     }
 
     /// In the order they read.
@@ -2210,8 +2114,8 @@ impl Conversation {
         band.bg(self.theme(app).highlight_bg).visible(true);
     }
 
-    fn open_or_close(&mut self, app: &App, mark: Mark) -> Did {
-        self.holding_mark(app, Some(mark), |conversation, app| conversation.toggle(app, mark))
+    fn open_or_close(&mut self, app: &App, mark: Mark, cx: &mut dyn Context) {
+        self.holding_mark(app, Some(mark), |conversation, app| conversation.toggle(app, mark, cx));
     }
 
     /// A conversation at its end would otherwise follow what grew to its new end, and take the line out of sight.
@@ -2228,18 +2132,18 @@ impl Conversation {
         changed
     }
 
-    fn toggle(&mut self, app: &App, mark: Mark) -> Did {
+    fn toggle(&mut self, app: &App, mark: Mark, cx: &mut dyn Context) {
         let call = match mark {
             Mark::Fold(under) => {
                 self.open_fold(app, under, !self.opened_folds.contains(&under));
-                return Did::Taken;
+                return;
             }
             Mark::Run(head) => {
                 if !self.opened_runs.remove(&head) {
                     self.opened_runs.insert(head);
                 }
                 self.draw_run(app, head);
-                return Did::Taken;
+                return;
             }
             Mark::Group(lead) => {
                 if !self.opened_groups.remove(&lead) {
@@ -2248,23 +2152,27 @@ impl Conversation {
                 if let Some(at) = self.group_led_by(lead) {
                     self.draw_group(app, at);
                 }
-                return Did::Taken;
+                return;
             }
             Mark::Step(step) => step,
             Mark::Card(task) => {
-                return self.child(task).map_or(Did::Taken, Did::OpensBeside);
+                if let Some(thread) = self.child(task) {
+                    cx.queue(Ask::OpenPane(Companion::Child(thread)));
+                }
+                return;
             }
             Mark::Message(_) | Mark::Code(..) => return self.copy(app, mark),
             Mark::Picture(hangs, at) => {
                 let hung = gallery(&self.items, &self.waiting_messages, hangs);
                 let pictures = hung.map(|hung| hung.enlarged(app, &mut self.pictures)).unwrap_or_default();
-                return Did::Enlarges(large::Set { pictures, at });
+                cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at })));
+                return;
             }
         };
         let mut reads = Vec::new();
         if self.opened.remove(&call) {
             self.draw(app, call);
-            return Did::Taken;
+            return;
         }
         self.opened.insert(call);
         let thread = self.thread.clone();
@@ -2287,10 +2195,15 @@ impl Conversation {
             self.contents.insert(*sha256, fetched);
         }
         self.draw(app, call);
-        if reads.is_empty() { Did::Taken } else { Did::Reads(reads) }
+        let on = cx.model().on();
+        for sha256 in reads {
+            if let Ok(ticket) = cx.daemons().read_attachment(on, sha256) {
+                cx.hear(ticket);
+            }
+        }
     }
 
-    fn copy(&mut self, app: &App, mark: Mark) -> Did {
+    fn copy(&mut self, app: &App, mark: Mark) {
         let text = match mark {
             Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
             Mark::Code(id, at) => {
@@ -2302,7 +2215,6 @@ impl Conversation {
         if let Some(text) = text {
             self.copied = Some((mark, (self.clipboard)(app, &text)));
         }
-        Did::Taken
     }
 
     pub fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&str, &str>) {
@@ -2416,29 +2328,29 @@ impl Conversation {
         Some(hints.into_iter().flatten().collect())
     }
 
-    fn links_key(&mut self, app: &App, key: &KeyEvent) -> Option<Did> {
-        let (found, at) = self.links.as_ref()?;
+    fn links_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
+        let Some((found, at)) = self.links.as_ref() else { return false };
         let (at, count, target) = (*at, found.len(), found[*at].target.clone());
         match () {
             () if key.matches("up") => self.mark_link(app, at.saturating_sub(1)),
             () if key.matches("down") => self.mark_link(app, (at + 1).min(count - 1)),
             () if key.matches("enter") => {
                 self.end_links();
-                return Some(Did::Follows { target, elsewhere: false });
+                cx.queue(Ask::Follow { target, elsewhere: false });
             }
             () if (key.matches("e") && matches!(target, Target::File { .. }))
                 || (key.matches("b") && matches!(target, Target::PullRequest { .. })) =>
             {
                 self.end_links();
-                return Some(Did::Follows { target, elsewhere: true });
+                cx.queue(Ask::Follow { target, elsewhere: true });
             }
             () if key.matches("escape") => self.end_links(),
             () => {
                 self.end_links();
-                return None;
+                return false;
             }
         }
-        Some(Did::Taken)
+        true
     }
 
     fn mark_link(&mut self, app: &App, at: usize) {

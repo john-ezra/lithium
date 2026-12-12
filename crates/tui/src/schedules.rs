@@ -27,11 +27,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-pub enum SchedulesChoice {
-    Act(ScheduleAct),
-    Back,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Prompt,
@@ -286,68 +281,18 @@ impl Schedules {
         typed && form.sent.is_none() && !ours.iter().any(|ours| key.matches(*ours)) && !key.matches("ctrl+c")
     }
 
-    /// `projects` are in the list's order, and `here` is the project of the page shown, which a new task starts in.
-    /// `now` is milliseconds since the Unix epoch.
-    pub fn key(
-        &mut self,
-        app: &App,
-        key: &KeyEvent,
-        projects: &[Project],
-        here: Option<ProjectId>,
-        now: u64,
-        reachable: bool,
-    ) -> Option<SchedulesChoice> {
-        if self.adding.is_some() {
-            return self.form_key(app, key, projects, now, reachable);
-        }
-        if let Some(confirming) = self.confirming.take() {
-            if key.kind == KeyEventKind::Repeat || !key.matches("ctrl+y") {
-                return None;
-            }
-            if !confirming.armed.get() {
-                self.said = Some("Kept: ctrl+y deletes only once the question has shown for half a second.".to_owned());
-                return None;
-            }
-            return self.act(ScheduleAct::Delete { task: confirming.task }, "Not deleted", reachable);
-        }
-        self.said = None;
-        let last = self.tasks().len().saturating_sub(1);
-        let chosen = self.tasks().get(self.cursor).cloned();
-        match () {
-            () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
-            () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
-            () if key.matches("escape") => return Some(SchedulesChoice::Back),
-            () if key.matches("n") => {
-                if projects.is_empty() {
-                    self.said = Some("A task runs in a project: add one in the list first.".to_owned());
-                } else {
-                    self.begin(app, projects, here, now);
-                }
-            }
-            () if key.matches("r") => {
-                let task = chosen?;
-                return self.act(ScheduleAct::RunNow { task: task.id }, "Not run", reachable);
-            }
-            () if key.matches("p") => {
-                let task = chosen?;
-                let what = if task.enabled { "Not paused" } else { "Not resumed" };
-                return self.act(ScheduleAct::Enable { task: task.id, enabled: !task.enabled }, what, reachable);
-            }
-            () if key.matches("d") => {
-                let task = chosen?;
-                self.confirming = Some(Confirming { task: task.id, armed: dialog::armed_after(app) });
-            }
-            () => {}
-        }
-        None
-    }
-
-    fn act(&mut self, act: ScheduleAct, what: &'static str, reachable: bool) -> Option<SchedulesChoice> {
-        if !reachable {
+    fn send_act(&mut self, act: ScheduleAct, around: &mut dyn DialogSurroundings) {
+        let what = Schedules::not_done(&act);
+        let ticket = around.reachable().then(|| around.daemons().act_on_schedule(self.on, act.clone()).ok()).flatten();
+        let Some(ticket) = ticket else {
             self.said = Some(format!("{what}, as the daemon could not be reached."));
-            return None;
+            return;
+        };
+        around.hear(ticket);
+        self.asked.insert(ticket, what);
+        if let Some(form) = self.adding.as_mut().filter(|_| matches!(act, ScheduleAct::Add { .. })) {
+            form.sent = Some(ticket);
         }
-        Some(SchedulesChoice::Act(act))
     }
 
     pub fn not_done(act: &ScheduleAct) -> &'static str {
@@ -357,19 +302,6 @@ impl Schedules {
             ScheduleAct::Enable { enabled: true, .. } => "Not resumed",
             ScheduleAct::Enable { enabled: false, .. } => "Not paused",
             ScheduleAct::Delete { .. } => "Not deleted",
-        }
-    }
-
-    /// `None` for an act the daemon could not be sent.
-    fn sent(&mut self, act: &ScheduleAct, ticket: Option<Ticket>) {
-        let what = Schedules::not_done(act);
-        let Some(ticket) = ticket else {
-            self.said = Some(format!("{what}, as the daemon could not be reached."));
-            return;
-        };
-        self.asked.insert(ticket, what);
-        if let Some(form) = self.adding.as_mut().filter(|_| matches!(act, ScheduleAct::Add { .. })) {
-            form.sent = Some(ticket);
         }
     }
 
@@ -397,11 +329,11 @@ impl Schedules {
         key: &KeyEvent,
         projects: &[Project],
         now: u64,
-        reachable: bool,
-    ) -> Option<SchedulesChoice> {
-        let form = self.adding.as_mut()?;
+        around: &mut dyn DialogSurroundings,
+    ) {
+        let Some(form) = self.adding.as_mut() else { return };
         if form.sent.is_some() {
-            return None;
+            return;
         }
         self.said = None;
         let fields = fields(form.repeats);
@@ -411,19 +343,16 @@ impl Schedules {
                 self.adding = None;
                 self.form.visible(false);
                 app.blur();
-                return None;
+                return;
             }
             () if key.matches("up") || key.matches("shift+tab") => form.field = fields[at.saturating_sub(1)],
             () if key.matches("down") || key.matches("tab") => form.field = fields[(at + 1).min(fields.len() - 1)],
             () if key.matches("enter") => {
-                let task = match self.drafted(projects, now) {
-                    Ok(task) => task,
-                    Err(why) => {
-                        self.said = Some(why);
-                        return None;
-                    }
-                };
-                return self.act(ScheduleAct::Add { task }, "Not saved", reachable);
+                match self.drafted(projects, now) {
+                    Ok(task) => self.send_act(ScheduleAct::Add { task }, around),
+                    Err(why) => self.said = Some(why),
+                }
+                return;
             }
             () if key.matches("left") || key.matches("right") => {
                 let by: isize = if key.matches("left") { -1 } else { 1 };
@@ -447,7 +376,6 @@ impl Schedules {
             () => {}
         }
         self.focus(app);
-        None
     }
 
     /// The error is in words for the user.
@@ -797,19 +725,54 @@ impl Dialog for Schedules {
         if self.passes(key) {
             return DialogOutcome::Passed;
         }
-        let on = self.on;
-        let (projects, here) = (around.list().on(on).projects(), around.here().2.map(|project| project.id));
+        let projects = around.list().on(self.on).projects();
         let now = around.now().saturating_mul(1_000);
-        match Schedules::key(self, app, key, &projects, here, now, around.reachable()) {
-            Some(SchedulesChoice::Back) => return DialogOutcome::Settings(None),
-            Some(SchedulesChoice::Act(act)) => {
-                let ticket = around.daemons().act_on_schedule(on, act.clone()).ok();
-                if let Some(ticket) = ticket {
-                    around.hear(ticket);
+        if self.adding.is_some() {
+            self.form_key(app, key, &projects, now, around);
+            return DialogOutcome::Took;
+        }
+        if let Some(confirming) = self.confirming.take() {
+            if key.kind != KeyEventKind::Repeat && key.matches("ctrl+y") {
+                if !confirming.armed.get() {
+                    self.said =
+                        Some("Kept: ctrl+y deletes only once the question has shown for half a second.".to_owned());
+                } else {
+                    self.send_act(ScheduleAct::Delete { task: confirming.task }, around);
                 }
-                self.sent(&act, ticket);
             }
-            None => {}
+            return DialogOutcome::Took;
+        }
+        self.said = None;
+        let last = self.tasks().len().saturating_sub(1);
+        let chosen = self.tasks().get(self.cursor).cloned();
+        match () {
+            () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
+            () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
+            () if key.matches("escape") => return DialogOutcome::Settings(None),
+            () if key.matches("n") => {
+                if projects.is_empty() {
+                    self.said = Some("A task runs in a project: add one in the list first.".to_owned());
+                } else {
+                    let here = around.here().2.map(|project| project.id);
+                    self.begin(app, &projects, here, now);
+                }
+            }
+            () if key.matches("r") => {
+                if let Some(task) = chosen {
+                    self.send_act(ScheduleAct::RunNow { task: task.id }, around);
+                }
+            }
+            () if key.matches("p") => {
+                if let Some(task) = chosen {
+                    self.send_act(ScheduleAct::Enable { task: task.id, enabled: !task.enabled }, around);
+                }
+            }
+            () if key.matches("d") => {
+                if let Some(task) = chosen {
+                    self.confirming = Some(Confirming { task: task.id, armed: dialog::armed_after(app) });
+                }
+            }
+            () => {}
         }
         DialogOutcome::Took
     }
