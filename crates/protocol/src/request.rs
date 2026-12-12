@@ -251,7 +251,8 @@ pub struct Switch {
     pub create: bool,
 }
 
-/// Matches titles, branches, projects, and message text, leaving out delegated threads.
+/// Matches titles, branches, projects, and message text, leaving out delegated threads. A new `Search` ends any
+/// earlier one on the connection still unanswered, which then fails as overtaken.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Search {
     pub query: String,

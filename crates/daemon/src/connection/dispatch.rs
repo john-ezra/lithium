@@ -337,10 +337,16 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Search(asked) => {
                 let reply = asked.replier(request);
-                let found = crate::search::search(daemon.threads(), daemon.projects().listed(|| ()).0, asked.query);
+                let (overtaking, overtaken) = oneshot::channel::<std::convert::Infallible>();
+                // The earlier one, if still unanswered, stops and is answered as overtaken as its sender goes.
+                self.searching = Some(overtaking);
+                let projects = daemon.projects().listed(|| ()).0;
+                let found = crate::search::search(daemon.threads(), projects, asked.query, overtaken);
                 Replying::read(reply, async move {
-                    let found = found.await;
-                    Ok(Found { threads: found.threads, messages: found.messages })
+                    match found.await {
+                        Some(found) => Ok(Found { threads: found.threads, messages: found.messages }),
+                        None => Err(Failure::overtaken("a newer search was asked for")),
+                    }
                 })
             }
             ClientMessage::PullRequest(asked) => {

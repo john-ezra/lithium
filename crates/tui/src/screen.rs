@@ -479,13 +479,13 @@ pub fn build(
     screen.borrow().dialogs.borrow().search.on_typed(after_pause(
         &screen,
         search::PAUSE,
-        |screen| screen.dialogs.borrow_mut().search.typed(),
+        Screen::search_typed,
         Screen::search_due,
     ));
     screen.borrow().page.find.on_typed(after_pause(
         &screen,
         find::PAUSE,
-        |screen| screen.page.find.changed(),
+        |screen, _| screen.page.find.changed(),
         Screen::find_due,
     ));
     let dialogs = screen.borrow().dialogs.clone();
@@ -525,14 +525,14 @@ fn redrawn(screen: &Rc<RefCell<Screen>>, typed: impl Fn(&mut Dialogs) + 'static)
 fn after_pause(
     screen: &Rc<RefCell<Screen>>,
     pause: Duration,
-    typed: impl Fn(&mut Screen) -> u64 + 'static,
+    typed: impl Fn(&mut Screen, &App) -> u64 + 'static,
     due: fn(&mut Screen, &App, u64),
 ) -> impl FnMut(&mut Cx<'_>) + 'static {
     let screen: Weak<RefCell<Screen>> = Rc::downgrade(screen);
     move |cx| {
         let Some(held) = screen.upgrade() else { return };
         let Ok(mut held) = held.try_borrow_mut() else { return };
-        let change = typed(&mut held);
+        let change = typed(&mut held, cx.app());
         let screen = screen.clone();
         cx.app().set_timeout(pause, move |cx| {
             if let Some(screen) = screen.upgrade() {
@@ -4461,6 +4461,15 @@ impl Screen {
         if self.page_shows() {
             self.marks.page(app);
         }
+    }
+
+    fn search_typed(&mut self, app: &App) -> u64 {
+        let mut typed = 0;
+        self.lend(app, DialogKind::Search, |dialogs, around| typed = dialogs.search.typed(around));
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
+            self.marks.over(app);
+        }
+        typed
     }
 
     fn search_due(&mut self, app: &App, typed: u64) {
