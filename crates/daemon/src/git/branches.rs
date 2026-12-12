@@ -1,25 +1,13 @@
 //! Listing reads only what the repository holds and reaches no remote. A move runs the user's own `git checkout`.
 
-use super::{BRANCHES_PRINTED, Git, PRINTED, Purpose, WorkTree};
-use lithium_protocol::{Branch, BranchList, GitStanding};
+use super::{BRANCHES_PRINTED, Git, PRINTED, Purpose};
+use lithium_protocol::{Branch, BranchList};
 use std::cmp::Reverse;
 use std::path::Path;
 
 const ORIGIN: &str = "origin";
 
 impl Git {
-    /// A relative path names no folder for the user, so nothing is said of it.
-    pub(crate) async fn standing(&self, folder: &Path) -> GitStanding {
-        if !folder.is_absolute() {
-            return GitStanding::Unsaid;
-        }
-        match self.work_tree(folder).await {
-            WorkTree::Inside(_) => self.head(folder).await.map_or(GitStanding::Unsaid, GitStanding::At),
-            WorkTree::Outside => GitStanding::Outside,
-            WorkTree::Unsaid => GitStanding::Unsaid,
-        }
-    }
-
     pub(crate) async fn branch_list(&self, folder: &Path) -> BranchList {
         let listed = match folder.is_absolute() {
             true => self.branches(folder).await,
@@ -32,22 +20,20 @@ impl Git {
     }
 
     /// Refused while any of `at_work`, the titles and folders of the threads at work, works in the folder's checkout.
-    /// Returns where the folder then stands.
     pub(crate) async fn switch_unless_at_work(
         &self,
         folder: &Path,
         branch: &str,
         create: bool,
         at_work: Vec<(String, String)>,
-    ) -> Result<GitStanding, String> {
+    ) -> Result<(), String> {
         if !folder.is_absolute() {
             return Err(format!("{} is not an absolute path", folder.display()));
         }
         if let Some(busy) = self.at_work_in(folder, at_work).await {
             return Err(busy);
         }
-        self.switch(folder, branch, create).await?;
-        Ok(self.standing(folder).await)
+        self.switch(folder, branch, create).await
     }
 
     async fn at_work_in(&self, folder: &Path, at_work: Vec<(String, String)>) -> Option<String> {

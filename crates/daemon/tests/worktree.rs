@@ -340,6 +340,31 @@ async fn a_switch_git_refuses_keeps_the_folders_changes_and_says_why() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn switching_a_checkout_updates_every_thread_in_it_and_leaves_other_worktrees_alone() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let mut other = start_in_worktree(&mut client, &project, Some("separate")).await;
+    until_on(&mut client, &mut other, branch("separate")).await;
+    for _ in 0..2 {
+        let mut thread = start(&mut client, &project, None).await.unwrap();
+        until_on(&mut client, &mut thread, branch("main")).await;
+    }
+
+    let mut picker = Client::join(&path.0).await;
+    picker
+        .call(request::Switch { folder: text(&project).to_owned(), branch: "new".to_owned(), create: true })
+        .await
+        .unwrap();
+    let listed = picker.list().await;
+    assert_eq!(listed.len(), 3);
+    for thread in listed {
+        assert_eq!(thread.head, branch(if thread.id == other.id { "separate" } else { "new" }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_takes_the_branch_the_user_names_and_a_folder_named_for_it_that_no_folder_has() {
     let path = SocketPath::new();
     start_daemon(&path, agents());

@@ -3,7 +3,7 @@ use crate::accounts::Accounts;
 use crate::agent::{Agent, Constructor, Conversation, ListFuture};
 use crate::agents::Agents;
 use crate::checkpoint::Checkpoints;
-use crate::git::{CreatedWorktree, Git};
+use crate::git::{CreatedWorktree, Git, WorkTree};
 use crate::git_actions::ActionContext;
 use crate::head::Heads;
 use crate::linear::{self, Linear};
@@ -22,9 +22,9 @@ use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Remake, SentMe
 use crate::writer::Writer;
 use lithium_protocol::machines::MachineKind;
 use lithium_protocol::{
-    At, DelegatedFrom, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project, ProjectAction,
-    ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId, ThreadNotLoaded,
-    ThreadSummary,
+    At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
+    ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
+    ThreadNotLoaded, ThreadSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -804,6 +804,36 @@ impl Daemon {
 
     pub(crate) fn served(&self, id: ThreadId) -> Option<ServedThread> {
         self.lock().get(&id).cloned()
+    }
+
+    /// The branch belongs to the checkout, including threads in subfolders but not nested repositories.
+    pub(crate) async fn standing(&self, folder: &Path) -> GitStanding {
+        if !folder.is_absolute() {
+            return GitStanding::Unsaid;
+        }
+        let top = match self.git.work_tree(folder).await {
+            WorkTree::Inside(top) => PathBuf::from(top),
+            WorkTree::Outside => return GitStanding::Outside,
+            WorkTree::Unsaid => return GitStanding::Unsaid,
+        };
+        let Some(head) = self.git.head(folder).await else { return GitStanding::Unsaid };
+        let mut sharing: HashMap<PathBuf, Vec<Arc<Thread>>> = HashMap::new();
+        for served in self.lock().values() {
+            served.thread.glance(|thread| {
+                let path = Path::new(&thread.folder);
+                if thread.head.as_ref() != Some(&head) && path.starts_with(&top) {
+                    sharing.entry(path.to_owned()).or_default().push(served.thread.clone());
+                }
+            });
+        }
+        for (path, threads) in sharing {
+            if path == top || path == folder || self.git.top(&path).await.as_ref() == Some(&top) {
+                for thread in threads {
+                    thread.set_head(Some(head.clone()));
+                }
+            }
+        }
+        GitStanding::At(head)
     }
 
     /// The title and folder of each thread at work.
