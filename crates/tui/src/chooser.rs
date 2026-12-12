@@ -22,26 +22,6 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::BTreeMap;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChooserChoice {
-    Back,
-    /// From the thread's next message, on the agent of this name; `part` is the part chosen.
-    Took {
-        agent: String,
-        selection: Selection,
-        part: Part,
-    },
-    /// As [`ChooserChoice::Took`], but the chooser stays shown, on how hard the model picked reasons.
-    Picked {
-        agent: String,
-        selection: Selection,
-    },
-    Defaults(Defaults),
-    Machine(Machine),
-    /// `true` for a new worktree, `false` for the folder's own checkout.
-    Worktree(bool),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Model,
@@ -289,29 +269,7 @@ impl Chooser {
         }
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<ChooserChoice> {
-        let choices = self.choices(app);
-        let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref());
-        let by: isize = match () {
-            () if key.matches("escape") || back => return Some(ChooserChoice::Back),
-            () if key.matches("up") => -1,
-            () if key.matches("down") => 1,
-            () if key.matches("enter") => {
-                let chose = self.take(&choices[at?]);
-                self.draw(app);
-                return chose;
-            }
-            () => return None,
-        };
-        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(choices.len().saturating_sub(1)));
-        if let Some(choice) = choices.get(to) {
-            (self.cursor, self.placed) = (Some(choice.clone()), true);
-            self.draw(app);
-        }
-        None
-    }
-
-    fn take(&mut self, choice: &Choice) -> Option<ChooserChoice> {
+    fn take(&mut self, app: &App, choice: &Choice, around: &mut dyn DialogSurroundings) {
         let current = self.current();
         match choice {
             // The same model keeps its own options; another brings those last chosen with it.
@@ -335,28 +293,51 @@ impl Chooser {
             Choice::Plan => self.selection.plan = !self.selection.plan,
             Choice::NoModel => (self.agent, self.selection) = (None, Selection::default()),
             Choice::NoMode => {
-                let ChooserList::Defaults { own, .. } = &mut self.shows else { return None };
+                let ChooserList::Defaults { own, .. } = &mut self.shows else { return };
                 *own = None;
             }
-            Choice::Machine(machine) => return Some(ChooserChoice::Machine(*machine)),
-            Choice::Worktree(worktree) => return Some(ChooserChoice::Worktree(*worktree)),
+            Choice::Machine(machine) => {
+                around.close();
+                let run_on = around.model().run_on();
+                if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == *machine) {
+                    around.queue(Ask::MoveNew { machine, folder });
+                }
+                return;
+            }
+            Choice::Worktree(worktree) => {
+                around.close();
+                let model = around.model();
+                if wants_worktree(&model) != *worktree && self.available(app, Command::Worktree, &model) {
+                    want_worktree(around, *worktree);
+                }
+                return;
+            }
         }
         let ChooserList::Defaults { own, .. } = &self.shows else {
-            let (agent, selection) = (self.agent.clone()?, self.selection.clone());
+            let Some(agent) = self.agent.clone() else { return };
+            let selection = self.selection.clone();
             if let (Choice::Model(..), Some(level)) = (choice, self.reasoning()) {
                 self.cursor = Some(level);
-                return Some(ChooserChoice::Picked { agent, selection });
+                take(around, agent, selection, Part::Model);
+                return;
             }
             let part = match choice {
                 Choice::Mode(_) => Part::Mode,
                 Choice::Plan => Part::Plan,
                 _ => Part::Model,
             };
-            return Some(ChooserChoice::Took { agent, selection, part });
+            take(around, agent, selection, part);
+            around.close();
+            return;
         };
         let model = self.agent.clone().zip(self.selection.model.clone());
         let model = model.map(|(agent, model)| DefaultModel { agent, model, options: self.selection.options.clone() });
-        Some(ChooserChoice::Defaults(Defaults { model, mode: *own }))
+        let defaults = Defaults { model, mode: *own };
+        let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
+        if let Ok(ticket) = around.daemons().set_project_defaults(project, defaults) {
+            around.hear(ticket);
+            self.setting.push(ticket);
+        }
     }
 
     fn current(&self) -> Option<(String, String)> {
@@ -600,44 +581,33 @@ impl Dialog for Chooser {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Chooser::key(self, app, key, back) {
-            Some(ChooserChoice::Took { agent, selection, part }) => {
-                take(around, agent, selection, part);
-                around.close();
-                DialogOutcome::Took
+        let choices = self.choices(app);
+        let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref());
+        let by: isize = match () {
+            () if key.matches("escape") || back => {
+                return if self.defaults.take().is_some() {
+                    DialogOutcome::Settings(None)
+                } else {
+                    DialogOutcome::Close
+                };
             }
-            Some(ChooserChoice::Picked { agent, selection }) => {
-                take(around, agent, selection, Part::Model);
-                DialogOutcome::Took
-            }
-            Some(ChooserChoice::Machine(machine)) => {
-                around.close();
-                let run_on = around.model().run_on();
-                if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == machine) {
-                    around.queue(Ask::MoveNew { machine, folder });
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
+            () if key.matches("enter") => {
+                if let Some(at) = at {
+                    self.take(app, &choices[at], around);
+                    self.draw(app);
                 }
-                DialogOutcome::Took
+                return DialogOutcome::Took;
             }
-            Some(ChooserChoice::Worktree(worktree)) => {
-                around.close();
-                let model = around.model();
-                if wants_worktree(&model) != worktree && self.available(app, Command::Worktree, &model) {
-                    want_worktree(around, worktree);
-                }
-                DialogOutcome::Took
-            }
-            Some(ChooserChoice::Back) if self.defaults.take().is_some() => DialogOutcome::Settings(None),
-            Some(ChooserChoice::Back) => DialogOutcome::Close,
-            Some(ChooserChoice::Defaults(defaults)) => {
-                let project = self.defaults.expect("the chooser sets defaults only of the project it shows");
-                if let Ok(ticket) = around.daemons().set_project_defaults(project, defaults) {
-                    around.hear(ticket);
-                    self.setting.push(ticket);
-                }
-                DialogOutcome::Took
-            }
-            None => DialogOutcome::Took,
+            () => return DialogOutcome::Took,
+        };
+        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(choices.len().saturating_sub(1)));
+        if let Some(choice) = choices.get(to) {
+            (self.cursor, self.placed) = (Some(choice.clone()), true);
+            self.draw(app);
         }
+        DialogOutcome::Took
     }
 
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {

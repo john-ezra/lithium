@@ -19,7 +19,7 @@ use lithium_client::data::{
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
-use opentui::input::{KeyCode, KeyEvent, Modifiers};
+use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
@@ -225,17 +225,7 @@ impl Issues {
             let key = std::mem::take(&mut self.typed).trim().to_owned();
             return Some(status_ask(LinearAsk::Connect { key }));
         }
-        match key.code {
-            KeyCode::Backspace => {
-                self.typed.pop();
-            }
-            KeyCode::Char(character)
-                if !key.modifiers.contains(Modifiers::CTRL) && !key.modifiers.contains(Modifiers::ALT) =>
-            {
-                self.typed.push(character);
-            }
-            _ => {}
-        }
+        dialog::edit_line(&mut self.typed, key);
         None
     }
 

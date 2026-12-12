@@ -192,13 +192,6 @@ impl Act {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SettingsChoice {
-    Close,
-    Show(SeparatePage),
-    Act(Act),
-}
-
 pub struct SettingsValues {
     /// The machine whose daemon holds what is not a project's.
     pub on: Machine,
@@ -339,14 +332,14 @@ impl Settings {
         self.window.to_first();
     }
 
-    pub fn enter(&mut self, section: Section) -> Option<SettingsChoice> {
+    pub fn enter(&mut self, section: Section) -> DialogOutcome {
         self.at = section;
         if let Some(apart) = section.apart() {
-            return Some(SettingsChoice::Show(apart));
+            return DialogOutcome::Apart(apart);
         }
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
-        None
+        DialogOutcome::Took
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -357,15 +350,8 @@ impl Settings {
         self.from_list
     }
 
-    /// What the screen does once Settings has taken a key, or been opened at a section.
-    pub fn chose(&self, chosen: Option<SettingsChoice>) -> DialogOutcome {
-        match chosen {
-            Some(SettingsChoice::Close) if self.from_list => DialogOutcome::List,
-            Some(SettingsChoice::Close) => DialogOutcome::Close,
-            Some(SettingsChoice::Show(apart)) => DialogOutcome::Apart(apart),
-            Some(SettingsChoice::Act(act)) => DialogOutcome::Act(act),
-            None => DialogOutcome::Took,
-        }
+    fn close_outcome(&self) -> DialogOutcome {
+        if self.from_list { DialogOutcome::List } else { DialogOutcome::Close }
     }
 
     pub fn tell(&mut self, said: &str) {
@@ -373,9 +359,9 @@ impl Settings {
     }
 
     /// Only ctrl+y, which is never text, answers a question, and any other key leaves things as they are.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
+    fn take_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> DialogOutcome {
         if key.kind == KeyEventKind::Release || (self.asking.is_some() && key.kind == KeyEventKind::Repeat) {
-            return None;
+            return DialogOutcome::Took;
         }
         self.said = None;
         if let Some(asking) = self.asking.take() {
@@ -385,32 +371,36 @@ impl Settings {
                     _ => "Left as it is: ctrl+y chooses only once the question has shown for half a second.",
                 });
             }
-            let confirmed = key.matches("ctrl+y") && asking.armed.get();
-            return confirmed.then_some(SettingsChoice::Act(asking.act));
+            return if key.matches("ctrl+y") && asking.armed.get() {
+                DialogOutcome::Act(asking.act)
+            } else {
+                DialogOutcome::Took
+            };
         }
         let at = self.marks.iter().position(|mark| Some(*mark) == self.mark());
         let by = match () {
-            () if back => return Some(SettingsChoice::Close),
+            () if back => return self.close_outcome(),
             () if key.matches("escape") => {
                 if let Some(project) = self.homing.take() {
                     self.cursor = Some(Act::Home(project));
-                    return None;
+                    return DialogOutcome::Took;
                 }
                 return match self.page.take() {
                     Some(_) => {
                         self.cursor = None;
-                        None
+                        DialogOutcome::Took
                     }
-                    None => Some(SettingsChoice::Close),
+                    None => self.close_outcome(),
                 };
             }
             () if key.matches("enter") => {
-                return match self.mark()? {
+                let Some(mark) = self.mark() else { return DialogOutcome::Took };
+                return match mark {
                     Mark::Section(section) => self.enter(section),
                     Mark::Act(Act::Home(project)) => {
                         (self.homing, self.cursor) = (Some(project), None);
                         self.window.to_first();
-                        None
+                        DialogOutcome::Took
                     }
                     Mark::Act(act @ (Act::Remove(_) | Act::MakeHome { .. })) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
@@ -418,20 +408,20 @@ impl Settings {
                             Some(why) => self.tell(&why),
                             None => self.asking = Some(Asking { act, armed: dialog::armed_after(app) }),
                         }
-                        None
+                        DialogOutcome::Took
                     }
-                    Mark::Act(act) => Some(SettingsChoice::Act(act)),
+                    Mark::Act(act) => DialogOutcome::Act(act),
                 };
             }
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
-            () => return None,
+            () => return DialogOutcome::Took,
         };
         let to = at.map_or(0, |at| at.saturating_add_signed(by).min(self.marks.len().saturating_sub(1)));
         if let Some(mark) = self.marks.get(to).copied() {
             self.put(mark);
         }
-        None
+        DialogOutcome::Took
     }
 
     fn mark(&self) -> Option<Mark> {
@@ -715,17 +705,17 @@ impl Dialog for Settings {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Settings::key(self, app, key, back) {
-            Some(SettingsChoice::Act(Act::Remove(project))) => {
+        match self.take_key(app, key, back) {
+            DialogOutcome::Act(Act::Remove(project)) => {
                 let named = around.list().named(app, project);
                 self.remove(project, named, around);
                 DialogOutcome::Took
             }
-            Some(SettingsChoice::Act(Act::MakeHome { of, to })) => {
+            DialogOutcome::Act(Act::MakeHome { of, to }) => {
                 self.make_home(of, to, around);
                 DialogOutcome::Took
             }
-            chosen => self.chose(chosen),
+            outcome => outcome,
         }
     }
 

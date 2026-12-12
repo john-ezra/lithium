@@ -265,81 +265,33 @@ pub fn build(
     screen.borrow_mut().moved_to_page();
     screen.borrow_mut().restore_panes(app);
     screen.borrow_mut().reveal(app);
-    app.set_interval(AGES_EVERY, {
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade() {
-                let mut screen = screen.borrow_mut();
-                if screen.stack().dialog() == Some(DialogKind::Schedules) {
-                    screen.marks.over(cx.app());
-                } else {
-                    screen.age(cx.app());
-                }
-            }
+    every(app, &screen, AGES_EVERY, |screen, app| {
+        if screen.stack().dialog() == Some(DialogKind::Schedules) {
+            screen.marks.over(app);
+        } else {
+            screen.age(app);
         }
     });
-
-    app.set_interval(COUNTS_EVERY, {
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade() {
-                let mut screen = screen.borrow_mut();
-                if screen.stack().dialog() == Some(DialogKind::Machines) {
-                    screen.marks.over(cx.app());
-                }
-                screen.count_running(cx.app());
-            }
+    every(app, &screen, COUNTS_EVERY, |screen, app| {
+        if screen.stack().dialog() == Some(DialogKind::Machines) {
+            screen.marks.over(app);
+        }
+        screen.count_running(app);
+    });
+    every(app, &screen, SPIN_EVERY, Screen::spin);
+    every(app, &screen, KEYS_EVERY, |screen, app| {
+        if screen.keys.borrow_mut().read_again() {
+            screen.redraw(app);
         }
     });
-
-    app.set_interval(SPIN_EVERY, {
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade() {
-                screen.borrow_mut().spin(cx.app());
-            }
-        }
-    });
-
-    app.set_interval(KEYS_EVERY, {
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade() {
-                let mut screen = screen.borrow_mut();
-                let changed = screen.keys.borrow_mut().read_again();
-                if changed {
-                    screen.redraw(cx.app());
-                }
-            }
-        }
-    });
-
-    app.set_interval(HEADS_EVERY, {
-        let screen = Rc::downgrade(&screen);
-        move |_| {
-            if let Some(screen) = screen.upgrade() {
-                screen.borrow_mut().look_at_head();
-            }
-        }
-    });
-
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, Wake: &Wake| screen.borrow_mut().hear(cx.app())
-    });
+    every(app, &screen, HEADS_EVERY, |screen, _| screen.look_at_head());
+    on_message::<Wake>(app, &screen, |screen, app, _| screen.hear(app));
     #[cfg(test)]
     crate::testing::heard_through(app, &heard_in_tests, {
         let screen = screen.clone();
         move |app: &App| screen.borrow_mut().hear(app)
     });
-    app.set_interval(PULL_REQUESTS_EVERY, {
-        let screen = Rc::downgrade(&screen);
-        move |cx| {
-            if let Some(screen) = screen.upgrade() {
-                screen.borrow_mut().read_pull_requests_due(cx.app());
-            }
-        }
-    });
+    every(app, &screen, PULL_REQUESTS_EVERY, Screen::read_pull_requests_due);
 
     app.on_terminal_focus({
         let screen = screen.clone();
@@ -352,55 +304,31 @@ pub fn build(
             screen.visit();
         }
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |_, typed: &TerminalInput| {
-            let screen = screen.borrow_mut();
-            if screen.reachable()
-                && screen.companions.terminals().get(&typed.number).is_some_and(|page| page.takes(typed))
-            {
-                let _ = typed.send(&screen.daemons, screen.on);
-            }
+    on_message::<TerminalInput>(app, &screen, |screen, _, typed| {
+        if screen.reachable() && screen.companions.terminals().get(&typed.number).is_some_and(|page| page.takes(typed))
+        {
+            let _ = typed.send(&screen.daemons, screen.on);
         }
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, TerminalFocused(number): &TerminalFocused| screen.borrow_mut().terminal_focused(cx.app(), *number)
+    on_message::<TerminalFocused>(app, &screen, |screen, app, TerminalFocused(number)| {
+        screen.terminal_focused(app, *number);
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, Scrolled: &Scrolled| {
-            let mut screen = screen.borrow_mut();
-            screen.marks.page(cx.app());
-            screen.marks.panes(cx.app());
-        }
+    on_message::<Scrolled>(app, &screen, |screen, app, _| {
+        screen.marks.page(app);
+        screen.marks.panes(app);
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, picture::Wanted: &picture::Wanted| screen.borrow_mut().marks.refresh(cx.app())
+    on_message::<picture::Wanted>(app, &screen, |screen, app, _| screen.marks.refresh(app));
+    on_message::<attach::Clipped>(app, &screen, |screen, app, attach::Clipped(outcome)| {
+        let outcome = outcome.clone();
+        screen.box_acts(app, |message_box, cx| message_box.clipped(outcome, cx));
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, attach::Clipped(outcome): &attach::Clipped| {
-            let outcome = outcome.clone();
-            screen.borrow_mut().box_acts(cx.app(), |message_box, cx| message_box.clipped(outcome, cx));
-        }
+    on_message::<viewer::FileHighlight>(app, &screen, |screen, app, colored| screen.file_colored(app, colored));
+    on_message::<opener::EditorFailure>(app, &screen, |screen, app, opener::EditorFailure(why)| {
+        screen.note(why.clone());
+        screen.marks.page(app);
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, colored: &viewer::FileHighlight| screen.borrow_mut().file_colored(cx.app(), colored)
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, opener::EditorFailure(why): &opener::EditorFailure| {
-            let mut screen = screen.borrow_mut();
-            screen.note(why.clone());
-            screen.marks.page(cx.app());
-        }
-    });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, opener::EditorExited(path): &opener::EditorExited| screen.borrow_mut().file_edited(cx.app(), path)
+    on_message::<opener::EditorExited>(app, &screen, |screen, app, opener::EditorExited(path)| {
+        screen.file_edited(app, path);
     });
     app.on_resize({
         let screen = screen.clone();
@@ -411,10 +339,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _| screen.borrow_mut().retheme(cx.app())
     });
-    app.on_message({
-        let screen = screen.clone();
-        move |cx, Switched: &Switched| screen.borrow_mut().retheme(cx.app())
-    });
+    on_message::<Switched>(app, &screen, |screen, app, _| screen.retheme(app));
     // Runs after the widget with focus, if one has it; while the terminal is open none has, so its pastes arrive only
     // here.
     app.on_paste({
@@ -510,6 +435,24 @@ pub fn build(
         screen.borrow_mut().box_acts(app, |message_box, cx| message_box.send(SendMode::Steering, cx));
     });
     message.focus();
+}
+
+fn every(app: &App, screen: &Rc<RefCell<Screen>>, period: Duration, mut run: impl FnMut(&mut Screen, &App) + 'static) {
+    let screen = Rc::downgrade(screen);
+    app.set_interval(period, move |cx| {
+        if let Some(screen) = screen.upgrade() {
+            run(&mut screen.borrow_mut(), cx.app());
+        }
+    });
+}
+
+fn on_message<M: 'static>(
+    app: &App,
+    screen: &Rc<RefCell<Screen>>,
+    mut run: impl FnMut(&mut Screen, &App, &M) + 'static,
+) {
+    let screen = screen.clone();
+    app.on_message(move |cx, message: &M| run(&mut screen.borrow_mut(), cx.app(), message));
 }
 
 /// What is typed in a dialog's filter is taken, and what shows drawn again.

@@ -121,16 +121,6 @@ pub struct OfferedCommand {
     pub key: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SearchChoice {
-    Run(Command),
-    Settings(settings::Section),
-    Project(ProjectAt),
-    Open(ThreadId),
-    Find { thread: ThreadId, item: ItemId, find: String },
-    Back,
-}
-
 struct SearchResults {
     threads: Vec<FoundThread>,
     messages: Vec<FoundMessage>,
@@ -299,37 +289,6 @@ impl Search {
 
     pub fn tell(&mut self, said: String) {
         self.said = Some(said);
-    }
-
-    pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<SearchChoice>> {
-        let choices = self.choices(list);
-        let at = self.at(&choices);
-        let chosen = match () {
-            () if key.matches("up") => {
-                let before = at.and_then(|at| choices.get(at.checked_sub(1)?)).or(choices.first());
-                self.chosen = before.map(|choice| self.choice_key(choice));
-                None
-            }
-            () if key.matches("down") => {
-                let next = at.map_or(0, |at| (at + 1).min(choices.len().saturating_sub(1)));
-                self.chosen = choices.get(next).map(|choice| self.choice_key(choice));
-                None
-            }
-            () if key.matches("escape") || back => Some(SearchChoice::Back),
-            () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
-                Some(Choice::Command(at)) => Some(SearchChoice::Run(self.offered[*at].command)),
-                Some(Choice::Section(section)) => Some(SearchChoice::Settings(*section)),
-                Some(Choice::Project(project)) => Some(SearchChoice::Project(project.at)),
-                Some(Choice::Thread(thread, _)) => Some(SearchChoice::Open(*thread)),
-                Some(Choice::Message(found)) => {
-                    let find = found.find.clone();
-                    Some(SearchChoice::Find { thread: found.thread, item: found.item, find })
-                }
-                Some(Choice::Key(..)) | None => None,
-            },
-            () => return None,
-        };
-        Some(chosen)
     }
 
     fn choice_key(&self, choice: &Choice) -> ChoiceKey {
@@ -736,36 +695,51 @@ impl Dialog for Search {
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let on = around.on();
-        let Some(chosen) = Search::key(self, key, &around.list().on(on), back) else { return DialogOutcome::Passed };
-        let ask = match chosen {
-            Some(SearchChoice::Back) => return close(around),
-            Some(SearchChoice::Run(command)) => {
-                around.close();
-                Ask::Run(command)
-            }
-            Some(SearchChoice::Settings(section)) => {
-                around.close();
-                around.queue(Ask::Run(Command::Settings));
-                Ask::OpenDialog(DialogOpen::Settings(section))
-            }
-            // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
-            Some(SearchChoice::Open(_) | SearchChoice::Find { .. } | SearchChoice::Project(_)) if around.starting() => {
+        let choices = self.choices(&around.list().on(on));
+        let at = self.at(&choices);
+        let ask = match () {
+            () if key.matches("up") => {
+                let before = at.and_then(|at| choices.get(at.checked_sub(1)?)).or(choices.first());
+                self.chosen = before.map(|choice| self.choice_key(choice));
                 return DialogOutcome::Took;
             }
-            Some(SearchChoice::Project(project)) => {
-                let list = around.list();
-                let folder = list.on(project.machine).project(project.id).map(|project| project.folder.clone());
-                match (list.newest_open_among(project), folder) {
-                    (Some(thread), _) => Ask::Found { thread, find: None },
-                    (None, Some(folder)) => Ask::New { machine: project.machine, folder, text: None },
-                    (None, None) => return DialogOutcome::Took,
+            () if key.matches("down") => {
+                let next = at.map_or(0, |at| (at + 1).min(choices.len().saturating_sub(1)));
+                self.chosen = choices.get(next).map(|choice| self.choice_key(choice));
+                return DialogOutcome::Took;
+            }
+            () if key.matches("escape") || back => return close(around),
+            () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
+                Some(Choice::Command(at)) => {
+                    around.close();
+                    Ask::Run(self.offered[*at].command)
                 }
-            }
-            Some(SearchChoice::Open(id)) => Ask::Found { thread: ThreadAt::new(on, id), find: None },
-            Some(SearchChoice::Find { thread, item, find }) => {
-                Ask::Found { thread: ThreadAt::new(on, thread), find: Some((find, item)) }
-            }
-            None => return DialogOutcome::Took,
+                Some(Choice::Section(section)) => {
+                    around.close();
+                    around.queue(Ask::Run(Command::Settings));
+                    Ask::OpenDialog(DialogOpen::Settings(*section))
+                }
+                // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
+                Some(Choice::Project(_) | Choice::Thread(..) | Choice::Message(_)) if around.starting() => {
+                    return DialogOutcome::Took;
+                }
+                Some(Choice::Project(project)) => {
+                    let list = around.list();
+                    let project = project.at;
+                    let folder = list.on(project.machine).project(project.id).map(|project| project.folder.clone());
+                    match (list.newest_open_among(project), folder) {
+                        (Some(thread), _) => Ask::Found { thread, find: None },
+                        (None, Some(folder)) => Ask::New { machine: project.machine, folder, text: None },
+                        (None, None) => return DialogOutcome::Took,
+                    }
+                }
+                Some(Choice::Thread(id, _)) => Ask::Found { thread: ThreadAt::new(on, *id), find: None },
+                Some(Choice::Message(found)) => {
+                    Ask::Found { thread: ThreadAt::new(on, found.thread), find: Some((found.find.clone(), found.item)) }
+                }
+                Some(Choice::Key(..)) | None => return DialogOutcome::Took,
+            },
+            () => return DialogOutcome::Passed,
         };
         around.queue(ask);
         DialogOutcome::Took

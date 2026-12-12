@@ -23,7 +23,7 @@ use lithium_client::machine::Machine;
 use lithium_client::response::MachinesResponse;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
-use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use opentui::input::{KeyCode, KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::net::{IpAddr, SocketAddr};
@@ -599,11 +599,11 @@ impl MachinesPage {
             self.asking = None;
             return key.matches("ctrl+y").then(|| self.ask(confirmed));
         }
+        if dialog::edit_line(typed, key) {
+            return None;
+        }
         match key.code {
             KeyCode::Escape => self.asking = None,
-            KeyCode::Backspace => drop(typed.pop()),
-            _ if key.matches("ctrl+u") => typed.clear(),
-            KeyCode::Char(char) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => typed.push(char),
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => {
                 let (asking, typed) = self.asking.take()?;
                 let typed = typed.trim();
@@ -860,10 +860,10 @@ impl MachinesPage {
             Some(Reachability { kind, .. }) => {
                 let parts =
                     [(label, None), (kind_title(*kind).to_owned(), None), (kind_shortly(*kind).to_owned(), muted)];
-                lines.add(chosen, &parts, None);
+                lines.add(chosen, &parts);
                 lines.on(Mark::Row(Row::Kind));
             }
-            None => lines.add(chosen, &[(label, None), untold()], None),
+            None => lines.add(chosen, &[(label, None), untold()]),
         }
         let chosen = Some(self.cursor == Some(Row::Reachable));
         let label = pad(app, "Can be reached by", LABEL);
@@ -880,23 +880,23 @@ impl MachinesPage {
                         _ => (reachable_by_shortly(*by).to_owned(), None),
                     },
                 };
-                lines.add(chosen, &[(label, None), value], None);
+                lines.add(chosen, &[(label, None), value]);
                 lines.on(Mark::Row(Row::Reachable));
                 let listens = addresses_or(listening, "nowhere");
-                lines.add(None, &[("    Listens for other machines at".to_owned(), muted), (listens, None)], None);
+                lines.add(None, &[("    Listens for other machines at".to_owned(), muted), (listens, None)]);
             }
-            None => lines.add(chosen, &[(label, None), untold()], None),
+            None => lines.add(chosen, &[(label, None), untold()]),
         }
         if !members.is_empty() {
             let dialed = addresses_or(&self.dialed_at, "nowhere it knows of");
             let label = format!("    {}", pad(app, "Dialed by the group at", LABEL));
-            lines.add(None, &[(label, muted), (dialed, None)], None);
+            lines.add(None, &[(label, muted), (dialed, None)]);
         }
         for code in self.unused() {
             let chosen = Some(self.cursor == Some(Row::Code(code.id)));
             let label = pad(app, &format!("Code {} for {}", code.id, one_line(app, &code.name)), LABEL);
             let left = format!("not yet used, expires in {}", lasting(code.expires - self.now));
-            lines.add(chosen, &[(label, None), (left, muted)], None);
+            lines.add(chosen, &[(label, None), (left, muted)]);
             lines.on(Mark::Row(Row::Code(code.id)));
         }
         lines.text("");
@@ -918,7 +918,7 @@ impl MachinesPage {
                 (pad(app, &addresses, widths[1]), muted),
                 (word + &why.unwrap_or_default(), color),
             ];
-            lines.add(Some(chosen), &parts, None);
+            lines.add(Some(chosen), &parts);
             lines.on(Mark::Row(Row::Member(member.name.clone())));
         }
         if reached.is_empty() {
@@ -927,7 +927,7 @@ impl MachinesPage {
         if !in_only.is_empty() {
             lines.text("");
             let note = format!("{CANNOT_BE_DIALED}, so nothing here reaches it");
-            lines.add(None, &[("Reaches in only".to_owned(), None), (note, muted)], None);
+            lines.add(None, &[("Reaches in only".to_owned(), None), (note, muted)]);
             let width = in_only.iter().map(|member| columns(app, &one_line(app, &member.name))).max().unwrap_or(0);
             for member in in_only {
                 let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
@@ -936,7 +936,7 @@ impl MachinesPage {
                     (pad(app, kind_title(member.kind), kinds), muted),
                     (self.connected(member), muted),
                 ];
-                lines.add(Some(chosen), &parts, None);
+                lines.add(Some(chosen), &parts);
                 lines.on(Mark::Row(Row::Member(member.name.clone())));
             }
         }
@@ -975,7 +975,7 @@ impl MachinesPage {
         let again =
             (self.listing.is_some() && self.tailnet.is_some()).then(|| ("asking Tailscale again".to_owned(), muted));
         let heading = [("On your tailnet, not connected".to_owned(), None)].into_iter().chain(again);
-        lines.add(None, &heading.collect::<Vec<_>>(), None);
+        lines.add(None, &heading.collect::<Vec<_>>());
         match &self.tailnet {
             None => lines.said("Asking Tailscale for this machine's devices.", 4),
             Some(Err(reason)) => {
@@ -993,7 +993,7 @@ impl MachinesPage {
                     };
                     let parts =
                         [(pad(app, &one_line(app, &device.name), width), None), (addresses.join(", "), muted), online];
-                    lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, None);
+                    lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts);
                     if let Some(row) = row {
                         lines.on(Mark::Row(row));
                     }
@@ -1022,7 +1022,7 @@ impl MachinesPage {
                 vec![(format!("Kind of {}", one_line(lines.app, name)), None), (set, muted)]
             }
         };
-        lines.add(None, &heading, None);
+        lines.add(None, &heading);
         lines.text("");
         let now = self.chosen_now(on);
         for choice in on.among() {
@@ -1031,7 +1031,7 @@ impl MachinesPage {
                 Choosing::Reach(by) => (reachable_by(*by), lets_in(*by)),
                 Choosing::Kind(_, kind) => (kind_title(*kind), kind_means(*kind)),
             };
-            lines.add(Some(*on == choice), &[(format!("{mark} {title}"), None)], None);
+            lines.add(Some(*on == choice), &[(format!("{mark} {title}"), None)]);
             lines.on(Mark::Choice(choice.clone()));
             lines.said(means, 6);
             if let Some((_, reason)) = self.refused.as_ref().filter(|(refused, _)| *refused == choice) {
@@ -1049,7 +1049,7 @@ impl MachinesPage {
             [(addresses_or(&member.addresses, ""), muted), stands(lines.theme, member, disconnected.as_ref())]
         });
         let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
-        lines.add(None, &heading.collect::<Vec<_>>(), None);
+        lines.add(None, &heading.collect::<Vec<_>>());
         if let Some(disconnected) = disconnected {
             lines.said(&shown_reason(app, &disconnected.reason), 0);
         }
@@ -1094,7 +1094,7 @@ impl MachinesPage {
             parts.extend(value.map(|value| (value.to_owned(), None)));
             parts.push((means.to_owned(), muted));
             let chosen = self.opened.as_ref().is_some_and(|(_, on)| *on == switch);
-            lines.add(Some(chosen), &parts, None);
+            lines.add(Some(chosen), &parts);
             lines.on(Mark::Switch(switch));
         }
     }
@@ -1140,7 +1140,7 @@ impl Lines<'_> {
         }
     }
 
-    fn add(&mut self, chosen: Option<bool>, parts: &[Part], right: Option<Part>) {
+    fn add(&mut self, chosen: Option<bool>, parts: &[Part]) {
         let app = self.app;
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let mut room = self.inside;
@@ -1151,8 +1151,6 @@ impl Lines<'_> {
             view.add(&Text::new(app, if chosen { "  › " } else { "    " }).shrink(0.0).wrap(WrapMode::None));
             room = room.saturating_sub(4);
         }
-        let kept = right.as_ref().map_or(0, |(right, _)| columns(app, right) + 3);
-        room = room.saturating_sub(kept);
         let shown = |text: String, color: Option<Color>| {
             let text = Text::new(app, text).wrap(WrapMode::None);
             color.map_or(text.clone(), |color| text.fg(color))
@@ -1167,14 +1165,11 @@ impl Lines<'_> {
             room = room.saturating_sub(columns(app, &part));
             view.add(&shown(part, *color));
         }
-        if let Some((right, color)) = right {
-            view.add(&shown(format!("{}{right}", " ".repeat(room + kept - columns(app, &right))), color));
-        }
         self.drawn.push((chosen == Some(true), view));
     }
 
     fn text(&mut self, text: &str) {
-        self.add(None, &[(text.to_owned(), None)], None);
+        self.add(None, &[(text.to_owned(), None)]);
     }
 
     fn said(&mut self, said: &str, indent: usize) {
@@ -1183,7 +1178,7 @@ impl Lines<'_> {
 
     fn said_in(&mut self, said: &str, indent: usize, color: Color) {
         for piece in wrapped(self.app, said, self.inside.saturating_sub(indent)) {
-            self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(color))], None);
+            self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(color))]);
         }
     }
 }

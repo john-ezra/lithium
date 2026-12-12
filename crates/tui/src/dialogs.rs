@@ -292,10 +292,7 @@ impl Dialogs {
     /// The dialog `open` names takes what it is to show, once it covers the page.
     pub fn open(&mut self, open: DialogOpen) -> DialogOutcome {
         match open {
-            DialogOpen::Settings(section) => {
-                let chosen = self.settings.enter(section);
-                self.settings.chose(chosen)
-            }
+            DialogOpen::Settings(section) => self.settings.enter(section),
             DialogOpen::Large(set) => self.large.open(set),
         }
     }
