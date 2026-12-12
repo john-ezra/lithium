@@ -14,10 +14,10 @@ use lithium_client::machine::{Linked, Machine, Machines};
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
-    GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice, Replied,
-    RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, Writer, decode,
+    AcceptedAnswers, Account, Action, Answer, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended,
+    Failure, GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, ProjectRepository,
+    Question, RememberedChoice, Replied, RequestId, ScheduleList, SendId, Sourced, Task, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, Writer, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -276,6 +276,49 @@ pub(crate) struct WholeList {
 }
 
 impl WholeList {
+    pub(crate) fn of(threads: Vec<ThreadSummary>) -> Self {
+        let projects = projects_of(&threads);
+        Self { agents: vec!["test".to_owned()], projects, threads, ..Self::default() }
+    }
+
+    pub(crate) fn projects(projects: Vec<Project>) -> Self {
+        Self { agents: vec!["test".to_owned()], projects, ..Self::default() }
+    }
+
+    pub(crate) fn agents(agents: &[&str]) -> Self {
+        Self::default().with_agents(agents)
+    }
+
+    pub(crate) fn with_agents(mut self, agents: &[&str]) -> Self {
+        self.agents = agents.iter().map(|agent| (*agent).to_owned()).collect();
+        self
+    }
+
+    pub(crate) fn with_choosing(mut self) -> Self {
+        self.choosing = self.agents.clone();
+        self
+    }
+
+    pub(crate) fn with_projects(mut self, projects: Vec<Project>) -> Self {
+        self.projects = projects;
+        self
+    }
+
+    pub(crate) fn with_threads(mut self, threads: Vec<ThreadSummary>) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    pub(crate) fn with_remembered(mut self, remembered: std::collections::BTreeMap<String, RememberedChoice>) -> Self {
+        self.remembered = remembered;
+        self
+    }
+
+    pub(crate) fn with_accounts(mut self, accounts: Vec<Account>) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
     /// With threads without a project kept in `folder`.
     pub(crate) fn with_scratch(self, folder: &str) -> WorkspaceUpdate {
         let mut whole = WorkspaceUpdate::from(self);
@@ -524,98 +567,75 @@ pub(crate) fn requests() -> Vec<(RequestId, ClientMessage)> {
     LINES.with_borrow(|lines| lines.iter().map(|(_, id, sent)| (*id, sent.clone())).collect())
 }
 
+fn hear_on<M: Send + Sync + 'static>(
+    app: &App,
+    inbox: &Inbox,
+    take: &(impl Fn(&App) + Clone + 'static),
+    handle: impl Fn(Machine, &M, &dyn Fn(Machine, Heard)) + Clone + 'static,
+) {
+    let run = {
+        let (inbox, take) = (inbox.clone(), take.clone());
+        move |app: &App, machine: Machine, msg: &M| {
+            handle(machine, msg, &|target, heard| {
+                _ = inbox.hear(target, heard);
+                take(app);
+            });
+        }
+    };
+    let here = run.clone();
+    app.on_message(move |cx, msg: &M| here(cx.app(), Machine::HERE, msg));
+    app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<M>| run(cx.app(), *machine, said));
+}
+
 /// What a test sends the app reaches the library's inbox as the links would hand it over, in the order sent, and the
 /// screen takes it in the same turn, as it takes what the links hear in the turn the links' wake comes in.
 pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clone + 'static) {
-    let hear = |inbox: &Inbox| {
-        let (inbox, take) = (inbox.clone(), take.clone());
-        move |app: &App, machine, heard| {
-            _ = inbox.hear(machine, heard);
-            take(app);
-        }
-    };
-    let said = hear(inbox);
-    app.on_message(move |cx, list: &WholeList| {
-        let line = of_workspace(Machine::HERE, &list.clone().into());
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: list }: &FromMachine<WholeList>| {
-        let line = of_workspace(*machine, &list.clone().into());
-        said(cx.app(), *machine, Heard::Said(Box::new(line)));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, update: &WorkspaceUpdate| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_workspace(Machine::HERE, update))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: update }: &FromMachine<WorkspaceUpdate>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(of_workspace(*machine, update))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, update: &GroupUpdate| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_group(update))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, tasks: &ScheduleList| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_schedules(Machine::HERE, tasks))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: tasks }: &FromMachine<ScheduleList>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(of_schedules(*machine, tasks))));
-    });
     let streams = ThreadStreams::default();
     LAST_BUILT.set(streams.clone());
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, reply: &Replying| {
-        for line in replied(Machine::HERE, reply.clone(), &of) {
-            said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
+
+    hear_on(app, inbox, &take, |machine, list: &WholeList, emit| {
+        emit(machine, Heard::Said(Box::new(of_workspace(machine, &list.clone().into()))));
+    });
+    hear_on(app, inbox, &take, |machine, update: &WorkspaceUpdate, emit| {
+        emit(machine, Heard::Said(Box::new(of_workspace(machine, update))));
+    });
+    hear_on(app, inbox, &take, |machine, tasks: &ScheduleList, emit| {
+        emit(machine, Heard::Said(Box::new(of_schedules(machine, tasks))));
+    });
+    let of = streams.clone();
+    hear_on(app, inbox, &take, move |machine, reply: &Replying, emit| {
+        for line in replied(machine, reply.clone(), &of) {
+            emit(machine, Heard::Said(Box::new(line)));
         }
     });
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, FromMachine { machine, said: reply }: &FromMachine<Replying>| {
-        for line in replied(*machine, reply.clone(), &of) {
-            said(cx.app(), *machine, Heard::Said(Box::new(line)));
+    let of = streams.clone();
+    hear_on(app, inbox, &take, move |machine, of_thread: &ThreadSaid, emit| {
+        if let Some(line) = thread_line(machine, of_thread, &of) {
+            emit(machine, Heard::Said(Box::new(line)));
         }
     });
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, of_thread: &ThreadSaid| {
-        if let Some(line) = thread_line(Machine::HERE, of_thread, &of) {
-            said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
-        }
+    hear_on(app, inbox, &take, |machine, line: &DaemonLine, emit| {
+        emit(machine, Heard::Said(Box::new(line.clone())));
     });
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, FromMachine { machine, said: of_thread }: &FromMachine<ThreadSaid>| {
-        if let Some(line) = thread_line(*machine, of_thread, &of) {
-            said(cx.app(), *machine, Heard::Said(Box::new(line)));
-        }
+    hear_on(app, inbox, &take, move |machine, disconnected: &Disconnected, emit| {
+        unanswered_dropped(machine);
+        streams.dropped(machine);
+        emit(machine, Heard::Dropped(disconnected.clone()));
     });
-    let said = hear(inbox);
-    app.on_message(move |cx, line: &DaemonLine| said(cx.app(), Machine::HERE, Heard::Said(Box::new(line.clone()))));
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: line }: &FromMachine<DaemonLine>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(line.clone())));
+    hear_on(app, inbox, &take, |machine, Reconnected: &Reconnected, emit| {
+        emit(machine, Heard::Reconnected);
     });
-    let (dropped, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, disconnected: &Disconnected| {
-        unanswered_dropped(Machine::HERE);
-        of.dropped(Machine::HERE);
-        dropped(cx.app(), Machine::HERE, Heard::Dropped(disconnected.clone()));
+
+    let (inbox_group, take_group) = (inbox.clone(), take.clone());
+    app.on_message(move |cx, update: &GroupUpdate| {
+        _ = inbox_group.hear(Machine::HERE, Heard::Said(Box::new(of_group(update))));
+        take_group(cx.app());
     });
-    let dropped = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<Disconnected>| {
-        unanswered_dropped(*machine);
-        streams.dropped(*machine);
-        dropped(cx.app(), *machine, Heard::Dropped(said.clone()));
+    let inbox_machines = inbox.clone();
+    app.on_message(move |cx, reply: &MachinesReply| {
+        _ = inbox_machines.hear(Machine::HERE, Heard::Machines(reply.clone()));
+        take(cx.app());
     });
-    let back = hear(inbox);
-    app.on_message(move |cx, Reconnected: &Reconnected| back(cx.app(), Machine::HERE, Heard::Reconnected));
-    let back = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, .. }: &FromMachine<Reconnected>| {
-        back(cx.app(), *machine, Heard::Reconnected);
-    });
-    let answered = hear(inbox);
-    app.on_message(move |cx, reply: &MachinesReply| answered(cx.app(), Machine::HERE, Heard::Machines(reply.clone())));
 }
 
 /// A connection that ends answers nothing it was asked.
@@ -684,6 +704,38 @@ pub(crate) fn following(nth: usize) -> RequestId {
 
 pub(crate) fn repositories_asked() -> Vec<(Machine, RequestId)> {
     REPOSITORIES_ASKED.with_borrow_mut(std::mem::take)
+}
+
+pub(crate) fn reply_repositories(app: &TestApp, projects: impl Fn(Machine) -> Vec<ProjectRepository>) {
+    for (machine, request) in repositories_asked() {
+        send_from(app, machine, lithium_testing::reply(request, Ok(projects(machine))));
+    }
+}
+
+pub(crate) fn send<M: Send + 'static>(app: &TestApp, message: M) {
+    app.proxy().send(message).unwrap();
+}
+
+pub(crate) fn send_all<M: Send + 'static>(app: &TestApp, messages: impl IntoIterator<Item = M>) {
+    let proxy = app.proxy();
+    for message in messages {
+        proxy.send(message).unwrap();
+    }
+}
+
+pub(crate) fn send_from<M: Send + 'static>(app: &TestApp, machine: Machine, said: M) {
+    send(app, FromMachine { machine, said });
+}
+
+pub(crate) fn press(app: &TestApp, keys: &[&str]) {
+    for key in keys {
+        app.press(key);
+    }
+}
+
+pub(crate) fn type_enter(app: &TestApp, text: &str) {
+    app.type_text(text);
+    app.press("enter");
 }
 
 thread_local! {
@@ -773,18 +825,33 @@ pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
     }
 }
 
-pub(crate) fn mark(app: &TestApp, name: &str) {
-    let marked = |frame: &str| {
-        let marked = frame.lines().filter_map(|line| line.split_once('›').map(|(_, rest)| rest));
-        marked.map(|rest| rest.trim_start_matches([' ', '●'])).any(|rest| rest.starts_with(name))
-    };
-    for key in std::iter::repeat_n("up", 16).chain(std::iter::repeat_n("down", 32)) {
-        if marked(&settled(app)) {
+fn move_to(app: &TestApp, up: usize, down: usize, label: &str, matches: impl Fn(&str) -> bool) {
+    for key in std::iter::repeat_n("up", up).chain(std::iter::repeat_n("down", down)) {
+        if matches(&settled(app)) {
             return;
         }
         app.press(key);
     }
-    panic!("no choice is named {name:?}:\n{}", settled(app));
+    panic!("no choice matches {label:?}:\n{}", settled(app));
+}
+
+pub(crate) fn mark(app: &TestApp, name: &str) {
+    move_to(app, 16, 32, name, |frame| {
+        frame
+            .lines()
+            .filter_map(|line| line.split_once('›').map(|(_, rest)| rest))
+            .map(|rest| rest.trim_start_matches([' ', '●']))
+            .any(|rest| rest.starts_with(name))
+    });
+}
+
+pub(crate) fn mark_row(app: &TestApp, title: &str) {
+    move_to(app, 12, 24, title, |frame| rows(frame).into_iter().any(|row| row.starts_with('›') && row.contains(title)));
+}
+
+pub(crate) fn choose_shown(app: &TestApp, named: &str) {
+    move_to(app, 32, 32, named, |frame| frame.lines().any(|line| line.contains("› ") && line.contains(named)));
+    app.press("enter");
 }
 
 pub(crate) fn dropped() -> Disconnected {
@@ -799,8 +866,8 @@ pub(crate) fn event_of(thread: ThreadId, event: ThreadEvent) -> ThreadSaid {
     ThreadSaid::Event { thread, event: Box::new(event) }
 }
 
-pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
-    event(ThreadEvent::MessageWaiting {
+pub(crate) fn waiting_event(id: u64, text: &str) -> ThreadEvent {
+    ThreadEvent::MessageWaiting {
         item: ItemId(id),
         text: text.to_owned(),
         send_id: None,
@@ -808,11 +875,85 @@ pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
         attachments: Vec::new(),
         held: false,
         unattended: false,
-    })
+    }
+}
+
+pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
+    event(waiting_event(id, text))
+}
+
+pub(crate) fn started_event(id: u64, kind: ItemKind, text: &str) -> ThreadEvent {
+    ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None }
 }
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> ThreadSaid {
-    event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None })
+    event(started_event(id, kind, text))
+}
+
+pub(crate) fn turn_started_event(id: u64) -> ThreadEvent {
+    ThreadEvent::TurnStarted { message: ItemId(id), at: None }
+}
+
+pub(crate) fn turn_started(id: u64) -> ThreadSaid {
+    event(turn_started_event(id))
+}
+
+pub(crate) fn turn_completed_event() -> ThreadEvent {
+    ThreadEvent::TurnCompleted { at: None }
+}
+
+pub(crate) fn turn_completed() -> ThreadSaid {
+    event(turn_completed_event())
+}
+
+pub(crate) fn item_completed_event(id: u64) -> ThreadEvent {
+    ThreadEvent::ItemCompleted { item: ItemId(id), at: None }
+}
+
+pub(crate) fn item_completed(id: u64) -> ThreadSaid {
+    event(item_completed_event(id))
+}
+
+pub(crate) fn item_failed_event(id: u64) -> ThreadEvent {
+    ThreadEvent::ItemFailed { item: ItemId(id), at: None }
+}
+
+pub(crate) fn item_failed(id: u64) -> ThreadSaid {
+    event(item_failed_event(id))
+}
+
+pub(crate) fn answered_event(item: u64, answer: Answer) -> ThreadEvent {
+    ThreadEvent::Answered { item: ItemId(item), answer, at: None }
+}
+
+pub(crate) fn answered(item: u64, answer: Answer) -> ThreadSaid {
+    event(answered_event(item, answer))
+}
+
+pub(crate) fn appended_event(id: u64, text: &str) -> ThreadEvent {
+    ThreadEvent::TextAppended { item: ItemId(id), text: text.to_owned() }
+}
+
+pub(crate) fn appended(id: u64, text: &str) -> ThreadSaid {
+    event(appended_event(id, text))
+}
+
+pub(crate) fn task(id: u32, child: u64, title: &str, after: Option<ItemId>) -> Task {
+    Task {
+        id,
+        child: ThreadId(child),
+        machine: None,
+        title: title.to_owned(),
+        agent: "test".to_owned(),
+        selection: None,
+        request: None,
+        after,
+        ended: None,
+        delivered: None,
+        native: None,
+        progress: None,
+        started: None,
+    }
 }
 
 fn behind_line(row: &str) -> Option<&str> {
@@ -862,15 +1003,16 @@ pub(crate) fn asked_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<Clien
 
 pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = screen_of_height(30);
-    for message in [
-        waiting(2, "Take notes"),
-        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-        started(3, ItemKind::ToolCall, WRITE),
-        asks(4, WRITE, call),
-        attached(4, inline(INPUT)),
-    ] {
-        app.proxy().send(message).unwrap();
-    }
+    send_all(
+        &app,
+        [
+            waiting(2, "Take notes"),
+            turn_started(2),
+            started(3, ItemKind::ToolCall, WRITE),
+            asks(4, WRITE, call),
+            attached(4, inline(INPUT)),
+        ],
+    );
     settled(&app);
     (app, sent)
 }
@@ -916,13 +1058,14 @@ pub(crate) fn questioned_unarmed(
     questions: Vec<Question>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
-    for message in [
-        waiting(2, "Pick a date library"),
-        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-        event(ThreadEvent::Questioned { item: ItemId(3), questions, at: None }),
-    ] {
-        app.proxy().send(message).unwrap();
-    }
+    send_all(
+        &app,
+        [
+            waiting(2, "Pick a date library"),
+            turn_started(2),
+            event(ThreadEvent::Questioned { item: ItemId(3), questions, at: None }),
+        ],
+    );
     settled(&app);
     (app, sent)
 }
@@ -1029,9 +1172,7 @@ pub(crate) fn listing(
     threads: Vec<ThreadSummary>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
-    let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-    let projects = projects_of(&threads);
-    app.proxy().send(WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }).unwrap();
+    send(&app, WholeList::of(threads));
     settled(&app);
     (app, sent)
 }

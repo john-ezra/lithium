@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn answer_to(app: &TestApp, request: RequestId, said: Result<Diff, &str>) -> String {
-        app.proxy().send(lithium_testing::reply(request, said.map_err(Failure::failed))).unwrap();
+        send(app, lithium_testing::reply(request, said.map_err(Failure::failed)));
         settled(app)
     }
 
@@ -613,12 +613,12 @@ mod tests {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.press("alt+c");
         settled(&app);
-        app.proxy().send(lithium_client::link::Disconnected { retrying: true, ..dropped() }).unwrap();
+        send(&app, lithium_client::link::Disconnected { retrying: true, ..dropped() });
         let lost = settled(&app);
         app.press("r");
         let sent_while_down = sent.borrow().len();
-        app.proxy().send(lithium_client::link::Reconnected).unwrap();
-        app.proxy().send(thread_given(earlier())).unwrap();
+        send(&app, lithium_client::link::Reconnected);
+        send(&app, thread_given(earlier()));
         settled(&app);
         app.press("r");
 
@@ -628,12 +628,10 @@ mod tests {
     }
 
     fn call(item: u64, ended: bool) -> ThreadSaid {
-        use lithium_protocol::{ItemKind, ThreadEvent};
-        let (item, at) = (ItemId(item), None);
-        event(match ended {
-            false => ThreadEvent::ItemStarted { item, kind: ItemKind::ToolCall, text: "Edit notes.txt".to_owned(), at },
-            true => ThreadEvent::ItemCompleted { item, at },
-        })
+        match ended {
+            false => started(item, lithium_protocol::ItemKind::ToolCall, "Edit notes.txt"),
+            true => item_completed(item),
+        }
     }
 
     fn with_a_new_file() -> Diff {
@@ -647,13 +645,11 @@ mod tests {
         let (app, _) = shown(COVERED, 24, Ok(changed()));
         app.press("tab");
         // Two at once, and the one begun last ends first.
-        app.proxy().send(call(40, false)).unwrap();
-        app.proxy().send(call(41, false)).unwrap();
-        app.proxy().send(call(41, true)).unwrap();
+        send_all(&app, [call(40, false), call(41, false), call(41, true)]);
         let waiting = settled(&app);
         let first = asked();
         answer(&app, Ok(changed()));
-        app.proxy().send(call(40, true)).unwrap();
+        send(&app, call(40, true));
         settled(&app);
         let second = asked();
         let answered = answer(&app, Ok(with_a_new_file()));
@@ -666,8 +662,7 @@ mod tests {
     #[test]
     fn lines_marked_keep_the_changes_they_were_marked_in_until_they_are_let_go() {
         let (app, _) = shown(COVERED, 24, Ok(changed()));
-        app.proxy().send(call(40, false)).unwrap();
-        app.proxy().send(call(40, true)).unwrap();
+        send_all(&app, [call(40, false), call(40, true)]);
         settled(&app);
         app.press("c");
         let marked = answer(&app, Ok(with_a_new_file()));
@@ -739,13 +734,13 @@ mod tests {
         for _ in 0..20 {
             opening.push(timed(&|| {
                 app.press("alt+c");
-                app.proxy().send(reply_to_asked(&line)).unwrap();
+                send(&app, reply_to_asked(&line));
             }));
             app.press("escape");
             settled(&app);
         }
         app.press("alt+c");
-        app.proxy().send(reply_to_asked(&line)).unwrap();
+        send(&app, reply_to_asked(&line));
         settled(&app);
         let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
         println!("The interface, for 5,000 lines changed {across}, an answer of {} bytes:", line.len());

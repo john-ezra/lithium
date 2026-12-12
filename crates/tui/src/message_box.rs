@@ -674,10 +674,7 @@ mod tests {
         const ELSEWHERE: &str = "/home/someone/elsewhere";
         let (app, sent) =
             starting(80, 24, StartPage::New { agent: Some("test".to_owned()), folder: PROJECT.to_owned() });
-        let projects = vec![project(PROJECT), project(ELSEWHERE)];
-        let agents = vec!["test".to_owned()];
-        let (accounts, remembered, threads) = (Vec::new(), Default::default(), Vec::new());
-        app.proxy().send(WholeList { agents, choosing: Vec::new(), accounts, remembered, projects, threads }).unwrap();
+        send(&app, WholeList::projects(vec![project(PROJECT), project(ELSEWHERE)]));
         let listing = |folder: &'static str, name: &str| {
             let skills = vec![Skill { name: name.to_owned(), description: None }];
             let asked =
@@ -686,14 +683,13 @@ mod tests {
         };
         let move_to = |project: &str| {
             app.press("ctrl+alt+k");
-            app.type_text(project);
-            app.press("enter");
+            type_enter(&app, project);
         };
         app.type_text("$");
-        app.proxy().send(listing(PROJECT, "alpha")).unwrap();
+        send(&app, listing(PROJECT, "alpha"));
         settled(&app);
         move_to("elsewhere");
-        app.proxy().send(listing(ELSEWHERE, "beta")).unwrap();
+        send(&app, listing(ELSEWHERE, "beta"));
         let elsewhere = settled(&app);
         move_to("project");
         app.press("tab");

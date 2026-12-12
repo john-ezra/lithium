@@ -1338,7 +1338,7 @@ impl Dialog for MachinesPage {
 #[cfg(test)]
 mod tests {
     use crate::screen::StartPage;
-    use crate::testing::{Reconnected, in_settings, settled, starting};
+    use crate::testing::{Reconnected, in_settings, press, send, settled, starting};
     use lithium_client::link::Disconnected;
     use lithium_protocol::GroupUpdate;
     use lithium_protocol::machines::{MachineKind, Member, ReachableBy};
@@ -1373,7 +1373,7 @@ mod tests {
         in_settings(&app, &["Environments"]);
         let hs420 = Member { kind: MachineKind::Controller, addresses: Vec::new(), ..member("hs420") };
         let nas = Member { addresses: Vec::new(), ..member("nas") };
-        app.proxy().send(listed(vec![hs420, member("mac-mini"), nas])).unwrap();
+        send(&app, listed(vec![hs420, member("mac-mini"), nas]));
         let frame = settled(&app);
 
         // The dialog's columns alone, since the page behind it shows to its left.
@@ -1402,7 +1402,7 @@ mod tests {
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
         let (app, _) = starting(100, 24, StartPage::Home { agent: None });
         in_settings(&app, &["Environments"]);
-        app.proxy().send(listed(vec![member("hs420")])).unwrap();
+        send(&app, listed(vec![member("hs420")]));
         let said = |by| {
             GroupUpdate::Reachability(lithium_client::data::Reachability {
                 kind: MachineKind::Both,
@@ -1410,19 +1410,16 @@ mod tests {
                 listening: Vec::new(),
             })
         };
-        app.proxy().send(said(ReachableBy::Tailscale)).unwrap();
+        send(&app, said(ReachableBy::Tailscale));
         let told = settled(&app);
-        app.press("down");
-        app.press("enter");
+        press(&app, &["down", "enter"]);
         let choosing = settled(&app);
-        app.proxy()
-            .send(Disconnected { reason: "the daemon stopped".to_owned(), retrying: true, untried: false })
-            .unwrap();
+        send(&app, Disconnected { reason: "the daemon stopped".to_owned(), retrying: true, untried: false });
         let lost = settled(&app);
         app.press("enter");
         let pressed = settled(&app);
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(said(ReachableBy::Code)).unwrap();
+        send(&app, Reconnected);
+        send(&app, said(ReachableBy::Code));
         let again = settled(&app);
 
         let row =

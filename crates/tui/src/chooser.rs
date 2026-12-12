@@ -821,7 +821,7 @@ mod tests {
 
     fn choose_model(app: &TestApp, named: &str) {
         app.press("alt+m");
-        app.proxy().send(models_offered("test", listed(None))).unwrap();
+        send(app, models_offered("test", listed(None)));
         choose_shown(app, named);
     }
 
@@ -830,41 +830,20 @@ mod tests {
         choose_shown(app, mode_name(mode));
     }
 
-    fn choose_shown(app: &TestApp, named: &str) {
-        let on = |app: &TestApp| settled(app).lines().any(|line| line.contains("› ") && line.contains(named));
-        for key in ["up", "down"] {
-            for _ in 0..32 {
-                if on(app) {
-                    app.press("enter");
-                    return;
-                }
-                app.press(key);
-            }
-        }
-        panic!("no line has {named}");
-    }
-
     fn list(agents: &[&str], folder: &str, defaults: Defaults) -> WholeList {
-        let agents: Vec<String> = agents.iter().map(|agent| (*agent).to_owned()).collect();
-        let account = |agent: &String| Account {
-            id: agent.clone(),
-            provider: agent.clone(),
-            name: agent.clone(),
+        let account = |agent: &&str| Account {
+            id: (*agent).to_owned(),
+            provider: (*agent).to_owned(),
+            name: (*agent).to_owned(),
             variables: Vec::new(),
             arguments: None,
             sign_in: None,
             limits: Limits::NoSource,
         };
-        let projects = vec![Project { defaults, ..project(folder) }];
-        let (remembered, threads) = (BTreeMap::new(), Vec::new());
-        WholeList {
-            agents: agents.clone(),
-            choosing: agents.clone(),
-            accounts: agents.iter().map(account).collect(),
-            remembered,
-            projects,
-            threads,
-        }
+        WholeList::agents(agents)
+            .with_choosing()
+            .with_accounts(agents.iter().map(account).collect())
+            .with_projects(vec![Project { defaults, ..project(folder) }])
     }
 
     fn started(sent: &[ClientMessage]) -> (Vec<Option<String>>, Vec<Option<Selection>>) {
@@ -876,10 +855,9 @@ mod tests {
     }
 
     fn start_on(app: &TestApp, text: &str, agent: &str) {
-        app.type_text(text);
-        app.press("enter");
+        type_enter(app, text);
         let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, agent, PROJECT) };
-        app.proxy().send(thread_given(thread)).unwrap();
+        send(app, thread_given(thread));
         settled(app);
     }
 
@@ -897,33 +875,32 @@ mod tests {
         let (app, sent) = showing(80, 20, Thread { selection: Some(full.clone()), ..earlier() });
         let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
         choose_mode(&app, supervised.mode);
-        app.type_text("First");
-        app.press("enter");
+        type_enter(&app, "First");
         settled(&app);
         let Some(ClientMessage::Send(request::Send { send_id, .. })) = sent.borrow().last().cloned() else {
             panic!("not sent")
         };
         let (item, selection) = (ItemId(2), Some(supervised.clone()));
-        for taken in [
-            ThreadEvent::MessageWaiting {
-                item,
-                text: "First".to_owned(),
-                send_id: Some(send_id),
-                selection,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-            ThreadEvent::TurnStarted { message: item, at: None },
-            ThreadEvent::Selected { selection: supervised.clone() },
-            // Another interface's message, handed over since.
-            ThreadEvent::Selected { selection: full.clone() },
-        ] {
-            app.proxy().send(event(taken)).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                event(ThreadEvent::MessageWaiting {
+                    item,
+                    text: "First".to_owned(),
+                    send_id: Some(send_id),
+                    selection,
+                    attachments: Vec::new(),
+                    held: false,
+                    unattended: false,
+                }),
+                turn_started(2),
+                event(ThreadEvent::Selected { selection: supervised.clone() }),
+                // Another interface's message, handed over since.
+                event(ThreadEvent::Selected { selection: full.clone() }),
+            ],
+        );
         let row = runs_on(&settled(&app));
-        app.type_text("Second");
-        app.press("enter");
+        type_enter(&app, "Second");
         settled(&app);
 
         assert!(row.contains(mode_name(full.mode)), "{row}");
@@ -934,25 +911,14 @@ mod tests {
     #[test]
     fn a_choice_made_before_a_new_threads_first_message_shows_in_the_row_and_goes_with_it() {
         let (app, sent) = starting(80, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
-        let agents = vec!["test".to_owned()];
-        app.proxy()
-            .send(WholeList {
-                projects: Vec::new(),
-                remembered: Default::default(),
-                agents: agents.clone(),
-                choosing: agents,
-                accounts: Vec::new(),
-                threads: Vec::new(),
-            })
-            .unwrap();
+        send(&app, WholeList::agents(&["test"]).with_choosing());
         settled(&app);
 
         choose_mode(&app, RuntimeMode::ApprovalRequired);
         let row = runs_on(&settled(&app));
-        app.type_text("Ask first");
-        app.press("enter");
+        type_enter(&app, "Ask first");
         let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "test", "/home/someone") };
-        app.proxy().send(thread_given(thread)).unwrap();
+        send(&app, thread_given(thread));
         settled(&app);
 
         assert!(row.contains(mode_name(RuntimeMode::ApprovalRequired)), "{row}");
@@ -963,27 +929,20 @@ mod tests {
     #[test]
     fn a_new_thread_starts_on_what_is_remembered_and_its_first_message_carries_the_options_chosen() {
         let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: "/home/someone".to_owned() });
-        let (agents, threads) = (vec!["test".to_owned()], Vec::new());
         let remembered = RememberedChoice { model: Some("first".to_owned()), options: BTreeMap::new() };
-        let remembered = BTreeMap::from([("test".to_owned(), remembered)]);
-        app.proxy()
-            .send(WholeList {
-                agents: agents.clone(),
-                choosing: agents,
-                accounts: Vec::new(),
-                remembered,
-                projects: Vec::new(),
-                threads,
-            })
-            .unwrap();
+        send(
+            &app,
+            WholeList::agents(&["test"])
+                .with_choosing()
+                .with_remembered(BTreeMap::from([("test".to_owned(), remembered)])),
+        );
         let before = runs_on(&settled(&app));
 
         choose_model(&app, "High");
         let row = runs_on(&settled(&app));
-        app.type_text("Think hard");
-        app.press("enter");
+        type_enter(&app, "Think hard");
         let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "test", "/home/someone") };
-        app.proxy().send(thread_given(thread)).unwrap();
+        send(&app, thread_given(thread));
         settled(&app);
 
         assert!(before.contains("first") && before.contains(mode_name(RuntimeMode::FullAccess)), "{before}");
@@ -1010,12 +969,12 @@ mod tests {
     #[test]
     fn the_chooser_opens_on_the_model_the_thread_runs_on_with_its_options_and_only_its_own_agents_models() {
         let (app, sent) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });
-        app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
+        send(&app, list(&["test", "other"], PROJECT, Defaults::default()));
         settled(&app);
         sent.borrow_mut().clear();
 
         app.press("alt+m");
-        app.proxy().send(models_offered("test", listed(Some("first")))).unwrap();
+        send(&app, models_offered("test", listed(Some("first"))));
         let frame = settled(&app);
 
         assert!(frame.lines().any(|line| line.contains("● first")), "{frame}");
@@ -1034,9 +993,8 @@ mod tests {
         let (app, sent) = starting(100, 20, StartPage::New { agent: None, folder: PROJECT.to_owned() });
         let own = DefaultModel { agent: "other".to_owned(), model: "third".to_owned(), options: Options::new() };
         let defaults = Defaults { model: Some(own), mode: Some(RuntimeMode::ApprovalRequired) };
-        app.proxy().send(list(&["test", "other"], PROJECT, defaults)).unwrap();
-        let last = Some("test".to_owned());
-        app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
+        send(&app, list(&["test", "other"], PROJECT, defaults));
+        send(&app, WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: Some("test".to_owned()) });
         settled(&app);
 
         start_on(&app, "Go", "other");
@@ -1051,17 +1009,14 @@ mod tests {
         let mut runs = Vec::new();
         for chooses in [false, true] {
             let (app, sent) = starting(100, 30, StartPage::New { agent: None, folder: PROJECT.to_owned() });
-            app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
-            let last = Some("other".to_owned());
-            app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
+            send(&app, list(&["test", "other"], PROJECT, Defaults::default()));
+            send(&app, WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: Some("other".to_owned()) });
             settled(&app);
             if chooses {
                 app.press("alt+m");
                 let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
                 let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
-                for (agent, models) in [("test", listed(None)), ("other", third)] {
-                    app.proxy().send(models_offered(agent, models)).unwrap();
-                }
+                send_all(&app, [models_offered("test", listed(None)), models_offered("other", third)]);
                 let frame = settled(&app);
                 assert!(frame.contains("  test") && frame.contains("  other"), "{frame}");
                 choose_shown(&app, "second");

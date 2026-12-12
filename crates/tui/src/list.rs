@@ -3193,19 +3193,8 @@ mod tests {
         let mut thread = earlier();
         thread.seen = None;
         let task = lithium_protocol::Task {
-            id: 1,
-            child: ThreadId(7),
-            machine: None,
-            title: "Survey the parser".to_owned(),
-            agent: "test".to_owned(),
-            selection: None,
-            request: None,
-            after: Some(ItemId(1)),
-            ended: None,
-            delivered: None,
             native: Some("t1".to_owned()),
-            progress: None,
-            started: None,
+            ..task(1, 7, "Survey the parser", Some(ItemId(1)))
         };
         thread.apply(&ThreadEvent::TaskStarted { task: Box::new(task) });
         let (app, _) = listing(80, 24, vec![thread.summary()]);
@@ -3213,7 +3202,7 @@ mod tests {
         let held = settled(&app);
         let status = lithium_protocol::TaskStatus::Completed;
         thread.apply(&ThreadEvent::TaskEnded { task: 1, status, result: inline("Surveyed"), at: None });
-        app.proxy().send(listed(thread.summary())).unwrap();
+        send(&app, listed(thread.summary()));
         let ended = settled(&app);
 
         let says = |frame: &str, word: &str| {
@@ -3230,7 +3219,7 @@ mod tests {
         let (app, _) = listing(80, 24, vec![running]);
         app.press("alt+l");
         let runs = settled(&app);
-        app.proxy().send(listed(summary(5, PROJECT, "Build the site", ThreadState::Idle))).unwrap();
+        send(&app, listed(summary(5, PROJECT, "Build the site", ThreadState::Idle)));
         let ended = settled(&app);
 
         let reads_idle = |frame: &str| {
@@ -3246,10 +3235,15 @@ mod tests {
         let (app, _) = listing(80, 24, threads());
         app.press("alt+l");
         let listed_first = settled(&app);
-        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
-        app.proxy().send(listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking))).unwrap();
         let site = Project { active: Some(1), ..project("/srv/site") };
-        app.proxy().send(WorkspaceUpdate::ProjectListed { project: site }).unwrap();
+        send_all(
+            &app,
+            [
+                listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)),
+                listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking)),
+                WorkspaceUpdate::ProjectListed { project: site },
+            ],
+        );
         let changed = settled(&app);
 
         let expected = [
@@ -3332,13 +3326,11 @@ mod tests {
         let (app, _) = listing(100, 24, threads);
         app.press("alt+l");
         let listed = settled(&app);
-        app.press("pagedown");
-        app.press("enter");
+        press(&app, &["pagedown", "enter"]);
         let opened = settled(&app);
         in_settings(&app, &["Archive"]);
         let archived = settled(&app);
-        app.press("escape");
-        app.press("escape");
+        press(&app, &["escape", "escape"]);
         let back = settled(&app);
 
         let pinned = ["Pinned aside quiet pinned test", "Pinned work project pinned test"];
@@ -3453,15 +3445,13 @@ mod tests {
     #[test]
     fn a_thread_deleted_leaves_the_list_and_a_confirmation_that_cannot_be_carried_out_says_why() {
         let (app, sent) = confirming(80, 24);
-        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
+        send(&app, WorkspaceUpdate::Unlisted { thread: ThreadId(4) });
         let unlisted = settled(&app);
-        app.press("down");
-        app.press("d");
-        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(1) }).unwrap();
+        press(&app, &["down", "d"]);
+        send(&app, WorkspaceUpdate::Unlisted { thread: ThreadId(1) });
         let before = settled(&app);
-        app.press("down");
-        app.press("d");
-        app.proxy().send(dropped()).unwrap();
+        press(&app, &["down", "d"]);
+        send(&app, dropped());
         let disconnected = settled(&app);
         app.press("d");
         let pressed_disconnected = settled(&app);
@@ -3484,8 +3474,7 @@ mod tests {
         let (app, _) = confirming(80, 24);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        let refused = "its file has been replaced by another, which is left as it is".to_owned();
-        app.proxy().send(refusing(refused)).unwrap();
+        send(&app, refusing("its file has been replaced by another, which is left as it is"));
         let refused = settled(&app);
 
         let said = "Cannot delete it: its file has been replaced by another, which is left as it is";
@@ -3503,7 +3492,7 @@ mod tests {
         let again = settled(&app);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
         let dropped = rows(&settled(&app)).join(" ");
 
         assert!(awaiting.contains("› deleting Write the notes"), "{awaiting}");
@@ -3517,10 +3506,9 @@ mod tests {
         let mut threads = threads();
         threads[3].worktree = true;
         let (app, sent) = listing(80, 24, threads);
-        app.press("alt+l");
-        app.press("d");
+        press(&app, &["alt+l", "d"]);
         settled(&app);
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Worktree(_)), Ok(removable))).unwrap();
+        send(&app, replying(|asked| matches!(asked, ClientMessage::Worktree(_)), Ok(removable)));
         (app, sent)
     }
 
@@ -3584,10 +3572,8 @@ mod tests {
         app.advance(ARM_AFTER);
         app.press("ctrl+w");
         let not_removed = Some("Git would not remove the worktree".to_owned());
-        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
-        app.proxy()
-            .send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted { not_removed })))
-            .unwrap();
+        send(&app, WorkspaceUpdate::Unlisted { thread: ThreadId(4) });
+        send(&app, replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted { not_removed })));
         let said = rows(&settled(&app)).join(" ");
 
         assert!(said.contains("not removed: Git would not remove the worktree"), "{said}");
@@ -3597,9 +3583,7 @@ mod tests {
     #[test]
     fn a_project_is_removed_only_by_ctrl_y_once_its_confirmation_says_how_many_threads_go_with_it() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("alt+l");
-        app.press("up");
-        app.press("d");
+        press(&app, &["alt+l", "up", "d"]);
         let asked = settled(&app);
         app.press("ctrl+y");
         let sent_early = sent.borrow().clone();
@@ -3607,11 +3591,9 @@ mod tests {
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
         let id = project_of(PROJECT);
-        for thread in [4, 2, 1] {
-            app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }).unwrap();
-        }
-        app.proxy().send(WorkspaceUpdate::ProjectUnlisted { project: id }).unwrap();
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
+        send_all(&app, [4, 2, 1].map(|thread| WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }));
+        send(&app, WorkspaceUpdate::ProjectUnlisted { project: id });
+        send(&app, replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(())));
         let removed = settled(&app);
 
         let says = ["Remove project “project” and delete its 3 threads?", "Path: ~/project"];
@@ -3630,31 +3612,20 @@ mod tests {
     #[test]
     fn a_folder_added_is_a_checkout_where_another_machine_keeps_its_repository_and_one_had_already_stays_a_project() {
         let (here, there) = ("/home/someone/atlas", "/Users/someone/atlas");
-        let list = |projects: Vec<Project>| WholeList {
-            agents: vec!["test".to_owned()],
-            choosing: Vec::new(),
-            accounts: Vec::new(),
-            remembered: Default::default(),
-            projects,
-            threads: Vec::new(),
-        };
         let atlas = |folder: &str| Project { title: "Atlas".to_owned(), ..project(folder) };
         let of_one_repository = |app: &TestApp, mini: Machine| {
-            for (machine, request) in repositories_asked() {
+            reply_repositories(app, |machine| {
                 let folder = if machine == mini { there } else { here };
-                let repository = Some("github.com/someone/atlas".to_owned());
-                let projects = vec![ProjectRepository { project: project_of(folder), repository }];
-                let said = lithium_testing::reply(request, Ok(projects));
-                app.proxy().send(FromMachine { machine, said }).unwrap();
-            }
+                vec![ProjectRepository {
+                    project: project_of(folder),
+                    repository: Some("github.com/someone/atlas".to_owned()),
+                }]
+            });
         };
         let add = |app: &TestApp, on: Machine, folder: &str| {
-            app.type_text(folder);
-            app.press("enter");
-            let listed = WorkspaceUpdate::ProjectListed { project: project(folder) };
-            app.proxy().send(FromMachine { machine: on, said: listed }).unwrap();
-            let added = replying(|asked| matches!(asked, ClientMessage::AddProject(_)), Ok(project_of(folder)));
-            app.proxy().send(FromMachine { machine: on, said: added }).unwrap();
+            type_enter(app, folder);
+            send_from(app, on, WorkspaceUpdate::ProjectListed { project: project(folder) });
+            send_from(app, on, replying(|asked| matches!(asked, ClientMessage::AddProject(_)), Ok(project_of(folder))));
             settled(app);
         };
         let made = |sent: &SentTo| {
@@ -3665,13 +3636,12 @@ mod tests {
         let adding_there = |had: bool| {
             let (app, machines, sent) = linked();
             let mini = machines.named("mini").unwrap();
-            app.proxy().send(list(vec![atlas(here)])).unwrap();
+            send(&app, WholeList::projects(vec![atlas(here)]));
             let far = if had { vec![project(there)] } else { Vec::new() };
-            app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
+            send_from(&app, mini, WholeList::projects(far));
             settled(&app);
             of_one_repository(&app, mini);
-            app.press("alt+l");
-            app.press("a");
+            press(&app, &["alt+l", "a"]);
             mark(&app, "mini");
             app.press("enter");
             add(&app, mini, there);
@@ -3684,17 +3654,16 @@ mod tests {
             let (app, machines, sent) = among_linked(100, 34, thread_page(earlier()), linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
             let yet = || Disconnected { untried: true, ..dropped() };
-            app.proxy().send(FromMachine { machine: mini, said: yet() }).unwrap();
-            app.proxy().send(FromMachine { machine: machines.named("shed").unwrap(), said: yet() }).unwrap();
-            app.proxy().send(list(Vec::new())).unwrap();
+            send_from(&app, mini, yet());
+            send_from(&app, machines.named("shed").unwrap(), yet());
+            send(&app, WholeList::projects(Vec::new()));
             settled(&app);
-            app.press("alt+l");
-            app.press("a");
+            press(&app, &["alt+l", "a"]);
             add(&app, Machine::HERE, here);
             of_one_repository(&app, mini);
             settled(&app);
-            app.proxy().send(FromMachine { machine: mini, said: Reconnected }).unwrap();
-            app.proxy().send(FromMachine { machine: mini, said: list(vec![atlas(there)]) }).unwrap();
+            send_from(&app, mini, Reconnected);
+            send_from(&app, mini, WholeList::projects(vec![atlas(there)]));
             settled(&app);
             of_one_repository(&app, mini);
             settled(&app);

@@ -844,7 +844,7 @@ mod tests {
     fn the_mode_for_new_threads_reaches_the_daemon_and_shows_as_the_daemon_holds_it() {
         let (app, sent) = listing(100, 30, threads());
         in_settings(&app, &["Threads", "Supervised"]);
-        app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
+        send(&app, WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None });
         let told = settled(&app);
 
         let modes_sent: Vec<_> = sent
@@ -865,7 +865,7 @@ mod tests {
     fn a_project_with_no_threads_is_removed_from_settings_only_by_ctrl_y_once_its_question_has_shown() {
         let (app, sent) = listing(100, 40, threads());
         let empty = project("/srv/empty");
-        app.proxy().send(WorkspaceUpdate::ProjectListed { project: empty.clone() }).unwrap();
+        send(&app, WorkspaceUpdate::ProjectListed { project: empty.clone() });
         settled(&app);
         in_settings(&app, &["Projects", "Remove project"]);
         let asked = settled(&app);
@@ -903,24 +903,20 @@ mod tests {
             actions: vec![setup.clone()],
             ..project(here)
         };
-        let list = |project: Project, folder: &str| WholeList {
-            agents: vec!["test".to_owned()],
-            choosing: Vec::new(),
-            accounts: Vec::new(),
-            remembered: Default::default(),
-            projects: vec![project],
-            threads: vec![summary(1, folder, "Fix the list", ThreadState::Idle)],
+        let list = |project: Project, folder: &str| {
+            WholeList::projects(vec![project]).with_threads(vec![summary(1, folder, "Fix the list", ThreadState::Idle)])
         };
-        app.proxy().send(list(kept, here)).unwrap();
+        send(&app, list(kept, here));
         let own = Project { title: "atlas of its own".to_owned(), ..project(there) };
-        app.proxy().send(FromMachine { machine: mini, said: list(own, there) }).unwrap();
+        send_from(&app, mini, list(own, there));
         settled(&app);
-        for (machine, request) in repositories_asked() {
+        reply_repositories(&app, |machine| {
             let folder = if machine == mini { there } else { here };
-            let repository = Some("github.com/someone/atlas".to_owned());
-            let projects = vec![ProjectRepository { project: project_of(folder), repository }];
-            app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
-        }
+            vec![ProjectRepository {
+                project: project_of(folder),
+                repository: Some("github.com/someone/atlas".to_owned()),
+            }]
+        });
         let choose_mini = || {
             for name in ["Home", "mini"] {
                 mark(&app, name);
@@ -940,11 +936,10 @@ mod tests {
 
         in_settings(&app, &["Projects"]);
         let asked = choose_mini();
-        app.proxy().send(FromMachine { machine: mini, said: refusing("the disk is full") }).unwrap();
+        send_from(&app, mini, refusing("the disk is full"));
         let refused = (settled(&app), moves());
         choose_mini();
-        let home = replying(|asked| matches!(asked, ClientMessage::MakeProjectHome(_)), Ok(()));
-        app.proxy().send(FromMachine { machine: mini, said: home }).unwrap();
+        send_from(&app, mini, replying(|asked| matches!(asked, ClientMessage::MakeProjectHome(_)), Ok(())));
         settled(&app);
 
         let carried = CarriedProject { title: "Atlas".to_owned(), defaults, actions: vec![setup] };

@@ -1607,29 +1607,31 @@ mod tests {
         thread
     }
 
+    fn synced_event(title: &str) -> ThreadSaid {
+        let snapshot = PullRequestSnapshot {
+            state: PullRequestState::Open,
+            title: title.to_owned(),
+            head_branch: "checks".to_owned(),
+            base_branch: "main".to_owned(),
+            is_draft: false,
+            ended: None,
+        };
+        let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
+        event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })
+    }
+
     #[test]
     fn its_changes_are_read_again_once_it_is_seen_to_have_changed_and_an_older_read_never_shows() {
         let (app, _) = showing(COVERED, 24, linked());
         let give = |line: DaemonLine| {
-            app.proxy().send(line).unwrap();
+            send(&app, line);
             settled(&app)
         };
         let read = |updated: u64| {
             let request = *asked(false).last().expect("the pull request was asked for");
             give(read(request, detail(updated)))
         };
-        let synced = |title: &str| {
-            let snapshot = PullRequestSnapshot {
-                state: PullRequestState::Open,
-                title: title.to_owned(),
-                head_branch: "checks".to_owned(),
-                base_branch: "main".to_owned(),
-                is_draft: false,
-                ended: None,
-            };
-            let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
-            give(said_of_thread(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })))
-        };
+        let synced = |title: &str| give(said_of_thread(synced_event(title)));
         app.press("alt+p");
         read(1000);
         app.press("c");
@@ -1664,7 +1666,7 @@ mod tests {
         };
         let give = |request: RequestId, path: &str, more: Option<u32>| {
             let diff = changed(path);
-            app.proxy().send(lithium_testing::reply(request, Ok(DiffPage { diff, more }))).unwrap();
+            send(&app, lithium_testing::reply(request, Ok(DiffPage { diff, more })));
             settled(&app)
         };
         let (first, _) = pages()[0];
@@ -1682,7 +1684,7 @@ mod tests {
         let (app, _) = showing(170, 30, linked());
         app.press("alt+p");
         let request = *asked(false).last().expect("the pull request was asked for");
-        app.proxy().send(self::read(request, read)).unwrap();
+        send(&app, self::read(request, read));
         settled(&app);
         app
     }
@@ -1698,24 +1700,14 @@ mod tests {
     #[test]
     fn a_merge_is_by_the_way_marked_and_pinned_to_the_head_that_was_read() {
         let app = opened(detail(1000));
-        app.press("m");
-        app.press("down");
-        let snapshot = PullRequestSnapshot {
-            state: PullRequestState::Open,
-            title: "Run every check".to_owned(),
-            head_branch: "checks".to_owned(),
-            base_branch: "main".to_owned(),
-            is_draft: false,
-            ended: None,
-        };
-        let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
-        app.proxy().send(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })).unwrap();
+        press(&app, &["m", "down"]);
+        send(&app, synced_event("Run every check"));
         settled(&app);
         let request = *asked(false).last().unwrap();
         let mut moved = detail(2000);
         moved.title = "Run every check again".to_owned();
         moved.head = Some("0123456789abcdef".to_owned());
-        app.proxy().send(read(request, moved)).unwrap();
+        send(&app, read(request, moved));
         let reread = settled(&app);
         app.press("enter");
         settled(&app);
@@ -1741,18 +1733,15 @@ mod tests {
         };
         read.discussions = vec![discussion];
         let app = opened(read.clone());
-        app.press("tab");
-        app.press("enter");
-        app.type_text("Because it cannot fail");
-        app.press("enter");
+        press(&app, &["tab", "enter"]);
+        type_enter(&app, "Because it cannot fail");
         settled(&app);
         let (request, reply) = act();
         let reason = "HTTP 403".to_owned();
-        app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::failed(reason)))).unwrap();
-        app.press("alt+p");
-        app.press("alt+p");
+        send(&app, lithium_testing::reply::<()>(request, Err(Failure::failed(reason))));
+        press(&app, &["alt+p", "alt+p"]);
         let again = *asked(false).last().unwrap();
-        app.proxy().send(self::read(again, read)).unwrap();
+        send(&app, self::read(again, read));
         let frame = settled(&app);
 
         let body = "Because it cannot fail".to_owned();

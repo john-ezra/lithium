@@ -671,7 +671,7 @@ mod tests {
 
     /// `nth` counts from 1, one for each terminal the interface asks for.
     fn terminal(app: &TestApp, nth: usize, event: TerminalEvent) {
-        app.proxy().send(streamed(following(nth), &event)).unwrap();
+        send(app, streamed(following(nth), &event));
     }
 
     fn ended(nth: usize) -> DaemonLine {
@@ -721,9 +721,7 @@ mod tests {
         let (app, sent) = opened(30);
 
         app.type_text("ls");
-        for key in ["enter", "ctrl+c", "esc", "alt+l", "alt+c", "tab"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "ctrl+c", "esc", "alt+l", "alt+c", "tab"]);
         output(&app, b"\x1b[6n");
         // Twice: the reply is handed on as the output is taken, and reaches the screen a step after.
         settled(&app);
@@ -799,9 +797,9 @@ mod tests {
     }
 
     fn back_with(app: &TestApp, answer: Replying) {
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(lithium_client::link::Reconnected).unwrap();
-        app.proxy().send(answer).unwrap();
+        send(app, dropped());
+        send(app, lithium_client::link::Reconnected);
+        send(app, answer);
     }
 
     fn opens(sent: &RefCell<Vec<ClientMessage>>) -> Vec<ClientMessage> {
@@ -820,12 +818,12 @@ mod tests {
     fn a_terminal_shown_as_the_link_comes_back_is_followed_again_once_its_thread_is_known_to_be_the_same() {
         let (app, sent) = opened(30);
 
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
         let down = settled(&app);
-        app.proxy().send(lithium_client::link::Reconnected).unwrap();
+        send(&app, lithium_client::link::Reconnected);
         settled(&app);
         let before = opens(&sent);
-        app.proxy().send(thread_given(earlier())).unwrap();
+        send(&app, thread_given(earlier()));
         settled(&app);
 
         assert!(down.contains("notes.txt"), "what the terminal drew went with the link:\n{down}");
@@ -846,17 +844,14 @@ mod tests {
 
         back_with(&app, thread_given(earlier()));
         settled(&app);
-        app.proxy().send(ended(2)).unwrap();
+        send(&app, ended(2));
         let ended = settled(&app);
         app.type_text("ls");
-        for key in ["enter", "tab", "shift+tab"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "tab", "shift+tab"]);
         app.click(2, 2 + crate::page::OVER_COMPANION);
         let after = settled(&app);
         let typed_after = typed(&sent);
-        app.press("alt+t");
-        app.press("alt+t");
+        press(&app, &["alt+t", "alt+t"]);
 
         assert_eq!(rows(&after), rows(&ended));
         assert_eq!(typed_after, []);
@@ -898,9 +893,7 @@ mod tests {
             let gone = said_of_thread(ThreadSaid::Gone(THREAD));
             let told = if gone_first { [gone, ended(1)] } else { [ended(1), gone] };
 
-            for message in told {
-                app.proxy().send(message).unwrap();
-            }
+            send_all(&app, told);
             let shown = settled(&app);
 
             assert!(!rows(&shown)[0].starts_with("terminal"), "the terminal stayed:\n{shown}");
@@ -918,9 +911,7 @@ mod tests {
 
         app.press("alt+t");
         app.type_text("ls");
-        for key in ["enter", "ctrl+c", "up"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "ctrl+c", "up"]);
         settled(&app);
         let before = typed(&sent);
         let size = room(30);
@@ -940,7 +931,7 @@ mod tests {
     fn keys_pressed_while_a_terminal_that_does_not_open_opens_are_dropped_and_the_view_says_why() {
         fn failed(app: &TestApp) {
             let reason = "cannot start a shell in /home/someone/project: gone".to_owned();
-            app.proxy().send(lithium_testing::end::<()>(following(1), Ended::Failed(Failure::failed(reason)))).unwrap();
+            send(app, lithium_testing::end::<()>(following(1), Ended::Failed(Failure::failed(reason))));
         }
         fn link_drops(app: &TestApp) {
             back_with(app, thread_given(earlier()));
@@ -1059,20 +1050,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn terminals_shown_together_each_open_at_the_size_they_share_and_hidden_together_are_only_left() {
-        let (app, sent) = showing(200, 30, earlier());
-        for number in [1, 2] {
-            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
-        }
+    fn open_terminals(width: u16, count: u32) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>, Vec<ClientMessage>) {
+        let (app, sent) = showing(width, 30, earlier());
+        send_all(&app, (1..=count).map(|n| event(ThreadEvent::Terminal { number: TerminalNumber(n), running: true })));
         settled(&app);
         app.press("alt+t");
         settled(&app);
         let shown = sent.borrow().clone();
-        for (following, size) in [1, 2].into_iter().zip(sizes(&sent)) {
-            terminal(&app, following, screen(size, LISTED));
+        for (nth, size) in (1..=count as usize).zip(sizes(&sent)) {
+            terminal(&app, nth, screen(size, LISTED));
         }
         settled(&app);
+        (app, sent, shown)
+    }
+
+    #[test]
+    fn terminals_shown_together_each_open_at_the_size_they_share_and_hidden_together_are_only_left() {
+        let (app, sent, shown) = open_terminals(200, 2);
         app.press("alt+t");
         settled(&app);
 
@@ -1088,21 +1082,9 @@ mod tests {
 
     #[test]
     fn closing_one_of_several_terminals_gives_the_keys_to_the_terminal_after_it_and_not_the_message_box() {
-        let (app, sent) = showing(300, 30, earlier());
-        for number in [1, 2, 3] {
-            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
-        }
-        settled(&app);
-        app.press("alt+t");
-        settled(&app);
-        for (following, size) in [1, 2, 3].into_iter().zip(sizes(&sent)) {
-            terminal(&app, following, screen(size, LISTED));
-        }
-        settled(&app);
+        let (app, sent, _) = open_terminals(300, 3);
         // From terminal 3 back to terminal 1, whose pane is beside the thread's.
-        app.press("ctrl+alt+o");
-        app.press("ctrl+alt+o");
-        app.press("alt+x");
+        press(&app, &["ctrl+alt+o", "ctrl+alt+o", "alt+x"]);
         app.advance(crate::conversation::ARM_AFTER);
         app.press("ctrl+y");
         settled(&app);

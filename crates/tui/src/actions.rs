@@ -964,13 +964,21 @@ mod tests {
         sent.borrow().last().cloned().expect("the screen asked")
     }
 
-    fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    fn open_status(width: u16, statuses: &[GitStatus]) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
         app.press("alt+g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
         let request = request_of(|asked| matches!(asked, ClientMessage::GitStatus(request::GitStatus { .. })));
+        for status in statuses {
+            send(&app, streamed(request, status));
+        }
+        settled(&app);
+        (app, sent)
+    }
+
+    fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let files = vec![
             ChangedFile { path: "crates/daemon/src/lib.rs".to_owned(), insertions: 12, deletions: 3 },
             ChangedFile { path: "README.md".to_owned(), insertions: 2, deletions: 0 },
@@ -984,33 +992,21 @@ mod tests {
             files,
             ..GitStatus::default()
         };
-        app.proxy().send(streamed(request, &status)).unwrap();
-        settled(&app);
-        (app, sent)
+        open_status(width, &[status])
     }
 
     #[test]
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
-        let (app, sent) = showing(100, 24, earlier());
-        app.press("alt+g");
-        let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
-            panic!("not asked: {:?}", last(&sent))
-        };
-        let request = request_of(|asked| matches!(asked, ClientMessage::GitStatus(request::GitStatus { .. })));
         let path = |at: usize| format!("src/file_{at:02}.rs");
         let files = (0..16).map(|at| ChangedFile { path: path(at), insertions: 1, deletions: 0 }).collect();
-        let status = GitStatus { files, ..status() };
-        app.proxy().send(streamed(request, &status)).unwrap();
-        settled(&app);
-        app.press("c");
-        app.press("tab");
+        let (app, sent) = open_status(100, &[GitStatus { files, ..status() }]);
+        press(&app, &["c", "tab"]);
         for _ in 0..13 {
             app.press("down");
         }
         app.press("space");
         let frame = settled(&app);
-        app.press("tab");
-        app.press("enter");
+        press(&app, &["tab", "enter"]);
         settled(&app);
 
         let marked = frame.lines().find(|line| line.contains('›')).unwrap_or_else(|| panic!("no mark:\n{frame}"));
@@ -1046,17 +1042,8 @@ mod tests {
 
     #[test]
     fn a_reading_answered_again_after_a_fetch_is_the_one_acted_on() {
-        let (app, sent) = showing(100, 24, earlier());
-        app.press("alt+g");
-        let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
-            panic!("not asked: {:?}", last(&sent))
-        };
-        let read = request_of(|asked| matches!(asked, ClientMessage::GitStatus(request::GitStatus { .. })));
         let tracked = |ahead| GitStatus { upstream: Some("origin/work".to_owned()), ahead, ..status() };
-        for status in [tracked(0), tracked(2)] {
-            app.proxy().send(streamed(read, &status)).unwrap();
-        }
-        settled(&app);
+        let (app, sent) = open_status(100, &[tracked(0), tracked(2)]);
         app.press("p");
         settled(&app);
         assert!(

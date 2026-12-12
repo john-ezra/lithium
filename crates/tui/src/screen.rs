@@ -4473,8 +4473,7 @@ mod tests {
     fn a_typed_message_goes_to_the_daemon_whole_and_the_box_empties() {
         let (app, sent) = screen();
 
-        app.type_text("What is two plus two?");
-        app.press("enter");
+        type_enter(&app, "What is two plus two?");
 
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "What is two plus two?")]);
         assert!(!app.render().text().contains("What is two plus two?"));
@@ -4490,8 +4489,7 @@ mod tests {
 
         app.paste(&shot.display().to_string().replace(' ', "\\ "));
         app.paste(&long);
-        app.type_text("Look");
-        app.press("enter");
+        type_enter(&app, "Look");
 
         let image = Upload {
             name: "a shot.png".to_owned(),
@@ -4513,28 +4511,13 @@ mod tests {
 
     #[test]
     fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
-        let mut thread = earlier();
-        thread.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(2),
-            text: "Second".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
-        thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2), at: None });
+        let thread = changed(earlier(), &[waiting_event(2, "Second"), turn_started_event(2)]);
         let (app, sent) = showing(80, 20, thread);
 
-        for key in ["up", "up", "down", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["up", "up", "down", "enter"]);
         app.type_text("A draft");
-        for key in ["up", "enter", "up", "down"] {
-            app.press(key);
-        }
-        app.type_text("Fresh");
-        app.press("enter");
+        press(&app, &["up", "enter", "up", "down"]);
+        type_enter(&app, "Fresh");
 
         let texts = ["Second", "A draft", "Fresh"];
         // The turn the second message opened still runs, so each goes into it.
@@ -4549,7 +4532,7 @@ mod tests {
             |sent| matches!(sent, ClientMessage::Files(request::Files { folder, query }) if folder == "/home/someone/project" && query == "mai"),
         );
         let entries = vec![FileEntry { path: "src/main.rs".to_owned(), folder: false }];
-        app.proxy().send(lithium_testing::reply(request, Ok(FileMatches { entries, truncated: false }))).unwrap();
+        send(&app, lithium_testing::reply(request, Ok(FileMatches { entries, truncated: false })));
         settled(&app);
 
         app.press("enter");
@@ -4560,8 +4543,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(sends(&sent.borrow()), []);
-        app.type_text("please");
-        app.press("enter");
+        type_enter(&app, "please");
 
         assert_eq!(sends(&sent.borrow()), [message(THREAD, "Read [main.rs](src/main.rs) please")]);
     }
@@ -4569,17 +4551,16 @@ mod tests {
     #[test]
     fn the_bar_names_the_project_and_follows_the_branch_git_says_the_folder_is_on() {
         let list = || {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects = vec![Project { title: "Lithium".to_owned(), ..project(PROJECT) }];
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: threads() }
+            WholeList::projects(vec![Project { title: "Lithium".to_owned(), ..project(PROJECT) }])
+                .with_threads(threads())
         };
         let (app, _) = screen();
         let unlisted = settled(&app);
-        app.proxy().send(list()).unwrap();
+        send(&app, list());
         let unknown = settled(&app);
         let mut heads = Vec::new();
         for head in [Some(Head::Branch("main".to_owned())), Some(Head::Detached("1a2b3c4".to_owned())), None] {
-            app.proxy().send(event(ThreadEvent::HeadChanged { head })).unwrap();
+            send(&app, event(ThreadEvent::HeadChanged { head }));
             heads.push(rows(&settled(&app))[0].clone());
         }
         let made = Thread {
@@ -4589,10 +4570,10 @@ mod tests {
             ..Thread::new(THREAD, "test", "/home/someone/.lithium/worktrees/project/lithium-1")
         };
         let (app, _) = showing(110, 10, made.clone());
-        app.proxy().send(list()).unwrap();
+        send(&app, list());
         let in_worktree = rows(&settled(&app))[0].clone();
         let (app, _) = showing(110, 10, Thread { head: None, ..made });
-        app.proxy().send(list()).unwrap();
+        send(&app, list());
         let worktree_gone = rows(&settled(&app))[0].clone();
 
         assert_eq!(rows(&unlisted)[0], "Earlier question · test idle", "{unlisted}");
@@ -4609,19 +4590,10 @@ mod tests {
 
     #[test]
     fn the_bar_is_one_row_and_its_state_is_never_run_into() {
-        let mut thread = Thread::new(THREAD, "test", "/");
-        thread.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Fix the flaky test".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
+        let thread = changed(Thread::new(THREAD, "test", "/"), &[waiting_event(0, "Fix the flaky test")]);
         for width in [10, 30, 52, 80] {
             let (app, _) = showing(width, 10, thread.clone());
-            app.proxy().send(dropped()).unwrap();
+            send(&app, dropped());
             let frame = settled(&app);
 
             let status = cut_end(&app, "reconnecting", usize::from(width - LEFT - RIGHT));
@@ -4639,12 +4611,10 @@ mod tests {
     #[test]
     fn while_the_link_is_down_the_page_says_why_and_that_it_reconnects_and_a_message_stays_in_the_box() {
         let (app, sent) = asked();
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
 
         app.type_text("Are you there?");
-        for key in ["enter", "escape", "ctrl+y", "ctrl+n"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "escape", "ctrl+y", "ctrl+n"]);
         let frame = settled(&app);
         app.press("alt+l");
         let list = settled(&app);
@@ -4678,7 +4648,7 @@ mod tests {
         app.advance(search::PAUSE);
         let request = searched().pop().expect("nothing was searched for");
         let threads = vec![FoundThread { thread: ThreadId(thread), hint: None }];
-        app.proxy().send(lithium_testing::reply(request, Ok(Found { threads, messages: Vec::new() }))).unwrap();
+        send(app, lithium_testing::reply(request, Ok(Found { threads, messages: Vec::new() })));
         settled(app);
         app.press("enter");
     }
@@ -4697,28 +4667,27 @@ mod tests {
         thread
     }
 
+    fn reopened(threads: &[u64]) -> Vec<ClientMessage> {
+        [ClientMessage::Workspace(request::Workspace {}), ClientMessage::Group(request::Group {})]
+            .into_iter()
+            .chain(threads.iter().map(|&id| ClientMessage::Open(request::Open { thread: ThreadId(id) })))
+            .collect()
+    }
+
+    fn reconnect(app: &TestApp) {
+        send(app, dropped());
+        send(app, Reconnected);
+    }
+
     fn earlier_and_meanwhile() -> Thread {
         changed(
             earlier(),
             &[
-                ThreadEvent::MessageWaiting {
-                    item: ItemId(2),
-                    text: "Asked meanwhile".to_owned(),
-                    send_id: None,
-                    selection: None,
-                    attachments: Vec::new(),
-                    held: false,
-                    unattended: false,
-                },
-                ThreadEvent::TurnStarted { message: ItemId(2), at: None },
-                ThreadEvent::ItemStarted {
-                    item: ItemId(3),
-                    kind: ItemKind::AssistantText,
-                    text: "Answered meanwhile".to_owned(),
-                    at: None,
-                },
-                ThreadEvent::ItemCompleted { item: ItemId(3), at: None },
-                ThreadEvent::TurnCompleted { at: None },
+                waiting_event(2, "Asked meanwhile"),
+                turn_started_event(2),
+                started_event(3, ItemKind::AssistantText, "Answered meanwhile"),
+                item_completed_event(3),
+                turn_completed_event(),
             ],
         )
     }
@@ -4727,9 +4696,8 @@ mod tests {
     fn the_threads_beside_the_page_mark_the_thread_it_shows_and_follow_one_opened_from_them() {
         let (app, _) = listing(120, 24, threads());
         let first = settled(&app);
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         let opened = settled(&app);
 
         let column = |row: &str| row.chars().take(usize::from(frame::THREADS)).collect::<String>();
@@ -4746,56 +4714,30 @@ mod tests {
     #[test]
     fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_happened_meanwhile_once() {
         let (app, sent) = listing(80, 30, threads());
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         settled(&app);
         // What is typed for it keeps it followed once it no longer shows.
         app.type_text("Typed for the notes");
-        app.press("alt+l");
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(thread_given(earlier())).unwrap();
-        app.proxy().send(dropped()).unwrap();
+        press(&app, &["alt+l", "down", "down", "enter"]);
+        send(&app, thread_given(earlier()));
+        send(&app, dropped());
         settled(&app);
         let sent_down = besides_leaving(&sent.borrow());
         let before = sent.borrow().len();
-        app.proxy().send(Reconnected).unwrap();
+        send(&app, Reconnected);
         settled(&app);
         let sent_back = sent.borrow()[before..].to_vec();
-        let answered = [
-            ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None },
-            ThreadEvent::TurnCompleted { at: None },
-        ];
-        let list = WholeList {
-            projects: projects_of(&threads()),
-            remembered: Default::default(),
-            agents: vec!["test".to_owned()],
-            threads: threads(),
-            choosing: Vec::new(),
-            accounts: Vec::new(),
-        };
-        app.proxy().send(list).unwrap();
-        for thread in [earlier_and_meanwhile(), changed(notes(4), &answered)] {
-            app.proxy().send(thread_given(thread)).unwrap();
-        }
+        let answered = [answered_event(2, Answer::Allow), turn_completed_event()];
+        send(&app, WholeList::of(threads()));
+        send_all(&app, [thread_given(earlier_and_meanwhile()), thread_given(changed(notes(4), &answered))]);
         let shown = settled(&app);
-        app.press("alt+l");
-        app.press("enter");
+        press(&app, &["alt+l", "enter"]);
         let other = settled(&app);
 
         let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
         assert_eq!(sent_down, [open(4), open(1)]);
-        assert_eq!(
-            sent_back,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open(1),
-                open(4)
-            ]
-        );
+        assert_eq!(sent_back, reopened(&[1, 4]));
         let then = besides_leaving(&besides_visits(&sent.borrow()[before + sent_back.len()..]));
         assert_eq!(
             then,
@@ -4812,16 +4754,8 @@ mod tests {
 
     fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
         let mut events = vec![
-            ThreadEvent::MessageWaiting {
-                item: ItemId(2),
-                text: "Pick a date library".to_owned(),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-            ThreadEvent::TurnStarted { message: ItemId(2), at: None },
+            waiting_event(2, "Pick a date library"),
+            turn_started_event(2),
             ThreadEvent::Questioned { item: ItemId(3), questions, at: None },
         ];
         events.extend(replies.iter().map(|reply| ThreadEvent::Replied {
@@ -4836,57 +4770,35 @@ mod tests {
     fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_written() {
         let (app, sent) = questioned(80, 30, vec![library()]);
         app.press("3");
-        app.type_text("Neither");
-        app.press("enter");
+        type_enter(&app, "Neither");
         let reply = sent.borrow().last().cloned().unwrap();
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
         // The drop shows before the link is back, as reaching the daemon again takes a while.
         settled(&app);
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(thread_given(questioning(vec![library()], &[]))).unwrap();
+        send(&app, Reconnected);
+        send(&app, thread_given(questioning(vec![library()], &[])));
         let caught_up = settled(&app);
         app.press("enter");
         let sent_at_once = unnamed(&sent.borrow());
         app.advance(ARM_AFTER);
         let armed = settled(&app);
-        for key in ["enter", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "enter"]);
 
         assert!(caught_up.contains("? Which library? · asking"), "{caught_up}");
         assert!(armed.contains("3. Neither"), "the words written are gone:\n{armed}");
-        let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(
-            sent_at_once,
-            [
-                reply.clone(),
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open.clone()
-            ]
-        );
-        assert_eq!(
-            unnamed(&sent.borrow()),
-            [
-                reply.clone(),
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open,
-                reply
-            ]
-        );
+        let expected_at_once: Vec<_> = [reply.clone()].into_iter().chain(reopened(&[1])).collect();
+        assert_eq!(sent_at_once, expected_at_once);
+        let expected_all: Vec<_> = expected_at_once.into_iter().chain([reply]).collect();
+        assert_eq!(unnamed(&sent.borrow()), expected_all);
     }
 
     #[test]
     fn questions_replied_to_while_the_link_was_down_show_the_next_once_caught_up_with_a_fresh_mark() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
-        for key in ["down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
+        press(&app, &["down", "enter"]);
+        reconnect(&app);
         let meanwhile = questioning(vec![features(), library()], &[Reply::Chose(vec![0])]);
-        app.proxy().send(thread_given(meanwhile)).unwrap();
+        send(&app, thread_given(meanwhile));
         let caught_up = settled(&app);
         app.press("enter");
         let sent_at_once = sent.borrow().len();
@@ -4912,7 +4824,7 @@ mod tests {
         let mut thread = earlier();
         let asking = [
             waiting(2, "Take notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            turn_started(2),
             started(3, ItemKind::ToolCall, WRITE),
             asks(4, WRITE, Some(ItemId(3))),
             attached(4, inline(INPUT)),
@@ -4922,31 +4834,20 @@ mod tests {
                 thread.apply(&event);
             }
         }
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
+        reconnect(&app);
         settled(&app);
         app.type_text("Too soon");
-        for key in ["enter", "escape", "ctrl+y"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "escape", "ctrl+y"]);
         let catching_up = settled(&app);
         let sent_catching_up = unnamed(&sent.borrow());
-        app.proxy().send(thread_given(thread)).unwrap();
+        send(&app, thread_given(thread));
         settled(&app);
         app.press("ctrl+y");
         let sent_at_once = sent.borrow().len();
         app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.press("enter");
+        press(&app, &["ctrl+y", "enter"]);
 
-        assert_eq!(
-            sent_catching_up,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD })
-            ]
-        );
+        assert_eq!(sent_catching_up, reopened(&[1]));
         assert_eq!(rows(&catching_up)[2], "Catching up with the daemon; nothing is sent until then.", "{catching_up}");
         assert!(boxed(&catching_up).contains("Too soon"), "{catching_up}");
         assert_eq!(sent_at_once, 3, "an answer key acted the moment the thread was caught up");
@@ -4956,28 +4857,14 @@ mod tests {
     }
 
     fn asked_in(id: u64, folder: &str, text: &str) -> Thread {
-        let thread = Thread::new(ThreadId(id), "test", folder);
         changed(
-            thread,
+            Thread::new(ThreadId(id), "test", folder),
             &[
-                ThreadEvent::MessageWaiting {
-                    item: ItemId(0),
-                    text: text.to_owned(),
-                    send_id: None,
-                    selection: None,
-                    attachments: Vec::new(),
-                    held: false,
-                    unattended: false,
-                },
-                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
-                ThreadEvent::ItemStarted {
-                    item: ItemId(1),
-                    kind: ItemKind::AssistantText,
-                    text: "Its answer".into(),
-                    at: None,
-                },
-                ThreadEvent::ItemCompleted { item: ItemId(1), at: None },
-                ThreadEvent::TurnCompleted { at: None },
+                waiting_event(0, text),
+                turn_started_event(0),
+                started_event(1, ItemKind::AssistantText, "Its answer"),
+                item_completed_event(1),
+                turn_completed_event(),
             ],
         )
     }
@@ -4995,16 +4882,12 @@ mod tests {
 
     /// The project of [`PROJECT`] stays listed once its threads are gone.
     fn back(app: &TestApp, threads: Vec<lithium_protocol::ThreadSummary>) {
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
+        reconnect(app);
         let mut projects = projects_of(&threads);
         if !projects.iter().any(|project| project.folder == PROJECT) {
             projects.push(project(PROJECT));
         }
-        let (agents, remembered) = (vec!["test".to_owned()], Default::default());
-        app.proxy()
-            .send(WholeList { agents, remembered, projects, threads, choosing: Vec::new(), accounts: Vec::new() })
-            .unwrap();
+        send(app, WholeList::projects(projects).with_threads(threads));
     }
 
     #[test]
@@ -5015,10 +4898,9 @@ mod tests {
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
         back(&app, listed());
-        app.proxy().send(thread_given(elsewhere())).unwrap();
+        send(&app, thread_given(elsewhere()));
         let let_go = settled(&app);
-        app.press("alt+r");
-        app.press("enter");
+        press(&app, &["alt+r", "enter"]);
         let sent_then = besides_leaving(&sent.borrow());
 
         assert_eq!(rows(&let_go)[0], "new thread · project · test idle", "{let_go}");
@@ -5031,46 +4913,27 @@ mod tests {
         assert!(under_bar(&let_go).starts_with(&said), "{let_go}");
         assert!(!boxed(&let_go).contains("Typed for the earlier thread"), "{let_go}");
         assert!(!let_go.contains("Earlier answer") && !let_go.contains("Another store's"), "{let_go}");
-        let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(
-            sent_then,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open,
-                start(Some("test"), PROJECT)
-            ]
-        );
+        let expected: Vec<_> = reopened(&[1]).into_iter().chain([start(Some("test"), PROJECT)]).collect();
+        assert_eq!(sent_then, expected);
 
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
         back(&app, listed());
-        app.proxy().send(thread_given(elsewhere())).unwrap();
+        send(&app, thread_given(elsewhere()));
         settled(&app);
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(elsewhere())).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(elsewhere()));
         let other = settled(&app);
         app.press("enter");
 
         assert_eq!(rows(&other)[0], "Another store's question · test idle", "{other}");
         assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
         assert!(!boxed(&other).contains("Typed for"), "what was typed for the thread let go went to another:\n{other}");
-        let open = ClientMessage::Open(request::Open { thread: THREAD });
         let asked: Vec<ClientMessage> = besides_leaving(&sent.borrow())
             .into_iter()
             .filter(|sent| !matches!(sent, ClientMessage::Seen(request::Seen { .. })))
             .collect();
-        assert_eq!(
-            asked,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open.clone(),
-                open
-            ],
-            "choosing the other only opens it"
-        );
+        assert_eq!(asked, reopened(&[1, 1]), "choosing the other only opens it");
     }
 
     #[test]
@@ -5078,14 +4941,13 @@ mod tests {
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
         back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
+        send(&app, refusing("this daemon has no thread 1"));
         let forgotten = settled(&app);
-        app.proxy().send(listed(summary(1, PROJECT, "Made anew", ThreadState::Idle))).unwrap();
+        send(&app, listed(summary(1, PROJECT, "Made anew", ThreadState::Idle)));
         settled(&app);
-        app.press("alt+l");
-        app.press("enter");
+        press(&app, &["alt+l", "enter"]);
         let chosen = settled(&app);
-        app.proxy().send(thread_given(asked_in(1, PROJECT, "Made anew"))).unwrap();
+        send(&app, thread_given(asked_in(1, PROJECT, "Made anew")));
         let opened = settled(&app);
         let before = sent.borrow().len();
         back(&app, Vec::new());
@@ -5097,20 +4959,8 @@ mod tests {
         assert!(!forgotten.contains("Earlier answer"), "{forgotten}");
         assert!(!chosen.contains("Earlier answer"), "the thread forgotten showed for the daemon's:\n{chosen}");
         assert_eq!(rows(&opened)[0], "Made anew · test idle", "{opened}");
-        let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(
-            besides_visits(&sent.borrow()[..before]),
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open.clone(),
-                open.clone()
-            ]
-        );
-        assert_eq!(
-            besides_visits(&sent.borrow()[before..]),
-            [ClientMessage::Workspace(request::Workspace {}), ClientMessage::Group(request::Group {}), open]
-        );
+        assert_eq!(besides_visits(&sent.borrow()[..before]), reopened(&[1, 1]));
+        assert_eq!(besides_visits(&sent.borrow()[before..]), reopened(&[1]));
     }
 
     #[test]
@@ -5118,11 +4968,10 @@ mod tests {
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
         back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
+        send(&app, refusing("this daemon has no thread 1"));
         settled(&app);
-        app.press("alt+r");
-        app.press("enter");
-        app.proxy().send(thread_given(Thread::new(THREAD, "test", PROJECT))).unwrap();
+        press(&app, &["alt+r", "enter"]);
+        send(&app, thread_given(Thread::new(THREAD, "test", PROJECT)));
         settled(&app);
         let before = sent.borrow().len();
         back(&app, Vec::new());
@@ -5130,34 +4979,22 @@ mod tests {
 
         let first = message(THREAD, "Typed for the earlier thread");
         assert_eq!(unnamed(&sent.borrow())[before - 2..before], [start(Some("test"), PROJECT), first]);
-        assert_eq!(
-            unnamed(&sent.borrow())[before..],
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD })
-            ]
-        );
+        assert_eq!(unnamed(&sent.borrow())[before..], reopened(&[1]));
     }
 
     #[test]
     fn what_was_typed_for_a_thread_not_shown_that_the_daemon_no_longer_has_is_kept_and_the_page_shown_says_so() {
         let (app, sent) = listing(80, 30, threads());
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         settled(&app);
         app.type_text("Typed for the notes");
-        app.press("alt+l");
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(thread_given(earlier())).unwrap();
+        press(&app, &["alt+l", "down", "down", "enter"]);
+        send(&app, thread_given(earlier()));
         settled(&app);
         app.type_text("Typed here");
         back(&app, threads());
-        app.proxy().send(thread_given(earlier())).unwrap();
-        app.proxy().send(refusing("this daemon has no thread 4")).unwrap();
+        send_all(&app, [thread_given(earlier()), refusing("this daemon has no thread 4")]);
         let frame = settled(&app);
         app.press("alt+r");
         let taken = settled(&app);
@@ -5178,26 +5015,18 @@ mod tests {
     fn a_message_the_link_did_not_send_is_sent_again_by_its_name_once_the_link_is_back() {
         let (app, sent) = screen();
         link_takes(false);
-        app.type_text("Not taken");
-        app.press("enter");
+        type_enter(&app, "Not taken");
         link_takes(true);
         app.type_text("Typed after");
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
         let down = settled(&app);
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(thread_given(earlier())).unwrap();
+        send(&app, Reconnected);
+        send(&app, thread_given(earlier()));
         let caught_up = settled(&app);
 
         assert!(!down.contains("Not taken") && boxed(&down).contains("Typed after"), "{down}");
-        assert_eq!(
-            unnamed(&sent.borrow()),
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD }),
-                message(THREAD, "Not taken")
-            ]
-        );
+        let expected: Vec<_> = reopened(&[1]).into_iter().chain([message(THREAD, "Not taken")]).collect();
+        assert_eq!(unnamed(&sent.borrow()), expected);
         assert!(!boxed(&caught_up).contains("Not taken"), "{caught_up}");
     }
 
@@ -5205,13 +5034,11 @@ mod tests {
     fn a_message_the_daemon_had_not_shown_it_took_as_the_link_dropped_is_sent_again_unless_the_thread_holds_its_name() {
         let asked = |held: &dyn Fn(SendId) -> Option<SendId>| {
             let (app, sent) = screen();
-            app.type_text("Asked as it dropped");
-            app.press("enter");
+            type_enter(&app, "Asked as it dropped");
             let ClientMessage::Send(request::Send { send_id, .. }) = sent.borrow()[0] else {
                 panic!("{:?}", sent.borrow())
             };
-            app.proxy().send(dropped()).unwrap();
-            app.proxy().send(Reconnected).unwrap();
+            reconnect(&app);
             let waiting = ThreadEvent::MessageWaiting {
                 item: ItemId(2),
                 text: "Asked as it dropped".to_owned(),
@@ -5221,7 +5048,7 @@ mod tests {
                 held: false,
                 unattended: false,
             };
-            app.proxy().send(thread_given(changed(earlier(), &[waiting]))).unwrap();
+            send(&app, thread_given(changed(earlier(), &[waiting])));
             let frame = settled(&app);
             let again = sent.borrow()[4..].to_vec();
             (frame, send_id, again)
@@ -5252,33 +5079,24 @@ mod tests {
     #[test]
     fn a_message_the_daemon_could_not_keep_is_back_in_the_box_saying_so_and_is_not_sent_again() {
         let (app, sent) = screen();
-        app.type_text("Not kept");
-        app.press("enter");
+        type_enter(&app, "Not kept");
         let ClientMessage::Send(request::Send { send_id, .. }) = sent.borrow()[0] else {
             panic!("{:?}", sent.borrow())
         };
         let reason = "File too large (os error 27)".to_owned();
         let request = request_of(|asked| matches!(asked, ClientMessage::Send(sent) if sent.send_id == send_id));
-        app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::refused(reason)))).unwrap();
+        send(&app, lithium_testing::reply::<()>(request, Err(Failure::refused(reason))));
         let told = settled(&app);
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(thread_given(earlier())).unwrap();
+        reconnect(&app);
+        send(&app, thread_given(earlier()));
         let caught_up = settled(&app);
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        send(&app, Disconnected { retrying: false, ..dropped() });
         let ended = settled(&app);
 
         assert!(boxed(&told).contains("Not kept"), "{told}");
         let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
         assert!(rows(&told).join(" ").contains(said), "{told}");
-        assert_eq!(
-            unnamed(&sent.borrow()[1..]),
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD })
-            ]
-        );
+        assert_eq!(unnamed(&sent.borrow()[1..]), reopened(&[1]));
         for frame in [&caught_up, &ended] {
             assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
             assert!(!frame.contains("may have arrived") && !frame.contains("It may"), "{frame}");
@@ -5288,38 +5106,28 @@ mod tests {
     #[test]
     fn a_new_threads_first_message_cut_off_by_a_drop_is_sent_again_once_the_thread_shows_it_never_came() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         let ClientMessage::Start(request::Start { send_id, .. }) = sent.borrow()[0] else {
             panic!("{:?}", sent.borrow())
         };
         let started = || Thread { started_by: Some(send_id), ..Thread::new(ThreadId(7), "test", PROJECT) };
-        app.proxy().send(thread_given(started())).unwrap();
+        send(&app, thread_given(started()));
         settled(&app);
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(thread_given(started())).unwrap();
+        reconnect(&app);
+        send(&app, thread_given(started()));
         let frame = settled(&app);
 
         let sent = sent.borrow();
         assert_eq!(unnamed(&sent[1..2]), [message(ThreadId(7), "Hello")]);
-        assert_eq!(
-            sent[2..],
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: ThreadId(7) }),
-                sent[1].clone()
-            ]
-        );
+        let expected: Vec<_> = reopened(&[7]).into_iter().chain([sent[1].clone()]).collect();
+        assert_eq!(sent[2..], expected);
         assert!(!boxed(&frame).contains("Hello"), "the first message is back in the box:\n{frame}");
     }
 
     #[test]
     fn a_snapshot_settles_what_was_handed_to_the_daemon_as_a_catch_up_does() {
         let (app, sent) = screen();
-        app.type_text("Asked before falling behind");
-        app.press("enter");
+        type_enter(&app, "Asked before falling behind");
         let ClientMessage::Send(request::Send { send_id, .. }) = sent.borrow()[0] else {
             panic!("{:?}", sent.borrow())
         };
@@ -5335,20 +5143,15 @@ mod tests {
                     held: false,
                     unattended: false,
                 },
-                ThreadEvent::TurnStarted { message: ItemId(2), at: None },
-                ThreadEvent::ItemStarted {
-                    item: ItemId(3),
-                    kind: ItemKind::AssistantText,
-                    text: "Its answer".into(),
-                    at: None,
-                },
-                ThreadEvent::ItemCompleted { item: ItemId(3), at: None },
-                ThreadEvent::TurnCompleted { at: None },
+                turn_started_event(2),
+                started_event(3, ItemKind::AssistantText, "Its answer"),
+                item_completed_event(3),
+                turn_completed_event(),
             ],
         );
-        app.proxy().send(ThreadSaid::Snapshot(Box::new(answered))).unwrap();
+        send(&app, ThreadSaid::Snapshot(Box::new(answered)));
         let caught_up = settled(&app);
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        send(&app, Disconnected { retrying: false, ..dropped() });
         let ended = settled(&app);
 
         assert_eq!(caught_up.matches("Asked before falling behind").count(), 1, "{caught_up}");
@@ -5359,11 +5162,10 @@ mod tests {
     #[test]
     fn a_link_refused_for_good_gives_back_what_the_daemon_had_not_shown_it_took() {
         let (app, _) = screen();
-        app.type_text("Asked as it dropped");
-        app.press("enter");
-        app.proxy().send(dropped()).unwrap();
+        type_enter(&app, "Asked as it dropped");
+        send(&app, dropped());
         let reason = "the daemon speaks protocol 99, and this lithium speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false, ..dropped() }).unwrap();
+        send(&app, Disconnected { reason, retrying: false, ..dropped() });
         let frame = settled(&app);
 
         assert!(boxed(&frame).contains("Asked as it dropped"), "{frame}");
@@ -5379,11 +5181,11 @@ mod tests {
             app.type_text("Typed for the earlier thread");
             app.press("alt+l");
             back(&app, vec![summary(2, "/srv/site", "Deploy the site", ThreadState::Idle)]);
-            app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
+            send(&app, refusing("this daemon has no thread 1"));
             settled(&app);
             app.press(next);
             if next == "enter" {
-                app.proxy().send(thread_given(asked_in(2, "/srv/site", "Deploy the site"))).unwrap();
+                send(&app, thread_given(asked_in(2, "/srv/site", "Deploy the site")));
             }
             let elsewhere = settled(&app);
             app.press("alt+r");
@@ -5401,24 +5203,18 @@ mod tests {
     #[test]
     fn each_text_kept_says_whose_it_was_for_as_long_as_it_is_kept_or_in_the_box() {
         let (app, _) = listing(80, 30, threads());
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         settled(&app);
         app.type_text("Typed for the notes");
-        app.press("alt+l");
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(thread_given(earlier())).unwrap();
+        press(&app, &["alt+l", "down", "down", "enter"]);
+        send(&app, thread_given(earlier()));
         settled(&app);
         app.type_text("Typed for the earlier thread");
         back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
-        app.proxy().send(refusing("this daemon has no thread 4")).unwrap();
+        send_all(&app, [refusing("this daemon has no thread 1"), refusing("this daemon has no thread 4")]);
         let both = settled(&app);
-        app.press("alt+r");
-        app.press("alt+r");
+        press(&app, &["alt+r", "alt+r"]);
         let taken = settled(&app);
 
         let said = rows(&both).join(" ");
@@ -5433,20 +5229,10 @@ mod tests {
     #[test]
     fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
         let (app, _) = new_thread(Some("test"), PROJECT);
-        app.proxy()
-            .send(WholeList {
-                projects: projects_of(&threads()),
-                remembered: Default::default(),
-                agents: vec!["test".to_owned()],
-                threads: threads(),
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            })
-            .unwrap();
+        send(&app, WholeList::of(threads()));
         app.type_text("An idea for later");
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         let left = settled(&app);
 
         let said = "Kept: what you had typed for a new thread in ~/project, on test, which was not started. alt+r \
@@ -5454,12 +5240,11 @@ mod tests {
         assert!(rows(&left).join(" ").contains(said), "{left}");
 
         let (app, _) = new_thread(Some("test"), PROJECT);
-        app.type_text("Hello");
-        app.press("enter");
-        app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
+        type_enter(&app, "Hello");
+        send(&app, thread_given(Thread::new(ThreadId(7), "test", PROJECT)));
         settled(&app);
         back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 7")).unwrap();
+        send(&app, refusing("this daemon has no thread 7"));
         let gone = settled(&app);
 
         let said = "Kept: what you had typed for the new thread in ~/project, on test, which the daemon no longer \
@@ -5471,13 +5256,11 @@ mod tests {
     fn a_reason_from_outside_shows_cleaned_and_never_cuts_off_what_is_said_around_it() {
         let reason = "cut\roff\tby \x1b]0;payload\x07this";
         let (app, _) = screen();
-        app.proxy().send(Disconnected { reason: reason.to_owned(), ..dropped() }).unwrap();
+        send(&app, Disconnected { reason: reason.to_owned(), ..dropped() });
         let down = settled(&app);
         let (app, _) = listing(80, 24, threads());
-        app.press("alt+l");
-        app.press("down");
-        app.press("enter");
-        app.proxy().send(refusing(reason)).unwrap();
+        press(&app, &["alt+l", "down", "enter"]);
+        send(&app, refusing(reason));
         let list = settled(&app);
 
         let said = "No link to the daemon: off by this. Reconnecting; until then nothing is sent, and what you type \
@@ -5488,36 +5271,22 @@ mod tests {
 
     /// Matches the thread 4 of [`threads`].
     fn notes(id: u64) -> Thread {
-        let mut thread = Thread::new(ThreadId(id), "test", PROJECT);
-        for event in [
-            ThreadEvent::MessageWaiting {
-                item: ItemId(0),
-                text: "Write the notes".to_owned(),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-            ThreadEvent::TurnStarted { message: ItemId(0), at: None },
-            ThreadEvent::ItemStarted {
-                item: ItemId(1),
-                kind: ItemKind::ToolCall,
-                text: "Write notes.txt".to_owned(),
-                at: None,
-            },
-            ThreadEvent::Asked {
-                item: ItemId(2),
-                text: "Write notes.txt".to_owned(),
-                call: Some(ItemId(1)),
-                input: None,
-                takes: AcceptedAnswers::default(),
-                at: None,
-            },
-        ] {
-            thread.apply(&event);
-        }
-        thread
+        changed(
+            Thread::new(ThreadId(id), "test", PROJECT),
+            &[
+                waiting_event(0, "Write the notes"),
+                turn_started_event(0),
+                started_event(1, ItemKind::ToolCall, "Write notes.txt"),
+                ThreadEvent::Asked {
+                    item: ItemId(2),
+                    text: "Write notes.txt".to_owned(),
+                    call: Some(ItemId(1)),
+                    input: None,
+                    takes: AcceptedAnswers::default(),
+                    at: None,
+                },
+            ],
+        )
     }
 
     fn above_box(frame: &str) -> &str {
@@ -5530,23 +5299,13 @@ mod tests {
         let (app, sent) = showing(80, 24, notes(4));
         let mut threads = threads();
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
-        app.proxy()
-            .send(WholeList {
-                projects: projects_of(&threads),
-                remembered: Default::default(),
-                agents: vec!["test".to_owned()],
-                threads,
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            })
-            .unwrap();
+        send(&app, WholeList::of(threads));
         app.advance(ARM_AFTER);
         settled(&app);
-        app.press("alt+l");
-        app.press("enter");
+        press(&app, &["alt+l", "enter"]);
         let asked = settled(&app);
         let sent_asking = unnamed(&sent.borrow());
-        app.proxy().send(thread_given(notes(5))).unwrap();
+        send(&app, thread_given(notes(5)));
         let opened = settled(&app);
         app.press("ctrl+y");
         let sent_at_once = besides_leaving(&sent.borrow()).len();
@@ -5566,17 +5325,13 @@ mod tests {
     #[test]
     fn a_request_that_comes_while_the_list_shows_is_not_answered_until_it_has_shown_for_a_moment() {
         let (app, sent) = screen_of_height(30);
-        for message in [waiting(2, "Take notes"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [waiting(2, "Take notes"), turn_started(2)]);
         settled(&app);
         app.press("alt+l");
-        for message in [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)))] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)))]);
         settled(&app);
         app.advance(ARM_AFTER);
-        app.proxy().send(attached(4, inline(INPUT))).unwrap();
+        send(&app, attached(4, inline(INPUT)));
         app.advance(ARM_AFTER);
         app.press("escape");
         app.advance(Duration::from_millis(20));
@@ -5594,8 +5349,13 @@ mod tests {
     fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
         for back in ["escape", "alt+l", "enter"] {
             let (app, sent) = asked();
-            app.proxy().send(WorkspaceUpdate::ProjectListed { project: project(PROJECT) }).unwrap();
-            app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
+            send_all(
+                &app,
+                [
+                    WorkspaceUpdate::ProjectListed { project: project(PROJECT) },
+                    listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking)),
+                ],
+            );
             settled(&app);
             // Choosing the thread asks the daemon to look where it stands, which is not an answer.
             let answers = || -> Vec<ClientMessage> {
@@ -5605,9 +5365,7 @@ mod tests {
                     .cloned()
                     .collect()
             };
-            app.press("alt+l");
-            app.press(back);
-            app.press("ctrl+y");
+            press(&app, &["alt+l", back, "ctrl+y"]);
             let sent_early = answers();
             app.advance(ARM_AFTER);
             app.press("ctrl+y");
@@ -5623,26 +5381,18 @@ mod tests {
     fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
         let (app, sent) = listing(80, 24, threads());
         app.type_text("Half a thought");
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         let opened = settled(&app);
         app.type_text("For the notes");
-        for message in [
-            waiting(2, "While away"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::AssistantText, "Answered while away"),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [waiting(2, "While away"), turn_started(2), started(3, ItemKind::AssistantText, "Answered while away")],
+        );
         let away = settled(&app);
-        app.press("alt+l");
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["alt+l", "down", "down", "enter"]);
         let back = settled(&app);
-        app.press("alt+l");
-        app.press("enter");
+        press(&app, &["alt+l", "enter"]);
         let again = settled(&app);
 
         let look = |id| ClientMessage::Look(request::Look { thread: ThreadId(id) });
@@ -5663,14 +5413,11 @@ mod tests {
     fn a_threads_draft_outlasts_switching_to_it_from_a_thread_with_a_pane_open() {
         let (app, _) = listing(200, 30, threads());
         app.type_text("Half a thought");
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         settled(&app);
         app.type_text("For the notes");
-        app.press("alt+c");
-        app.press("alt+left");
-        app.press("alt+-");
+        press(&app, &["alt+c", "alt+left", "alt+-"]);
         let back = settled(&app);
         app.press("alt+=");
         let forward = settled(&app);
@@ -5684,16 +5431,14 @@ mod tests {
         let alone = vec![summary(1, PROJECT, "Earlier question", ThreadState::Asking)];
         let (app, _) = listing(80, 24, alone);
         let own = settled(&app);
-        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking))).unwrap();
+        send(&app, listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking)));
         let one = settled(&app);
-        app.proxy().send(listed(summary(3, "/srv/site", "Deploy the site", ThreadState::Asking))).unwrap();
+        send(&app, listed(summary(3, "/srv/site", "Deploy the site", ThreadState::Asking)));
         let two = settled(&app);
         app.resize(30, 24);
         let narrow = settled(&app);
         app.resize(80, 24);
-        for id in [2, 3] {
-            app.proxy().send(listed(summary(id, PROJECT, "Answered", ThreadState::Working))).unwrap();
-        }
+        send_all(&app, [2, 3].map(|id| listed(summary(id, PROJECT, "Answered", ThreadState::Working))));
         let none = settled(&app);
 
         assert_eq!(above_box(&own), "", "{own}");
@@ -5706,7 +5451,7 @@ mod tests {
     /// Once the page has asked where the folder stands, as it does every so often.
     fn head_read(app: &TestApp, standing: GitStanding) {
         app.advance(HEADS_EVERY);
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Head(_)), Ok(standing))).unwrap();
+        send(app, replying(|asked| matches!(asked, ClientMessage::Head(_)), Ok(standing)));
         settled(app);
     }
 
@@ -5714,7 +5459,7 @@ mod tests {
         head_read(app, GitStanding::At(Head::Branch("main".to_owned())));
         let main = lithium_protocol::Branch { name: "main".to_owned(), remote: None, current: true, default: true };
         let listed = BranchList::Listed { branches: vec![main] };
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Branches(_)), Ok(listed))).unwrap();
+        send(app, replying(|asked| matches!(asked, ClientMessage::Branches(_)), Ok(listed)));
         settled(app);
     }
 
@@ -5752,25 +5497,14 @@ mod tests {
     fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_thread_has_started() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         let new = settled(&app);
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         let started_asked = settled(&app);
-        app.type_text("And then");
-        app.press("enter");
+        type_enter(&app, "And then");
         app.press("alt+l");
         let held = settled(&app);
         let sent_starting = unnamed(&sent.borrow());
-        app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
-        let hello = ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Hello".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        };
-        app.proxy().send(event_of(ThreadId(7), hello)).unwrap();
+        send(&app, thread_given(Thread::new(ThreadId(7), "test", PROJECT)));
+        send(&app, event_of(ThreadId(7), waiting_event(0, "Hello")));
         let started_thread = settled(&app);
         app.press("enter");
 
@@ -5790,16 +5524,14 @@ mod tests {
         let directory = TestDirectory::new("starting");
         let shot = directory.0.join("shot.png");
         std::fs::write(&shot, b"\x89PNG pixels").unwrap();
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         app.type_text("And then");
         app.paste(&shot.display().to_string());
-        app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
+        send(&app, thread_given(Thread::new(ThreadId(7), "test", PROJECT)));
         settled(&app);
         app.press("enter");
         let sent_then = unnamed(&sent.borrow()).last().cloned();
-        app.press("alt+l");
-        app.press("n");
+        press(&app, &["alt+l", "n"]);
         let new = settled(&app);
 
         let Some(ClientMessage::Send(request::Send { thread, text, attachments, .. })) = sent_then else {
@@ -5813,14 +5545,11 @@ mod tests {
     #[test]
     fn a_new_thread_started_while_a_fork_is_answered_is_sent_its_first_message() {
         let (app, sent) = screen();
-        app.press("ctrl+alt+e");
-        app.press("enter");
-        app.press("alt+n");
-        app.type_text("Hello");
-        app.press("enter");
-        app.proxy().send(thread_given(Thread::new(ThreadId(8), "test", PROJECT))).unwrap();
+        press(&app, &["ctrl+alt+e", "enter", "alt+n"]);
+        type_enter(&app, "Hello");
+        send(&app, thread_given(Thread::new(ThreadId(8), "test", PROJECT)));
         settled(&app);
-        app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
+        send(&app, thread_given(Thread::new(ThreadId(7), "test", PROJECT)));
         settled(&app);
 
         let sent = unnamed(&sent.borrow());
@@ -5833,20 +5562,9 @@ mod tests {
     fn a_new_thread_that_names_no_agent_shows_the_daemons_first_once_the_daemon_has_named_it() {
         let (app, sent) = new_thread(None, PROJECT);
         let no_agent = settled(&app);
-        let agents = vec!["claude".to_owned(), "test".to_owned()];
-        app.proxy()
-            .send(WholeList {
-                projects: projects_of(&threads()),
-                remembered: Default::default(),
-                agents,
-                threads: threads(),
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            })
-            .unwrap();
+        send(&app, WholeList::of(threads()).with_agents(&["claude", "test"]));
         let named = settled(&app);
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
 
         assert_eq!(rows(&no_agent)[0], "new thread idle", "{no_agent}");
         assert_eq!(rows(&named)[0], "new thread · project · claude idle", "{named}");
@@ -5856,10 +5574,9 @@ mod tests {
     #[test]
     fn a_new_thread_the_daemon_will_not_start_says_why_and_keeps_its_first_message() {
         let (app, sent) = new_thread(Some("nope"), PROJECT);
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         app.type_text("And then");
-        app.proxy().send(refusing("this daemon has no agent nope")).unwrap();
+        send(&app, refusing("this daemon has no agent nope"));
         let refused = settled(&app);
         app.press("enter");
 
@@ -5869,9 +5586,8 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [start(Some("nope"), PROJECT), start(Some("nope"), PROJECT)]);
 
         let (app, _) = new_thread(Some("test"), PROJECT);
-        app.type_text("Hello");
-        app.press("enter");
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
+        type_enter(&app, "Hello");
+        send(&app, Disconnected { retrying: false, ..dropped() });
         settled(&app);
         app.press("alt+l");
         let gone = settled(&app);
@@ -5914,8 +5630,7 @@ mod tests {
         app.press("alt+w");
         app.type_text("  ");
         app.press("tab");
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         let (folder_itself, sent_without) = new_thread(Some("test"), PROJECT);
         folder_itself.press("alt+w");
         folder_itself.type_text("feat/login");
@@ -5935,8 +5650,7 @@ mod tests {
     fn a_new_worktree_chosen_before_git_answers_goes_with_the_first_message_whatever_git_says() {
         for standing in [GitStanding::Unsaid, GitStanding::Outside] {
             let (app, sent) = new_thread(Some("test"), PROJECT);
-            app.press("alt+w");
-            app.press("tab");
+            press(&app, &["alt+w", "tab"]);
             app.type_text("Hello");
             head_read(&app, standing.clone());
             settled(&app);
@@ -5953,13 +5667,10 @@ mod tests {
         app.press("alt+w");
         app.type_text("main");
         app.press("tab");
-        app.type_text("Hello");
-        app.press("enter");
-        let reason = "the repository has a branch named main already".to_owned();
-        app.proxy().send(refusing(reason)).unwrap();
+        type_enter(&app, "Hello");
+        send(&app, refusing("the repository has a branch named main already"));
         let refused = settled(&app);
-        app.press("alt+l");
-        app.press("n");
+        press(&app, &["alt+l", "n"]);
         let new = settled(&app);
 
         assert_eq!(choice(&refused), "in a new worktree on branch main", "{refused}");
@@ -5975,18 +5686,16 @@ mod tests {
     #[test]
     fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
         let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
-        app.press("alt+l");
-        app.press("n");
+        press(&app, &["alt+l", "n"]);
         in_repository(&app);
         app.press("alt+w");
         app.type_text("feat/login");
         app.press("tab");
         let pasted = "x".repeat(32 * 1024);
         app.paste(&pasted);
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         palette_open(&app, "Earlier question", 1);
-        app.proxy().send(thread_given(Thread::new(ThreadId(9), "test", PROJECT))).unwrap();
+        send(&app, thread_given(Thread::new(ThreadId(9), "test", PROJECT)));
         settled(&app);
 
         let Some(ClientMessage::Send(request::Send { thread, text, attachments, .. })) = unnamed(&sent.borrow()).pop()
@@ -6001,21 +5710,19 @@ mod tests {
     #[test]
     fn a_new_worktree_starts_on_the_branch_its_box_shows_after_its_page_comes_back_from_a_thread_let_go() {
         let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
-        app.press("alt+l");
-        app.press("n");
+        press(&app, &["alt+l", "n"]);
         in_repository(&app);
         app.press("alt+w");
         app.type_text("feat/login");
         palette_open(&app, "Earlier question", 1);
-        app.proxy().send(thread_given(Thread::new(ThreadId(1), "test", PROJECT))).unwrap();
+        send(&app, thread_given(Thread::new(ThreadId(1), "test", PROJECT)));
         settled(&app);
-        app.proxy().send(ThreadSaid::Gone(ThreadId(1))).unwrap();
+        send(&app, ThreadSaid::Gone(ThreadId(1)));
         settled(&app);
         app.press("alt+w");
         let shown = choice(&settled(&app));
         app.press("tab");
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
 
         let sent = unnamed(&sent.borrow()).pop();
         let branch = shown.strip_prefix("in a new worktree on branch ").unwrap_or_else(|| panic!("{shown}"));
@@ -6030,15 +5737,13 @@ mod tests {
         app.press("alt+w");
         app.type_text("feat/login");
         app.press("tab");
-        app.type_text("Hello");
-        app.press("enter");
-        app.proxy().send(thread_given(Thread::new(THREAD, "test", PROJECT))).unwrap();
+        type_enter(&app, "Hello");
+        send(&app, thread_given(Thread::new(THREAD, "test", PROJECT)));
         settled(&app);
         back(&app, Vec::new());
-        app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
+        send(&app, refusing("this daemon has no thread 1"));
         let let_go = settled(&app);
-        app.type_text("Again");
-        app.press("enter");
+        type_enter(&app, "Again");
 
         assert!(!let_go.contains("worktree on"), "{let_go}");
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&start(Some("test"), PROJECT)));
@@ -6051,17 +5756,13 @@ mod tests {
             summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle),
         ];
         let (app, sent) = listing(100, 24, others);
-        for message in
-            [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }), waiting(3, "Queued")]
-        {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [waiting(2, "Ping"), turn_started(2), waiting(3, "Queued")]);
         settled(&app);
         let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
             palette_open(app, "Fix the flaky test", 2);
-            app.proxy().send(thread_given(Thread::new(ThreadId(2), "test", PROJECT))).unwrap();
+            send(app, thread_given(Thread::new(ThreadId(2), "test", PROJECT)));
             if let Some(meanwhile) = meanwhile {
-                app.proxy().send(event(meanwhile)).unwrap();
+                send(app, event(meanwhile));
             }
             settled(app);
             palette_open(app, "Earlier question", 1);
@@ -6092,43 +5793,16 @@ mod tests {
     #[test]
     fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("alt+l");
-        app.press("enter");
-        for key in ["down", "enter"] {
-            app.press(key);
-        }
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter", "down", "enter"]);
+        send(&app, thread_given(notes(4)));
         let first = settled(&app);
-        let mut fixing = Thread::new(ThreadId(2), "test", PROJECT);
-        fixing.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Fix the flaky test".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
-        app.proxy().send(thread_given(fixing)).unwrap();
+        let fixing = changed(Thread::new(ThreadId(2), "test", PROJECT), &[waiting_event(0, "Fix the flaky test")]);
+        send(&app, thread_given(fixing));
         let second = settled(&app);
-        app.press("alt+l");
         // Past the project of the site, above its thread.
-        for key in ["down", "down", "down", "down", "enter"] {
-            app.press(key);
-        }
-        app.press("escape");
-        app.press("alt+l");
-        let mut deploying = Thread::new(ThreadId(3), "test", "/srv/site");
-        deploying.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Deploy the site".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
-        app.proxy().send(thread_given(deploying)).unwrap();
+        press(&app, &["alt+l", "down", "down", "down", "down", "enter", "escape", "alt+l"]);
+        let deploying = changed(Thread::new(ThreadId(3), "test", "/srv/site"), &[waiting_event(0, "Deploy the site")]);
+        send(&app, thread_given(deploying));
         let after_going_back = settled(&app);
 
         let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
@@ -6147,16 +5821,11 @@ mod tests {
         app.type_text("x");
         app.press("escape");
         let back = settled(&app);
-        app.press("alt+l");
         // Past the project of the site, above its thread.
-        for key in ["down", "down", "down", "down", "n"] {
-            app.press(key);
-        }
+        press(&app, &["alt+l", "down", "down", "down", "down", "n"]);
         let new = settled(&app);
-        app.type_text("Deploy it");
-        app.press("enter");
-        app.press("alt+l");
-        app.press("ctrl+c");
+        type_enter(&app, "Deploy it");
+        press(&app, &["alt+l", "ctrl+c"]);
 
         assert_eq!(rows(&back)[0], "Earlier question · project · test idle", "{back}");
         assert!(!boxed(&back).contains("x"), "a key typed in the list reached the message box:\n{back}");
@@ -6172,18 +5841,16 @@ mod tests {
     #[test]
     fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_still_shows() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(refusing("this daemon has no thread 4")).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, refusing("this daemon has no thread 4"));
         let refused = settled(&app);
         app.press("down");
         let moved = settled(&app);
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
         settled(&app);
         app.press("enter");
         let gone = settled(&app);
-        app.press("down");
-        app.press("enter");
+        press(&app, &["down", "enter"]);
         let shown = settled(&app);
 
         assert!(rows(&refused).contains(&"Cannot open it: this daemon has no thread 4".to_owned()), "{refused}");
@@ -6200,19 +5867,17 @@ mod tests {
         let notice = "another thread is asking · alt+l";
         for height in [24, 9] {
             let (app, _) = showing(40, height, earlier());
-            let woken = [
-                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
-                started(3, ItemKind::AssistantText, "It printed done."),
-                event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            ];
-            for message in woken {
-                app.proxy().send(message).unwrap();
-            }
-            app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
+            send_all(
+                &app,
+                [
+                    event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
+                    started(3, ItemKind::AssistantText, "It printed done."),
+                    item_completed(3),
+                ],
+            );
+            send(&app, listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking)));
             let drawn = settled(&app);
-            for message in [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)))] {
-                app.proxy().send(message).unwrap();
-            }
+            send_all(&app, [started(4, ItemKind::ToolCall, "Bash ls"), asks(6, "Bash ls", Some(ItemId(4)))]);
             settled(&app);
             app.advance(ARM_AFTER);
             let asking = settled(&app);
@@ -6232,16 +5897,17 @@ mod tests {
 
     fn asked_long(height: u16, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(30, height, earlier());
-        for message in [
-            waiting(2, "Run the tests"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "Bash cargo test"),
-            asks(4, LONG, Some(ItemId(3))),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Run the tests"),
+                turn_started(2),
+                started(3, ItemKind::ToolCall, "Bash cargo test"),
+                asks(4, LONG, Some(ItemId(3))),
+            ],
+        );
         if notice {
-            app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
+            send(&app, listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking)));
         }
         settled(&app);
         app.advance(ARM_AFTER);
@@ -6257,8 +5923,7 @@ mod tests {
     fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
         let (app, sent) = asked_long(7, false);
         let frame = settled(&app);
-        app.press("ctrl+n");
-        app.press("ctrl+y");
+        press(&app, &["ctrl+n", "ctrl+y"]);
         let sent_short = unnamed(&sent.borrow());
         app.resize(30, 24);
         settled(&app);
@@ -6279,17 +5944,10 @@ mod tests {
     }
 
     fn in_session(settings: Settings, limits: Limits) -> Thread {
-        let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/Lithium");
-        let text = "Fix the flaky test in the socket module".to_owned();
-        thread.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text,
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
+        let thread = changed(
+            Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/Lithium"),
+            &[waiting_event(0, "Fix the flaky test in the socket module")],
+        );
         Thread { head: Some(Head::Branch("feat/session-information".to_owned())), settings, limits, ..thread }
     }
 
@@ -6331,7 +5989,7 @@ mod tests {
         let before = footer(&app);
 
         let moved = said("accept edits", RuntimeMode::AutoAcceptEdits);
-        app.proxy().send(event(ThreadEvent::SettingsChanged { settings: moved })).unwrap();
+        send(&app, event(ThreadEvent::SettingsChanged { settings: moved }));
         let moved = footer(&app);
         let full_access = Selection { mode: RuntimeMode::FullAccess, ..Selection::default() };
         let waiting = ThreadEvent::MessageWaiting {
@@ -6343,7 +6001,7 @@ mod tests {
             held: false,
             unattended: false,
         };
-        app.proxy().send(event(waiting)).unwrap();
+        send(&app, event(waiting));
         let chosen = footer(&app);
 
         assert!(before.contains("Supervised"), "{before}");
@@ -6370,11 +6028,10 @@ mod tests {
     #[test]
     fn a_thread_deleted_while_it_shows_is_let_go_and_what_was_typed_for_it_is_kept() {
         let (app, sent) = listing(80, 24, threads());
-        app.type_text("Sent and not shown");
-        app.press("enter");
+        type_enter(&app, "Sent and not shown");
         app.type_text("Typed for it");
-        app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
-        app.proxy().send(WorkspaceUpdate::Unlisted { thread: THREAD }).unwrap();
+        send(&app, ThreadSaid::Gone(THREAD));
+        send(&app, WorkspaceUpdate::Unlisted { thread: THREAD });
         let gone = settled(&app);
         app.press("alt+r");
         let taken = settled(&app);
@@ -6396,17 +6053,12 @@ mod tests {
     fn a_thread_followed_and_not_shown_that_is_deleted_is_let_go_and_its_draft_kept() {
         let (app, sent) = listing(80, 24, threads());
         app.type_text("Draft for the earlier thread");
-        app.press("alt+l");
-        app.press("enter");
-        app.proxy().send(thread_given(notes(4))).unwrap();
+        press(&app, &["alt+l", "enter"]);
+        send(&app, thread_given(notes(4)));
         settled(&app);
-        app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
+        send(&app, ThreadSaid::Gone(THREAD));
         let gone = settled(&app);
-        app.press("alt+l");
-        for _ in 0..2 {
-            app.press("down");
-        }
-        app.press("enter");
+        press(&app, &["alt+l", "down", "down", "enter"]);
 
         let said = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
                     longer has (this conversation was deleted). alt+r puts it in the box.";
@@ -6419,15 +6071,17 @@ mod tests {
     #[test]
     fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("alt+l");
-        app.press("d");
+        press(&app, &["alt+l", "d"]);
         app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.press("down");
-        app.press("enter");
-        app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted::default()))).unwrap();
-        app.proxy().send(refusing("this daemon has no thread 2")).unwrap();
+        press(&app, &["ctrl+y", "down", "enter"]);
+        send(&app, WorkspaceUpdate::Unlisted { thread: ThreadId(4) });
+        send_all(
+            &app,
+            [
+                replying(|asked| matches!(asked, ClientMessage::Delete(_)), Ok(Deleted::default())),
+                refusing("this daemon has no thread 2"),
+            ],
+        );
         let refused = settled(&app);
 
         let (delete, open) = (
@@ -6443,25 +6097,14 @@ mod tests {
     fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemon_lists_its_threads() {
         let (app, sent) = listing(80, 24, threads());
         app.press("alt+l");
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
+        reconnect(&app);
         settled(&app);
         app.press("d");
         let waiting = settled(&app);
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
         let sent_before = unnamed(&sent.borrow());
-        let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
-        app.proxy()
-            .send(WholeList {
-                projects: projects_of(&elsewhere),
-                remembered: Default::default(),
-                agents: vec!["test".to_owned()],
-                threads: elsewhere,
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            })
-            .unwrap();
+        send(&app, WholeList::of(vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)]));
         settled(&app);
         app.press("d");
         let asked = settled(&app);
@@ -6483,21 +6126,7 @@ mod tests {
 
     fn delegating() -> (Thread, Thread, WholeList) {
         let mut parent = earlier();
-        parent.tasks.push(lithium_protocol::Task {
-            id: 1,
-            child: ThreadId(5),
-            machine: None,
-            title: "Write the notes".to_owned(),
-            agent: "test".to_owned(),
-            selection: None,
-            request: None,
-            after: Some(ItemId(1)),
-            ended: None,
-            delivered: None,
-            native: None,
-            progress: None,
-            started: None,
-        });
+        parent.tasks.push(task(1, 5, "Write the notes", Some(ItemId(1))));
         let mut child = notes(5);
         child.delegated_from = Some(lithium_protocol::DelegatedFrom {
             thread: THREAD,
@@ -6508,25 +6137,12 @@ mod tests {
         let mut listed = summary(5, PROJECT, "Write the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         let threads = vec![summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working), listed];
-        (
-            parent,
-            child,
-            WholeList {
-                projects: projects_of(&threads),
-                remembered: Default::default(),
-                agents: vec!["test".to_owned()],
-                threads,
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            },
-        )
+        (parent, child, WholeList::of(threads))
     }
 
     fn delegating_twice() -> (Thread, Thread, Thread, WholeList) {
         let (mut parent, child, list) = delegating();
-        let mut task = parent.tasks[0].clone();
-        (task.id, task.child, task.title) = (2, ThreadId(6), "Review the notes".to_owned());
-        parent.tasks.push(task);
+        parent.tasks.push(task(2, 6, "Review the notes", Some(ItemId(1))));
         let mut other = notes(6);
         let title = "Review the notes".to_owned();
         other.delegated_from = Some(lithium_protocol::DelegatedFrom { thread: THREAD, task: 2, title, native: true });
@@ -6534,45 +6150,31 @@ mod tests {
         let mut listed = summary(6, PROJECT, "Review the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         threads.push(listed);
-        let list = WholeList {
-            projects: projects_of(&threads),
-            remembered: Default::default(),
-            agents: vec!["test".to_owned()],
-            threads,
-            choosing: Vec::new(),
-            accounts: Vec::new(),
-        };
-        (parent, child, other, list)
+        (parent, child, other, WholeList::of(threads))
     }
 
     #[test]
     fn a_childs_pane_shows_that_childs_conversation_as_it_goes_on_and_once_the_link_is_back() {
         let (parent, child, other, list) = delegating_twice();
         let (app, _) = showing(200, 30, parent.clone());
-        app.proxy().send(list.clone()).unwrap();
+        send(&app, list.clone());
         settled(&app);
-        for thread in [child.clone(), other.clone()] {
-            app.proxy().send(thread_given(thread)).unwrap();
-        }
+        send_all(&app, [thread_given(child.clone()), thread_given(other.clone())]);
         settled(&app);
-        app.press("alt+a");
-        app.press("enter");
-        let said = |item, text: &str| ThreadEvent::ItemStarted {
-            item: ItemId(item),
-            kind: ItemKind::AssistantText,
-            text: text.into(),
-            at: None,
-        };
-        app.proxy().send(event_of(ThreadId(6), said(3, "Reviewing the notes"))).unwrap();
-        app.proxy().send(event_of(ThreadId(5), said(3, "Writing the notes"))).unwrap();
+        press(&app, &["alt+a", "enter"]);
+        let said = |item, text: &str| started_event(item, ItemKind::AssistantText, text);
+        send_all(
+            &app,
+            [
+                event_of(ThreadId(6), said(3, "Reviewing the notes")),
+                event_of(ThreadId(5), said(3, "Writing the notes")),
+            ],
+        );
         let going = settled(&app);
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
+        reconnect(&app);
         let reviewed = changed(other, &[said(3, "Reviewing the notes"), said(4, "Reviewed, and all is well")]);
-        app.proxy().send(list).unwrap();
-        for thread in [parent, child, reviewed] {
-            app.proxy().send(thread_given(thread)).unwrap();
-        }
+        send(&app, list);
+        send_all(&app, [thread_given(parent), thread_given(child), thread_given(reviewed)]);
         let back = settled(&app);
 
         assert!(going.contains("Reviewing the notes"), "{going}");
@@ -6587,9 +6189,9 @@ mod tests {
     fn a_childs_request_asks_again_on_its_parents_page_once_the_page_comes_back_to_the_parent() {
         let (parent, child, list) = delegating();
         let (app, _) = showing(80, 24, parent);
-        app.proxy().send(list).unwrap();
+        send(&app, list);
         settled(&app);
-        app.proxy().send(thread_given(child)).unwrap();
+        send(&app, thread_given(child));
         app.advance(ARM_AFTER);
         settled(&app);
         app.type_text("draft");
@@ -6610,16 +6212,15 @@ mod tests {
     fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
         let (parent, child, list) = delegating();
         let (app, sent) = showing(80, 24, parent);
-        app.proxy().send(list).unwrap();
+        send(&app, list);
         settled(&app);
         let asked_open = unnamed(&sent.borrow());
-        app.proxy().send(thread_given(child)).unwrap();
+        send(&app, thread_given(child));
         app.advance(ARM_AFTER);
         let asking = settled(&app);
         app.press("ctrl+y");
         let answered = unnamed(&sent.borrow());
-        let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None };
-        app.proxy().send(event_of(ThreadId(5), answer)).unwrap();
+        send(&app, event_of(ThreadId(5), answered_event(2, Answer::Allow)));
         let after = settled(&app);
 
         assert_eq!(asked_open, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
@@ -6661,20 +6262,20 @@ mod tests {
             })
             .collect();
         let [first, last] = searched()[..] else { panic!("not searched twice: {asked:?}") };
-        app.proxy()
-            .send(lithium_testing::reply(last, Ok(Found { threads: found(4), messages: vec![message] })))
-            .unwrap();
-        app.proxy()
-            .send(lithium_testing::reply(first, Ok(Found { threads: found(2), messages: vec![stale] })))
-            .unwrap();
+        send_all(
+            &app,
+            [
+                lithium_testing::reply(last, Ok(Found { threads: found(4), messages: vec![message] })),
+                lithium_testing::reply(first, Ok(Found { threads: found(2), messages: vec![stale] })),
+            ],
+        );
         let shown = settled(&app);
-        app.press("down");
-        app.press("enter");
+        press(&app, &["down", "enter"]);
         let mut site = earlier();
         site.id = ThreadId(3);
         site.items[1].text =
             "First the plan.\n\nI wrote the release notes for the site, and **more notes** after.".to_owned();
-        app.proxy().send(thread_given(site)).unwrap();
+        send(&app, thread_given(site));
         let opened = settled(&app);
 
         assert_eq!(asked, ["the", "the notes"]);
@@ -6699,15 +6300,16 @@ mod tests {
                 _ => format!("Line {line} is filler.\n\n"),
             })
             .collect();
-        for message in [
-            waiting(2, "Where are the notes?"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::AssistantText, &reply),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Where are the notes?"),
+                turn_started(2),
+                started(3, ItemKind::AssistantText, &reply),
+                item_completed(3),
+                turn_completed(),
+            ],
+        );
         settled(&app);
         let active = app.app().theme().warning;
         let stepped = || {
@@ -6747,25 +6349,20 @@ mod tests {
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
         let seen = |turn| ClientMessage::Seen(request::Seen { thread: THREAD, turn });
-        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
-            app.proxy().send(message).unwrap();
-        }
-        app.press("alt+l");
-        app.press("alt+k");
-        app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
+        send_all(&app, [waiting(2, "Ping"), turn_started(2)]);
+        press(&app, &["alt+l", "alt+k"]);
+        send(&app, turn_completed());
         let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
-        let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
-        app.proxy().send(listed(unseen)).unwrap();
+        send(&app, listed(lithium_protocol::ThreadSummary { unseen: true, ..unseen }));
         settled(&app);
         app.press("escape");
         let covered = settled(&app);
         let while_covered = sent.borrow().clone();
         app.press("escape");
         let on_showing = unnamed(&sent.borrow());
-        app.proxy().send(event(ThreadEvent::Seen { turn: Some(ItemId(2)) })).unwrap();
-        app.press("alt+l");
-        app.press("u");
-        app.proxy().send(event(ThreadEvent::Seen { turn: None })).unwrap();
+        send(&app, event(ThreadEvent::Seen { turn: Some(ItemId(2)) }));
+        press(&app, &["alt+l", "u"]);
+        send(&app, event(ThreadEvent::Seen { turn: None }));
         app.press("escape");
         settled(&app);
 
@@ -6785,19 +6382,24 @@ mod tests {
         let (app, _) = listing(80, 24, threads());
         app.press("alt+l");
         let unseen = |summary| lithium_protocol::ThreadSummary { unseen: true, ..summary };
-        app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
+        send(&app, listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))));
         settled(&app);
         let while_off = notifications();
-        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Working))).unwrap();
+        send(&app, listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Working)));
         in_settings(&app, &["General", "Notifications with sound"]);
-        (0..2).for_each(|_| app.press("escape"));
+        press(&app, &["escape", "escape"]);
         app.event(opentui::input::Event::Focus(false));
-        app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
-        app.proxy().send(listed(unseen(summary(9, PROJECT, "Arrived done", ThreadState::Idle)))).unwrap();
+        send_all(
+            &app,
+            [
+                listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))),
+                listed(unseen(summary(9, PROJECT, "Arrived done", ThreadState::Idle))),
+            ],
+        );
         settled(&app);
         let unfocused = notifications();
         app.event(opentui::input::Event::Focus(true));
-        app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking))).unwrap();
+        send(&app, listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking)));
         settled(&app);
 
         assert_eq!(while_off, Vec::<String>::new());
@@ -6805,24 +6407,19 @@ mod tests {
         assert_eq!(notifications(), ["bell"]);
     }
 
-    fn choose(app: &TestApp, title: &str) {
-        let chosen = |frame: &str| rows(frame).into_iter().any(|row| row.starts_with('›') && row.contains(title));
-        for key in std::iter::repeat_n("up", 12).chain(std::iter::repeat_n("down", 24)) {
-            if chosen(&settled(app)) {
-                return;
-            }
-            app.press(key);
-        }
-        panic!("no row holds {title:?}:\n{}", settled(app));
+    fn started_folder(sent: &SentTo) -> Option<(Machine, String)> {
+        sent.borrow().iter().find_map(|(machine, message)| match message {
+            ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
+            _ => None,
+        })
     }
 
     #[test]
     fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machine_whichever_lists_first() {
         let list = |folder: Option<&str>, active| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects =
-                folder.map(|folder| Project { active: Some(active), ..project(folder) }).into_iter().collect();
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
+            WholeList::projects(
+                folder.map(|folder| Project { active: Some(active), ..project(folder) }).into_iter().collect(),
+            )
         };
         for last in [None, Some("mini")] {
             if let Some(machine) = last {
@@ -6833,28 +6430,24 @@ mod tests {
             let (framework, mini) = (machines.named("framework").unwrap(), machines.named("mini").unwrap());
             let lists = [(framework, "/home/someone/app", 9), (mini, "/Users/someone/app", 1)];
             let first = usize::from(last.is_none());
-            app.proxy()
-                .send(GroupUpdate::Reachability(lithium_client::data::Reachability {
+            send(
+                &app,
+                GroupUpdate::Reachability(lithium_client::data::Reachability {
                     kind: MachineKind::Both,
                     by: None,
                     listening: Vec::new(),
-                }))
-                .unwrap();
-            app.proxy().send(list(None, 0)).unwrap();
+                }),
+            );
+            send(&app, list(None, 0));
             for (machine, folder, active) in [lists[first], lists[1 - first]] {
-                app.proxy().send(FromMachine { machine, said: list(Some(folder), active) }).unwrap();
+                send_from(&app, machine, list(Some(folder), active));
                 settled(&app);
             }
-            app.type_text("Hello");
-            app.press("enter");
+            type_enter(&app, "Hello");
             settled(&app);
 
-            let started = sent.borrow().iter().find_map(|(machine, message)| match message {
-                ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
-                _ => None,
-            });
             let (machine, folder, _) = lists[usize::from(last.is_some())];
-            assert_eq!(started, Some((machine, folder.to_owned())), "last used: {last:?}");
+            assert_eq!(started_folder(&sent), Some((machine, folder.to_owned())), "last used: {last:?}");
         }
     }
 
@@ -6862,11 +6455,8 @@ mod tests {
     /// unasked would run an agent on a machine the user set to start none, and starting `lithium` asks for no machine.
     #[test]
     fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_worker_was_used_last() {
-        let list = |folder: &str, active| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects = vec![Project { active: Some(active), ..project(folder) }];
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
-        };
+        let list =
+            |folder: &str, active| WholeList::projects(vec![Project { active: Some(active), ..project(folder) }]);
         let (here, there) = ("/home/someone/app", "/Users/someone/app");
         let both = MachineKind::Both;
         for (kind, mini_is, last_on_mini) in [
@@ -6886,26 +6476,18 @@ mod tests {
             last_used(last.0, last.1);
             let (app, machines, sent) = among_linked(100, 24, start, linked, |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
-            app.proxy()
-                .send(GroupUpdate::Reachability(lithium_client::data::Reachability {
-                    kind,
-                    by: None,
-                    listening: Vec::new(),
-                }))
-                .unwrap();
-            app.proxy().send(list(here, 9)).unwrap();
-            app.proxy().send(FromMachine { machine: mini, said: list(there, 1) }).unwrap();
+            send(
+                &app,
+                GroupUpdate::Reachability(lithium_client::data::Reachability { kind, by: None, listening: Vec::new() }),
+            );
+            send(&app, list(here, 9));
+            send_from(&app, mini, list(there, 1));
             settled(&app);
-            app.type_text("Hello");
-            app.press("enter");
+            type_enter(&app, "Hello");
             settled(&app);
 
-            let started = sent.borrow().iter().find_map(|(machine, message)| match message {
-                ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
-                _ => None,
-            });
             let wanted = if kind == both { (Machine::HERE, here) } else { (mini, there) };
-            assert_eq!(started, Some((wanted.0, wanted.1.to_owned())), "{kind:?}, with mini {mini_is:?}");
+            assert_eq!(started_folder(&sent), Some((wanted.0, wanted.1.to_owned())), "{kind:?}, with mini {mini_is:?}");
         }
     }
 
@@ -6913,26 +6495,22 @@ mod tests {
     fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_down_leaves_the_other() {
         let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
-        let list = |projects, threads| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
-        app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
+        send(&app, WholeList::of(threads()));
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
-        app.proxy().send(FromMachine { machine: mini, said: list(projects_of(&far), far) }).unwrap();
+        send_from(&app, mini, WholeList::of(far));
         app.press("alt+l");
         let both = settled(&app);
-        choose(&app, "Port the app");
+        mark_row(&app, "Port the app");
         app.press("enter");
         let opening = sent.borrow().last().cloned();
         let far_thread =
             Thread { folder: "/Users/someone/app".to_owned(), project: project_of("/Users/someone/app"), ..earlier() };
-        app.proxy().send(FromMachine { machine: mini, said: thread_given(far_thread) }).unwrap();
+        send_from(&app, mini, thread_given(far_thread));
         let far_page = settled(&app);
-        app.proxy().send(FromMachine { machine: mini, said: dropped() }).unwrap();
+        send_from(&app, mini, dropped());
         app.press("alt+l");
         let one_down = settled(&app);
-        choose(&app, "Fix the flaky test");
+        mark_row(&app, "Fix the flaky test");
         app.press("enter");
 
         assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
@@ -6953,11 +6531,6 @@ mod tests {
         let machines = &["studio", "mini"];
         let (app, machines, _) = among(100, 24, thread_page(earlier()), machines, |_| Machine::HERE);
         let (studio, mini) = (machines.named("studio").unwrap(), machines.named("mini").unwrap());
-        let list = |threads: Vec<ThreadSummary>| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects = projects_of(&threads);
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
         let on_mini = |thread| vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(thread) }];
         let parent = summary(2, PROJECT, "Plan the release", ThreadState::Working);
         let archived = summary(7, PROJECT, "Old plan", ThreadState::Idle);
@@ -6975,12 +6548,11 @@ mod tests {
             summary(1, APP, "Port the app", ThreadState::Working),
             summary(2, APP, "Review the port", ThreadState::Idle),
         ];
-        app.proxy().send(FromMachine { machine: studio, said: list(here) }).unwrap();
-        app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
+        send_from(&app, studio, WholeList::of(here));
+        send_from(&app, mini, WholeList::of(far));
         app.press("alt+l");
         let listed = settled(&app);
-        let unlisted = WorkspaceUpdate::Unlisted { thread: ThreadId(2) };
-        app.proxy().send(FromMachine { machine: studio, said: unlisted }).unwrap();
+        send_from(&app, studio, WorkspaceUpdate::Unlisted { thread: ThreadId(2) });
         let unlisted = settled(&app);
 
         assert!(listed.contains("Plan the release") && !listed.contains("Port the app"), "{listed}");
@@ -6992,16 +6564,14 @@ mod tests {
     fn a_child_on_another_machine_that_asks_is_told_of_on_its_parents_page() {
         let (app, machines, _) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
-        let list = |threads: Vec<ThreadSummary>| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects = projects_of(&threads);
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
         let on_mini = vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(1) }];
         let parent = summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working);
-        app.proxy().send(list(vec![ThreadSummary { remote_children: on_mini, ..parent }])).unwrap();
-        let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
-        app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
+        send(&app, WholeList::of(vec![ThreadSummary { remote_children: on_mini, ..parent }]));
+        send_from(
+            &app,
+            mini,
+            WholeList::of(vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)]),
+        );
         let shown = settled(&app);
 
         assert_eq!(above_box(&shown), "another thread is asking · alt+l", "{shown}");
@@ -7010,22 +6580,16 @@ mod tests {
     #[test]
     fn a_project_removed_from_the_list_while_the_page_drafts_in_it_leaves_the_page_out_of_it() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
-        let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-        let projects = vec![project(PROJECT)];
-        let listed = WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: vec![] };
-        app.proxy().send(listed).unwrap();
+        send(&app, WholeList::projects(vec![project(PROJECT)]));
         settled(&app);
-        app.press("alt+l");
-        app.press("d");
+        press(&app, &["alt+l", "d"]);
         app.advance(ARM_AFTER);
-        app.press("ctrl+y");
-        app.press("escape");
+        press(&app, &["ctrl+y", "escape"]);
         let id = project_of(PROJECT);
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
-        app.proxy().send(WorkspaceUpdate::ProjectUnlisted { project: id }).unwrap();
+        send(&app, replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(())));
+        send(&app, WorkspaceUpdate::ProjectUnlisted { project: id });
         let shown = settled(&app);
-        app.type_text("hello");
-        app.press("enter");
+        type_enter(&app, "hello");
 
         assert!(
             sent.borrow().contains(&ClientMessage::RemoveProject(request::RemoveProject { project: id })),
@@ -7040,20 +6604,11 @@ mod tests {
     #[test]
     fn a_project_gone_from_a_listing_anew_while_the_page_drafts_in_it_leaves_the_page_out_of_it() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
-        let whole = |projects| WholeList {
-            agents: vec!["test".to_owned()],
-            choosing: Vec::new(),
-            accounts: Vec::new(),
-            remembered: Default::default(),
-            projects,
-            threads: Vec::new(),
-        };
-        app.proxy().send(whole(vec![project(PROJECT), project("/elsewhere")])).unwrap();
+        send(&app, WholeList::projects(vec![project(PROJECT), project("/elsewhere")]));
         settled(&app);
-        app.proxy().send(whole(vec![project("/elsewhere")])).unwrap();
+        send(&app, WholeList::projects(vec![project("/elsewhere")]));
         let shown = settled(&app);
-        app.type_text("hello");
-        app.press("enter");
+        type_enter(&app, "hello");
 
         let starts_in = |message: &ClientMessage| matches!(message, ClientMessage::Start(request::Start { folder, .. }) if folder == PROJECT);
         assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
@@ -7064,15 +6619,12 @@ mod tests {
         let (app, sent) = listing(80, 24, threads());
         let id = project_of(PROJECT);
         // As the daemon tells it, all before the screen draws again.
-        for thread in [1, 2, 4] {
-            app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }).unwrap();
-        }
-        app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
-        app.proxy().send(WorkspaceUpdate::ProjectUnlisted { project: id }).unwrap();
-        app.proxy().send(replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(()))).unwrap();
+        send_all(&app, [1, 2, 4].map(|thread| WorkspaceUpdate::Unlisted { thread: ThreadId(thread) }));
+        send(&app, ThreadSaid::Gone(THREAD));
+        send(&app, WorkspaceUpdate::ProjectUnlisted { project: id });
+        send(&app, replying(|asked| matches!(asked, ClientMessage::RemoveProject(_)), Ok(())));
         let shown = settled(&app);
-        app.type_text("hello");
-        app.press("enter");
+        type_enter(&app, "hello");
 
         let starts_in = |message: &ClientMessage| matches!(message, ClientMessage::Start(request::Start { folder, .. }) if folder == PROJECT);
         assert!(!sent.borrow().iter().any(starts_in), "{shown}\n{:?}", sent.borrow());
@@ -7085,32 +6637,30 @@ mod tests {
         let (app, machines, sent) = among(100, 24, thread_page(alone.clone()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |title: &str| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let threads = vec![summary(1, SCRATCH, title, ThreadState::Idle)];
-            let projects = vec![Project { title: "No project".to_owned(), ..project(SCRATCH) }];
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            WholeList::projects(vec![Project { title: "No project".to_owned(), ..project(SCRATCH) }])
+                .with_threads(vec![summary(1, SCRATCH, title, ThreadState::Idle)])
+                .with_scratch(SCRATCH)
         };
-        app.proxy().send(list("Sort the photos").with_scratch(SCRATCH)).unwrap();
-        app.proxy().send(FromMachine { machine: mini, said: list("Read the paper").with_scratch(SCRATCH) }).unwrap();
+        send(&app, list("Sort the photos"));
+        send_from(&app, mini, list("Read the paper"));
         app.press("alt+l");
         let grouped = settled(&app);
-        choose(&app, "Read the paper");
+        mark_row(&app, "Read the paper");
         app.press("g");
         let retitled = sent.borrow().last().cloned();
-        choose(&app, "No project");
+        mark_row(&app, "No project");
         app.press("d");
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
         let removed = sent.borrow().last().cloned();
-        choose(&app, "Read the paper");
+        mark_row(&app, "Read the paper");
         app.press("enter");
-        app.proxy().send(FromMachine { machine: mini, said: thread_given(alone) }).unwrap();
+        send_from(&app, mini, thread_given(alone));
         settled(&app);
         app.press("alt+l");
-        choose(&app, "No project");
+        mark_row(&app, "No project");
         app.press("r");
-        app.type_text(" of mine");
-        app.press("enter");
+        type_enter(&app, " of mine");
 
         let named = rows(&grouped).into_iter().filter(|row| row.contains("No project")).count();
         assert_eq!(named, 1, "{grouped}");
@@ -7127,11 +6677,6 @@ mod tests {
     fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_without_a_remote_stays_apart() {
         let (app, machines, _) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
-        let list = |threads: Vec<ThreadSummary>| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects = projects_of(&threads);
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
         let here = vec![
             summary(1, "/home/someone/lithium", "Fix the list", ThreadState::Idle),
             summary(2, "/home/someone/notes", "Write it down", ThreadState::Idle),
@@ -7140,22 +6685,20 @@ mod tests {
             summary(1, "/Users/someone/lithium", "Port the app", ThreadState::Idle),
             summary(2, "/Users/someone/notes", "Read it back", ThreadState::Idle),
         ];
-        app.proxy().send(list(here)).unwrap();
-        app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
+        send(&app, WholeList::of(here));
+        send_from(&app, mini, WholeList::of(far));
         let repository = |folder: &str, repository: Option<&str>| ProjectRepository {
             project: project_of(folder),
             repository: repository.map(str::to_owned),
         };
         app.press("alt+l");
-        for (machine, request) in repositories_asked() {
+        reply_repositories(&app, |machine| {
             let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
-            let projects = vec![
+            vec![
                 repository(&format!("{home}/lithium"), Some("github.com/someone/lithium")),
                 repository(&format!("{home}/notes"), None),
-            ];
-            let said = lithium_testing::reply(request, Ok(projects));
-            app.proxy().send(FromMachine { machine, said }).unwrap();
-        }
+            ]
+        });
         let grouped = settled(&app);
 
         let rows = rows(&grouped);
@@ -7176,44 +6719,37 @@ mod tests {
         let (app, machines, sent) = among_linked(100, 30, thread_page(earlier()), vec![worker], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let (home, checkout) = ("/home/someone/atlas", "/Users/someone/atlas");
-        let list = |project: Project, threads: Vec<ThreadSummary>| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects: vec![project], threads }
-        };
+        let list =
+            |project: Project, threads: Vec<ThreadSummary>| WholeList::projects(vec![project]).with_threads(threads);
         let kept = Project { title: "Atlas".to_owned(), ..project(home) };
-        app.proxy().send(list(kept, vec![summary(1, home, "Fix the list", ThreadState::Idle)])).unwrap();
+        send(&app, list(kept, vec![summary(1, home, "Fix the list", ThreadState::Idle)]));
         let far = list(
             Project { checkout: true, ..project(checkout) },
             vec![summary(1, checkout, "Port the app", ThreadState::Idle)],
         );
-        app.proxy().send(FromMachine { machine: mini, said: far }).unwrap();
+        send_from(&app, mini, far);
         app.press("alt+l");
-        for (machine, request) in repositories_asked() {
+        reply_repositories(&app, |machine| {
             let folder = if machine == mini { checkout } else { home };
-            let repository = Some("github.com/someone/atlas".to_owned());
-            let projects = vec![ProjectRepository { project: project_of(folder), repository }];
-            app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
-        }
+            vec![ProjectRepository {
+                project: project_of(folder),
+                repository: Some("github.com/someone/atlas".to_owned()),
+            }]
+        });
         let grouped = settled(&app);
         in_settings(&app, &["Projects"]);
         let settings = settled(&app);
-        app.press("escape");
-        app.press("escape");
-        choose(&app, "Port the app");
+        press(&app, &["escape", "escape"]);
+        mark_row(&app, "Port the app");
         app.press("n");
-        app.type_text("hello");
-        app.press("enter");
-        let started = sent.borrow().iter().find_map(|(machine, message)| match message {
-            ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
-            _ => None,
-        });
+        type_enter(&app, "hello");
 
         let rows = rows(&grouped);
         let titled: Vec<&String> = rows.iter().filter(|row| row.to_lowercase().contains("atlas")).collect();
         assert_eq!(titled.len(), 1, "{grouped}");
         assert!(titled[0].starts_with("Atlas"), "{grouped}");
         assert!(grouped.contains("Fix the list") && grouped.contains("Port the app"), "{grouped}");
-        assert_eq!(started, Some((Machine::HERE, home.to_owned())), "{:?}", sent.borrow());
+        assert_eq!(started_folder(&sent), Some((Machine::HERE, home.to_owned())), "{:?}", sent.borrow());
         let entries = settings.lines().filter(|line| line.contains("Remove project")).count();
         let beside = settings.lines().any(|line| line.contains("Checkout on mini") && line.contains(checkout));
         assert!(entries == 1 && beside, "{settings}");
@@ -7233,26 +6769,21 @@ mod tests {
             let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
             let list = |agent: &str, folder: &str| {
-                let (agents, remembered) = (vec![agent.to_owned()], Default::default());
-                let threads = vec![summary(1, folder, "Fix the list", ThreadState::Idle)];
-                let projects = projects_of(&threads);
-                WholeList { choosing: agents.clone(), agents, accounts: Vec::new(), remembered, projects, threads }
+                WholeList::of(vec![summary(1, folder, "Fix the list", ThreadState::Idle)])
+                    .with_agents(&[agent])
+                    .with_choosing()
             };
-            app.proxy()
-                .send(FromMachine { machine: Machine::HERE, said: list("test", "/home/someone/lithium") })
-                .unwrap();
-            app.proxy().send(FromMachine { machine: mini, said: list("other", "/Users/someone/lithium") }).unwrap();
-            let new_threads = WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None };
-            app.proxy().send(FromMachine { machine: mini, said: new_threads }).unwrap();
+            send(&app, list("test", "/home/someone/lithium"));
+            send_from(&app, mini, list("other", "/Users/someone/lithium"));
+            send_from(&app, mini, WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None });
             settled(&app);
-            for (machine, request) in repositories_asked() {
+            reply_repositories(&app, |machine| {
                 let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
-                let project = project_of(&format!("{home}/lithium"));
-                let projects =
-                    vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
-                let said = lithium_testing::reply(request, Ok(projects));
-                app.proxy().send(FromMachine { machine, said }).unwrap();
-            }
+                vec![ProjectRepository {
+                    project: project_of(&format!("{home}/lithium")),
+                    repository: Some("github.com/someone/lithium".to_owned()),
+                }]
+            });
             app.press(opens);
             if opens == "alt+m" {
                 let model = |id: &str| lithium_protocol::Model {
@@ -7266,37 +6797,21 @@ mod tests {
                     default: Some("second".to_owned()),
                     resolved: Default::default(),
                 };
-                app.proxy().send(models_offered("test", models)).unwrap();
+                send(&app, models_offered("test", models));
             }
-            // The cursor moves a line a press, so as many presses each way as there are lines reach any of them.
-            let on = || settled(&app).lines().any(|line| line.contains("› ") && line.contains(named));
-            for key in ["up", "down"] {
-                for _ in 0..8 {
-                    if !on() {
-                        app.press(key);
-                    }
-                }
-            }
-            assert!(on(), "{}", settled(&app));
-            app.press("enter");
+            choose_shown(&app, named);
             app.type_text("Port it");
-            app.press("alt+h");
-            app.press("down");
-            app.press("enter");
+            press(&app, &["alt+h", "down", "enter"]);
             let moved = settled(&app);
             sent.borrow_mut().clear();
             app.press("enter");
             let thread =
                 Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "other", "/Users/someone") };
-            app.proxy().send(FromMachine { machine: mini, said: thread_given(thread) }).unwrap();
+            send_from(&app, mini, thread_given(thread));
             settled(&app);
 
             assert!(boxed(&moved).contains("Port it"), "{moved}");
-            let started = sent.borrow().iter().find_map(|(machine, message)| match message {
-                ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
-                _ => None,
-            });
-            assert_eq!(started, Some((mini, "/Users/someone/lithium".to_owned())));
+            assert_eq!(started_folder(&sent), Some((mini, "/Users/someone/lithium".to_owned())));
             let modes: Vec<_> = sent
                 .borrow()
                 .iter()
@@ -7318,33 +6833,21 @@ mod tests {
         let start = StartPage::New { agent: None, folder: "/home/someone/lithium".to_owned() };
         let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
-        let list = |projects, threads| {
-            let (agents, remembered) = (vec!["test".to_owned()], Default::default());
-            WholeList { choosing: agents.clone(), agents, accounts: Vec::new(), remembered, projects, threads }
-        };
         let here = vec![summary(1, "/home/someone/lithium", "Fix the list", ThreadState::Idle)];
-        app.proxy().send(FromMachine { machine: Machine::HERE, said: list(projects_of(&here), here) }).unwrap();
-        app.proxy()
-            .send(FromMachine { machine: mini, said: list(vec![project("/Users/someone/notes")], Vec::new()) })
-            .unwrap();
+        send(&app, WholeList::of(here).with_choosing());
+        send_from(&app, mini, WholeList::projects(vec![project("/Users/someone/notes")]).with_choosing());
         settled(&app);
         app.type_text("Write it down");
         app.press("ctrl+alt+k");
-        app.type_text("not");
-        app.press("enter");
+        type_enter(&app, "not");
         settled(&app);
         sent.borrow_mut().clear();
         app.press("enter");
-        let thread = Thread::new(THREAD, "test", "/Users/someone/notes");
-        app.proxy().send(FromMachine { machine: mini, said: thread_given(thread) }).unwrap();
+        send_from(&app, mini, thread_given(Thread::new(THREAD, "test", "/Users/someone/notes")));
         settled(&app);
 
+        assert_eq!(started_folder(&sent), Some((mini, "/Users/someone/notes".to_owned())));
         let sent = sent.borrow();
-        let started = sent.iter().find_map(|(machine, message)| match message {
-            ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.as_str())),
-            _ => None,
-        });
-        assert_eq!(started, Some((mini, "/Users/someone/notes")));
         let said = sent.iter().find_map(|(machine, message)| match message {
             ClientMessage::Send(request::Send { text, .. }) => Some((*machine, text.as_str())),
             _ => None,
@@ -7357,19 +6860,14 @@ mod tests {
         use lithium_protocol::{Binding, IssueRow, LinearAnswer, LinearAsk, LinearStatus, TeamIssues};
         let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
-        let list = |projects, threads| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
-        app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
-        let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)];
-        app.proxy().send(FromMachine { machine: mini, said: list(projects_of(&far), far) }).unwrap();
+        send(&app, WholeList::of(threads()));
+        send_from(&app, mini, WholeList::of(vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Idle)]));
         let answer = |answer| {
             let Some((_, ClientMessage::Linear(request::Linear { .. }))) = sent.borrow().last().cloned() else {
                 panic!()
             };
             let request = request_of(|asked| matches!(asked, ClientMessage::Linear(request::Linear { .. })));
-            app.proxy().send(lithium_testing::reply(request, Ok(answer))).unwrap();
+            send(&app, lithium_testing::reply(request, Ok(answer)));
             settled(&app)
         };
         app.press("alt+i");
@@ -7392,19 +6890,17 @@ mod tests {
         let here = answer(LinearAnswer::Issues {
             teams: vec![TeamIssues { team: "ENG".to_owned(), project, issues: vec![issue], error: None }],
         });
-        app.press("escape");
-        app.press("alt+l");
-        choose(&app, "Port the app");
+        press(&app, &["escape", "alt+l"]);
+        mark_row(&app, "Port the app");
         app.press("enter");
         let far_thread =
             Thread { folder: "/Users/someone/app".to_owned(), project: project_of("/Users/someone/app"), ..earlier() };
-        app.proxy().send(FromMachine { machine: mini, said: thread_given(far_thread) }).unwrap();
+        send_from(&app, mini, thread_given(far_thread));
         settled(&app);
         app.press("alt+i");
         let there = settled(&app);
         let asked = sent.borrow().len();
-        app.press("x");
-        app.press("l");
+        press(&app, &["x", "l"]);
         settled(&app);
 
         assert!(here.contains("ada") && here.contains("ENG-7"), "{here}");
@@ -7422,33 +6918,24 @@ mod tests {
         let start = StartPage::New { agent: Some("test".to_owned()), folder: "/Users/someone/notes".to_owned() };
         let (app, machines, sent) = among(80, 24, start, &["mini"], |machines| machines.named("mini").unwrap());
         let mini = machines.named("mini").unwrap();
-        let (agents, remembered) = (vec!["test".to_owned()], Default::default());
-        let projects = vec![project("/Users/someone/notes")];
-        let list = WholeList {
-            choosing: agents.clone(),
-            agents,
-            accounts: Vec::new(),
-            remembered,
-            projects,
-            threads: Vec::new(),
-        };
-        app.proxy().send(FromMachine { machine: Machine::HERE, said: list.clone() }).unwrap();
-        app.proxy().send(FromMachine { machine: mini, said: list }).unwrap();
+        let list = WholeList::projects(vec![project("/Users/someone/notes")]).with_choosing();
+        send(&app, list.clone());
+        send_from(&app, mini, list);
         settled(&app);
-        app.type_text("Write it down");
-        app.press("enter");
+        type_enter(&app, "Write it down");
         let starting = settled(&app);
         let asked = sent
             .borrow()
             .iter()
             .any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start(request::Start { .. })));
-        app.proxy()
-            .send(GroupUpdate::Machines(lithium_client::data::MachinesListed {
+        send(
+            &app,
+            GroupUpdate::Machines(lithium_client::data::MachinesListed {
                 members: Vec::new(),
                 dialed_at: Vec::new(),
                 codes: Vec::new(),
-            }))
-            .unwrap();
+            }),
+        );
         let gone = settled(&app);
         // Back in the box, or kept aside for alt+r to put back.
         let back = match boxed(&gone).contains("Write it down") {
@@ -7467,14 +6954,9 @@ mod tests {
     fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         let (app, machines, sent) = among(100, 24, thread_page(earlier()), &["A", "B"], |_| Machine::HERE);
         let (a, b) = (machines.named("A").unwrap(), machines.named("B").unwrap());
-        let list = |folder: &str, title: &str| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let threads = vec![summary(1, folder, title, ThreadState::Idle)];
-            let projects = projects_of(&threads);
-            WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
-        app.proxy().send(FromMachine { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
-        app.proxy().send(FromMachine { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
+        let list = |folder: &str, title: &str| WholeList::of(vec![summary(1, folder, title, ThreadState::Idle)]);
+        send_from(&app, a, list("/Users/a/app", "Port the app"));
+        send_from(&app, b, list("/Users/b/web", "Fix the site"));
         let reached = |address: &str| {
             let addresses = vec![address.parse().unwrap()];
             let b = Member {
@@ -7491,28 +6973,25 @@ mod tests {
                 codes: Vec::new(),
             })
         };
-        app.proxy().send(reached("192.0.2.8:7300")).unwrap();
+        send(&app, reached("192.0.2.8:7300"));
         app.press("alt+l");
         let left = settled(&app);
-        choose(&app, "Fix the site");
+        mark_row(&app, "Fix the site");
         app.press("g");
         let retitled = sent.borrow().last().cloned();
-        choose(&app, "web");
+        mark_row(&app, "web");
         app.press("r");
-        app.type_text(" two");
-        app.press("enter");
+        type_enter(&app, " two");
         let renamed = sent.borrow().last().cloned();
-        let said = replying(|asked| matches!(asked, ClientMessage::RenameProject(_)), Ok(()));
-        app.proxy().send(FromMachine { machine: b, said }).unwrap();
-        choose(&app, "Fix the site");
+        send_from(&app, b, replying(|asked| matches!(asked, ClientMessage::RenameProject(_)), Ok(())));
+        mark_row(&app, "Fix the site");
         app.press("enter");
         let far = Thread { folder: "/Users/b/web".to_owned(), project: project_of("/Users/b/web"), ..earlier() };
-        app.proxy().send(FromMachine { machine: b, said: thread_given(far) }).unwrap();
+        send_from(&app, b, thread_given(far));
         settled(&app);
-        app.type_text("Hello");
-        app.press("enter");
+        type_enter(&app, "Hello");
         let (on, last) = sent.borrow().last().cloned().unwrap();
-        app.proxy().send(reached("192.0.2.9:7300")).unwrap();
+        send(&app, reached("192.0.2.9:7300"));
         app.press("alt+l");
         let moved = settled(&app);
 
@@ -7603,19 +7082,11 @@ mod tests {
             takes: AcceptedAnswers { session: false, words: true },
             at: None,
         };
-        for message in [
-            waiting(2, "Take notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, WRITE),
-            event(asks),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [waiting(2, "Take notes"), turn_started(2), started(3, ItemKind::ToolCall, WRITE), event(asks)]);
         settled(&app);
         app.advance(ARM_AFTER);
 
-        app.type_text("/side Which file is it?");
-        app.press("enter");
+        type_enter(&app, "/side Which file is it?");
 
         let sent = sent.borrow();
         assert!(
@@ -7628,23 +7099,27 @@ mod tests {
         );
     }
 
+    fn side_chat_thread(started_by: Option<SendId>, empty: bool) -> Thread {
+        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+        let base = earlier();
+        Thread {
+            id: ThreadId(2),
+            started_by,
+            forked_from: Some(from),
+            turns: if empty { Vec::new() } else { base.turns },
+            items: if empty { Vec::new() } else { base.items },
+            ended: None,
+            seen: None,
+            ..base
+        }
+    }
+
     /// A side chat beside the thread shown, with the keys, whose first message waits.
     fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = screen_of_height(30);
         app.type_text("Which file is it?");
         app.press("ctrl+alt+a");
-        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
-        let side_chat = Thread {
-            id: ThreadId(2),
-            started_by: None,
-            forked_from: Some(from),
-            turns: Vec::new(),
-            items: Vec::new(),
-            ended: None,
-            seen: None,
-            ..earlier()
-        };
-        app.proxy().send(thread_given(side_chat)).unwrap();
+        send(&app, thread_given(side_chat_thread(None, true)));
         settled(&app);
         let first = sent.borrow().iter().find_map(|message| match message {
             ClientMessage::Send(request::Send { thread: ThreadId(2), send_id, .. }) => Some(*send_id),
@@ -7659,7 +7134,7 @@ mod tests {
             held: false,
             unattended: false,
         };
-        app.proxy().send(event_of(ThreadId(2), waits)).unwrap();
+        send(&app, event_of(ThreadId(2), waits));
         (app, sent)
     }
 
@@ -7684,13 +7159,13 @@ mod tests {
     fn a_side_chat_is_followed_while_its_pane_shows_and_left_once_the_pane_closes() {
         let (app, sent) = side_chat_with_a_message();
         let left = || sent.borrow().contains(&leaving(ThreadId(2)));
-        let (kind, text) = (ItemKind::AssistantText, "It is main.rs.".to_owned());
-        for event in [
-            ThreadEvent::TurnStarted { message: ItemId(1), at: None },
-            ThreadEvent::ItemStarted { item: ItemId(2), kind, text, at: None },
-        ] {
-            app.proxy().send(event_of(ThreadId(2), event)).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                event_of(ThreadId(2), turn_started_event(1)),
+                event_of(ThreadId(2), started_event(2, ItemKind::AssistantText, "It is main.rs.")),
+            ],
+        );
         let beside = settled(&app);
         let left_beside = left();
         app.press("escape");
@@ -7732,10 +7207,7 @@ mod tests {
     fn a_key_that_ends_a_side_chats_choosing_names_its_own_keys_again() {
         let (app, _) = screen_of_height(30);
         app.press("ctrl+alt+a");
-        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
-        let side_chat =
-            Thread { id: ThreadId(2), started_by: None, forked_from: Some(from), ended: None, seen: None, ..earlier() };
-        app.proxy().send(thread_given(side_chat)).unwrap();
+        send(&app, thread_given(side_chat_thread(None, false)));
         settled(&app);
 
         app.press("alt+v");
@@ -7783,44 +7255,28 @@ mod tests {
         let (app, sent) = screen_of_height(30);
         app.type_text("Which file is it?");
         app.press("ctrl+alt+a");
-        let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
-        let side_chat = Thread {
-            id: ThreadId(2),
-            started_by: Some(SendId::new().unwrap()),
-            forked_from: Some(from),
-            turns: Vec::new(),
-            items: Vec::new(),
-            ended: None,
-            seen: None,
-            ..earlier()
-        };
-        app.proxy().send(thread_given(side_chat)).unwrap();
+        send(&app, thread_given(side_chat_thread(Some(SendId::new().unwrap()), true)));
         settled(&app);
         let other = || Thread {
             started_by: Some(SendId::new().unwrap()),
             ..asked_in(2, "/srv/other", "Another store's question")
         };
         let back = || {
-            app.proxy().send(dropped()).unwrap();
-            app.proxy().send(Reconnected).unwrap();
-            app.proxy().send(opened_as(other())).unwrap();
-            app.proxy().send(thread_given(earlier())).unwrap();
+            reconnect(&app);
+            send_all(&app, [opened_as(other()), thread_given(earlier())]);
             settled(&app)
         };
         app.press("ctrl+alt+d");
         let closed = back();
         app.advance(ARM_AFTER);
-        for key in ["ctrl+y", "alt+o"] {
-            app.press(key);
-        }
-        app.type_text("Meant for the side chat");
-        app.press("enter");
+        press(&app, &["ctrl+y", "alt+o"]);
+        type_enter(&app, "Meant for the side chat");
         back();
         for key in ["alt+n", "alt+-"] {
             app.press(key);
             settled(&app);
         }
-        app.proxy().send(opened_as(other())).unwrap();
+        send(&app, opened_as(other()));
         let returned = settled(&app);
 
         let why = "The daemon no longer has the thread “Side chat”: what it holds as thread 2 is another conversation";

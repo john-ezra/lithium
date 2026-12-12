@@ -3975,33 +3975,24 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::request;
     use lithium_protocol::{AcceptedAnswers, Bytes, ClientMessage, ContentHash, ThreadEvent};
+    use opentui::testing::TestApp;
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
         let (app, _) = screen();
-        let proxy = app.proxy();
-        for message in [
-            waiting(2, "Ping"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            event(ThreadEvent::ItemStarted {
-                item: ItemId(3),
-                kind: ItemKind::AssistantText,
-                text: String::new(),
-                at: None,
-            }),
-            event(ThreadEvent::TextAppended { item: ItemId(3), text: "Pong, ".to_owned() }),
-        ] {
-            proxy.send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [waiting(2, "Ping"), turn_started(2), started(3, ItemKind::AssistantText, ""), appended(3, "Pong, ")],
+        );
 
         let partial = app.render().text();
-        proxy.send(event(ThreadEvent::TextAppended { item: ItemId(3), text: "streamed.".to_owned() })).unwrap();
+        send(&app, appended(3, "streamed."));
         let whole = app.render().text();
 
-        let order = ["Earlier question", "Earlier answer", "Ping", "Pong,"];
-        let positions: Vec<_> = order.iter().map(|text| partial.find(text)).collect();
-        assert!(positions.iter().all(Option::is_some), "missing from the frame:\n{partial}");
-        assert!(positions.is_sorted(), "out of order:\n{partial}");
+        assert!(
+            in_order(&partial, &["Earlier question", "Earlier answer", "Ping", "Pong,"]),
+            "out of order:\n{partial}"
+        );
         assert!(!partial.contains("streamed."), "the second piece showed early:\n{partial}");
         assert!(whole.contains("Pong, streamed."), "the pieces did not join:\n{whole}");
     }
@@ -4011,9 +4002,7 @@ mod tests {
         let (app, _) = screen();
         let typed = ["[docs]: https://example.com", "*stars* and `ticks` stay"];
         for (id, text) in (2..).zip(typed) {
-            app.proxy().send(waiting(id, text)).unwrap();
-            app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(id), at: None })).unwrap();
-            app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
+            send_all(&app, [waiting(id, text), turn_started(id), turn_completed()]);
         }
 
         let frame = app.render().text();
@@ -4026,30 +4015,20 @@ mod tests {
     #[test]
     fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_removed_or_sent_now() {
         let (app, sent) = showing(100, 24, earlier());
-        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
-            app.proxy().send(message).unwrap();
-        }
-        app.proxy().send(started(3, ItemKind::AssistantText, "Pong")).unwrap();
-        app.type_text("Also this");
-        app.press("enter");
+        send_all(&app, [waiting(2, "Ping"), turn_started(2), started(3, ItemKind::AssistantText, "Pong")]);
+        type_enter(&app, "Also this");
         app.type_text("Then that");
         app.press("alt+enter");
-        for message in [waiting(4, "Queued one"), waiting(5, "Queued two")] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [waiting(4, "Queued one"), waiting(5, "Queued two")]);
         app.type_text("draft");
-        app.press("alt+q");
-        app.press("alt+q");
+        press(&app, &["alt+q", "alt+q"]);
         app.type_text(", changed");
         let editing = settled(&app);
         app.press("enter");
         let saved = settled(&app);
-        app.press("alt+q");
-        app.press("ctrl+x");
-        app.press("alt+shift+enter");
-        app.press("alt+q");
+        press(&app, &["alt+q", "ctrl+x", "alt+shift+enter", "alt+q"]);
         app.type_text(" again");
-        app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
+        send(&app, event(ThreadEvent::Steered { message: ItemId(5), at: None }));
         let gone = settled(&app);
 
         let edited = ClientMessage::EditWaiting(request::EditWaiting {
@@ -4076,25 +4055,27 @@ mod tests {
     #[test]
     fn a_waiting_message_shows_as_waiting_below_the_running_turn_and_joins_the_conversation_when_its_turn_starts() {
         let (app, _) = screen_of_height(30);
-        for message in [
-            waiting(2, "Ping"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::AssistantText, "Pong"),
-            waiting(4, "Second question"),
-            event(ThreadEvent::TextAppended { item: ItemId(3), text: ", streamed.".to_owned() }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Ping"),
+                turn_started(2),
+                started(3, ItemKind::AssistantText, "Pong"),
+                waiting(4, "Second question"),
+                appended(3, ", streamed."),
+            ],
+        );
 
         let waits = app.render().text();
-        for message in [
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-            event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),
-            started(5, ItemKind::AssistantText, "Second answer"),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                item_completed(3),
+                turn_completed(),
+                turn_started(4),
+                started(5, ItemKind::AssistantText, "Second answer"),
+            ],
+        );
         let joined = app.render().text();
 
         assert!(in_order(&waits, &["Ping", "Pong, streamed.", "Second question", "waiting"]), "{waits}");
@@ -4106,31 +4087,11 @@ mod tests {
     fn a_snapshot_shows_the_messages_that_wait() {
         let (app, _) = screen();
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
-        for event in [
-            ThreadEvent::MessageWaiting {
-                item: ItemId(0),
-                text: "Running".to_owned(),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-            ThreadEvent::TurnStarted { message: ItemId(0), at: None },
-            ThreadEvent::MessageWaiting {
-                item: ItemId(1),
-                text: "Next".to_owned(),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-        ] {
+        for event in [waiting_event(0, "Running"), turn_started_event(0), waiting_event(1, "Next")] {
             thread.apply(&event);
         }
 
-        app.proxy().send(ThreadSaid::Snapshot(Box::new(thread))).unwrap();
+        send(&app, ThreadSaid::Snapshot(Box::new(thread)));
 
         let frame = app.render().text();
         assert!(in_order(&frame, &["Running", "Next", "waiting"]), "{frame}");
@@ -4140,10 +4101,10 @@ mod tests {
     #[test]
     fn escape_leaves_a_running_turn_running() {
         let (app, sent) = screen();
-        app.proxy().send(waiting(2, "Ping")).unwrap();
+        send(&app, waiting(2, "Ping"));
         app.render();
         app.press("escape");
-        app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })).unwrap();
+        send(&app, turn_started(2));
         app.render();
         app.press("escape");
 
@@ -4154,12 +4115,13 @@ mod tests {
     fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_the_stop_key_interrupts_it() {
         let (app, sent) = screen();
         let why = "Background command \"Wait\" completed (exit code 0)";
-        for message in [
-            event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
-            started(3, ItemKind::AssistantText, "The command printed marker-done."),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
+                started(3, ItemKind::AssistantText, "The command printed marker-done."),
+            ],
+        );
 
         let frame = settled(&app);
         app.press("ctrl+alt+x");
@@ -4175,41 +4137,32 @@ mod tests {
     #[test]
     fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_its_wake_names_it() {
         let (app, _) = screen_of_height(30);
-        let task = lithium_protocol::Task {
-            id: 1,
-            child: lithium_protocol::ThreadId(7),
-            machine: None,
-            title: "Review the diff".to_owned(),
-            agent: "test".to_owned(),
-            selection: None,
-            request: None,
-            after: Some(ItemId(2)),
-            ended: None,
-            delivered: None,
-            native: None,
-            progress: None,
-            started: None,
-        };
-        for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
-            app.proxy().send(message).unwrap();
-        }
-        app.proxy().send(event(ThreadEvent::TaskStarted { task: Box::new(task) })).unwrap();
-        app.proxy().send(started(3, ItemKind::AssistantText, "Asked a reviewer.")).unwrap();
+        let started_task = task(1, 7, "Review the diff", Some(ItemId(2)));
+        send_all(
+            &app,
+            [
+                waiting(2, "Get a review"),
+                turn_started(2),
+                event(ThreadEvent::TaskStarted { task: Box::new(started_task) }),
+                started(3, ItemKind::AssistantText, "Asked a reviewer."),
+            ],
+        );
         let running = settled(&app);
         let result = inline("First line\nSecond line\nThird line\nFourth line");
         let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
-        for message in [
-            event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: None }),
-            event(ThreadEvent::WakeWaiting {
-                item: ItemId(4),
-                text: wake.to_owned(),
-                tasks: vec![1],
-                news: None,
-                held: false,
-            }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: None }),
+                event(ThreadEvent::WakeWaiting {
+                    item: ItemId(4),
+                    text: wake.to_owned(),
+                    tasks: vec![1],
+                    news: None,
+                    held: false,
+                }),
+            ],
+        );
         let ended = settled(&app);
 
         let card = ["Earlier answer", "Delegated task · running", "Review the diff", "test · its own defaults"];
@@ -4225,41 +4178,25 @@ mod tests {
     #[test]
     fn a_delegation_row_gives_way_to_its_card_only_once_its_result_names_the_task() {
         let (app, _) = screen_of_height(30);
-        let task = |id: u32, child: u64, title: &str| lithium_protocol::Task {
-            id,
-            child: lithium_protocol::ThreadId(child),
-            machine: None,
-            title: title.to_owned(),
-            agent: "test".to_owned(),
-            selection: None,
-            request: None,
-            after: Some(ItemId(5)),
-            ended: None,
-            delivered: None,
-            native: None,
-            progress: None,
-            started: None,
-        };
-        for message in [
-            waiting(2, "Review it and nudge the writer"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "mcp__lithium__delegate_task Review the diff"),
-            started(4, ItemKind::AssistantText, "Nudging the writer too."),
-            started(5, ItemKind::ToolCall, "mcp__lithium__thread_send Once more."),
-            attached(5, inline(r#"{"threadId":7,"taskId":2}"#)),
-            event(ThreadEvent::ItemCompleted { item: ItemId(5), at: None }),
-            event(ThreadEvent::TaskStarted { task: Box::new(task(1, 8, "Review the diff")) }),
-            event(ThreadEvent::TaskStarted { task: Box::new(task(2, 7, "Once more.")) }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Review it and nudge the writer"),
+                turn_started(2),
+                started(3, ItemKind::ToolCall, "mcp__lithium__delegate_task Review the diff"),
+                started(4, ItemKind::AssistantText, "Nudging the writer too."),
+                started(5, ItemKind::ToolCall, "mcp__lithium__thread_send Once more."),
+                attached(5, inline(r#"{"threadId":7,"taskId":2}"#)),
+                item_completed(5),
+                event(ThreadEvent::TaskStarted { task: Box::new(task(1, 8, "Review the diff", Some(ItemId(5)))) }),
+                event(ThreadEvent::TaskStarted { task: Box::new(task(2, 7, "Once more.", Some(ItemId(5)))) }),
+            ],
+        );
         let waiting = settled(&app);
-        for message in [
-            attached(3, inline(r#"{"taskId":1,"childThreadId":8,"status":"starting"}"#)),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [attached(3, inline(r#"{"taskId":1,"childThreadId":8,"status":"starting"}"#)), item_completed(3)],
+        );
         let answered = settled(&app);
 
         for frame in [&waiting, &answered] {
@@ -4274,7 +4211,7 @@ mod tests {
         ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(item), answer })
     }
 
-    fn send(text: &str) -> ClientMessage {
+    fn sent_message(text: &str) -> ClientMessage {
         message_into(THREAD, text, ItemId(2))
     }
 
@@ -4284,11 +4221,10 @@ mod tests {
         app.click(10, 5);
         app.type_text("yes, and n");
         let typed = app.render().text();
-        app.press("enter");
-        app.press("ctrl+y");
+        press(&app, &["enter", "ctrl+y"]);
 
         assert!(boxed(&typed).contains("yes, and n"), "the typing did not reach the message box:\n{typed}");
-        assert_eq!(unnamed(&sent.borrow()), [send("yes, and n"), answer(4, Answer::Allow)]);
+        assert_eq!(unnamed(&sent.borrow()), [sent_message("yes, and n"), answer(4, Answer::Allow)]);
 
         let (app, sent) = asked();
         app.press("ctrl+n");
@@ -4335,11 +4271,9 @@ mod tests {
     #[test]
     fn with_requests_open_the_oldest_asks_the_others_wait_their_turn_and_the_keys_answer_the_one_asking() {
         let (app, sent) = asked_with(Some(ItemId(3)));
-        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))]);
         let two = settled(&app);
-        app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(4), at: None })).unwrap();
+        send(&app, item_failed(4));
         let next = settled(&app);
         app.press("ctrl+y");
         let sent_at_once = sent.borrow().clone();
@@ -4363,13 +4297,14 @@ mod tests {
         let alone = settled(&app);
         for step in 0..7 {
             let (call, request) = (5 + 2 * step, 6 + 2 * step);
-            for message in [
-                started(call, ItemKind::ToolCall, &format!("Bash step {step}")),
-                asks(request, &format!("Run step {step}"), Some(ItemId(call))),
-                attached(request, inline(&format!("command: step {step}"))),
-            ] {
-                app.proxy().send(message).unwrap();
-            }
+            send_all(
+                &app,
+                [
+                    started(call, ItemKind::ToolCall, &format!("Bash step {step}")),
+                    asks(request, &format!("Run step {step}"), Some(ItemId(call))),
+                    attached(request, inline(&format!("command: step {step}"))),
+                ],
+            );
         }
         let behind = settled(&app);
         app.press("ctrl+y");
@@ -4384,28 +4319,23 @@ mod tests {
     fn the_request_that_asks_stays_pinned_while_the_conversation_is_scrolled_away() {
         let mut thread = earlier();
         for id in 2..30 {
-            thread.apply(&ThreadEvent::MessageWaiting {
-                item: ItemId(id),
-                text: format!("Message {id:02}"),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            });
-            thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id), at: None });
-            thread.apply(&ThreadEvent::TurnCompleted { at: None });
+            for event in
+                [waiting_event(id, &format!("Message {id:02}")), turn_started_event(id), turn_completed_event()]
+            {
+                thread.apply(&event);
+            }
         }
         let (app, sent) = showing(80, 16, thread);
-        for message in [
-            waiting(30, "Take notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(30), at: None }),
-            started(31, ItemKind::ToolCall, WRITE),
-            asks(32, WRITE, Some(ItemId(31))),
-            attached(32, inline(INPUT)),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(30, "Take notes"),
+                turn_started(30),
+                started(31, ItemKind::ToolCall, WRITE),
+                asks(32, WRITE, Some(ItemId(31))),
+                attached(32, inline(INPUT)),
+            ],
+        );
         app.advance(ARM_AFTER);
         settled(&app);
         for _ in 0..200 {
@@ -4435,12 +4365,10 @@ mod tests {
     #[test]
     fn once_the_daemon_is_gone_the_request_offers_no_answer_and_no_key_answers_or_interrupts() {
         let (app, sent) = asked();
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
 
         let frame = settled(&app);
-        for key in ["ctrl+y", "ctrl+n", "escape"] {
-            app.press(key);
-        }
+        press(&app, &["ctrl+y", "ctrl+n", "escape"]);
 
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
@@ -4449,20 +4377,20 @@ mod tests {
 
     #[test]
     fn a_request_about_a_call_draws_nothing_once_it_ends() {
-        for (key, answered) in [("ctrl+y", Some(Answer::Allow)), ("ctrl+n", Some(Answer::Deny)), ("", None)] {
+        for (key, got) in [("ctrl+y", Some(Answer::Allow)), ("ctrl+n", Some(Answer::Deny)), ("", None)] {
             let (app, sent) = asked();
             if !key.is_empty() {
                 app.press(key);
             }
-            let ended = match &answered {
-                Some(answer) => ThreadEvent::Answered { item: ItemId(4), answer: answer.clone(), at: None },
-                None => ThreadEvent::ItemFailed { item: ItemId(4), at: None },
+            let ended = match &got {
+                Some(answer) => answered(4, answer.clone()),
+                None => item_failed(4),
             };
-            app.proxy().send(event(ended)).unwrap();
+            send(&app, ended);
             let frame = settled(&app);
 
             let sent_answer = sent.borrow().first().cloned();
-            assert_eq!(sent_answer, answered.map(|answered| answer(4, answered)));
+            assert_eq!(sent_answer, got.map(|got| answer(4, got)));
             assert!(frame.contains(&format!("○ {WRITE}")), "the call does not show as a call:\n{frame}");
             assert_eq!(frame.matches(WRITE).count(), 1, "the request still shows:\n{frame}");
             assert!(!frame.contains("content: Two"), "the request's input still shows:\n{frame}");
@@ -4475,13 +4403,13 @@ mod tests {
             let (app, _) = asked_with(call);
 
             let pending = app.render().text();
-            app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Deny, at: None })).unwrap();
-            let answered = settled(&app);
+            send(&app, answered(4, Answer::Deny));
+            let done = settled(&app);
 
             let order = [&format!("○ {WRITE}") as &str, &format!("? {WRITE}"), "  content: Two"];
             assert!(in_order(&pending, &order), "the request does not ask by itself:\n{pending}");
             let order = [&format!("○ {WRITE}") as &str, &format!("Denied: {WRITE}"), "  content: Two"];
-            assert!(in_order(&answered, &order), "{answered}");
+            assert!(in_order(&done, &order), "{done}");
         }
     }
 
@@ -4504,9 +4432,7 @@ mod tests {
     #[test]
     fn the_keys_that_answer_a_question_act_only_once_it_has_asked_for_a_moment() {
         let (app, sent) = questioned_unarmed(80, 24, vec![library()]);
-        for key in ["enter", "1", "down"] {
-            app.press(key);
-        }
+        press(&app, &["enter", "1", "down"]);
         let sent_coming = sent.borrow().clone();
         app.advance(ARM_AFTER);
         settled(&app);
@@ -4516,26 +4442,30 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![1])])]);
     }
 
-    #[test]
-    fn the_users_own_answer_is_written_on_its_row_and_the_box_keeps_its_draft_for_after() {
+    fn ask_library_over_draft(draft: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(80, 30, earlier());
-        app.type_text("Half a thought");
-        for message in [
-            waiting(2, "Pick a date library"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        app.type_text(draft);
+        send_all(
+            &app,
+            [
+                waiting(2, "Pick a date library"),
+                turn_started(2),
+                event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
+            ],
+        );
         app.advance(ARM_AFTER);
         settled(&app);
-        for key in ["down", "down", "enter"] {
-            app.press(key);
-        }
+        (app, sent)
+    }
+
+    #[test]
+    fn the_users_own_answer_is_written_on_its_row_and_the_box_keeps_its_draft_for_after() {
+        let (app, sent) = ask_library_over_draft("Half a thought");
+        press(&app, &["down", "down", "enter"]);
         app.type_text("Neither, try Temporal");
         let writing = settled(&app);
         app.press("enter");
-        app.proxy().send(replied(3, Reply::Wrote("Neither, try Temporal".to_owned()))).unwrap();
+        send(&app, replied(3, Reply::Wrote("Neither, try Temporal".to_owned())));
         settled(&app);
         app.type_text("!");
         let after = settled(&app);
@@ -4547,21 +4477,11 @@ mod tests {
 
     #[test]
     fn the_boxs_own_keys_send_nothing_while_a_question_hides_it_and_send_once_it_shows_again() {
-        let (app, sent) = showing(80, 30, earlier());
-        app.type_text("Draft");
-        for message in [
-            waiting(2, "Pick a date library"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            event(ThreadEvent::Questioned { item: ItemId(3), questions: vec![library()], at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-        app.advance(ARM_AFTER);
-        settled(&app);
+        let (app, sent) = ask_library_over_draft("Draft");
         app.press("alt+enter");
         let hidden = unnamed(&sent.borrow());
         app.press("1");
-        app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
+        send(&app, replied(3, Reply::Chose(vec![0])));
         settled(&app);
         app.press("alt+enter");
 
@@ -4572,18 +4492,12 @@ mod tests {
     #[test]
     fn a_question_that_takes_several_replies_with_the_choices_ticked_from_the_review() {
         let (app, sent) = questioned(80, 30, vec![features()]);
-        for key in ["right", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["right", "enter"]);
         let nothing_ticked = sent.borrow().clone();
         // Export, then Sync, then Export let go, then Dark mode.
-        for key in ["down", "enter", "3", "2", "1"] {
-            app.press(key);
-        }
+        press(&app, &["down", "enter", "3", "2", "1"]);
         let ticked = settled(&app);
-        for key in ["right", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["right", "enter"]);
 
         assert!(nothing_ticked.is_empty(), "replied with nothing ticked: {nothing_ticked:?}");
         let rows = answering(&ticked);
@@ -4595,9 +4509,7 @@ mod tests {
     fn the_ticks_of_one_question_never_carry_to_the_next() {
         let two = question("Which two?", &[("Alpha", "First"), ("Beta", "Second")], true);
         let (app, sent) = questioned(80, 30, vec![features(), two]);
-        for key in ["3", "right", "1", "right", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["3", "right", "1", "right", "enter"]);
 
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![2]), Reply::Chose(vec![0])])]);
     }
@@ -4606,12 +4518,9 @@ mod tests {
     fn a_reply_sent_and_not_taken_leaves_the_question_answerable_and_the_words_written() {
         let (app, sent) = questioned(80, 30, vec![library()]);
         app.press("3");
-        app.type_text("Neither");
-        app.press("enter");
+        type_enter(&app, "Neither");
         let after = settled(&app);
-        for key in ["up", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["up", "enter"]);
 
         assert!(answering(&after).contains(&"3. Neither ✓".to_owned()), "the words written are gone:\n{after}");
         assert_eq!(
@@ -4624,13 +4533,9 @@ mod tests {
     fn the_questions_of_a_call_are_answered_in_any_order_and_sent_together_from_the_review() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
         // The second first: its pick moves on, here to the review, which sends nothing while the first has no answer.
-        for key in ["right", "2", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["right", "2", "enter"]);
         let sent_short = sent.borrow().clone();
-        for key in ["1", "3", "right", "right", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["1", "3", "right", "right", "enter"]);
 
         assert!(sent_short.is_empty(), "sent with a question not answered: {sent_short:?}");
         let replies = vec![Reply::Chose(vec![0, 2]), Reply::Chose(vec![1])];
@@ -4640,12 +4545,10 @@ mod tests {
     #[test]
     fn a_request_that_comes_while_a_question_asks_waits_its_turn_behind_it() {
         let (app, sent) = questioned(80, 30, vec![library()]);
-        for message in [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [started(5, ItemKind::ToolCall, "Bash ls"), asks(6, "Run ls", Some(ItemId(5)))]);
         let waits = settled(&app);
         app.press("2");
-        app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
+        send(&app, replied(3, Reply::Chose(vec![1])));
         let asks = settled(&app);
         app.press("ctrl+y");
         app.advance(ARM_AFTER);
@@ -4660,14 +4563,15 @@ mod tests {
     #[test]
     fn questions_once_ended_show_how_they_were_answered_or_that_they_were_not() {
         let (app, _) = questioned(80, 30, vec![features(), library()]);
-        for message in [
-            replied(3, Reply::Chose(vec![0, 2])),
-            replied(3, Reply::Wrote("Neither, try\nTemporal".to_owned())),
-            event(ThreadEvent::Questioned { item: ItemId(4), questions: vec![library()], at: None }),
-            event(ThreadEvent::ItemFailed { item: ItemId(4), at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                replied(3, Reply::Chose(vec![0, 2])),
+                replied(3, Reply::Wrote("Neither, try\nTemporal".to_owned())),
+                event(ThreadEvent::Questioned { item: ItemId(4), questions: vec![library()], at: None }),
+                item_failed(4),
+            ],
+        );
         let frame = settled(&app);
 
         let order = [
@@ -4703,20 +4607,19 @@ mod tests {
         for width in [100, 60] {
             let (app, _) = questioned(width, 40, vec![long_question()]);
             let asking = settled(&app);
-            app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
+            send(&app, replied(3, Reply::Chose(vec![1])));
             let chose = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![long_question()]);
-            app.proxy().send(replied(3, Reply::Wrote(LONG_WORDS.to_owned()))).unwrap();
+            send(&app, replied(3, Reply::Wrote(LONG_WORDS.to_owned())));
             let wrote = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![long_question()]);
-            app.proxy().send(event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None })).unwrap();
+            send(&app, item_failed(3));
             let ended = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![library()]);
-            let behind = ThreadEvent::Questioned { item: ItemId(4), questions: vec![long_question()], at: None };
-            app.proxy().send(event(behind)).unwrap();
+            send(&app, event(ThreadEvent::Questioned { item: ItemId(4), questions: vec![long_question()], at: None }));
             let waits = settled(&app);
 
             for (frame, shown) in [
@@ -4736,12 +4639,10 @@ mod tests {
     #[test]
     fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
         let (app, sent) = asked();
-        app.proxy()
-            .send(event(ThreadEvent::Questioned { item: ItemId(5), questions: vec![library()], at: None }))
-            .unwrap();
+        send(&app, event(ThreadEvent::Questioned { item: ItemId(5), questions: vec![library()], at: None }));
         let waits = settled(&app);
         app.press("ctrl+y");
-        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None })).unwrap();
+        send(&app, answered(4, Answer::Allow));
         app.advance(ARM_AFTER);
         let asks = settled(&app);
         app.press("enter");
@@ -4755,12 +4656,10 @@ mod tests {
     #[test]
     fn once_the_daemon_is_gone_a_question_shows_but_no_key_replies_to_it() {
         let (app, sent) = questioned(80, 24, vec![library()]);
-        app.proxy().send(dropped()).unwrap();
+        send(&app, dropped());
 
         let frame = settled(&app);
-        for key in ["1", "down", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["1", "down", "enter"]);
 
         assert_eq!(panel(&frame), ["? Header", "Which library?"], "{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -4768,8 +4667,6 @@ mod tests {
 
     #[test]
     fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
-        let item = ItemId;
-        let text = str::to_owned;
         let asked = |id, text: &str, call| ThreadEvent::Asked {
             item: ItemId(id),
             text: text.to_owned(),
@@ -4780,113 +4677,72 @@ mod tests {
         };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
-            ThreadEvent::MessageWaiting {
-                item: item(2),
-                text: text("Take notes"),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-            ThreadEvent::TurnStarted { message: item(2), at: None },
-            ThreadEvent::MessageWaiting {
-                item: item(3),
-                text: text("And then?"),
-                send_id: None,
-                selection: None,
-                attachments: Vec::new(),
-                held: false,
-                unattended: false,
-            },
-            ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning"), at: None },
-            ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
-            ThreadEvent::ItemCompleted { item: item(4), at: None },
-            ThreadEvent::ItemStarted { item: item(5), kind: ItemKind::ToolCall, text: text("Write a.txt"), at: None },
-            asked(6, "Write a.txt", Some(item(5))),
+            waiting_event(2, "Take notes"),
+            turn_started_event(2),
+            waiting_event(3, "And then?"),
+            started_event(4, ItemKind::Thinking, "Planning"),
+            appended_event(4, " the notes."),
+            item_completed_event(4),
+            started_event(5, ItemKind::ToolCall, "Write a.txt"),
+            asked(6, "Write a.txt", Some(ItemId(5))),
             input(6, "file_path: a.txt"),
-            ThreadEvent::Answered { item: item(6), answer: Answer::Allow, at: None },
+            answered_event(6, Answer::Allow),
             input(5, "wrote a.txt"),
-            ThreadEvent::AttachmentAdded { item: item(5), attachment: stored("image/png", 48_200, None) },
-            ThreadEvent::ItemCompleted { item: item(5), at: None },
-            ThreadEvent::ItemStarted {
-                item: item(7),
-                kind: ItemKind::ToolCall,
-                text: text("Bash rm -rf build"),
-                at: None,
-            },
-            asked(8, "Run rm -rf build", Some(item(7))),
+            ThreadEvent::AttachmentAdded { item: ItemId(5), attachment: stored("image/png", 48_200, None) },
+            item_completed_event(5),
+            started_event(7, ItemKind::ToolCall, "Bash rm -rf build"),
+            asked(8, "Run rm -rf build", Some(ItemId(7))),
             input(8, "command: rm -rf build"),
             asked(9, "Fetch example.com", None),
             input(9, "url: https://example.com"),
-            asked(10, "Search the web", Some(item(99))),
+            asked(10, "Search the web", Some(ItemId(99))),
             input(10, "query: notes"),
-            ThreadEvent::Answered { item: item(8), answer: Answer::Deny, at: None },
-            ThreadEvent::ItemFailed { item: item(7), at: None },
-            ThreadEvent::Answered { item: item(9), answer: Answer::Allow, at: None },
-            ThreadEvent::ItemFailed { item: item(10), at: None },
-            ThreadEvent::ItemStarted { item: item(11), kind: ItemKind::ToolCall, text: text("Read b.txt"), at: None },
-            asked(12, "Read b.txt", Some(item(11))),
-            ThreadEvent::ItemFailed { item: item(12), at: None },
-            ThreadEvent::ItemFailed { item: item(11), at: None },
-            ThreadEvent::ItemStarted { item: item(13), kind: ItemKind::AssistantText, text: text("Done"), at: None },
-            ThreadEvent::TextAppended { item: item(13), text: text(" with **notes**.\n\n![The page](pa") },
-            ThreadEvent::TextAppended { item: item(13), text: text("ge.png)\n\n- ![Before](before.png)") },
-            ThreadEvent::TextAppended { item: item(13), text: text("\n- ![After](after.png)") },
+            answered_event(8, Answer::Deny),
+            item_failed_event(7),
+            answered_event(9, Answer::Allow),
+            item_failed_event(10),
+            started_event(11, ItemKind::ToolCall, "Read b.txt"),
+            asked(12, "Read b.txt", Some(ItemId(11))),
+            item_failed_event(12),
+            item_failed_event(11),
+            started_event(13, ItemKind::AssistantText, "Done"),
+            appended_event(13, " with **notes**.\n\n![The page](pa"),
+            appended_event(13, "ge.png)\n\n- ![Before](before.png)"),
+            appended_event(13, "\n- ![After](after.png)"),
             input(13, "exit 0"),
-            ThreadEvent::ItemCompleted { item: item(13), at: None },
-            ThreadEvent::Questioned { item: item(21), questions: vec![features(), library()], at: None },
-            ThreadEvent::Replied { item: item(21), reply: Reply::Chose(vec![0, 2]), at: None },
-            ThreadEvent::Replied { item: item(21), reply: Reply::Wrote(text("No")), at: None },
-            ThreadEvent::Questioned { item: item(22), questions: vec![library()], at: None },
-            ThreadEvent::ItemStarted {
-                item: item(14),
-                kind: ItemKind::ToolCall,
-                text: text("Bash sleep 60"),
-                at: None,
-            },
-            asked(15, "Run sleep 60", Some(item(14))),
+            item_completed_event(13),
+            ThreadEvent::Questioned { item: ItemId(21), questions: vec![features(), library()], at: None },
+            ThreadEvent::Replied { item: ItemId(21), reply: Reply::Chose(vec![0, 2]), at: None },
+            ThreadEvent::Replied { item: ItemId(21), reply: Reply::Wrote("No".to_owned()), at: None },
+            ThreadEvent::Questioned { item: ItemId(22), questions: vec![library()], at: None },
+            started_event(14, ItemKind::ToolCall, "Bash sleep 60"),
+            asked(15, "Run sleep 60", Some(ItemId(14))),
             asked(16, "Write c.txt", None),
             input(16, "file_path: c.txt"),
-            ThreadEvent::Questioned { item: item(23), questions: vec![features()], at: None },
-            ThreadEvent::ItemFailed { item: item(22), at: None },
-            ThreadEvent::ItemFailed { item: item(15), at: None },
-            ThreadEvent::ItemFailed { item: item(16), at: None },
-            ThreadEvent::ItemFailed { item: item(23), at: None },
-            ThreadEvent::ItemFailed { item: item(14), at: None },
-            ThreadEvent::ItemStarted {
-                item: item(17),
-                kind: ItemKind::Interruption,
-                text: text("You interrupted."),
-                at: None,
-            },
-            ThreadEvent::ItemCompleted { item: item(17), at: None },
-            ThreadEvent::TurnCompleted { at: None },
-            ThreadEvent::TurnStarted { message: item(3), at: None },
-            ThreadEvent::ItemStarted {
-                item: item(18),
-                kind: ItemKind::Failure,
-                text: text("It \x1b[31mbroke\x1b[0m"),
-                at: None,
-            },
-            ThreadEvent::ItemCompleted { item: item(18), at: None },
-            ThreadEvent::TurnCompleted { at: None },
-            ThreadEvent::Woke { item: item(19), text: text("A background task finished."), at: None },
-            ThreadEvent::ItemStarted {
-                item: item(20),
-                kind: ItemKind::AssistantText,
-                text: text("It passed."),
-                at: None,
-            },
-            ThreadEvent::ItemCompleted { item: item(20), at: None },
-            ThreadEvent::TurnCompleted { at: None },
+            ThreadEvent::Questioned { item: ItemId(23), questions: vec![features()], at: None },
+            item_failed_event(22),
+            item_failed_event(15),
+            item_failed_event(16),
+            item_failed_event(23),
+            item_failed_event(14),
+            started_event(17, ItemKind::Interruption, "You interrupted."),
+            item_completed_event(17),
+            turn_completed_event(),
+            turn_started_event(3),
+            started_event(18, ItemKind::Failure, "It \x1b[31mbroke\x1b[0m"),
+            item_completed_event(18),
+            turn_completed_event(),
+            ThreadEvent::Woke { item: ItemId(19), text: "A background task finished.".to_owned(), at: None },
+            started_event(20, ItemKind::AssistantText, "It passed."),
+            item_completed_event(20),
+            turn_completed_event(),
         ];
         let mut thread = earlier();
         let (watching, _) = showing(80, 120, thread.clone());
 
         for event in events {
             thread.apply(&event);
-            watching.proxy().send(event_of(THREAD, event.clone())).unwrap();
+            send(&watching, event_of(THREAD, event.clone()));
             let (late, _) = showing(80, 120, thread.clone());
 
             for screen in [&watching, &late] {
@@ -4900,33 +4756,35 @@ mod tests {
     #[test]
     fn text_from_a_tool_shows_without_the_terminals_codes_wherever_it_shows() {
         let (app, _) = screen_of_height(30);
-        for message in [
-            waiting(2, "List"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "Bash \x1b[1mls\x1b[0m"),
-            asks(4, "Run \x1b]0;title\x07ls", Some(ItemId(3))),
-            attached(4, inline("command: \x1b[32mls\x1b[0m")),
-            asks(5, "Fetch \x1b[4mexample.com\x1b[0m", None),
-            attached(5, inline("url: \x1b[4mexample.com\x1b[0m")),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "List"),
+                turn_started(2),
+                started(3, ItemKind::ToolCall, "Bash \x1b[1mls\x1b[0m"),
+                asks(4, "Run \x1b]0;title\x07ls", Some(ItemId(3))),
+                attached(4, inline("command: \x1b[32mls\x1b[0m")),
+                asks(5, "Fetch \x1b[4mexample.com\x1b[0m", None),
+                attached(5, inline("url: \x1b[4mexample.com\x1b[0m")),
+            ],
+        );
         let asking = settled(&app);
-        for message in [
-            event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None }),
-            event(ThreadEvent::Answered { item: ItemId(5), answer: Answer::Allow, at: None }),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            started(6, ItemKind::Failure, "\x1b[31mexit 1\x1b[0m"),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-        let answered = settled(&app);
+        send_all(
+            &app,
+            [
+                answered(4, Answer::Allow),
+                answered(5, Answer::Allow),
+                item_completed(3),
+                started(6, ItemKind::Failure, "\x1b[31mexit 1\x1b[0m"),
+            ],
+        );
+        let done = settled(&app);
 
         let order = ["? Run ls · asking", "? Fetch example.com · waits its turn", "  command: ls"];
         assert!(in_order(&asking, &order), "{asking}");
         let order = ["✓ Bash ls", "Allowed: Fetch example.com", "  url: example.com", "Turn failed: exit 1"];
-        assert!(in_order(&answered, &order), "{answered}");
-        for frame in [asking, answered] {
+        assert!(in_order(&done, &order), "{done}");
+        for frame in [asking, done] {
             assert!(!frame.contains('\x1b') && !frame.contains("[0m") && !frame.contains("]0;"), "{frame:?}");
         }
     }
@@ -4934,17 +4792,18 @@ mod tests {
     #[test]
     fn an_interrupted_turn_says_the_user_interrupted_it_and_what_it_cut_off_shows_as_cut_off() {
         let (app, _) = screen();
-        for message in [
-            waiting(2, "Sleep a minute"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "Bash sleep 60"),
-            event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
-            started(4, ItemKind::Interruption, "You interrupted this turn."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Sleep a minute"),
+                turn_started(2),
+                started(3, ItemKind::ToolCall, "Bash sleep 60"),
+                item_failed(3),
+                started(4, ItemKind::Interruption, "You interrupted this turn."),
+                item_completed(4),
+                turn_completed(),
+            ],
+        );
 
         let frame = app.render().text();
 
@@ -4956,22 +4815,18 @@ mod tests {
     #[test]
     fn a_run_shows_the_call_still_running_while_it_is_last_and_once_something_else_ends_it() {
         let (app, _) = screen_of_height(30);
-        for message in [
-            waiting(2, "Tidy the notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::Thinking, "The notes may be stale."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            started(4, ItemKind::ToolCall, "Bash rustfmt"),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Tidy the notes"),
+                turn_started(2),
+                started(3, ItemKind::Thinking, "The notes may be stale."),
+                item_completed(3),
+                started(4, ItemKind::ToolCall, "Bash rustfmt"),
+            ],
+        );
         let last = settled(&app);
-        for message in [
-            started(5, ItemKind::Notice, "The agent runs in another mode."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(5), at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [started(5, ItemKind::Notice, "The agent runs in another mode."), item_completed(5)]);
         let ended = settled(&app);
 
         assert!(last.contains("rustfmt"), "the call running is not shown:\n{last}");
@@ -4981,22 +4836,21 @@ mod tests {
     #[test]
     fn a_failed_turn_says_why_and_the_next_message_still_goes_to_the_daemon() {
         let (app, sent) = screen();
-        let proxy = app.proxy();
-        for message in [
-            waiting(2, "Ping"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::AssistantText, "Po"),
-            event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
-            started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-        ] {
-            proxy.send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Ping"),
+                turn_started(2),
+                started(3, ItemKind::AssistantText, "Po"),
+                item_failed(3),
+                started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),
+                item_completed(4),
+                turn_completed(),
+            ],
+        );
 
         let frame = app.render().text();
-        app.type_text("Ping again");
-        app.press("enter");
+        type_enter(&app, "Ping again");
 
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
@@ -5006,40 +4860,26 @@ mod tests {
     #[test]
     fn a_folded_turn_keeps_its_last_reply_a_task_still_running_and_the_work_of_a_turn_that_failed_in_sight() {
         let (app, _) = screen_of_height(40);
-        let task = Task {
-            id: 1,
-            child: ThreadId(7),
-            machine: None,
-            title: "Review the diff".to_owned(),
-            agent: "test".to_owned(),
-            selection: None,
-            request: None,
-            after: Some(ItemId(3)),
-            ended: None,
-            delivered: None,
-            native: None,
-            progress: None,
-            started: None,
-        };
-        for message in [
-            waiting(2, "Get it reviewed"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "Bash git diff"),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            event(ThreadEvent::TaskStarted { task: Box::new(task) }),
-            started(4, ItemKind::AssistantText, "A reviewer has it."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-            waiting(5, "Build it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(5), at: None }),
-            started(6, ItemKind::ToolCall, "Bash cargo build"),
-            event(ThreadEvent::ItemFailed { item: ItemId(6), at: None }),
-            started(7, ItemKind::Failure, "The agent's program stopped."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(7), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Get it reviewed"),
+                turn_started(2),
+                started(3, ItemKind::ToolCall, "Bash git diff"),
+                item_completed(3),
+                event(ThreadEvent::TaskStarted { task: Box::new(task(1, 7, "Review the diff", Some(ItemId(3)))) }),
+                started(4, ItemKind::AssistantText, "A reviewer has it."),
+                item_completed(4),
+                turn_completed(),
+                waiting(5, "Build it"),
+                turn_started(5),
+                started(6, ItemKind::ToolCall, "Bash cargo build"),
+                item_failed(6),
+                started(7, ItemKind::Failure, "The agent's program stopped."),
+                item_completed(7),
+                turn_completed(),
+            ],
+        );
 
         let frame = settled(&app);
 
@@ -5057,37 +4897,34 @@ mod tests {
         let output: Vec<String> = (1..=6).map(|n| format!("line {n}")).collect();
         let kept = stored("text/plain", 12_000, Some("first\nsecond"));
         let Attachment::Stored { sha256, .. } = kept else { unreachable!("stored") };
-        for message in [
-            waiting(4, "Test it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),
-            started(2, ItemKind::ToolCall, "Bash cargo test"),
-            given(2, command),
-            attached(2, inline(&output.join("\n"))),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
-            given(3, read_input),
-            attached(3, kept),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            started(5, ItemKind::AssistantText, "Tested."),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(4, "Test it"),
+                turn_started(4),
+                started(2, ItemKind::ToolCall, "Bash cargo test"),
+                given(2, command),
+                attached(2, inline(&output.join("\n"))),
+                item_completed(2),
+                started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
+                given(3, read_input),
+                attached(3, kept),
+                item_completed(3),
+                started(5, ItemKind::AssistantText, "Tested."),
+            ],
+        );
         app.render();
 
-        for key in ["alt+v", "enter", "down", "enter"] {
-            app.press(key);
-        }
+        press(&app, &["alt+v", "enter", "down", "enter"]);
         let opened = app.render().text();
-        app.press("down");
-        app.press("enter");
+        press(&app, &["down", "enter"]);
         let asked = sent.borrow().last().cloned();
         let reading = app.render().text();
         let whole: String = (1..=10).map(|n| format!("row {n}\n")).collect();
         let request = request_of(|asked| matches!(asked, ClientMessage::Content(request::Content { .. })));
-        app.proxy().send(lithium_testing::reply(request, Ok(Bytes(whole.into_bytes())))).unwrap();
+        send(&app, lithium_testing::reply(request, Ok(Bytes(whole.into_bytes()))));
         let read = app.render().text();
-        app.press("enter");
-        app.press("escape");
+        press(&app, &["enter", "escape"]);
         let closed = app.render().text();
 
         let shown = ["✓ Bash cargo test", "  cargo test", "    --locked", "  line 5", "  line 6", "✓ Read"];
@@ -5108,12 +4945,7 @@ mod tests {
         let reply = "Totals:\n| crate | lines |\n|---|---|\n| tui | 9 |\n```sh\ncargo build\ncargo test\n```\n\n\
                      ![The page](page.png)\n\n1. In a list, ![a step](step.png):\n\n   ```\n   nested\n   ```\n\n\
                      > Then:\n\n```rust\nfn main() {}\n```\n\nDone.";
-        for message in [
-            started(6, ItemKind::AssistantText, reply),
-            event(ThreadEvent::ItemCompleted { item: ItemId(6), at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [started(6, ItemKind::AssistantText, reply), item_completed(6)]);
         app.render();
         let marked_rows = || {
             let (frame, highlight) = (app.render(), app.app().theme().highlight_bg);
@@ -5123,15 +4955,10 @@ mod tests {
 
         app.press("alt+v");
         let last = marked_rows();
-        app.press("enter");
         // Past the reply's two pictures, which come between its code blocks.
-        for _ in 0..3 {
-            app.press("up");
-        }
+        press(&app, &["enter", "up", "up", "up"]);
         let first = marked_rows();
-        app.press("enter");
-        app.press("up");
-        app.press("enter");
+        press(&app, &["enter", "up", "enter"]);
 
         assert_eq!(last, ["fn main() {}"]);
         assert_eq!(first, ["cargo build", "cargo test"]);
@@ -5141,18 +4968,12 @@ mod tests {
     #[test]
     fn enter_while_choosing_takes_what_is_marked_and_sends_nothing_the_box_holds() {
         let (app, sent) = screen_of_height(40);
-        for message in [
-            started(6, ItemKind::AssistantText, "```sh\ncargo test\n```"),
-            event(ThreadEvent::ItemCompleted { item: ItemId(6), at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [started(6, ItemKind::AssistantText, "```sh\ncargo test\n```"), item_completed(6)]);
         app.render();
         app.type_text("/side not yet");
         sent.borrow_mut().clear();
 
-        app.press("alt+v");
-        app.press("enter");
+        press(&app, &["alt+v", "enter"]);
 
         assert_eq!(copied(), ["cargo test"]);
         assert!(sent.borrow().is_empty(), "sent: {:?}", sent.borrow());
@@ -5171,14 +4992,15 @@ mod tests {
             (24, "foo\n\nbar", "? foo bar · asking"),
         ] {
             let (app, _) = showing(width, 30, earlier());
-            for message in [
-                waiting(2, "Run it"),
-                event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-                started(3, ItemKind::ToolCall, "Bash ls"),
-                asks(4, text, Some(ItemId(3))),
-            ] {
-                app.proxy().send(message).unwrap();
-            }
+            send_all(
+                &app,
+                [
+                    waiting(2, "Run it"),
+                    turn_started(2),
+                    started(3, ItemKind::ToolCall, "Bash ls"),
+                    asks(4, text, Some(ItemId(3))),
+                ],
+            );
 
             let frame = settled(&app);
 
@@ -5189,14 +5011,7 @@ mod tests {
             }
         }
         let (app, _) = showing(40, 30, earlier());
-        for message in [
-            waiting(2, "Run it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            asks(4, "Run it", None),
-            asks(5, "\x07", None),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(&app, [waiting(2, "Run it"), turn_started(2), asks(4, "Run it", None), asks(5, "\x07", None)]);
         let frame = settled(&app);
         assert!(frame.lines().map(str::trim).any(|line| line == "┃ ? waits its turn"), "{frame}");
     }
@@ -5209,28 +5024,28 @@ mod tests {
     #[test]
     fn each_way_to_show_tool_calls_leaves_out_what_it_says_and_no_more() {
         let (app, _) = screen_of_height(30);
-        for message in [
-            waiting(2, "Ship it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::ToolCall, "Bash cargo test"),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            started(4, ItemKind::AssistantText, "Tests pass."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
-            started(5, ItemKind::ToolCall, "Bash git push"),
-            event(ThreadEvent::ItemFailed { item: ItemId(5), at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
+        send_all(
+            &app,
+            [
+                waiting(2, "Ship it"),
+                turn_started(2),
+                started(3, ItemKind::ToolCall, "Bash cargo test"),
+                item_completed(3),
+                started(4, ItemKind::AssistantText, "Tests pass."),
+                item_completed(4),
+                started(5, ItemKind::ToolCall, "Bash git push"),
+                item_failed(5),
+            ],
+        );
         let choose = |mode: &str| {
             in_settings(&app, &["General", mode]);
-            app.press("escape");
-            app.press("escape");
+            press(&app, &["escape", "escape"]);
             settled(&app)
         };
         let successful = choose("Hide successful");
         let all = choose("Hide all");
         let zen = choose("Zen");
-        app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
+        send(&app, turn_completed());
         let ended = settled(&app);
 
         assert!(!successful.contains("cargo test"), "a call that succeeded still shows:\n{successful}");
