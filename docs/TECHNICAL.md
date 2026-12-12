@@ -243,7 +243,7 @@ To change keys, write rules in `keybindings.json` in the state directory. The fi
 The daemon is meant to run from login on, whether or not an interface is open.
 
 ```sh
-lithiumd service install
+lithiumd service install [--kind (controller | worker | both)]
 lithiumd service restart
 lithiumd service uninstall
 ```
@@ -251,7 +251,8 @@ lithiumd service uninstall
 `install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
 
 - **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
-- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. The exception is `LITHIUM_LISTEN` left unset on a machine that has the `tailscale` command, where `install` gives the service `LITHIUM_LISTEN=tailscale` and says so.
+- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. With `LITHIUM_LISTEN` unset and the `tailscale` command installed, the service uses `LITHIUM_LISTEN=tailscale-after-kind`. It starts locally and listens on Tailscale once you choose `worker` or `both`. Giving an explicit address opts into listening immediately unless this machine is a controller.
+- **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
 - **The log.** On Linux it goes to the journal, read with `journalctl --user -u lithiumd.service`. On macOS it goes to `~/Library/Logs/lithiumd.log`.
@@ -263,10 +264,10 @@ lithiumd service uninstall
 Paired machines are one group. Every member shows and runs the threads of every other member beside its own, and every member holds the same list of who is in the group. A machine added or removed on any member is added or removed for all of them.
 
 ```
-lithium pair --allow <name>
-lithium pair <name> <ip:port> <code>
-lithium pair <name> <pairing link>
-lithium pair --tailscale [<device> [<name>] [--port <port>]]
+lithium pair --allow <name> [--kind <kind>]
+lithium pair <name> <ip:port> <code> [--kind <kind>]
+lithium pair <name> <pairing link> [--kind <kind>]
+lithium pair --tailscale [<device> [<name>] [--port <port>] [--kind <kind>]]
 lithium pair --list
 lithium pair --forget <name>
 lithium pair (--switch-off | --switch-on) <name>
@@ -278,6 +279,8 @@ lithium pair --reachable-by (code | tailscale)
 
 Settings' Environments, which Alt+, opens, does all of this from the interface.
 
+On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. A controller must initiate pairing, so make a code on the other machine. Making a code here offers `worker` and `both`.
+
 Any two machines pair with a code. On one, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
 - `--list` shows each member, its kind, where the group dials it, and whether a link stands with it now.
@@ -288,7 +291,7 @@ Any two machines pair with a code. On one, `lithium pair --allow <name>` prints 
 
 Each machine of the group has a kind, which says what it is for:
 
-- `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it. Every machine is `both` until it is set otherwise.
+- `both`. The machine is sat at and also takes work: the other members link to it and run threads on it, and their agents work on it.
 - `controller`. The machine is sat at and sends work, and takes none. Its daemon listens nowhere, so no machine can pair with it or link to it, and it reaches the others by dialing them. No agent may be delegated to it. In its interface a new thread starts on another machine of the group unless this one is picked, and with no other machine linked it starts here as on any machine.
 - `worker`. The machine takes work and sends none. Its daemon listens as that of a `both` machine does. The agents of every other member may work on it from the moment it is one, and its own agents work on no other machine: they are offered none, and are refused one they name. A task it delegated before it became a worker is followed to its end. It keeps no projects. Its daemon lists every folder it keeps as a checkout: a place the work of a project runs, with no name, defaults, or setup command of its own, and a request to set one is refused. A project is shown once, by the machine that keeps it, with the worker's folder of the same repository named beside it under Settings > Projects, where the checkout can be removed. What a folder held as a project stays in the worker's `projects.json`, unshown, and is the project's again once the machine is set to another kind. No thread is started on a worker directly: an interface opens on another machine where one is linked, the Choose machine key leaves the worker out, a new thread asked for in a checkout starts on the machine that keeps its project, and one asked for in a checkout whose project no linked machine keeps is refused. A thread already there is opened and continued as any other, by `lithium --on <machine> --thread <id>` too. A thread delegated to it shows under the thread that delegated it.
 

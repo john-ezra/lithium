@@ -40,7 +40,7 @@ The script puts `lithium` and `lithiumd` in `~/.local/bin`, and says so where th
 lithiumd service install
 ```
 
-Where Tailscale is installed, the service listens at this machine's Tailscale address, so any device signed in to Tailscale as you and running Lithium can pair with it without a code, and then run agents here as you. To keep every other machine out, run `lithium pair --kind controller`, which makes this a machine you sit at and send work from; [What a machine is for](docs/TECHNICAL.md#what-a-machine-is-for) and [How a machine can be reached](docs/TECHNICAL.md#how-a-machine-can-be-reached) have the rest.
+A fresh service runs locally until you choose a kind when pairing or give it a listening address. To choose at installation, run `lithiumd service install --kind worker`, `--kind controller` or `--kind both`. A controller never listens. A worker or a machine that does both listens on Tailscale by default where installed, so your other devices signed in as you can pair without a code and run agents here. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
 
 To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
 

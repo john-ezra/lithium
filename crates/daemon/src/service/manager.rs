@@ -13,7 +13,7 @@ pub(super) enum Manager {
 }
 
 const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, and \
-                          LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale where that was not \
+                          LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale-after-kind where that was not \
                           set and Tailscale is installed: to change them, run it again with every one the service \
                           should have. The daemon takes PATH from your login shell.";
 

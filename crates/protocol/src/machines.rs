@@ -142,6 +142,8 @@ pub enum MachinesAnswer {
     /// Of this machine. `by` is `None` where it was never set and the daemon was started with no place to listen: it
     /// then listens nowhere, though it is no controller. For a controller it is what holds once it is one no longer.
     Reachability {
+        #[serde(default)]
+        needs_kind: bool,
         kind: MachineKind,
         by: Option<ReachableBy>,
         listening: Vec<SocketAddr>,
@@ -176,6 +178,18 @@ pub enum MachineKind {
     /// What a machine is until it is set otherwise.
     #[default]
     Both,
+}
+
+impl std::str::FromStr for MachineKind {
+    type Err = &'static str;
+    fn from_str(word: &str) -> Result<Self, Self::Err> {
+        match word {
+            "controller" => Ok(Self::Controller),
+            "worker" => Ok(Self::Worker),
+            "both" => Ok(Self::Both),
+            _ => Err("--kind takes controller, worker, or both"),
+        }
+    }
 }
 
 impl MachineKind {

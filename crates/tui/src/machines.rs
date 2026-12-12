@@ -12,10 +12,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SYNOPSIS: &str = "       \
-lithium pair --allow <name>
-       lithium pair <name> <ip:port> <code>
-       lithium pair <name> <pairing link>
-       lithium pair --tailscale [<device> [<name>] [--port <port>]]
+lithium pair --allow <name> [--kind <kind>]
+       lithium pair <name> <ip:port> <code> [--kind <kind>]
+       lithium pair <name> <pairing link> [--kind <kind>]
+       lithium pair --tailscale [<device> [<name>] [--port <port>] [--kind <kind>]]
        lithium pair --list
        lithium pair --forget <name>
        lithium pair (--switch-off | --switch-on) <name>
@@ -27,6 +27,8 @@ lithium pair --allow <name>
 pub const ABOUT: &str = "\
 Paired machines are one group: each member links to each other member, and what one member adds or removes, every
 member learns from it, as their daemons tell one another, at once and as each starts.
+When pairing, --kind sets this machine before it pairs. The first pairing asks if no kind was chosen. A controller
+initiates pairing, so make the code on the other machine.
 lithium pair --allow prints a code with which one other machine pairs with this one, good once and for five minutes;
 it joins this machine's group, and this machine knows it as <name> from then on. It prints a pairing link beside it
 for each address the daemon listens at, which holds the address and the code. On the other machine, lithium pair
@@ -38,9 +40,8 @@ machine's, or with --of, that member's, which its daemon is asked to set: contro
 sends work, so that its daemon listens nowhere, every link another machine holds to it ends, no agent may be delegated
 to it, and a new thread starts on another machine unless this one is picked; worker, for a machine that takes work and
 sends none, so that the agents of every other machine of the group may work on it, its own agents work on no other
-machine, a new thread starts on it only where it is picked, and it is left out where the machines a thread could run on
-are listed; or both, which every machine is until set otherwise, so that it sends and takes work, and listens again as
-it did. A controller, which nothing can dial, is changed only on itself. The kinds alone decide where agents may work:
+machine, and new conversations start elsewhere; or both, for a machine that sends and takes work. A controller,
+which nothing can dial, is changed only on itself. The kinds alone decide where agents may work:
 those of every machine but a worker may work on every other machine but a controller.
 --reachable-by sets how another machine pairs with this one, kept from then on over what the daemon was started with:
 code, so that it pairs only with a code; or tailscale, so that your devices on Tailscale pair with it with no code
@@ -145,6 +146,10 @@ pub enum PairCommand {
 }
 
 impl PairCommand {
+    fn pairs(&self) -> bool {
+        matches!(self, Self::Pair { .. } | Self::PairTailnet { .. } | Self::Allow(_))
+    }
+
     async fn ask(self, link: &mut Link) -> Response {
         match self {
             Self::Allow(name) => link.make_pairing_code(name).await,
@@ -201,10 +206,10 @@ pub fn kind_set(machine: Option<&str>, asked: MachineKind, kind: MachineKind) ->
         }
         (true, MachineKind::Worker, _) => Ok(format!(
             "{name} is a worker now: the agents of every other machine of its group may work on it, its own agents \
-             work on no other machine, and a new thread starts on it only where it is picked."
+             work on no other machine, and new conversations start elsewhere."
         )),
         (true, MachineKind::Both, _) => {
-            Ok(format!("{name} is both now: it sends and takes work, and listens as it did."))
+            Ok(format!("{name} is both now: it sends and takes work, and listens where configured."))
         }
     }
 }
@@ -256,21 +261,33 @@ pub fn clock(at: u64) -> String {
     at.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
-pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<PairCommand, String> {
+pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(PairCommand, Option<MachineKind>), String> {
     let args = args
         .into_iter()
         .map(|arg| arg.into_string().map_err(|_| "an argument is not UTF-8".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
+    let (args, kind) = match &args[..] {
+        [args @ .., "--kind", kind] if !args.is_empty() => (args, Some(kind.parse()?)),
+        _ => (&args[..], None),
+    };
+    let command = parse(args)?;
+    if kind.is_some() && !command.pairs() {
+        return Err("Only a pairing takes a local --kind".to_owned());
+    }
+    Ok((command, kind))
+}
+
+fn parse(args: &[&str]) -> Result<PairCommand, String> {
+    match *args {
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
         ["--list"] => Ok(PairCommand::List),
         ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
         ["--reachable-by", by] => Ok(PairCommand::SetReachability(reachable_by(by)?)),
         ["--kind"] => Ok(PairCommand::Kinds),
-        ["--kind", kind] => Ok(PairCommand::SetKind { machine: None, kind: kind_named(kind)? }),
+        ["--kind", kind] => Ok(PairCommand::SetKind { machine: None, kind: kind.parse()? }),
         ["--kind", kind, "--of", name] => {
-            Ok(PairCommand::SetKind { machine: Some(name.to_owned()), kind: kind_named(kind)? })
+            Ok(PairCommand::SetKind { machine: Some(name.to_owned()), kind: kind.parse()? })
         }
         ["--switch-off", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: false }),
         ["--switch-on", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: true }),
@@ -311,15 +328,6 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
                          a controller, which lithium pair --kind controller makes it"
             .to_owned()),
         _ => Err("lithium pair --reachable-by takes code or tailscale".to_owned()),
-    }
-}
-
-fn kind_named(word: &str) -> Result<MachineKind, String> {
-    match word {
-        "controller" => Ok(MachineKind::Controller),
-        "worker" => Ok(MachineKind::Worker),
-        "both" => Ok(MachineKind::Both),
-        _ => Err("lithium pair --kind takes controller, worker, or both".to_owned()),
     }
 }
 
@@ -373,8 +381,52 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
     Ok(PairCommand::PairTailnet { device: device.to_owned(), name, port })
 }
 
-pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
+fn prompt_kind(allow: bool) -> Result<MachineKind, String> {
+    use std::io::IsTerminal;
+    let choices = if allow { "worker or both" } else { "controller, worker or both" };
+    if !std::io::stdin().is_terminal() {
+        return Err(format!("choose this machine's kind with --kind followed by {choices}"));
+    }
+    eprintln!("How will you use this machine?");
+    if !allow {
+        eprintln!("  controller   Send work only, never listen");
+    }
+    eprintln!("  worker       Receive delegated work only");
+    eprintln!("  both         Send and receive work");
+    eprint!("This machine ({choices}): ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|error| error.to_string())?;
+    Ok(line.trim().parse()?)
+}
+
+async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>, allow: bool) -> Result<(), String> {
+    let MachinesResponse::Reachability { needs_kind, kind, .. } = answered(link.read_reachability().await)? else {
+        return Err(NOT_ASKED.to_owned());
+    };
+    let chosen = match requested {
+        Some(kind) => kind,
+        None if needs_kind => prompt_kind(allow)?,
+        None => kind,
+    };
+    if allow && chosen == MachineKind::Controller {
+        return Err(
+            "a controller cannot accept a pairing. Make a code on the other machine and enter it here".to_owned()
+        );
+    }
+    if needs_kind || chosen != kind {
+        let MachinesResponse::Kind { machine: None, kind: now } = answered(link.set_kind(None, chosen).await)? else {
+            return Err(NOT_ASKED.to_owned());
+        };
+        eprintln!("{}", kind_set(None, chosen, now)?);
+    }
+    Ok(())
+}
+
+pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
+    if command.pairs() {
+        prepare_pairing(&mut link, kind, matches!(command, PairCommand::Allow(_))).await?;
+    }
     let answer = answered(command.clone().ask(&mut link).await)?;
     match (command, answer) {
         (PairCommand::Allow(name), MachinesResponse::Code { id, code, seconds, listening }) => {
@@ -408,13 +460,13 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
             Ok(switched(&name, on, told, not_told))
         }
         (PairCommand::PairTailnet { .. }, MachinesResponse::Paired { name, address }) => Ok(paired(&name, address)),
-        (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening }) => {
+        (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
             Ok(reachability(kind, by, &listening))
         }
         (PairCommand::SetKind { machine: None, kind: asked }, MachinesResponse::Kind { machine: None, kind }) => {
             let set = kind_set(None, asked, kind)?;
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening } if kind != MachineKind::Controller => {
+                MachinesResponse::Reachability { kind, by, listening, .. } if kind != MachineKind::Controller => {
                     Ok(format!("{set}\n{}", reachability(kind, by, &listening)))
                 }
                 _ => Ok(set),
@@ -427,6 +479,9 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
         }
         (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
             match answered(link.read_reachability().await)? {
+                MachinesResponse::Reachability { needs_kind: true, .. } => {
+                    Ok("This machine is local only. Choose its kind when pairing.".to_owned())
+                }
                 MachinesResponse::Reachability { kind, .. } => Ok(kinds_listed(kind, &members)),
                 _ => Err(NOT_ASKED.to_owned()),
             }
@@ -434,7 +489,10 @@ pub async fn run(command: PairCommand, path: &Path) -> Result<String, String> {
         (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
         (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening } => {
+                MachinesResponse::Reachability { needs_kind: true, .. } => {
+                    Ok("This machine is local only. Choose its kind when pairing.".to_owned())
+                }
+                MachinesResponse::Reachability { kind, by, listening, .. } => {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
                     let unused = unused(&codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
                     let reached = reachability(kind, by, &listening);

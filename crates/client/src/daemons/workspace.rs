@@ -130,9 +130,9 @@ impl Daemons {
                 self.machines_listed = Some(MachinesListed { members, dialed_at, codes });
                 self.group_told.0.bump();
             }
-            GroupUpdate::Reachability { kind, by, listening } => {
+            GroupUpdate::Reachability { needs_kind, kind, by, listening } => {
                 self.machines.here_is(kind);
-                self.reachability = Some(Reachability { kind, by, listening });
+                self.reachability = Some(Reachability { needs_kind, kind, by, listening });
                 self.group_told.1.bump();
             }
         }

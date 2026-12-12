@@ -23,13 +23,14 @@ pub const COMMAND: &str = "service";
 pub const LOGIN: &str = "--login";
 
 const USAGE: &str = "\
-usage: lithiumd service install
+usage: lithiumd service install [--kind (controller | worker | both)]
        lithiumd service restart
        lithiumd service uninstall
 
 install writes the service that runs this lithiumd from login on, with each of LITHIUM_LISTEN, LITHIUM_HOME, and
-LITHIUM_SOCKET that is set where it runs, and LITHIUM_LISTEN=tailscale where that is not set and Tailscale is installed,
-and starts it, or starts it again where it runs; restart starts it again, as after an upgrade; uninstall stops it and
+LITHIUM_SOCKET that is set where it runs, and starts locally until you choose a kind. --kind saves this machine's kind before it starts. A worker or a
+machine that is both listens on Tailscale where installed unless LITHIUM_LISTEN says otherwise.
+Installing again restarts the service; restart starts it again, as after an upgrade; uninstall stops it and
 removes it. The service is named lithiumd, or as LITHIUM_SERVICE says.";
 
 const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"];
@@ -37,12 +38,16 @@ const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"]
 /// Given named from the root: the service runs in the user's home, not where `install` ran.
 const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
 
-pub fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
-    let (word, more) = (args.next(), args.next());
-    let done = match (word.as_ref().and_then(|word| word.to_str()), more) {
-        (Some("install"), None) => service().and_then(|service| service.install()),
-        (Some("restart"), None) => service().and_then(|service| service.restart()),
-        (Some("uninstall"), None) => service().and_then(|service| service.uninstall()),
+pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let args: Vec<_> = args.collect();
+    let words: Vec<_> = args.iter().map(|word| word.to_str().unwrap_or_default()).collect();
+    let done = match words[..] {
+        ["install"] => service().and_then(|service| service.install(None)),
+        ["install", "--kind", kind] => {
+            kind.parse::<MachineKind>().map_err(str::to_owned).and_then(|kind| service()?.install(Some(kind)))
+        }
+        ["restart"] => service().and_then(|service| service.restart()),
+        ["uninstall"] => service().and_then(|service| service.uninstall()),
         _ => Err(USAGE.to_owned()),
     };
     match done {
@@ -84,7 +89,7 @@ fn service() -> Result<Service, String> {
 }
 
 impl Service {
-    fn install(&self) -> Result<String, String> {
+    fn install(&self, kind: Option<MachineKind>) -> Result<String, String> {
         let program = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;
@@ -92,10 +97,13 @@ impl Service {
         // Set and empty, it says to listen nowhere.
         let on_tailnet = std::env::var_os("LITHIUM_LISTEN").is_none() && crate::tailscale::installed();
         if on_tailnet {
-            settings.insert(0, ("LITHIUM_LISTEN", crate::machines::TAILSCALE.to_owned()));
+            settings.insert(0, ("LITHIUM_LISTEN", crate::machines::AFTER_KIND.to_owned()));
         }
         let written = self.manager.written(&self.home, &self.name, &program, &settings)?;
         self.manager.linger()?;
+        if let Some(kind) = kind {
+            crate::machines::install_kind(kind)?;
+        }
         write(&self.file, &written).map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
         self.manager.start(&self.name, &self.file)?;
         Ok(format!(
@@ -170,12 +178,12 @@ fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Ow
 
 fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
     let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
-    let defaulted =
-        "LITHIUM_LISTEN=tailscale is given it since Tailscale is installed here and LITHIUM_LISTEN is not set";
+    let defaulted = "Tailscale is installed here and LITHIUM_LISTEN is not set";
     let own = match stored {
         Err(why) => {
             return format!("It cannot read this machine's kind, so it listens nowhere, as a controller does: {why}");
         }
+        Ok(None) if on_tailnet || !named => return "This machine is local only. Choose its kind when pairing or with lithium pair --kind controller, worker or both.".to_owned(),
         Ok(own) => own.unwrap_or_default(),
     };
     if own.kind == MachineKind::Controller {
