@@ -1,6 +1,6 @@
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
 use super::threads::{Start, StartKind, Starting, ThreadFeed};
-use super::{Connection, Replying};
+use super::{Cancel, Connection, Replying};
 use crate::daemon::no_such_thread;
 use crate::github::Target;
 use crate::pull_requests;
@@ -12,6 +12,8 @@ use lithium_protocol::{
 };
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
@@ -337,10 +339,16 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Search(asked) => {
                 let reply = asked.replier(request);
-                let found = crate::search::search(daemon.threads(), daemon.projects().listed(|| ()).0, asked.query);
+                let stop = Arc::new(AtomicBool::new(false));
+                // The earlier one, if still unanswered, stops and is answered as overtaken as its handle goes.
+                self.searching = Some(Cancel(Arc::clone(&stop)));
+                let found =
+                    crate::search::search(daemon.threads(), daemon.projects().listed(|| ()).0, asked.query, stop);
                 Replying::read(reply, async move {
-                    let found = found.await;
-                    Ok(Found { threads: found.threads, messages: found.messages })
+                    match found.await {
+                        Some(found) => Ok(Found { threads: found.threads, messages: found.messages }),
+                        None => Err(Failure::overtaken("a newer search was asked for")),
+                    }
                 })
             }
             ClientMessage::PullRequest(asked) => {

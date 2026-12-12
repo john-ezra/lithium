@@ -957,7 +957,7 @@ impl Daemon {
     }
 
     pub(crate) fn read_heads(&self) {
-        self.lock().values().for_each(|served| served.head.read_for_list());
+        crate::head::refresh_all(&self.threads, self.git.clone());
     }
 
     pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<RemovableWorktree>> + Send + 'static {

@@ -138,6 +138,8 @@ pub enum SearchChoice {
 }
 
 struct SearchResults {
+    /// Folded as [`fold_search_query`] folds it, so results for an unrelated query drop out while the new one runs.
+    query: String,
     threads: Vec<FoundThread>,
     messages: Vec<FoundMessage>,
 }
@@ -194,7 +196,7 @@ pub struct Search {
     keys: Text,
     pub named: KeysLine,
     listed: Option<Vec<Section>>,
-    asked: Option<Ticket>,
+    asked: Option<(Ticket, String)>,
     answer: Option<SearchResults>,
     /// Counts each change of what is typed, so that only the last one sends once typing pauses.
     typed: u64,
@@ -278,10 +280,31 @@ impl Search {
         self.input.on_change(move |cx, _| typed(cx));
     }
 
-    pub fn typed(&mut self) -> u64 {
+    pub fn typed(&mut self, cx: &mut dyn Context) -> u64 {
         self.said = None;
         self.typed += 1;
+        if let Some((asked, _)) = self.asked.take() {
+            cx.stop_hearing(asked);
+        }
+        let current = self.current_query();
+        let related = |kept: &str| current.starts_with(kept) || kept.starts_with(&current);
+        // Matches T3 Code's `visibleThreadSearch`: keep prior results while refining or widening their query so rows
+        // do not blink out on every keystroke, and drop them once the query is empty or unrelated.
+        if self.listed.is_some()
+            || current.is_empty()
+            || self.answer.as_ref().is_some_and(|answer| !related(&answer.query))
+        {
+            self.answer = None;
+        }
         self.typed
+    }
+
+    fn current_query(&self) -> String {
+        let typed = self.input.value();
+        match typed.strip_prefix(ACTIONS_ONLY) {
+            Some(_) => String::new(),
+            None => fold_search_query(&typed),
+        }
     }
 
     /// Asks the page's daemon what matches, once the typing has paused.
@@ -289,16 +312,22 @@ impl Search {
         if typed != self.typed {
             return;
         }
+        if let Some((replaced, _)) = self.asked.take() {
+            cx.stop_hearing(replaced);
+        }
         let query = self.input.value();
         if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) || self.listed.is_some() {
-            self.asked = None;
             self.answer = None;
             return;
         }
+        let folded = fold_search_query(&query);
         let on = cx.model().on();
-        self.asked = cx.model().up(on).then(|| cx.daemons().search(on, query).ok()).flatten();
-        match self.asked {
-            Some(ticket) => cx.hear(ticket),
+        let ticket = cx.model().up(on).then(|| cx.daemons().search(on, query).ok()).flatten();
+        match ticket {
+            Some(ticket) => {
+                self.asked = Some((ticket, folded));
+                cx.hear(ticket);
+            }
             None => self.said = Some("Not searched, as the daemon cannot be reached.".to_owned()),
         }
     }
@@ -527,7 +556,8 @@ impl Search {
             }
         }
         let actions_only = self.input.value().starts_with(ACTIONS_ONLY);
-        if lines.is_empty() && (self.answer.is_some() || actions_only || self.listed.is_some()) {
+        let answered = self.answer.as_ref().is_some_and(|answer| answer.query == self.current_query());
+        if lines.is_empty() && (answered || actions_only || self.listed.is_some()) {
             let said = match (&self.listed, actions_only) {
                 (Some(_), _) => "No keys match your search.",
                 (None, true) => "No matching actions.",
@@ -705,13 +735,15 @@ fn close(cx: &mut dyn DialogSurroundings) -> DialogOutcome {
 /// It owns no command, and hears what it searched for.
 impl Feature for Search {
     fn heard(&mut self, _: &App, ticket: Ticket, _: Machine, answer: Answer, _: &mut dyn Context) {
-        if self.asked != Some(ticket) {
+        let Some((asked, query)) = self.asked.as_ref() else { return };
+        if *asked != ticket {
             return;
         }
+        let query = query.clone();
         match answer {
             Answer::Response(Response::Search(SearchResponse::Found { threads, messages })) => {
                 self.asked = None;
-                self.answer = Some(SearchResults { threads, messages });
+                self.answer = Some(SearchResults { query, threads, messages });
             }
             Answer::Dropped => {
                 self.asked = None;
@@ -739,6 +771,12 @@ impl Dialog for Search {
     fn hide(&mut self) {
         self.view.visible(false);
         self.keys_from = None;
+    }
+
+    fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        if let Some((asked, _)) = self.asked.take() {
+            around.stop_hearing(asked);
+        }
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {

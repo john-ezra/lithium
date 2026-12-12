@@ -479,13 +479,13 @@ pub fn build(
     screen.borrow().dialogs.borrow().search.on_typed(after_pause(
         &screen,
         search::PAUSE,
-        |screen| screen.dialogs.borrow_mut().search.typed(),
+        Screen::search_typed,
         Screen::search_due,
     ));
     screen.borrow().page.find.on_typed(after_pause(
         &screen,
         find::PAUSE,
-        |screen| screen.page.find.changed(),
+        |screen, _| screen.page.find.changed(),
         Screen::find_due,
     ));
     let dialogs = screen.borrow().dialogs.clone();
@@ -525,14 +525,14 @@ fn redrawn(screen: &Rc<RefCell<Screen>>, typed: impl Fn(&mut Dialogs) + 'static)
 fn after_pause(
     screen: &Rc<RefCell<Screen>>,
     pause: Duration,
-    typed: impl Fn(&mut Screen) -> u64 + 'static,
+    typed: impl Fn(&mut Screen, &App) -> u64 + 'static,
     due: fn(&mut Screen, &App, u64),
 ) -> impl FnMut(&mut Cx<'_>) + 'static {
     let screen: Weak<RefCell<Screen>> = Rc::downgrade(screen);
     move |cx| {
         let Some(held) = screen.upgrade() else { return };
         let Ok(mut held) = held.try_borrow_mut() else { return };
-        let change = typed(&mut held);
+        let change = typed(&mut held, cx.app());
         let screen = screen.clone();
         cx.app().set_timeout(pause, move |cx| {
             if let Some(screen) = screen.upgrade() {
@@ -4463,6 +4463,15 @@ impl Screen {
         }
     }
 
+    fn search_typed(&mut self, app: &App) -> u64 {
+        let mut typed = 0;
+        self.lend(app, DialogKind::Search, |dialogs, around| typed = dialogs.search.typed(around));
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
+            self.marks.over(app);
+        }
+        typed
+    }
+
     fn search_due(&mut self, app: &App, typed: u64) {
         self.lend(app, DialogKind::Search, |dialogs, around| dialogs.search.due(typed, around));
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
@@ -6755,6 +6764,56 @@ mod tests {
             Some(&ClientMessage::Open(request::Open { thread: ThreadId(3) }))
         );
         assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
+    }
+
+    #[test]
+    fn palette_drops_answers_to_earlier_text_and_clears_unrelated_results_as_soon_as_the_box_changes() {
+        use lithium_protocol::{FoundMessage, MarkedSpan};
+        let (app, _) = listing(100, 24, threads());
+        let message = |thread, snippet: &str, find: &str| FoundMessage {
+            thread: ThreadId(thread),
+            item: ItemId(1),
+            user: false,
+            snippet: snippet.to_owned(),
+            marks: vec![MarkedSpan { start: 0, end: find.len() as u32 }],
+            find: find.to_owned(),
+        };
+
+        app.press("alt+k");
+        app.type_text("the");
+        app.advance(search::PAUSE);
+        let [first] = searched()[..] else { panic!("first search was not sent") };
+        app.type_text(" notes");
+        // Reply for "the" arrives before the pause for "the notes" expires.
+        app.proxy()
+            .send(lithium_testing::reply(
+                first,
+                Ok(Found { threads: Vec::new(), messages: vec![message(2, "the old result", "the")] }),
+            ))
+            .unwrap();
+        let during_pause = settled(&app);
+
+        app.advance(search::PAUSE);
+        let last = *searched().last().unwrap();
+        assert_ne!(last, first);
+        app.proxy()
+            .send(lithium_testing::reply(
+                last,
+                Ok(Found { threads: Vec::new(), messages: vec![message(3, "the notes match", "notes")] }),
+            ))
+            .unwrap();
+        let matched = settled(&app);
+
+        // Replace with an unrelated query and check before the next search is even sent.
+        for _ in 0.."the notes".len() {
+            app.press("backspace");
+        }
+        app.type_text("deploy");
+        let replaced = settled(&app);
+
+        assert!(!during_pause.contains("the old result"), "reply for superseded text was drawn:\n{during_pause}");
+        assert!(matched.contains("the notes match"), "{matched}");
+        assert!(!replaced.contains("the notes match"), "unrelated prior results stayed drawn:\n{replaced}");
     }
 
     #[test]

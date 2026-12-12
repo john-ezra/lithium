@@ -42,38 +42,47 @@ pub(crate) async fn share(table: &ThreadTable, git: &Git, folder: &Path, top: &P
     }
 }
 
-enum Read {
-    One,
-    List,
+/// Reads each distinct folder once and tells every thread in it, rather than running `git` once per thread.
+pub(crate) fn refresh_all(threads: &ThreadTable, git: Git) {
+    let mut by_folder: HashMap<PathBuf, Vec<Weak<Thread>>> = HashMap::new();
+    for served in threads.lock().expect("the thread table is consistent").values() {
+        by_folder.entry(PathBuf::from(served.thread.folder())).or_default().push(Arc::downgrade(&served.thread));
+    }
+    for (folder, threads) in by_folder {
+        let git = git.clone();
+        tokio::spawn(async move {
+            let head = git.head(&folder).await;
+            for thread in threads {
+                if let Some(thread) = thread.upgrade() {
+                    thread.set_head(head.clone());
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
-pub(crate) struct Heads(mpsc::UnboundedSender<Read>);
+pub(crate) struct Heads(mpsc::UnboundedSender<()>);
 
 impl Heads {
     /// Runs until the thread or this is gone. Must be called inside a Tokio runtime.
     pub(crate) fn follow(thread: &Arc<Thread>, git: Git, threads: Weak<ThreadTable>) -> Self {
-        Self::follow_with(thread, move |thread, read| {
-            let git = git.clone();
-            let table = match read {
-                Read::One => threads.upgrade(),
-                // Every other thread already has its own read queued.
-                Read::List => None,
-            };
+        Self::follow_with(thread, move |thread| {
+            let (git, table) = (git.clone(), threads.upgrade());
             async move { refresh(&thread, &git, table.as_deref()).await }
         })
     }
 
     fn follow_with<F: Future<Output = ()> + Send + 'static>(
         thread: &Arc<Thread>,
-        head: impl Fn(Arc<Thread>, Read) -> F + Send + 'static,
+        head: impl Fn(Arc<Thread>) -> F + Send + 'static,
     ) -> Self {
         let (asking, asked) = mpsc::unbounded_channel();
         let ended = asking.clone();
         thread.watch(move |event| {
             if let ThreadEvent::TurnCompleted { .. } = event {
                 // The reader ends only with the thread.
-                let _ = ended.send(Read::One);
+                let _ = ended.send(());
             }
         });
         tokio::spawn(read(Arc::downgrade(thread), asked, head));
@@ -83,28 +92,20 @@ impl Heads {
     /// The thread is told once Git has said, and only if Git says otherwise than before.
     pub(crate) fn read(&self) {
         // The reader ends only with the thread, after which no one can ask.
-        let _ = self.0.send(Read::One);
-    }
-
-    pub(crate) fn read_for_list(&self) {
-        let _ = self.0.send(Read::List);
+        let _ = self.0.send(());
     }
 }
 
 async fn read<F: Future<Output = ()>>(
     thread: Weak<Thread>,
-    mut asked: mpsc::UnboundedReceiver<Read>,
-    head: impl Fn(Arc<Thread>, Read) -> F,
+    mut asked: mpsc::UnboundedReceiver<()>,
+    head: impl Fn(Arc<Thread>) -> F,
 ) {
-    while let Some(mut read) = asked.recv().await {
+    while asked.recv().await.is_some() {
         // One read answers every ask, and every turn's end, that came before it begins.
-        while let Ok(also) = asked.try_recv() {
-            if matches!(also, Read::One) {
-                read = Read::One;
-            }
-        }
+        while asked.try_recv().is_ok() {}
         let Some(thread) = thread.upgrade() else { return };
         // Boxed, since a task is as large as its largest wait, and every thread has this one from the daemon's start.
-        Box::pin(head(thread, read)).await;
+        Box::pin(head(thread)).await;
     }
 }
