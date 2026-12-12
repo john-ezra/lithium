@@ -17,12 +17,6 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum WriterChoice {
-    Back,
-    Chose(Writer),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
     Agent(String),
@@ -122,30 +116,6 @@ impl WriterPage {
     fn list(&self, agent: &str) -> Option<ModelList> {
         let listed = self.models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
         listed.then(|| self.models.list(self.on, agent)).flatten()
-    }
-
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<WriterChoice> {
-        if key.matches("escape") {
-            return Some(WriterChoice::Back);
-        }
-        let choices = self.choices();
-        let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref()).unwrap_or(0);
-        let by: isize = match () {
-            () if key.matches("up") => -1,
-            () if key.matches("down") => 1,
-            () if key.matches("enter") => {
-                let taken = self.cursor.as_ref().and_then(|choice| self.taking(choice))?;
-                self.writer = Some(taken.clone());
-                self.draw(app);
-                return Some(WriterChoice::Chose(taken));
-            }
-            () => return None,
-        };
-        if !choices.is_empty() {
-            self.cursor = Some(choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone());
-        }
-        self.draw(app);
-        None
     }
 
     fn taking(&self, choice: &Choice) -> Option<Writer> {
@@ -264,17 +234,34 @@ impl Dialog for WriterPage {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let (agent, on) = (self.agent(), self.on);
-        match WriterPage::key(self, app, key) {
-            Some(WriterChoice::Chose(writer)) if around.up(on) => {
-                if agent.as_ref() != Some(&writer.agent) {
-                    let _ = around.daemons().refresh_models(on, writer.agent.clone());
-                }
-                let _ = around.daemons().set_writer(on, writer);
-            }
-            Some(WriterChoice::Chose(_)) | None => {}
-            Some(WriterChoice::Back) => return DialogOutcome::Settings(None),
+        if key.matches("escape") {
+            return DialogOutcome::Settings(None);
         }
+        let choices = self.choices();
+        let at = choices.iter().position(|choice| Some(choice) == self.cursor.as_ref()).unwrap_or(0);
+        let by: isize = match () {
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
+            () if key.matches("enter") => {
+                if let Some(writer) = self.cursor.as_ref().and_then(|choice| self.taking(choice)) {
+                    let (previous, on) = (self.agent(), self.on);
+                    self.writer = Some(writer.clone());
+                    self.draw(app);
+                    if around.up(on) {
+                        if previous.as_ref() != Some(&writer.agent) {
+                            let _ = around.daemons().refresh_models(on, writer.agent.clone());
+                        }
+                        let _ = around.daemons().set_writer(on, writer);
+                    }
+                }
+                return DialogOutcome::Took;
+            }
+            () => return DialogOutcome::Took,
+        };
+        if !choices.is_empty() {
+            self.cursor = Some(choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone());
+        }
+        self.draw(app);
         DialogOutcome::Took
     }
 

@@ -16,16 +16,10 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
-use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use opentui::input::{KeyCode, KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AccountsChoice {
-    Change(AccountChange),
-    Back,
-}
 
 /// Each holds its account's id, so that the cursor stays on its account as the daemon lists them again.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,69 +199,36 @@ impl Accounts {
         self.notice.set_text(format!("Cannot change it: {}", shown_reason(app, reason))).visible(true);
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<AccountsChoice> {
-        if key.kind == KeyEventKind::Release {
-            return None;
+    fn send_change(&mut self, app: &App, change: AccountChange, around: &mut dyn DialogSurroundings) {
+        let on = self.on;
+        match around.up(on).then(|| around.daemons().change_account(on, change).ok()).flatten() {
+            Some(ticket) => {
+                around.hear(ticket);
+                self.changing.push(ticket);
+            }
+            None => {
+                self.tell(app, DROPPED);
+                Accounts::draw(self, app);
+            }
         }
-        self.notice.visible(false);
-        if self.asking.is_some() {
-            let chosen = self.typed(key);
-            self.draw(app);
-            return chosen;
-        }
-        let rows = self.cursor_rows();
-        let at = rows.iter().position(|row| Some(row) == self.cursor.as_ref()).unwrap_or(0);
-        let (Some(account), Some(cursor)) = (self.account_on_cursor(), self.cursor.clone()) else {
-            return (key.matches("escape") || back).then_some(AccountsChoice::Back);
-        };
-        let id = account.id.clone();
-        match cursor {
-            _ if key.matches("escape") || back => return Some(AccountsChoice::Back),
-            _ if key.matches("up") => self.cursor = Some(rows[at.saturating_sub(1)].clone()),
-            _ if key.matches("down") => self.cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
-            Row::Account(_) if key.matches("a") => self.ask(AccountPrompt::NewName(account.provider.clone()), ""),
-            Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
-            Row::Account(_) if key.matches("d") && !account.is_first() => {
-                let provider = provider_name(&account.provider).to_owned();
-                self.ask(AccountPrompt::Remove(account.name.clone(), provider), "");
-            }
-            Row::Account(_) if key.matches("v") => self.ask(AccountPrompt::VariableName(id), ""),
-            Row::Variable(_, variable) if key.matches("enter") => {
-                self.ask(AccountPrompt::VariableValue(id, account.variables[variable].clone()), "");
-            }
-            Row::Variable(_, variable) if key.matches("d") => {
-                let name = account.variables[variable].clone();
-                return Some(AccountsChoice::Change(AccountChange::UnsetVariable { account: id, name }));
-            }
-            Row::Arguments(_) if key.matches("enter") => {
-                self.ask(AccountPrompt::Arguments(id), account.arguments.as_deref().unwrap_or_default());
-            }
-            Row::SignIn(_) if key.matches("enter") && account.sign_in == Some(SignIn::ApiKey) => {
-                return Some(AccountsChoice::Change(AccountChange::SignInWithLogin { account: id }));
-            }
-            Row::SignIn(_) if key.matches("enter") || key.matches("k") => self.ask(AccountPrompt::Key(id), ""),
-            _ => {}
-        }
-        self.draw(app);
-        None
     }
 
     /// A removal is confirmed by ctrl+y alone, which is never text.
-    fn typed(&mut self, key: &KeyEvent) -> Option<AccountsChoice> {
+    fn typed(&mut self, key: &KeyEvent) -> Option<AccountChange> {
         let (asking, typed) = self.asking.as_mut()?;
         if let AccountPrompt::Remove(..) = asking {
             let account = self.account_on_cursor()?.id;
             self.asking = None;
-            return key.matches("ctrl+y").then_some(AccountsChoice::Change(AccountChange::Remove { account }));
+            return key.matches("ctrl+y").then_some(AccountChange::Remove { account });
+        }
+        if dialog::edit_line(typed, key) {
+            return None;
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
-            KeyCode::Backspace => drop(typed.pop()),
-            _ if key.matches("ctrl+u") => typed.clear(),
-            KeyCode::Char(char) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => typed.push(char),
             KeyCode::Enter => {
                 let (asking, typed) = self.asking.take()?;
-                let change = match asking {
+                return Some(match asking {
                     AccountPrompt::NewName(provider) => AccountChange::Add { provider, name: typed },
                     AccountPrompt::Rename(account) => AccountChange::Rename { account, name: typed },
                     AccountPrompt::VariableName(account) => {
@@ -281,8 +242,7 @@ impl Accounts {
                     AccountPrompt::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
                     AccountPrompt::Key(account) => AccountChange::SignInWithApiKey { account, key: typed },
                     AccountPrompt::Remove(..) => unreachable!("a removal is confirmed before"),
-                };
-                return Some(AccountsChoice::Change(change));
+                });
             }
             _ => {}
         }
@@ -478,24 +438,55 @@ impl Dialog for Accounts {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Accounts::key(self, app, key, back) {
-            Some(AccountsChoice::Change(change)) => {
-                let on = self.on;
-                match around.up(on).then(|| around.daemons().change_account(on, change).ok()).flatten() {
-                    Some(ticket) => {
-                        around.hear(ticket);
-                        self.changing.push(ticket);
-                    }
-                    None => {
-                        self.tell(app, DROPPED);
-                        Accounts::draw(self, app);
-                    }
-                }
-                DialogOutcome::Took
-            }
-            Some(AccountsChoice::Back) => DialogOutcome::Settings(None),
-            None => DialogOutcome::Took,
+        if key.kind == KeyEventKind::Release {
+            return DialogOutcome::Took;
         }
+        self.notice.visible(false);
+        if self.asking.is_some() {
+            let change = self.typed(key);
+            self.draw(app);
+            if let Some(change) = change {
+                self.send_change(app, change, around);
+            }
+            return DialogOutcome::Took;
+        }
+        let rows = self.cursor_rows();
+        let at = rows.iter().position(|row| Some(row) == self.cursor.as_ref()).unwrap_or(0);
+        let (Some(account), Some(cursor)) = (self.account_on_cursor(), self.cursor.clone()) else {
+            return if key.matches("escape") || back { DialogOutcome::Settings(None) } else { DialogOutcome::Took };
+        };
+        let id = account.id.clone();
+        match cursor {
+            _ if key.matches("escape") || back => return DialogOutcome::Settings(None),
+            _ if key.matches("up") => self.cursor = Some(rows[at.saturating_sub(1)].clone()),
+            _ if key.matches("down") => self.cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
+            Row::Account(_) if key.matches("a") => self.ask(AccountPrompt::NewName(account.provider.clone()), ""),
+            Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
+            Row::Account(_) if key.matches("d") && !account.is_first() => {
+                let provider = provider_name(&account.provider).to_owned();
+                self.ask(AccountPrompt::Remove(account.name.clone(), provider), "");
+            }
+            Row::Account(_) if key.matches("v") => self.ask(AccountPrompt::VariableName(id), ""),
+            Row::Variable(_, variable) if key.matches("enter") => {
+                self.ask(AccountPrompt::VariableValue(id, account.variables[variable].clone()), "");
+            }
+            Row::Variable(_, variable) if key.matches("d") => {
+                let name = account.variables[variable].clone();
+                self.send_change(app, AccountChange::UnsetVariable { account: id, name }, around);
+                return DialogOutcome::Took;
+            }
+            Row::Arguments(_) if key.matches("enter") => {
+                self.ask(AccountPrompt::Arguments(id), account.arguments.as_deref().unwrap_or_default());
+            }
+            Row::SignIn(_) if key.matches("enter") && account.sign_in == Some(SignIn::ApiKey) => {
+                self.send_change(app, AccountChange::SignInWithLogin { account: id }, around);
+                return DialogOutcome::Took;
+            }
+            Row::SignIn(_) if key.matches("enter") || key.matches("k") => self.ask(AccountPrompt::Key(id), ""),
+            _ => {}
+        }
+        self.draw(app);
+        DialogOutcome::Took
     }
 
     /// Does nothing while the view asks for something, which enter would answer.

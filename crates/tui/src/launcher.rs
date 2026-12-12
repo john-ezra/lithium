@@ -38,12 +38,6 @@ impl Aside {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LauncherChoice {
-    Chose(Companion),
-    Back,
-}
-
 pub struct Launcher {
     pub view: View,
     bar: View,
@@ -92,17 +86,24 @@ impl Launcher {
         self.offered = offers.into_iter().map(|offer| (offer.companion, offer.aside)).collect();
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Option<LauncherChoice> {
+    fn open_or_move(&mut self, key: &KeyEvent, around: &mut PaneSurroundings) {
         if key.matches("escape") {
-            return Some(LauncherChoice::Back);
+            around.close();
+            return;
         }
-        if key.matches("enter") {
-            return self.offered.get(self.mark).map(|(chosen, _)| LauncherChoice::Chose(*chosen));
-        }
-        let lettered =
-            self.offered.iter().find(|(_, aside)| matches!(aside, Aside::Letter(letter) if key.matches(*letter)));
-        if let Some((companion, _)) = lettered {
-            return Some(LauncherChoice::Chose(*companion));
+        let chosen = if key.matches("enter") {
+            self.offered.get(self.mark).map(|(chosen, _)| *chosen)
+        } else {
+            self.offered
+                .iter()
+                .find(|(_, aside)| matches!(aside, Aside::Letter(letter) if key.matches(*letter)))
+                .map(|(companion, _)| *companion)
+        };
+        if let Some(chosen) = chosen {
+            if chosen != Companion::Launcher {
+                around.queue(Ask::OpenPane(chosen));
+            }
+            return;
         }
         let count = self.offered.len().max(1);
         if key.matches("down") || key.matches("tab") {
@@ -110,12 +111,6 @@ impl Launcher {
         } else if key.matches("up") || key.matches("shift+tab") {
             self.mark = (self.mark + count - 1) % count;
         }
-        None
-    }
-
-    pub fn point(&mut self, row: RowClick) -> Option<PointerAction> {
-        self.mark = self.window.pointed(row)?;
-        Some(PointerAction::enter())
     }
 }
 
@@ -137,18 +132,13 @@ impl CompanionPane for Launcher {
     }
 
     fn key(&mut self, _app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
-        match Launcher::key(self, key) {
-            Some(LauncherChoice::Back) => around.close(),
-            Some(LauncherChoice::Chose(chosen)) if chosen != Companion::Launcher => {
-                around.queue(Ask::OpenPane(chosen));
-            }
-            _ => {}
-        }
+        self.open_or_move(key, around);
         Keyed::of(!key.matches("ctrl+c"))
     }
 
     fn point(&mut self, _app: &App, row: RowClick, _around: &mut PaneSurroundings) -> Option<PointerAction> {
-        Launcher::point(self, row)
+        self.mark = self.window.pointed(row)?;
+        Some(PointerAction::enter())
     }
 
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {

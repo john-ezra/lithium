@@ -1,155 +1,50 @@
 //! Where T3 Code offers "Fork from this response" on each reply, the keyboard chooses the reply here.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::dialog;
+use crate::dialog::ItemPicker;
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Context, Feature, Model};
-use crate::fit::{cut_end, one_line, shown_reason, wrapped};
+use crate::fit::shown_reason;
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::KeysLine;
-use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{Action, ItemId, Thread, ThreadId};
+use lithium_client::data::{Action, ThreadId};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::response::Response;
-use lithium_client::response::ThreadResponse;
-use opentui::input::{KeyEvent, KeyEventKind};
-use opentui::native::WrapMode;
+use lithium_client::response::{Response, ThreadResponse};
+use opentui::input::KeyEvent;
 use opentui::prelude::*;
-use opentui::style::Span;
 
 const TITLE: &str = "Fork from a reply";
 const SAID: &str = "Start a new thread that carries on the conversation through this reply's turn. This thread stays \
                     as it is.";
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ForkChoice {
-    Fork { thread: ThreadId, reply: ItemId },
-    Back,
-}
+const KEYS: &[Hint] =
+    &[Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")];
 
 pub struct Fork {
-    pub view: View,
-    title: Text,
-    said: Text,
-    rows: View,
-    keys: Text,
-    pub named: KeysLine,
-    thread: Option<ThreadId>,
-    replies: Vec<(ItemId, String)>,
-    cursor: usize,
-    window: Window<usize>,
-    room: Room,
+    picker: ItemPicker,
     /// Each fork asked for, with the thread it was asked from.
     asked: Vec<(Ticket, ThreadId)>,
 }
 
 impl Fork {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, TITLE).wrap(WrapMode::None);
-        let said = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
-        let rows = View::new(app).column().overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
-        let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = dialog::content(app, &title, None, &View::new(app).column().child(&said).child(&rows), &keys);
-        named.clicked_in(&keys);
-        let window = Window::over(clicks, &view);
-        Self {
-            view,
-            title,
-            said,
-            rows,
-            keys,
-            named,
-            thread: None,
-            replies: Vec::new(),
-            cursor: 0,
-            window,
-            room: room.clone(),
-            asked: Vec::new(),
-        }
+        Self { picker: ItemPicker::new(app, TITLE, room, named, clicks), asked: Vec::new() }
     }
 
-    pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
-        if !thread.allows(Action::Fork) {
-            return Vec::new();
-        }
-        thread.fork_replies().map(|item| (item.id, item.text.clone())).collect()
-    }
-
-    pub fn show(&mut self, app: &App, thread: &Thread) {
-        self.thread = Some(thread.id);
-        self.replies = Self::replies(thread);
-        self.cursor = self.replies.len().saturating_sub(1);
-        self.view.visible(true);
-        self.draw(app);
-    }
-
-    /// A key held down, where the terminal says so, is pressed once.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<ForkChoice> {
-        let last = self.replies.len().saturating_sub(1);
-        let moved = match () {
-            () if key.matches("escape") || back => return Some(ForkChoice::Back),
-            () if key.matches("up") => self.cursor.saturating_sub(1),
-            () if key.matches("down") => (self.cursor + 1).min(last),
-            () if key.kind == KeyEventKind::Repeat => return None,
-            () if key.matches("enter") => {
-                let (thread, (reply, _)) = (self.thread?, self.replies.get(self.cursor)?);
-                return Some(ForkChoice::Fork { thread, reply: *reply });
-            }
-            () => return None,
-        };
-        if moved != self.cursor {
-            self.cursor = moved;
-            self.draw(app);
-        }
-        None
-    }
-
-    pub fn draw(&mut self, app: &App) {
-        let theme = app.theme();
-        dialog::apply_theme(app, &self.title, None, &self.keys);
-        self.said.fg(theme.muted);
-        let (width, height) = self.room.size();
-        let inside = usize::from(width).saturating_sub(2);
-        let said = wrapped(app, SAID, inside);
-        self.keys.set_text(self.keys_line(app));
-        let keys = crate::keys_line::lines(app, &Self::keys_named(), usize::from(width), usize::MAX).len();
-        let room = usize::from(height).saturating_sub(2 + keys + said.len());
-        let shown = self.window.show_with(self.replies.len(), room, self.cursor);
-        self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
-        self.rows.clear();
-        for (at, (_, text)) in self.replies.iter().enumerate().skip(shown.start).take(shown.len()) {
-            let chosen = at == self.cursor;
-            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            self.window.row(&view, at);
-            if chosen {
-                view.bg(theme.highlight_bg);
-            }
-            let line = format!("{}{}", if chosen { "› " } else { "  " }, one_line(app, text));
-            view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
-            self.rows.add(&view);
-        }
-    }
-
-    fn keys_named() -> Vec<Hint> {
-        [Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")]
-            .into()
-    }
-
-    fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
-        self.named.asked(app, &Self::keys_named(), usize::from(self.room.width()))
+    fn draw_picker(&mut self, app: &App) {
+        self.picker.draw(app, SAID, KEYS, |picker, _, _| picker.keys_line(app, KEYS));
     }
 }
 
 impl Dialog for Fork {
     fn view(&self) -> &View {
-        &self.view
+        &self.picker.view
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in Fork from a reply", self.named.all())
+        ("Here, in Fork from a reply", self.picker.named.all())
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -162,35 +57,51 @@ impl Dialog for Fork {
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         if let Some(thread) = around.thread() {
-            self.show(app, &thread);
+            let replies = if thread.allows(Action::Fork) {
+                thread.fork_replies().map(|item| (item.id, item.text.clone())).collect()
+            } else {
+                Vec::new()
+            };
+            self.picker.show(thread.id, replies);
+            self.draw_picker(app);
         }
     }
 
-    /// The fork shows once the daemon answers, if the thread it was forked from still shows.
+    /// The fork shows once the daemon answers, if the thread it was forked from still shows. A key held down, where
+    /// the terminal says so, is pressed once.
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Fork::key(self, app, key, back) {
-            Some(ForkChoice::Fork { thread, reply }) => {
-                let at = ThreadAt::new(around.on(), thread);
-                if around.reachable()
-                    && let Ok(ticket) = around.daemons().fork_thread(at, reply)
-                {
-                    around.hear(ticket);
-                    self.asked.push((ticket, thread));
-                }
-                DialogOutcome::Close
-            }
-            Some(ForkChoice::Back) => DialogOutcome::Close,
-            None => DialogOutcome::Took,
+        if key.matches("escape") || back {
+            return DialogOutcome::Close;
         }
+        if let Some(changed) = self.picker.move_cursor(key) {
+            if changed {
+                self.draw_picker(app);
+            }
+            return DialogOutcome::Took;
+        }
+        if !ItemPicker::is_repeat(key)
+            && key.matches("enter")
+            && let Some(thread) = self.picker.thread
+            && let Some(&(reply, _)) = self.picker.items.get(self.picker.cursor)
+        {
+            let at = ThreadAt::new(around.on(), thread);
+            if around.reachable()
+                && let Ok(ticket) = around.daemons().fork_thread(at, reply)
+            {
+                around.hear(ticket);
+                self.asked.push((ticket, thread));
+            }
+            return DialogOutcome::Close;
+        }
+        DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        self.cursor = self.window.pointed(row)?;
-        Some(PointerAction::Marked)
+        self.picker.point(row)
     }
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
-        Fork::draw(self, app);
+        self.draw_picker(app);
     }
 }
 
@@ -228,7 +139,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, ForkedFrom, Item, ItemKind};
+    use lithium_protocol::{ClientMessage, ForkedFrom, Item, ItemId, ItemKind, Thread};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();

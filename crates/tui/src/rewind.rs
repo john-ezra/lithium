@@ -2,23 +2,18 @@
 //! [`ARM_AFTER`], and only while the keys line has room to name them.
 
 use crate::click::{Clicks, PointerAction, RowClick};
-use crate::conversation::ARM_AFTER;
-use crate::dialog;
+use crate::dialog::{self, ItemPicker};
 use crate::dialogs::{Dialog, DialogKind, DialogOutcome, DialogSurroundings};
 use crate::feature::{Context, Feature, Model};
-use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::keys_line::{self, KeysLine};
-use crate::window::Window;
-use lithium_client::data::{Action, ItemId, Thread, ThreadId};
+use lithium_client::data::{Action, ItemId};
 use lithium_client::machine::ThreadAt;
-use opentui::input::{KeyEvent, KeyEventKind};
-use opentui::native::WrapMode;
+use opentui::input::KeyEvent;
 use opentui::prelude::*;
-use opentui::style::Span;
 use std::cell::Cell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// T3 Code's question, but for the files a message attached, which do not return with its prompt here.
 const TITLE: &str = "Edit from here?";
@@ -29,167 +24,63 @@ const SAID: &str = "Rewind chat to before this message. Your prompt returns to t
 const KEEP: Hint = Hint::own("ctrl+y", "revert and keep changes");
 const REVERT: Hint = Hint::own("ctrl+w", "revert files too");
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum RewindChoice {
-    Rewind { thread: ThreadId, message: ItemId, files: bool, prompt: String },
-    Back,
-}
-
 pub struct Rewind {
-    pub view: View,
-    title: Text,
-    said: Text,
-    rows: View,
-    keys: Text,
-    pub named: KeysLine,
-    thread: Option<ThreadId>,
-    messages: Vec<(ItemId, String)>,
-    cursor: usize,
-    window: Window<usize>,
+    picker: ItemPicker,
     worktree: bool,
     /// A new one for each showing: of another message, or at another size.
     armed: Rc<Cell<bool>>,
     showing: Option<(ItemId, (u16, u16))>,
-    room: Room,
 }
 
 impl Rewind {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, TITLE).wrap(WrapMode::None);
-        let said = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
-        let rows = View::new(app).column().overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
-        let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = dialog::content(app, &title, None, &View::new(app).column().child(&said).child(&rows), &keys);
-        named.clicked_in(&keys);
-        let window = Window::over(clicks, &view);
-        let armed = Rc::default();
-        let messages = Vec::new();
         Self {
-            view,
-            title,
-            said,
-            rows,
-            keys,
-            named,
-            thread: None,
-            messages,
-            cursor: 0,
-            window,
+            picker: ItemPicker::new(app, TITLE, room, named, clicks),
             worktree: false,
-            armed,
+            armed: Rc::default(),
             showing: None,
-            room: room.clone(),
         }
     }
 
-    pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
-        let rewound_to = thread.rewind_points();
-        rewound_to.map(|item| (item.id, lithium_client::comments::typed(&item.text))).collect()
-    }
-
-    pub fn show(&mut self, app: &App, thread: &Thread) {
-        self.thread = Some(thread.id);
-        self.messages = Self::messages(thread);
-        self.cursor = self.messages.len().saturating_sub(1);
-        self.worktree = thread.worktree;
-        self.view.visible(true);
-        self.draw(app);
-    }
-
-    /// A key held down, where the terminal says so, is pressed once.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<RewindChoice> {
-        let last = self.messages.len().saturating_sub(1);
-        let moved = match () {
-            () if key.matches("escape") || back => return Some(RewindChoice::Back),
-            () if key.matches("up") => self.cursor.saturating_sub(1),
-            () if key.matches("down") => (self.cursor + 1).min(last),
-            () if key.kind == KeyEventKind::Repeat => return None,
-            () if key.matches("ctrl+y") || key.matches("ctrl+w") => {
-                let files = key.matches("ctrl+w");
-                if !keys_line::plain(&self.keys_line(app)).contains(&(if files { REVERT } else { KEEP }).to_string()) {
-                    return None;
-                }
-                let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
-                return Some(RewindChoice::Rewind { thread, message, files, prompt });
-            }
-            () => return None,
-        };
-        if moved != self.cursor {
-            self.cursor = moved;
-            self.draw(app);
-        }
-        None
-    }
-
-    /// While the terminal is too short to draw the chosen message, or the wheel has moved it out of view, the keys do
-    /// not act.
-    pub fn draw(&mut self, app: &App) {
-        let theme = app.theme();
-        dialog::apply_theme(app, &self.title, None, &self.keys);
-        self.said.fg(theme.muted);
-        let (width, height) = self.room.size();
-        let inside = usize::from(width).saturating_sub(2);
-        let said = wrapped(app, SAID, inside);
-        // The keys take the rows they would once they act, so that the messages do not move when they do.
-        let keys = keys_line::lines(app, &self.keys_named(true), usize::from(width), usize::MAX).len();
-        let room = usize::from(height).saturating_sub(2 + keys + said.len());
-        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
-        let message = self.messages.get(self.cursor).filter(|_| shown.contains(&self.cursor));
-        let showing = message.map(|(message, _)| (*message, (width, height)));
-        if showing != self.showing {
-            self.showing = showing;
-            match showing {
-                Some(_) => self.arm(app),
-                None => self.armed = Rc::default(),
-            }
-        }
-        self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
-        self.keys.set_text(self.keys_line(app));
-        self.rows.clear();
-        for (at, (_, text)) in self.messages.iter().enumerate().skip(shown.start).take(shown.len()) {
-            let chosen = at == self.cursor;
-            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            self.window.row(&view, at);
-            if chosen {
-                view.bg(theme.highlight_bg);
-            }
-            let line = format!("{}{}", if chosen { "› " } else { "  " }, one_line(app, text));
-            view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
-            self.rows.add(&view);
-        }
-    }
-
-    fn keys_named(&self, acting: bool) -> Vec<Hint> {
-        let rewinding = [Some(KEEP), self.worktree.then_some(REVERT)];
-        let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
+    fn keys_named(worktree: bool, acting: bool) -> Vec<Hint> {
+        let rewinding = [Some(KEEP), worktree.then_some(REVERT)].into_iter().flatten().filter(|_| acting);
         let after = [Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")];
         [Hint::own("↑↓", "message")].into_iter().chain(rewinding).chain(after).collect()
     }
 
-    fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
-        self.named.asked(app, &self.keys_named(self.armed.get()), usize::from(self.room.width()))
-    }
-
-    fn arm(&mut self, app: &App) {
-        self.armed = Rc::default();
-        let (armed, keys, named) = (Rc::downgrade(&self.armed), self.keys.clone(), self.keys_named(true));
-        let (room, line) = (self.room.clone(), self.named.clone());
-        app.set_timeout(ARM_AFTER, move |cx| {
-            if let Some(armed) = Weak::upgrade(&armed) {
-                armed.set(true);
-                keys.set_text(line.asked(cx.app(), &named, usize::from(room.width())));
+    /// While the terminal is too short to draw the chosen message, or the wheel has moved it out of view, the keys do
+    /// not act.
+    fn draw_picker(&mut self, app: &App) {
+        let (worktree, armed, showing) = (self.worktree, &mut self.armed, &mut self.showing);
+        let reserved = Self::keys_named(worktree, true);
+        self.picker.draw(app, SAID, &reserved, |picker, shown, size| {
+            let message = picker.items.get(picker.cursor).filter(|_| shown.contains(&picker.cursor));
+            let now = message.map(|(message, _)| (*message, size));
+            if now != *showing {
+                *showing = now;
+                *armed = match now {
+                    Some(_) => {
+                        let (keys, room, line, named) =
+                            (picker.keys.clone(), picker.room.clone(), picker.named.clone(), reserved.clone());
+                        dialog::armed_after_then(app, move |cx| {
+                            keys.set_text(line.asked(cx.app(), &named, usize::from(room.width())));
+                        })
+                    }
+                    None => Rc::default(),
+                };
             }
+            picker.keys_line(app, &Self::keys_named(worktree, armed.get()))
         });
     }
 }
 
 impl Dialog for Rewind {
     fn view(&self) -> &View {
-        &self.view
+        &self.picker.view
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in Edit from here", self.named.all())
+        ("Here, in Edit from here", self.picker.named.all())
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -202,40 +93,57 @@ impl Dialog for Rewind {
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         if let Some(thread) = around.thread() {
-            self.show(app, &thread);
+            let messages =
+                thread.rewind_points().map(|item| (item.id, lithium_client::comments::typed(&item.text))).collect();
+            self.worktree = thread.worktree;
+            self.picker.show(thread.id, messages);
+            self.draw_picker(app);
         }
     }
 
     fn hide(&mut self) {
-        self.view.visible(false);
+        self.picker.view.visible(false);
         (self.armed, self.showing) = (Rc::default(), None);
     }
 
-    /// So that its keys act only once it has shown for [`ARM_AFTER`] again.
+    /// So that its keys act only once it has shown for [`crate::conversation::ARM_AFTER`] again.
     fn shown_again(&mut self, _: &App) {
         (self.armed, self.showing) = (Rc::default(), None);
     }
 
+    /// A key held down, where the terminal says so, is pressed once.
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Rewind::key(self, app, key, back) {
-            Some(RewindChoice::Rewind { thread, message, files, prompt }) => {
+        if key.matches("escape") || back {
+            around.close();
+            return DialogOutcome::Took;
+        }
+        if let Some(changed) = self.picker.move_cursor(key) {
+            if changed {
+                self.draw_picker(app);
+            }
+            return DialogOutcome::Took;
+        }
+        if !ItemPicker::is_repeat(key) && (key.matches("ctrl+y") || key.matches("ctrl+w")) {
+            let files = key.matches("ctrl+w");
+            let line = self.picker.keys_line(app, &Self::keys_named(self.worktree, self.armed.get()));
+            if keys_line::plain(&line).contains(&(if files { REVERT } else { KEEP }).to_string())
+                && let Some(thread) = self.picker.thread
+                && let Some((message, prompt)) = self.picker.items.get(self.picker.cursor).cloned()
+            {
                 around.rewind(ThreadAt::new(around.on(), thread), message, files, prompt);
                 around.close();
             }
-            Some(RewindChoice::Back) => around.close(),
-            None => {}
         }
         DialogOutcome::Took
     }
 
-    /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
+    /// A click only marks; the keys rewind once it has shown so for [`crate::conversation::ARM_AFTER`].
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        self.cursor = self.window.pointed(row)?;
-        Some(PointerAction::Marked)
+        self.picker.point(row)
     }
 
     fn draw(&mut self, app: &App, _: &dyn DialogSurroundings) {
-        Rewind::draw(self, app);
+        self.draw_picker(app);
     }
 }
 
@@ -254,10 +162,11 @@ impl Feature for Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use lithium_client::link::Reconnected;
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, Item, ItemKind, ItemState, ThreadEvent};
+    use lithium_protocol::{ClientMessage, Item, ItemKind, ItemState, Thread, ThreadEvent};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();

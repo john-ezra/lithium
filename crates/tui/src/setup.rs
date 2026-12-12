@@ -20,12 +20,6 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-pub enum SetupChoice {
-    Back,
-    /// The project's actions as they are to be kept, the setup command among them or gone.
-    Actions(Vec<ProjectAction>),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Command,
@@ -119,27 +113,9 @@ impl SetupPage {
     }
 
     /// What is typed goes to the command.
-    pub fn passes(&self, key: &KeyEvent) -> bool {
+    fn passes(&self, key: &KeyEvent) -> bool {
         let ours = ["enter", "escape", "up", "down", "tab", "shift+tab", "ctrl+c"];
         self.field == Field::Command && !ours.iter().any(|ours| key.matches(*ours))
-    }
-
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<SetupChoice> {
-        match () {
-            () if key.matches("escape") => return Some(SetupChoice::Back),
-            () if key.matches("enter") => return Some(SetupChoice::Actions(self.actions())),
-            () if key.matches("up") || key.matches("shift+tab") => self.field = Field::Command,
-            () if key.matches("down") || key.matches("tab") => self.field = Field::Waits,
-            () if self.field == Field::Waits && key.matches("space") => self.waits = !self.waits,
-            () => return None,
-        }
-        if self.field == Field::Command {
-            self.command.focus()
-        } else {
-            app.blur()
-        }
-        self.draw(app);
-        None
     }
 
     /// The setup command keeps its id and whatever else the project's record says of it; a new one is named as T3
@@ -196,21 +172,31 @@ impl Dialog for SetupPage {
         if self.passes(key) {
             return DialogOutcome::Passed;
         }
-        match SetupPage::key(self, app, key) {
-            Some(SetupChoice::Back) => DialogOutcome::Settings(None),
-            Some(SetupChoice::Actions(actions)) => {
+        match () {
+            () if key.matches("escape") => return DialogOutcome::Settings(None),
+            () if key.matches("enter") => {
                 let project = self.project.expect("the setup command shows only of a project");
-                match around.daemons().set_project_actions(project, actions) {
+                return match around.daemons().set_project_actions(project, self.actions()) {
                     Ok(ticket) => {
                         around.hear(ticket);
                         self.saving.push(ticket);
                         DialogOutcome::Settings(None)
                     }
                     Err(_) => DialogOutcome::Settings(Some("Not saved, as the daemon could not be reached.")),
-                }
+                };
             }
-            None => DialogOutcome::Took,
+            () if key.matches("up") || key.matches("shift+tab") => self.field = Field::Command,
+            () if key.matches("down") || key.matches("tab") => self.field = Field::Waits,
+            () if self.field == Field::Waits && key.matches("space") => self.waits = !self.waits,
+            () => return DialogOutcome::Took,
         }
+        if self.field == Field::Command {
+            self.command.focus();
+        } else {
+            app.blur();
+        }
+        self.draw(app);
+        DialogOutcome::Took
     }
 
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction> {

@@ -109,17 +109,6 @@ pub fn elapsed_short(ms: u64) -> String {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum AgentsChoice {
-    /// As the thread shown.
-    Open(ThreadAt),
-    OpenBeside(ThreadAt),
-    Stop(ThreadAt),
-    /// The task the subagent runs as, of the thread whose agents show.
-    StopSubagent(u32),
-    Back,
-}
-
 pub fn not_stopped(reason: &str) -> String {
     format!("Could not stop the subagent. {reason}")
 }
@@ -230,39 +219,6 @@ impl Agents {
             self.stopping = None;
         }
         self.not_stopped = Some((task, not_stopped(reason)));
-    }
-
-    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<AgentsChoice> {
-        self.not_stopped = None;
-        let last = self.drawn.len().saturating_sub(1);
-        match () {
-            () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
-            () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
-            () if key.matches("escape") || back => return Some(AgentsChoice::Back),
-            () if key.matches("ctrl+enter") => {
-                return self.chosen().and_then(|agent| agent.thread).map(AgentsChoice::Open);
-            }
-            () if key.matches("enter") => match self.drawn.get(self.cursor).copied()? {
-                // Panes show what belongs to the thread shown, which the thread it was delegated from does not.
-                Row::Agent(AgentGroup::Related, _) => {
-                    return self.chosen().and_then(|agent| agent.thread).map(AgentsChoice::Open);
-                }
-                Row::Agent(..) => return self.chosen().and_then(|agent| agent.thread).map(AgentsChoice::OpenBeside),
-                Row::Previous => self.previous_open = !self.previous_open,
-                Row::More(group) => self.showing[group as usize] += MORE_SHOWN,
-            },
-            () if key.matches("x") => {
-                let chosen = self.chosen().filter(|agent| agent.stops)?;
-                let (subagent, task, thread) = (chosen.subagent, chosen.task, chosen.thread);
-                if subagent {
-                    self.stopping = task;
-                    return task.map(AgentsChoice::StopSubagent);
-                }
-                return thread.map(AgentsChoice::Stop);
-            }
-            () => {}
-        }
-        None
     }
 
     /// Shows every agent of the group, none behind a row that counts them, with the mark where the group starts.
@@ -449,35 +405,57 @@ impl Dialog for Agents {
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        match Agents::key(self, key, back) {
-            Some(AgentsChoice::Open(thread)) => {
-                around.open(thread);
-                DialogOutcome::Took
-            }
-            Some(AgentsChoice::OpenBeside(thread)) => {
-                around.queue(Ask::OpenPane(Companion::Child(thread)));
-                DialogOutcome::Took
-            }
-            Some(AgentsChoice::Stop(thread)) if around.up(thread.machine) => {
-                _ = around.daemons().stop_thread(thread);
-                DialogOutcome::Took
-            }
-            Some(AgentsChoice::StopSubagent(task)) => {
-                let (on, shown) = (around.on(), around.thread().map(|thread| thread.id));
-                let sent = shown.is_some_and(|thread| {
-                    around.up(on) && around.daemons().stop_subagent(ThreadAt::new(on, thread), task).is_ok()
-                });
-                if !sent {
-                    self.not_stopped(task, "The daemon cannot be reached.");
+        self.not_stopped = None;
+        let last = self.drawn.len().saturating_sub(1);
+        match () {
+            () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
+            () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
+            () if key.matches("escape") || back => around.close(),
+            () if key.matches("ctrl+enter") => {
+                if let Some(thread) = self.chosen().and_then(|agent| agent.thread) {
+                    around.open(thread);
                 }
-                DialogOutcome::Took
             }
-            Some(AgentsChoice::Back) => {
-                around.close();
-                DialogOutcome::Took
+            () if key.matches("enter") => match self.drawn.get(self.cursor).copied() {
+                // Panes show what belongs to the thread shown, which the thread it was delegated from does not.
+                Some(Row::Agent(AgentGroup::Related, _)) => {
+                    if let Some(thread) = self.chosen().and_then(|agent| agent.thread) {
+                        around.open(thread);
+                    }
+                }
+                Some(Row::Agent(..)) => {
+                    if let Some(thread) = self.chosen().and_then(|agent| agent.thread) {
+                        around.queue(Ask::OpenPane(Companion::Child(thread)));
+                    }
+                }
+                Some(Row::Previous) => self.previous_open = !self.previous_open,
+                Some(Row::More(group)) => self.showing[group as usize] += MORE_SHOWN,
+                None => {}
+            },
+            () if key.matches("x") => {
+                if let Some(chosen) = self.chosen().filter(|agent| agent.stops) {
+                    let (subagent, task, thread) = (chosen.subagent, chosen.task, chosen.thread);
+                    if subagent {
+                        self.stopping = task;
+                        if let Some(task) = task {
+                            let (on, shown) = (around.on(), around.thread().map(|thread| thread.id));
+                            let sent = shown.is_some_and(|thread| {
+                                around.up(on) && around.daemons().stop_subagent(ThreadAt::new(on, thread), task).is_ok()
+                            });
+                            if !sent {
+                                self.not_stopped(task, "The daemon cannot be reached.");
+                            }
+                        }
+                    } else if let Some(thread) = thread
+                        && around.up(thread.machine)
+                    {
+                        _ = around.daemons().stop_thread(thread);
+                    }
+                }
             }
-            _ => DialogOutcome::Took,
+            () => {}
         }
+        DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
