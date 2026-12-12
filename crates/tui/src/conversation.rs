@@ -809,6 +809,8 @@ impl Conversation {
             self.starting.set_text(vec![call_mark(ItemState::Open, &theme), format!(" {starting}").into()]);
         }
         self.starting.visible(live.is_some());
+        // A task started before the first turn has no preceding item, even on replay.
+        self.add_cards(app);
         while let Some(item) = thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
             if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
@@ -820,14 +822,14 @@ impl Conversation {
             self.at.insert(id, self.drawn);
             self.drawn += 1;
             self.draw(app, id);
-            self.add_cards(app, Some(id));
+            self.add_cards(app);
         }
-        self.add_cards(app, None);
     }
 
-    fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
+    fn add_cards(&mut self, app: &App) {
         let theme = self.theme(app);
-        let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
+        let new =
+            |task: &&Task| !self.cards.contains_key(&task.id) && task.after.is_none_or(|id| self.at.contains_key(&id));
         let tasks: Vec<(u32, Option<ItemId>)> =
             self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
         let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread.read()) };
@@ -2012,7 +2014,7 @@ impl Conversation {
 
     /// In the order they read.
     fn marks(&self) -> Vec<Mark> {
-        let mut marks = Vec::new();
+        let mut marks = self.card_marks(None);
         for item in &self.thread.read().items {
             if let Some(line) = self.run_lines.get(&item.id) {
                 marks.push(Mark::Run(item.id));
@@ -2036,7 +2038,6 @@ impl Conversation {
             }
             marks.extend(self.card_marks(Some(item.id)));
         }
-        marks.extend(self.card_marks(None));
         let waiting = self.waiting_messages.iter().map(|row| Hangs::Waiting(row.id));
         marks.extend(waiting.flat_map(|hangs| self.picture_marks(hangs)));
         marks
