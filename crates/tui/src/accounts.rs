@@ -84,7 +84,7 @@ fn sign_in_name(sign_in: SignIn) -> &'static str {
 }
 
 /// Each provider's together, its first account first, so that the view heads each provider once.
-fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
+pub(crate) fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
     let mut providers: Vec<String> = Vec::new();
     for account in &accounts {
         if !providers.contains(&account.provider) {

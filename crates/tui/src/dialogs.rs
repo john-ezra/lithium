@@ -253,7 +253,7 @@ impl Dialogs {
         let issues = mounted(layer, Issues::new(app, room, named(), clicks));
         let accounts =
             mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now()), offers.clone()));
-        let usage = mounted(layer, Usage::new(app, room, named()));
+        let usage = mounted(layer, Usage::new(app, room, named(), clicks));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
         let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));

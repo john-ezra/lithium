@@ -15,7 +15,7 @@ pub enum Does {
     /// What follows the name is the side chat's first message.
     SideChat,
     Handoff,
-    /// The usage limits of the agent's account show, and what follows the name stays in the box.
+    /// All providers' usage limits show, and what follows the name stays in the box.
     Usage,
     /// The message goes to the thread as typed, and the daemon carries it out through the agent's own goal; with
     /// nothing after the name, nothing goes.
@@ -95,7 +95,7 @@ pub const OWN: [Own; 10] = [
     },
     Own {
         name: "usage",
-        description: "Show this account's usage limits",
+        description: "Show usage limits for all providers",
         argument: false,
         does: Some(Does::Usage),
         offered: |context, _| context.usage,
