@@ -488,6 +488,10 @@ impl Connection {
 
     fn hear_update(&mut self, params: Option<&RawValue>) {
         self.config.hear_update(&self.session, params);
+        self.publish_commands();
+    }
+
+    fn publish_commands(&mut self) {
         if let Some(commands) = self.config.commands.take() {
             let mut offered = self.offered.lock().expect("the commands offered are consistent");
             let changed = offered.by_folder.get(&self.folder) != Some(&commands);
@@ -907,6 +911,7 @@ impl AntigravityAgent {
                 }
                 Ok(Incoming::Notification { method, params }) if method == "session/update" => {
                     let steps = translator.update(params.as_deref(), Some(&mut connection.config));
+                    connection.publish_commands();
                     turn.settings(connection.config.settings());
                     apply(steps, turn, &mut items, &mut natives, &mut taken).await;
                 }
