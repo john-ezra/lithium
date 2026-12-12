@@ -2,9 +2,10 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId, Project, ProjectId,
-    Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection, SendId, Streamed, Subscription, Thread,
-    ThreadEvent, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
+    ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection,
+    SendId, Streamed, Subscription, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadSummary, ThreadUpdate,
+    Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -169,6 +170,37 @@ impl Run {
 
     /// As `kill -9` does: what it held back is lost, and only what it had written stays.
     pub fn kill(self) {}
+}
+
+pub fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
+    assert!(
+        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
+        "{thread:#?}"
+    );
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
+}
+
+pub async fn subagents(path: &SocketPath, thread: ThreadId, count: usize) -> Vec<(Task, Thread)> {
+    let mut client = Client::join(&path.0).await;
+    let mut parent = client.open(thread).await;
+    let ended = |thread: &Thread| {
+        thread.tasks.len() == count && thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some())
+    };
+    client.follow_until(&mut parent, ended).await;
+    let mut shown = Vec::new();
+    for task in parent.tasks {
+        let mut client = Client::join(&path.0).await;
+        let mut child = client.open(task.child).await;
+        client.settle(&mut child).await;
+        shown.push((task, child));
+    }
+    shown
+}
+
+pub fn ending(task: &Task) -> (TaskStatus, &str) {
+    let ended = task.ended.as_ref().expect("the task ended");
+    let Attachment::Inline { text, .. } = &ended.result else { panic!("{:?} kept its result in a file", task.title) };
+    (ended.status, text)
 }
 
 pub fn temp_folder() -> String {
@@ -347,14 +379,28 @@ impl Client {
         }
     }
 
+    pub async fn say(&mut self, thread: ThreadId, text: &str) -> RequestId {
+        self.say_on(thread, text, None).await
+    }
+
+    pub async fn say_on(&mut self, thread: ThreadId, text: &str, selection: Option<Selection>) -> RequestId {
+        self.send(request::Send {
+            steer: None,
+            attachments: Vec::new(),
+            thread,
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection,
+        })
+        .await
+    }
+
     pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
         self.exchange_on(thread, text, None).await;
     }
 
     pub async fn exchange_on(&mut self, thread: &mut Thread, text: &str, selection: Option<Selection>) {
-        let (text, send_id) = (text.to_owned(), SendId::new().unwrap());
-        let asked = request::Send { steer: None, attachments: Vec::new(), thread: thread.id, text, send_id, selection };
-        self.send(asked).await;
+        self.say_on(thread.id, text, selection).await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
         }
