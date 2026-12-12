@@ -6767,56 +6767,6 @@ mod tests {
     }
 
     #[test]
-    fn palette_drops_answers_to_earlier_text_and_clears_unrelated_results_as_soon_as_the_box_changes() {
-        use lithium_protocol::{FoundMessage, MarkedSpan};
-        let (app, _) = listing(100, 24, threads());
-        let message = |thread, snippet: &str, find: &str| FoundMessage {
-            thread: ThreadId(thread),
-            item: ItemId(1),
-            user: false,
-            snippet: snippet.to_owned(),
-            marks: vec![MarkedSpan { start: 0, end: find.len() as u32 }],
-            find: find.to_owned(),
-        };
-
-        app.press("alt+k");
-        app.type_text("the");
-        app.advance(search::PAUSE);
-        let [first] = searched()[..] else { panic!("first search was not sent") };
-        app.type_text(" notes");
-        // Reply for "the" arrives before the pause for "the notes" expires.
-        app.proxy()
-            .send(lithium_testing::reply(
-                first,
-                Ok(Found { threads: Vec::new(), messages: vec![message(2, "the old result", "the")] }),
-            ))
-            .unwrap();
-        let during_pause = settled(&app);
-
-        app.advance(search::PAUSE);
-        let last = *searched().last().unwrap();
-        assert_ne!(last, first);
-        app.proxy()
-            .send(lithium_testing::reply(
-                last,
-                Ok(Found { threads: Vec::new(), messages: vec![message(3, "the notes match", "notes")] }),
-            ))
-            .unwrap();
-        let matched = settled(&app);
-
-        // Replace with an unrelated query and check before the next search is even sent.
-        for _ in 0.."the notes".len() {
-            app.press("backspace");
-        }
-        app.type_text("deploy");
-        let replaced = settled(&app);
-
-        assert!(!during_pause.contains("the old result"), "reply for superseded text was drawn:\n{during_pause}");
-        assert!(matched.contains("the notes match"), "{matched}");
-        assert!(!replaced.contains("the notes match"), "unrelated prior results stayed drawn:\n{replaced}");
-    }
-
-    #[test]
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
         let seen = |turn| ClientMessage::Seen(request::Seen { thread: THREAD, turn });

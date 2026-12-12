@@ -290,12 +290,8 @@ impl Search {
         }
         let current = self.current_query();
         let related = |kept: &str| current.starts_with(kept) || kept.starts_with(&current);
-        // Matches T3 Code's `visibleThreadSearch`: keep prior results while refining or widening their query so rows
-        // do not blink out on every keystroke, and drop them once the query is empty or unrelated.
-        if self.listed.is_some()
-            || current.is_empty()
-            || self.answer.as_ref().is_some_and(|answer| !related(&answer.query))
-        {
+        // Kept while the text narrows or widens what they answered, so that rows do not blink out at each key.
+        if current.is_empty() || self.answer.as_ref().is_some_and(|answer| !related(&answer.query)) {
             self.answer = None;
         }
         self.typed

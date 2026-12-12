@@ -22,7 +22,6 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use threads::{Starting, ThreadFeed};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -86,15 +85,6 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     }
 }
 
-/// Sets its flag when dropped, stopping the blocking search that reads it.
-struct Cancel(Arc<AtomicBool>);
-
-impl Drop for Cancel {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 /// A threads client's connection: what it follows, what it asked that is still under way, and what holds its next
 /// lines. Dropped with the client, it stops following and stops reading, and cuts short nothing that runs on its own.
 struct Connection<'d, W> {
@@ -119,7 +109,7 @@ struct Connection<'d, W> {
     diffing: Option<oneshot::Sender<std::convert::Infallible>>,
     /// Held by the search last asked for; the next one asked drops it, which stops the earlier and replies to it as
     /// overtaken.
-    searching: Option<Cancel>,
+    searching: Option<oneshot::Sender<std::convert::Infallible>>,
 }
 
 /// A start carried out on its own, and the thread made or why not.

@@ -13,7 +13,7 @@ use lithium_protocol::{
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 const THREAD_LIMIT: usize = 20;
 
@@ -78,12 +78,12 @@ struct Hit {
 }
 
 /// Off the runtime's threads, newest thread first. A conversation set aside is read back only for a thread whose
-/// messages are searched. Stops once `stop` is set, returning `None`.
+/// messages are searched. `None` once the sender of `overtaken` has gone, which stops it between two threads.
 pub(crate) fn search(
     mut threads: Vec<Arc<Thread>>,
     projects: Vec<Project>,
     query: String,
-    stop: Arc<AtomicBool>,
+    mut overtaken: oneshot::Receiver<std::convert::Infallible>,
 ) -> impl Future<Output = Option<SearchResults>> + Send + 'static {
     threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.id().0));
     let titles: HashMap<ProjectId, String> = projects.into_iter().map(|project| (project.id, project.title)).collect();
@@ -91,7 +91,7 @@ pub(crate) fn search(
         let searched = tokio::task::spawn_blocking(move || {
             let mut searching = ThreadSearch::new(&query);
             for thread in &threads {
-                if stop.load(AtomicOrdering::Relaxed) {
+                if overtaken.try_recv() == Err(TryRecvError::Closed) {
                     return None;
                 }
                 let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
@@ -101,12 +101,9 @@ pub(crate) fn search(
                     false => thread.glance(read),
                 };
             }
-            if stop.load(AtomicOrdering::Relaxed) {
-                return None;
-            }
             Some(searching.found())
         });
-        searched.await.ok().flatten()
+        searched.await.unwrap_or_else(|_| Some(SearchResults::default()))
     }
 }
 

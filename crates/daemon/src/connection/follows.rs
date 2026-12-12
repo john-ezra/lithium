@@ -59,12 +59,11 @@ pub(super) struct WorkspaceFeed {
     daemon: Arc<Daemon>,
     /// `None` until the workspace is next read whole.
     changes: Option<ListChanges>,
-    heads_read: bool,
 }
 
 impl WorkspaceFeed {
     pub(super) fn of(daemon: Arc<Daemon>) -> Self {
-        Self { daemon, changes: None, heads_read: false }
+        Self { daemon, changes: None }
     }
 }
 
@@ -75,10 +74,7 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                 let (at, workspace, changes) = whole(&self.daemon).await;
                 self.changes = Some(changes);
                 // After `whole`, so its Git check for scratch never waits behind reading every folder's head.
-                if !self.heads_read {
-                    self.heads_read = true;
-                    self.daemon.read_heads();
-                }
+                self.daemon.read_heads();
                 // Only now, since the limits are asked for only while the workspace is followed.
                 self.daemon.accounts().asking().look();
                 return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
