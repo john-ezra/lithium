@@ -3,7 +3,7 @@ mod client;
 use client::{Client, Heard, Run, SocketPath, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
-    ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, SendId, ThreadEvent, WorkspaceUpdate,
+    ModelList, OptionValue, Options, RememberedChoice, RuntimeMode, Selection, ThreadEvent, WorkspaceUpdate,
 };
 use lithiumd::{Agents, TestAgent};
 use std::time::Duration;
@@ -34,17 +34,7 @@ fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_resta
         let new = thread.selection.clone();
         // The second and third wait behind the first, sent together.
         for (text, selection) in [("First", None), ("Second", Some(&planning)), ("Third", Some(&supervised))] {
-            let (text, send_id, selection) = (text.to_owned(), SendId::new().unwrap(), selection.cloned());
-            client
-                .send(request::Send {
-                    steer: None,
-                    attachments: Vec::new(),
-                    thread: thread.id,
-                    text,
-                    send_id,
-                    selection,
-                })
-                .await;
+            client.say_on(thread.id, text, selection.cloned()).await;
         }
         let mut ran_on = Vec::new();
         for _ in 0..3 {

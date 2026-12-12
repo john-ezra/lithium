@@ -4,7 +4,7 @@ mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
-use client::{Client, Heard, Run, SocketPath, supervised, temp_folder};
+use client::{Client, Heard, Run, SocketPath, SpawnedGroup, conversation, gone, supervised, temp_folder};
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Answer, Attachment, Choice, CommandList, ItemId, ItemKind, ItemState, Limits, OptionValue,
@@ -165,14 +165,6 @@ async fn conversed(antigravity: &Antigravity, prompts: &[&str]) -> Thread {
     client::start_daemon(&path, agents(antigravity));
     let prompts: Vec<_> = prompts.iter().map(|&prompt| prompt.to_owned()).collect();
     converse(&path.0, &prompts).await
-}
-
-fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
-    assert!(
-        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
-        "{thread:#?}"
-    );
-    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -359,16 +351,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompt,
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, &prompt).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "one\n")).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -400,16 +383,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     for (turn, (prompt, answer)) in prompts.into_iter().zip(answers).enumerate() {
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: prompt,
-                send_id: SendId::new().unwrap(),
-                selection: supervised(),
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, &prompt, supervised()).await;
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
         client.follow_until(&mut thread, |thread| requests(thread) == turn + 1).await;
         let asked = thread.items.iter().rfind(|item| item.kind == PermissionRequest).unwrap().id;
@@ -503,16 +477,7 @@ async fn recorded_questions_asked_together_are_put_to_the_user_and_the_replies_r
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: prompts[0].clone(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, &prompts[0], supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
     let asked = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
     let replies = vec![Reply::Chose(vec![0]), Reply::Wrote("Teal, none of those".to_owned())];
@@ -905,16 +870,7 @@ async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
         client::start_daemon(&path, agents(&antigravity));
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "First".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: supervised(),
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say_on(thread.id, "First", supervised()).await;
         client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
         client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
         client.follow_until(&mut thread, |thread| thread.tasks[0].ended.is_some()).await;
@@ -946,16 +902,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "First", supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -1097,16 +1044,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "First", supervised()).await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
     client.send(request::Answer { thread: thread.id, item: asked, answer: Answer::Allow }).await;
@@ -1341,16 +1279,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     client::start_daemon(&path, agents(&antigravity));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: supervised(),
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say_on(thread.id, "First", supervised()).await;
     for (count, answer) in [(1, Answer::Allow), (2, Answer::Deny)] {
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
         client.follow_until(&mut thread, |thread| requests(thread) == count).await;
@@ -1489,39 +1418,10 @@ fn stand_in(mode: &str, out: &Path) -> Antigravity {
     })
 }
 
-/// Killed once the test is over, so that a test that fails leaves nothing behind.
-struct SpawnedGroup {
-    group: libc::pid_t,
-    child: libc::pid_t,
-    folder: String,
-}
-
-fn started(out: &Path) -> SpawnedGroup {
+fn started(out: &Path) -> (SpawnedGroup, String) {
     let noted = std::fs::read_to_string(out).unwrap();
     let [group, child, folder] = noted.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{noted:?}") };
-    SpawnedGroup { group: group.parse().unwrap(), child: child.parse().unwrap(), folder: folder.to_owned() }
-}
-
-impl Drop for SpawnedGroup {
-    fn drop(&mut self) {
-        // SAFETY: getpgid and kill take integers and touch no memory.
-        unsafe {
-            if libc::getpgid(self.child) == self.group {
-                libc::kill(-self.group, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-async fn gone(pid: libc::pid_t) -> bool {
-    for _ in 0..50 {
-        // SAFETY: a signal of 0 is never sent; kill only checks that the process exists.
-        if unsafe { libc::kill(pid, 0) } != 0 {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
+    (SpawnedGroup { group: group.parse().unwrap(), child: child.parse().unwrap() }, folder.to_owned())
 }
 
 #[test]
@@ -1532,26 +1432,17 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
     let running = Run::start(&path, agents(&antigravity));
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-        client
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "First".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: None,
-                attachments: Vec::new(),
-            })
-            .await;
+        client.say(thread.id, "First").await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     });
-    let started = started(&out);
+    let (started, folder) = started(&out);
 
     running.stop_after(antigravity.stop());
 
     let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     assert!(checking.block_on(gone(started.child)), "what agy started outlived the daemon");
     assert!(checking.block_on(gone(started.group)), "agy outlived the daemon");
-    assert_eq!(started.folder, temp_folder());
+    assert_eq!(folder, temp_folder());
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }
 
@@ -1561,18 +1452,9 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     let out = path.0.with_file_name("started");
     client::start_daemon(&path, agents(&stand_in("hangs", &out)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "First".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
-    let started = started(&out);
+    let (started, _) = started(&out);
 
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
@@ -1600,16 +1482,7 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     // Long enough for the thread to be waiting for a message as the daemon reads the flood.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    client
-        .send(request::Send {
-            steer: None,
-            thread: thread.id,
-            text: "Second".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    client.say(thread.id, "Second").await;
     let answered = |thread: &Thread| {
         let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
         sent && thread.running_turn.is_none() && thread.waiting.is_empty()

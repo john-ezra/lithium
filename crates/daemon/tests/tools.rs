@@ -4,7 +4,7 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Run, SocketPath, temp_folder};
+use client::{Client, HUNG, Run, SocketPath, temp_folder, write_executable};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest, PairingCode};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
@@ -175,26 +175,8 @@ async fn sent(path: &Path, text: &str) -> (Client, Thread) {
 
 async fn sent_to(path: &Path, agent: &str, text: &str) -> (Client, Thread) {
     let (mut client, thread) = Client::with_thread(path, agent, &temp_folder()).await;
-    send(&mut client, &thread, text).await;
+    client.say(thread.id, text).await;
     (client, thread)
-}
-
-async fn send(client: &mut Client, thread: &Thread, text: &str) {
-    send_on(client, thread, text, None).await;
-}
-
-async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Option<Selection>) {
-    let send_id = SendId::new().unwrap();
-    client
-        .send(request::Send {
-            steer: None,
-            attachments: Vec::new(),
-            thread: thread.id,
-            text: text.to_owned(),
-            send_id,
-            selection,
-        })
-        .await;
 }
 
 async fn interrupt(client: &mut Client, thread: &mut Thread) {
@@ -425,7 +407,7 @@ fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
             let answer = Bridged::start(&server).capabilities().await;
             assert_eq!(answer["result"]["isError"], false, "{answer}");
             interrupt(&mut client, &mut thread).await;
-            send(&mut client, &thread, EXIT).await;
+            client.say(thread.id, EXIT).await;
             client.events_until_turn_completes(thread.id).await;
             println!("token {}", token_of(&server));
         });
@@ -796,7 +778,7 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
     user.send(request::Send { steer: None, attachments: Vec::new(), thread: child, text, send_id, selection: None })
         .await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
-    send(&mut client, &thread, HOLD).await;
+    client.say(thread.id, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     let arguments = json!({"threadId": child.0, "message": "Once more."});
     let sent = bridge.ask("tools/call", json!({"name": "thread_send", "arguments": arguments})).await;
@@ -823,7 +805,7 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let supervised =
         Selection { model: None, mode: RuntimeMode::ApprovalRequired, plan: false, ..Selection::default() };
-    send_on(&mut client, &thread, HOLD, Some(supervised)).await;
+    client.say_on(thread.id, HOLD, Some(supervised)).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
 
@@ -902,7 +884,7 @@ async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some() && !thread.items.is_empty()).await;
     for text in ["A", "B", "C"] {
-        send(&mut client, &thread, text).await;
+        client.say(thread.id, text).await;
     }
     client.follow_until(&mut thread, |thread| thread.waiting.len() == 3).await;
     let queued: Vec<u64> = thread.waiting.iter().map(|message| message.id.0).collect();
@@ -972,14 +954,12 @@ async fn holding_child(path: &SocketPath, bridge: &mut Bridged) -> (ThreadId, Br
 
 /// Returns the file made once the checkout has begun, and the file it then waits for.
 fn slow_checkout(path: &SocketPath, repository: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let (began, release) = (path.0.with_file_name("checking-out"), path.0.with_file_name("release"));
     // Ends too once the test's folder is gone, as when the test fails before it releases the checkout.
     let beside = path.0.parent().unwrap();
     let hook = repository.join(".git/hooks/post-checkout");
     let waits = format!("while [ ! -e '{}' ] && [ -d '{}' ]; do sleep 0.05; done", release.display(), beside.display());
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n{waits}\n", began.display())).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&hook, &format!("#!/bin/sh\ntouch '{}'\n{waits}\n", began.display()));
     (began, release)
 }
 
@@ -991,12 +971,12 @@ async fn stopping_a_thread_stops_the_tasks_it_delegated_down_the_tree_and_wakes_
     let folder = repository(&path, "project");
     let (checking_out, release) = slow_checkout(&path, &folder);
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
-    send(&mut client, &thread, HOLD).await;
+    client.say(thread.id, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
     let (_, mut child_bridge, mut child_client, mut child) = holding_child(&path, &mut bridge).await;
     let (_, _grandchild_bridge, mut grandchild_client, mut grandchild) = holding_child(&path, &mut child_bridge).await;
-    send(&mut child_client, &child, FOLLOW_UP).await;
+    child_client.say(child.id, FOLLOW_UP).await;
     child_client.follow_until(&mut child, |child| !child.waiting.is_empty()).await;
     let asked = json!({"task": "Say hello.", "target": {"agent": "test"}, "isolation": "worktree"});
     let call = json!({"name": "delegate_task", "arguments": asked});
@@ -1106,7 +1086,7 @@ async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitt
     std::fs::write(folder.join("README.md"), "Edited\n").unwrap();
     std::fs::write(folder.join("notes.txt"), "Not yet added\n").unwrap();
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
-    send(&mut client, &thread, HOLD).await;
+    client.say(thread.id, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
 
@@ -1129,7 +1109,7 @@ async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
     let _claude = start_daemon(&path);
     let folder = folder_beside(&path, "plain");
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", text(&folder)).await;
-    send(&mut client, &thread, HOLD).await;
+    client.say(thread.id, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
 

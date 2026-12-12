@@ -3,24 +3,22 @@
 
 mod client;
 
-use client::{Client, SocketPath, temp_folder};
+use client::{Client, SocketPath, SpawnedDaemon, temp_folder, write_executable};
 use lithium_protocol::machines::{
     MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
 };
 use lithium_protocol::request::CarriedProject;
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
 use lithiumd::REPLY;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 struct Daemon<'a> {
     path: &'a SocketPath,
-    child: Child,
+    process: SpawnedDaemon,
 }
 
 impl<'a> Daemon<'a> {
@@ -33,23 +31,15 @@ impl<'a> Daemon<'a> {
         std::fs::create_dir_all(path.state()).unwrap();
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+        let mut command = SpawnedDaemon::command(path);
         let rest = path.without_providers();
         command.env(
             "PATH",
             std::env::join_paths(tailscale.map(Path::to_owned).into_iter().chain(std::env::split_paths(&rest)))
                 .unwrap(),
         );
-        let child = command
-            .env("LITHIUM_HOME", path.home())
-            .env("LITHIUM_SOCKET", &path.0)
-            .env("LITHIUM_LISTEN", listen)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self { path, child }
+        command.env("LITHIUM_LISTEN", listen);
+        Self { path, process: SpawnedDaemon::spawn(command) }
     }
 
     fn ask(&self, request: &MachinesRequest) -> MachinesAnswer {
@@ -85,23 +75,10 @@ impl<'a> Daemon<'a> {
         self.listed().into_iter().find(|listed| listed.name == name).unwrap()
     }
 
-    fn stop(mut self) -> String {
-        // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        assert!(self.child.wait().unwrap().success());
-        let mut log = String::new();
-        self.child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    fn stop(self) -> String {
+        let (status, log) = self.process.stop();
+        assert!(status.success());
         log
-    }
-}
-
-impl Drop for Daemon<'_> {
-    fn drop(&mut self) {
-        // Only a daemon a failed test left running.
-        if self.child.try_wait().unwrap().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -302,8 +279,7 @@ fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i6
     let script = "#!/bin/sh\nhere=$(dirname \"$0\")\ncase $* in\nstatus\\ --json) cat \"$here/status.json\" ;;\n\
                   'whois --proto tcp --json 127.0.0.1:'[0-9]*) [ -s \"$here/whois.json\" ] && cat \"$here/whois.json\" \\\n\
                   || { echo 'peer not found' >&2; exit 1; } ;;\n*) echo 'peer not found' >&2; exit 1 ;;\nesac\n";
-    std::fs::write(folder.join("tailscale"), script).unwrap();
-    std::fs::set_permissions(folder.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&folder.join("tailscale"), script);
     folder
 }
 

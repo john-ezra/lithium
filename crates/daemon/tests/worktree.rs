@@ -4,7 +4,9 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Heard, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
+use client::{
+    Client, HUNG, Heard, Run, SocketPath, SpawnedDaemon, limited_git, start_daemon, start_daemon_with, write_executable,
+};
 use lithium_protocol::{
     Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, Writer,
     request,
@@ -575,48 +577,24 @@ fn lithiumd(path: &SocketPath) -> Command {
     command
 }
 
-struct Daemon(std::process::Child);
-
-impl Daemon {
-    fn start(path: &SocketPath, environment: &[(&str, &Path)]) -> Self {
-        let mut command = lithiumd(path);
-        command.envs(environment.iter().copied());
-        let daemon = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let listening = std::time::Instant::now();
-        while std::os::unix::net::UnixStream::connect(&path.0).is_err() {
-            assert!(listening.elapsed() < HUNG, "the daemon did not listen");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Self(daemon)
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+fn start_spawned(path: &SocketPath, environment: &[(&str, &Path)]) -> SpawnedDaemon {
+    let mut command = lithiumd(path);
+    command.envs(environment.iter().copied()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let daemon = SpawnedDaemon::spawn(command);
+    daemon.wait_listening_blocking(path);
+    daemon
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_daemon_whose_environment_names_another_repository_still_makes_the_worktree_in_the_folders_own() {
     let path = SocketPath::new();
     let (project, other) = (repository(&path, "project"), repository(&path, "other"));
-    let _daemon = Daemon::start(&path, &[("GIT_DIR", &other.join(".git"))]);
+    let _daemon = start_spawned(&path, &[("GIT_DIR", &other.join(".git"))]);
     let mut client = Client::join(&path.0).await;
 
     let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()), base: None });
-    let folder = text(&project).to_owned();
-    let started = client
-        .send(request::Start {
-            agent: Some("test".to_owned()),
-            folder,
-            worktree,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        })
-        .await;
-    let mut thread = client.first_of(started).await.expect("the daemon did not start the thread");
+    let mut thread =
+        client.start_with("test", text(&project), worktree).await.expect("the daemon did not start the thread");
 
     assert_eq!(thread.folder, text(&worktrees(&path, "project").join("feat-here")));
     let repository = git(Path::new(&thread.folder), &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -636,11 +614,9 @@ fn ran(path: &SocketPath) -> Vec<String> {
 }
 
 fn script(path: &SocketPath, name: &str, then: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let file = path.0.parent().unwrap().join(format!("{name}.sh"));
     let marks = marks(path);
-    std::fs::write(&file, format!("#!/bin/sh\necho {name} >> '{}'\n{then}\n", marks.display())).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&file, &format!("#!/bin/sh\necho {name} >> '{}'\n{then}\n", marks.display()));
     file
 }
 
@@ -843,16 +819,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     }
 
     let mut other = Client::join(&path.0).await;
-    other
-        .send(request::Send {
-            steer: None,
-            thread: followed.id,
-            text: "Hi".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-        })
-        .await;
+    other.say(followed.id, "Hi").await;
     // Were they to wait for the start, they would wait for ever, as the start is released only after them.
     client.events_until_turn_completes(followed.id).await;
 
@@ -1008,17 +975,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut client = Client::join(&path.0).await;
-        let (folder, worktree) = (text(&project).to_owned(), Some(NewWorktree::default()));
-        let started = client
-            .send(request::Start {
-                agent: Some("test".to_owned()),
-                folder,
-                worktree,
-                first: None,
-                send_id: SendId::new().unwrap(),
-            })
-            .await;
-        client.first_of(started).await
+        client.start_with("test", text(&project), Some(NewWorktree::default())).await
     });
 
     // SAFETY: kill takes integers, and the daemon is this test's child, unreaped.
@@ -1037,7 +994,6 @@ fn installed_git() -> PathBuf {
 /// A stand-in for `git`, first on the daemon's `PATH`, records what each `git` the daemon runs is told it may reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overridden_for_every_other_git() {
-    use std::os::unix::fs::PermissionsExt;
     let path = SocketPath::new();
     let partial = partial_clone(&path);
     let (stand_in, seen) = (path.0.parent().unwrap().join("stand-in"), path.0.parent().unwrap().join("seen"));
@@ -1049,42 +1005,25 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
         seen.display(),
         installed_git().display()
     );
-    std::fs::write(stand_in.join("git"), script).unwrap();
-    std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&stand_in.join("git"), &script);
     let path_given =
         std::env::join_paths(std::iter::once(stand_in.clone()).chain(std::env::split_paths(&path.without_providers())))
             .unwrap();
     let environment = [("GIT_ALLOW_PROTOCOL", Path::new("ssh")), ("PATH", Path::new(&path_given))];
-    let _daemon = Daemon::start(&path, &environment);
+    let _daemon = start_spawned(&path, &environment);
     // Listing has the daemon ask Git, as a read, whether its home is inside a repository, once, before any making.
     Client::join(&path.0).await.list().await;
     let of_the_home = std::fs::read_to_string(&seen).unwrap().lines().count();
     let mut client = Client::join(&path.0).await;
 
-    let worktree = Some(NewWorktree::default());
-    let folder = text(&partial).to_owned();
-    let started = client
-        .send(request::Start {
-            agent: Some("test".to_owned()),
-            folder: folder.clone(),
-            worktree,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        })
-        .await;
-    let reason = client.first_of(started).await.expect_err("the daemon started the thread").message;
+    let reason = client
+        .start_with("test", text(&partial), Some(NewWorktree::default()))
+        .await
+        .expect_err("the daemon started the thread")
+        .message;
     // Every `git` of the refused start, which took away what it made before it was refused, ran by now.
     let of_the_making = std::fs::read_to_string(&seen).unwrap().lines().count();
-    let started = client
-        .send(request::Start {
-            agent: Some("test".to_owned()),
-            folder,
-            worktree: None,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        })
-        .await;
-    let mut thread = client.first_of(started).await.expect("the daemon did not start the thread");
+    let mut thread = client.start("test", text(&partial)).await;
     until_on_asking(&mut client, &mut thread, branch("main")).await;
 
     assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");

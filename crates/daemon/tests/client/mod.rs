@@ -2,9 +2,10 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId, Project, ProjectId,
-    Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection, SendId, Streamed, Subscription, Thread,
-    ThreadEvent, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
+    ItemKind, ItemState, NewWorktree, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask,
+    Selection, SendId, Streamed, Subscription, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -49,13 +50,11 @@ impl SocketPath {
     /// provider for the user's usage limits as soon as a client lists, and would otherwise start the user's own
     /// programs, signed in as the user.
     pub fn without_providers(&self) -> std::ffi::OsString {
-        use std::os::unix::fs::PermissionsExt;
         let stand_ins = self.0.parent().unwrap().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
             for program in ["node", "codex", "agy"] {
-                std::fs::write(stand_ins.join(program), "#!/bin/sh\nexit 1\n").unwrap();
-                std::fs::set_permissions(stand_ins.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+                write_executable(&stand_ins.join(program), "#!/bin/sh\nexit 1\n");
             }
         }
         let rest = std::env::var_os("PATH").unwrap_or_default();
@@ -171,6 +170,159 @@ impl Run {
     pub fn kill(self) {}
 }
 
+pub fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+pub fn folder_beside(path: &SocketPath, name: &str) -> String {
+    let folder = path.0.parent().unwrap().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+}
+
+pub fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
+    assert!(
+        thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
+        "{thread:#?}"
+    );
+    thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state == ItemState::Failed)).collect()
+}
+
+pub struct SpawnedGroup {
+    pub group: libc::pid_t,
+    pub child: libc::pid_t,
+}
+
+impl SpawnedGroup {
+    pub fn read_from(launches: &Path) -> Self {
+        let ids = std::fs::read_to_string(format!("{}.child", launches.display())).unwrap();
+        let [group, child] = ids.split_whitespace().map(|id| id.parse().unwrap()).collect::<Vec<_>>()[..] else {
+            panic!("not two ids: {ids:?}");
+        };
+        Self { group, child }
+    }
+}
+
+impl Drop for SpawnedGroup {
+    fn drop(&mut self) {
+        // SAFETY: getpgid and kill take integers and touch no memory.
+        unsafe {
+            let group = libc::getpgid(self.child);
+            // Only a process still in a group the test made is one of the test's, whatever has reused an id since.
+            if group == self.group || group == self.child {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The daemon reaps an adapter once its group is empty, and only then is the group gone.
+pub async fn emptied(group: libc::pid_t) -> bool {
+    poll_signal(-group, 100).await
+}
+
+/// A process killed is gone once its parent, here whichever process adopted it, has reaped it.
+pub async fn gone(pid: libc::pid_t) -> bool {
+    poll_signal(pid, 50).await
+}
+
+async fn poll_signal(target: libc::pid_t, attempts: usize) -> bool {
+    for _ in 0..attempts {
+        // SAFETY: a signal of 0 is never sent; kill only checks that the target exists.
+        if unsafe { libc::kill(target, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+pub async fn subagents(path: &SocketPath, thread: ThreadId, count: usize) -> Vec<(Task, Thread)> {
+    let mut client = Client::join(&path.0).await;
+    let mut parent = client.open(thread).await;
+    let ended = |thread: &Thread| {
+        thread.tasks.len() == count && thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some())
+    };
+    client.follow_until(&mut parent, ended).await;
+    let mut shown = Vec::new();
+    for task in parent.tasks.clone() {
+        let mut client = Client::join(&path.0).await;
+        let mut child = client.open(task.child).await;
+        client.settle(&mut child).await;
+        shown.push((task, child));
+    }
+    shown
+}
+
+pub fn ending(task: &Task) -> (TaskStatus, &str) {
+    let ended = task.ended.as_ref().expect("the task ended");
+    let Attachment::Inline { text, .. } = &ended.result else { panic!("{:?} kept its result in a file", task.title) };
+    (ended.status, text)
+}
+
+/// A `lithiumd` child process started for a test, terminated on drop if the test did not stop it cleanly.
+pub struct SpawnedDaemon {
+    child: std::process::Child,
+}
+
+impl SpawnedDaemon {
+    pub fn spawn(mut command: std::process::Command) -> Self {
+        Self { child: command.spawn().unwrap() }
+    }
+
+    pub fn command(path: &SocketPath) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+        command
+            .env("LITHIUM_HOME", path.home())
+            .env("LITHIUM_SOCKET", &path.0)
+            .env("PATH", path.without_providers())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+
+    pub async fn wait_listening(&self, path: &SocketPath) {
+        let started = std::time::Instant::now();
+        while UnixStream::connect(&path.0).await.is_err() {
+            assert!(started.elapsed() < HUNG, "the daemon did not listen");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub fn wait_listening_blocking(&self, path: &SocketPath) {
+        let started = std::time::Instant::now();
+        while std::os::unix::net::UnixStream::connect(&path.0).is_err() {
+            assert!(started.elapsed() < HUNG, "the daemon did not listen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn stop(mut self) -> (std::process::ExitStatus, String) {
+        use std::io::Read;
+        // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        let status = self.child.wait().unwrap();
+        let mut stderr = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            err.read_to_string(&mut stderr).unwrap();
+        }
+        (status, stderr)
+    }
+}
+
+impl Drop for SpawnedDaemon {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            let _ = self.child.wait();
+        }
+    }
+}
+
 pub fn temp_folder() -> String {
     std::fs::canonicalize(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
 }
@@ -262,10 +414,48 @@ impl Client {
     }
 
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
+        self.start_with(agent, folder, None)
+            .await
+            .unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
+    }
+
+    pub async fn start_with(
+        &mut self,
+        agent: &str,
+        folder: &str,
+        worktree: Option<NewWorktree>,
+    ) -> Result<Thread, Failure> {
         let send_id = SendId::new().unwrap();
         let (agent, folder) = (Some(agent.to_owned()), folder.to_owned());
-        let started = self.opened(request::Start { agent, folder, worktree: None, first: None, send_id }).await;
-        started.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
+        self.opened(request::Start { agent, folder, worktree, first: None, send_id }).await
+    }
+
+    pub async fn say(&mut self, thread: ThreadId, text: &str) -> RequestId {
+        self.say_on(thread, text, None).await
+    }
+
+    pub async fn say_on(&mut self, thread: ThreadId, text: &str, selection: Option<Selection>) -> RequestId {
+        self.send(request::Send {
+            steer: None,
+            attachments: Vec::new(),
+            thread,
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection,
+        })
+        .await
+    }
+
+    pub async fn steer(&mut self, thread: ThreadId, text: &str, turn: ItemId) -> RequestId {
+        self.send(request::Send {
+            steer: Some(turn),
+            attachments: Vec::new(),
+            thread,
+            text: text.to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        })
+        .await
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> Thread {
@@ -352,9 +542,7 @@ impl Client {
     }
 
     pub async fn exchange_on(&mut self, thread: &mut Thread, text: &str, selection: Option<Selection>) {
-        let (text, send_id) = (text.to_owned(), SendId::new().unwrap());
-        let asked = request::Send { steer: None, attachments: Vec::new(), thread: thread.id, text, send_id, selection };
-        self.send(asked).await;
+        self.say_on(thread.id, text, selection).await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
         }

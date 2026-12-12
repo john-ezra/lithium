@@ -114,16 +114,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let mut watcher = Client::join(&path.0).await;
         assert_eq!(watcher.list().await.len(), 1);
         watcher.open(thread.id).await;
-        deleter
-            .send(request::Send {
-                steer: None,
-                thread: thread.id,
-                text: "Run it".to_owned(),
-                send_id: SendId::new().unwrap(),
-                selection: None,
-                attachments: Vec::new(),
-            })
-            .await;
+        deleter.say(thread.id, "Run it").await;
         let call = |message: &Heard| {
             matches!(message, Heard::Event { event: ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }, .. })
         };
@@ -145,16 +136,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         let watcher_read = read_until(&mut watcher, &[&gone, &unlisted]).await;
         // Each asks what a client not yet told of the deletion would.
         for client in [&mut deleter, &mut watcher] {
-            client
-                .send(request::Send {
-                    steer: None,
-                    thread: running.id,
-                    text: "After".to_owned(),
-                    send_id: SendId::new().unwrap(),
-                    selection: None,
-                    attachments: Vec::new(),
-                })
-                .await;
+            client.say(running.id, "After").await;
             client.send(request::Interrupt { thread: running.id, turn: running.running_turn.unwrap() }).await;
         }
         let mut opened = Vec::new();

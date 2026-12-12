@@ -1,16 +1,13 @@
 mod client;
 mod repository;
 
-use client::{Client, HUNG, Run, SocketPath};
+use client::{Client, HUNG, Run, SocketPath, SpawnedDaemon, folder_beside};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Failure, Hello, RequestId, SendId,
-    StreamLine, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate,
-    decode, encode, request,
+    Bytes, Change, DaemonLine, Deleted, End, Ended, Failure, RequestId, StreamLine, Streamed, TerminalEvent,
+    TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate, request,
 };
 use lithiumd::{Agents, TestAgent};
-use std::io::{self, BufRead, Write};
 use std::num::NonZeroU16;
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
@@ -29,9 +26,7 @@ fn agents() -> Agents {
 
 /// Canonical, as the daemon names folders.
 fn folder(path: &SocketPath) -> String {
-    let folder = path.0.parent().unwrap().join("work");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
+    folder_beside(path, "work")
 }
 
 struct TerminalScreen {
@@ -494,154 +489,44 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     run.stop();
 }
 
-struct Spawned {
-    process: std::process::Child,
-}
-
-impl Spawned {
-    fn start(path: &SocketPath) -> (Self, Connection) {
-        Self::start_as(path, |_| {})
-    }
-
-    fn start_as(path: &SocketPath, setting: impl FnOnce(&mut std::process::Command)) -> (Self, Connection) {
-        let home = path.0.parent().unwrap().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lithiumd"));
-        setting(&mut command);
-        let process = command
-            .env("LITHIUM_HOME", path.home())
-            .env("LITHIUM_SOCKET", &path.0)
-            .env("PATH", path.without_providers())
-            .env("SHELL", "/bin/sh")
-            .env("HOME", &home)
-            .env("ENV", "")
-            .env("HISTFILE", "/dev/null")
-            // No prompt, for the reason `lithium_testing::shell` gives.
-            .env("PS1", "")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let spawned = Self { process };
-        let started = std::time::Instant::now();
-        loop {
-            match UnixStream::connect(&path.0) {
-                Ok(stream) => break (spawned, Connection::new(stream)),
-                Err(_) if started.elapsed() < HUNG => std::thread::sleep(Duration::from_millis(5)),
-                Err(error) => panic!("the daemon did not listen: {error}"),
-            }
-        }
-    }
-
-    fn stop(mut self) -> (std::process::ExitStatus, String) {
-        let ended = self.signal_and_wait();
-        let mut stderr = String::new();
-        io::Read::read_to_string(&mut self.process.stderr.take().unwrap(), &mut stderr).unwrap();
-        (ended, stderr)
-    }
-
-    fn signal_and_wait(&mut self) -> std::process::ExitStatus {
-        // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
-        unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
-        self.process.wait().unwrap()
-    }
-}
-
-impl Drop for Spawned {
-    fn drop(&mut self) {
-        if matches!(self.process.try_wait(), Ok(None)) {
-            self.signal_and_wait();
-        }
-    }
-}
-
-struct Connection {
-    lines: io::BufReader<UnixStream>,
-    writer: UnixStream,
-    asked: u64,
-}
-
-impl Connection {
-    fn new(stream: UnixStream) -> Self {
-        stream.set_read_timeout(Some(HUNG)).unwrap();
-        let mut connection = Self { writer: stream.try_clone().unwrap(), lines: io::BufReader::new(stream), asked: 0 };
-        let mut hello = String::new();
-        connection.lines.read_line(&mut hello).unwrap();
-        connection.writer.write_all(&encode(&Hello::current())).unwrap();
-        connection
-    }
-
-    fn send(&mut self, message: impl Into<ClientMessage>) -> RequestId {
-        self.asked += 1;
-        let id = RequestId(self.asked);
-        self.writer.write_all(&encode(&ClientLine { id, message: message.into() })).unwrap();
-        id
-    }
-
-    fn write(&mut self, line: &[u8]) {
-        self.writer.write_all(line).unwrap();
-    }
-
-    fn line(&mut self) -> Option<DaemonLine> {
-        let mut line = String::new();
-        match self.lines.read_line(&mut line).unwrap() {
-            0 => None,
-            _ => Some(decode::<DaemonLine>(&line).unwrap()),
-        }
-    }
-
-    fn thread(&mut self, folder: &str) -> ThreadId {
-        let id = self.send(request::Start {
-            agent: Some("test".to_owned()),
-            folder: folder.to_owned(),
-            worktree: None,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        });
-        loop {
-            match self.line() {
-                Some(DaemonLine::Reply(replied)) if replied.request == id => {
-                    let opened = replied.read::<()>();
-                    opened.unwrap_or_else(|failure| panic!("the thread was not started: {}", failure.message));
-                }
-                Some(DaemonLine::Stream { stream, line }) if stream == id => {
-                    match line.read::<ThreadUpdate, ()>().expect("a thread's stream") {
-                        Streamed::Item(ThreadUpdate::Snapshot { thread }) => return thread.id,
-                        other => panic!("the thread's stream began with {other:?}"),
-                    }
-                }
-                Some(_) => {}
-                None => panic!("the daemon closed the connection"),
-            }
-        }
-    }
-
-    fn until(&mut self, shown: &mut TerminalScreen, until: impl Fn(&TerminalScreen) -> bool) {
-        while !until(shown) {
-            shown.take(self.line().expect("the daemon closed the connection"));
-        }
-    }
+async fn spawn_shell_daemon(
+    path: &SocketPath,
+    setting: impl FnOnce(&mut std::process::Command),
+) -> (SpawnedDaemon, Client) {
+    let home = path.0.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = SpawnedDaemon::command(path);
+    setting(&mut command);
+    command
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &home)
+        .env("ENV", "")
+        .env("HISTFILE", "/dev/null")
+        // No prompt, for the reason `lithium_testing::shell` gives.
+        .env("PS1", "");
+    let daemon = SpawnedDaemon::spawn(command);
+    daemon.wait_listening(path).await;
+    (daemon, Client::join(&path.0).await)
 }
 
 /// Runs the daemon as its own process, since only the daemon reports to its own stderr.
-#[test]
-fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     let path = SocketPath::new();
     let folder = folder(&path);
-    let (daemon, mut client) = Spawned::start(&path);
-    let thread = client.thread(&folder);
-    client.send(request::OpenTerminal { thread, number: ONE, size: SIZE });
+    let (daemon, mut client) = spawn_shell_daemon(&path, |_| {}).await;
+    let thread = client.start("test", &folder).await.id;
+    client.send(request::OpenTerminal { thread, number: ONE, size: SIZE }).await;
     let typed = Bytes::from(&b"echo \"MARKER-$((6 * 7))\"\r"[..]);
-    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
-    client.until(&mut TerminalScreen::new(thread), shows_line("MARKER-42"));
+    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false }).await;
+    TerminalScreen::new(thread).until(&mut client, shows_line("MARKER-42")).await;
     // A line of typing the daemon cannot read fails the connection, which the daemon logs.
     let broken = format!(
         "{{\"id\":99,\"message\":{{\"type\":\"terminal_input\",\"thread\":{},\"bytes\":\"MARKER-7Q\",\"reply\":false}}}}\n",
         thread.0
     );
-    client.write(broken.as_bytes());
-    while client.line().is_some() {}
+    client.write(broken.as_bytes()).await;
+    while client.line().await.is_some() {}
 
     let (ended, stderr) = daemon.stop();
     assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
@@ -651,11 +536,11 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
 
 /// The daemon starts with signals ignored and blocked, as under `nohup`, which ignores the hangup, or a service
 /// manager, which may ignore or block others.
-#[test]
-fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
     let path = SocketPath::new();
     let folder = folder(&path);
-    let (_daemon, mut client) = Spawned::start_as(&path, |command| {
+    let (_daemon, mut client) = spawn_shell_daemon(&path, |command| {
         // SAFETY: the closure runs in the forked child, and sigaction and sigprocmask are safe to call there.
         unsafe {
             command.pre_exec(|| {
@@ -669,18 +554,19 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
                 Ok(())
             });
         }
-    });
-    let thread = client.thread(&folder);
-    client.send(request::OpenTerminal { thread, number: ONE, size: SIZE });
+    })
+    .await;
+    let thread = client.start("test", &folder).await.id;
+    client.send(request::OpenTerminal { thread, number: ONE, size: SIZE }).await;
     let typed = Bytes::from(&b"sleep 600 & printf 'job %s.\\n' $!\r"[..]);
-    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
+    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false }).await;
     let mut shown = TerminalScreen::new(thread);
     let job = |shown: &TerminalScreen| {
         let contents = shown.contents();
         let job = contents.lines().find_map(|line| line.strip_prefix("job ")?.strip_suffix('.'));
         job.and_then(|job| job.parse::<libc::pid_t>().ok())
     };
-    client.until(&mut shown, |shown| job(shown).is_some());
+    shown.until(&mut client, |shown| job(shown).is_some()).await;
     #[cfg(target_os = "linux")]
     let masks = {
         let job = job(&shown).unwrap();
@@ -689,7 +575,7 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
         let started = std::time::Instant::now();
         while !runs() {
             assert!(started.elapsed() < HUNG, "the job never ran sleep");
-            std::thread::sleep(Duration::from_millis(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let status = std::fs::read_to_string(format!("/proc/{job}/status")).unwrap();
         let mask =
@@ -700,8 +586,8 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
     // A shell of its own cannot take a signal it was started ignoring, nor one blocked until it unblocks it.
     let sending = r#"sh -c 'for s in HUP INT QUIT USR1; do trap "echo took $s." $s; kill -$s $$; done; echo sent.'"#;
     let typed = Bytes::from(format!("{sending}\r").as_bytes());
-    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false });
-    client.until(&mut shown, shows_line("sent."));
+    client.send(request::TerminalInput { thread, number: ONE, bytes: typed, reply: false }).await;
+    shown.until(&mut client, shows_line("sent.")).await;
     let untaken: Vec<&str> = ["HUP", "INT", "QUIT", "USR1"]
         .into_iter()
         .filter(|signal| !shows_line(&format!("took {signal}."))(&shown))

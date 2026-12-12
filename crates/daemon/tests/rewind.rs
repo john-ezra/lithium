@@ -77,14 +77,10 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     start_daemon(&path, agents);
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = request::Start {
-        agent: Some("writer".to_owned()),
-        folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree::default()),
-        first: None,
-        send_id: SendId::new().unwrap(),
-    };
-    let mut thread = client.opened(start).await.expect("the thread did not start");
+    let mut thread = client
+        .start_with("writer", text(&project), Some(NewWorktree::default()))
+        .await
+        .expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -111,14 +107,10 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
     start_daemon(&path, agents);
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = request::Start {
-        agent: Some("writer".to_owned()),
-        folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree::default()),
-        first: None,
-        send_id: SendId::new().unwrap(),
-    };
-    let mut thread = client.opened(start).await.expect("the thread did not start");
+    let mut thread = client
+        .start_with("writer", text(&project), Some(NewWorktree::default()))
+        .await
+        .expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -145,14 +137,10 @@ async fn a_side_chat_keeps_its_thread_from_restoring_files_only_once_it_has_run_
     start_daemon(&path, agents);
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = request::Start {
-        agent: Some("writer".to_owned()),
-        folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree::default()),
-        first: None,
-        send_id: SendId::new().unwrap(),
-    };
-    let mut thread = client.opened(start).await.expect("the thread did not start");
+    let mut thread = client
+        .start_with("writer", text(&project), Some(NewWorktree::default()))
+        .await
+        .expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     client.exchange(&mut thread, "first").await;
     client.exchange(&mut thread, "second").await;
@@ -275,21 +263,15 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
     client::start_daemon_with(&path, agents, held.git());
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let start = request::Start {
-        agent: Some("writer".to_owned()),
-        folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree::default()),
-        first: None,
-        send_id: SendId::new().unwrap(),
-    };
-    let mut thread = client.opened(start).await.expect("the thread did not start");
+    let mut thread = client
+        .start_with("writer", text(&project), Some(NewWorktree::default()))
+        .await
+        .expect("the thread did not start");
     let folder = PathBuf::from(&thread.folder);
     std::fs::write(folder.join("mine.txt"), "the user's").unwrap();
 
     held.arm();
-    let (text, send_id) = ("first".to_owned(), SendId::new().unwrap());
-    let send = request::Send { thread: thread.id, text, send_id, selection: None, steer: None, attachments: vec![] };
-    client.send(send).await;
+    client.say(thread.id, "first").await;
     held.entered().await;
     client.send(request::Stop { thread: thread.id }).await;
     // The daemon takes what a client sends in order, so it has stopped the thread once it answers this rewind, which it
