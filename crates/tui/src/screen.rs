@@ -1496,8 +1496,10 @@ impl Screen {
             (Owner::Conversation, Seat::Page) => page(),
             (Owner::Pane, _) => pane(),
             (Owner::List, _) => Some(Instance::List),
-            (Owner::MessageBox, Seat::Keys) => pane().or(Some(Instance::MessageBox)),
-            (Owner::MessageBox, Seat::Page) => Some(Instance::MessageBox),
+            (Owner::MessageBox, Seat::Keys) if matches!(command, Command::Image | Command::OpenImage) => {
+                pane().or(Some(Instance::MessageBox))
+            }
+            (Owner::MessageBox, _) => Some(Instance::MessageBox),
             (Owner::Dialog(kind), _) => Some(Instance::Dialog(kind)),
         }
     }
