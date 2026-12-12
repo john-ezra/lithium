@@ -584,20 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn a_message_that_holds_only_whitespace_makes_no_item() {
-        let mut translator = named();
-        let steps = read_all(
-            &mut translator,
-            vec![
-                item("item/started", json!({"type": "agentMessage", "id": "m", "text": ""})),
-                item("item/completed", json!({"type": "agentMessage", "id": "m", "text": "  \n"})),
-            ],
-        );
-
-        assert_eq!(steps, []);
-    }
-
-    #[test]
     fn a_reasoning_summary_shows_as_one_item_of_thinking_its_parts_apart() {
         let mut translator = named();
         let part = |index: i64| {

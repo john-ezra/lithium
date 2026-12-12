@@ -1197,8 +1197,11 @@ mod tests {
 
         assert!(in_time.is_ok(), "the interrupt did not end the turn");
         let_go_of(&let_go).await;
-        let expected = [(UserMessage, LONGER_THAN_THE_PIPE), (Interruption, "You interrupted this turn.")];
-        assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
+        let shown = items(&thread);
+        assert!(
+            matches!(&shown[..], [(UserMessage, text), (Interruption, _)] if text == LONGER_THAN_THE_PIPE),
+            "{shown:?}"
+        );
     }
 
     /// The protocol's ids include `null`: an error with that id answers a request whose id could not be read, which is

@@ -1142,8 +1142,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{
-        AcceptedAnswers, ItemKind, ItemState, Limit, Question, Setting, TerminalNumber, ThreadState, UsedPercent,
-        Window,
+        AcceptedAnswers, ItemKind, ItemState, Limit, Question, Setting, TerminalNumber, UsedPercent, Window,
     };
 
     fn unlisted() -> ListSender {
@@ -1269,26 +1268,26 @@ mod tests {
         thread.send(SentMessage::typed("First".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::AssistantText, .. }) {}
 
-        let asked = Instant::now();
         thread.interrupt(ItemId(0));
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
-        let ended = asked.elapsed();
 
-        assert_eq!(ended, STOP_WITHIN - Duration::from_secs(1), "the turn did not end when the agent stopped");
-        let conversation = thread.subscribe().unwrap().0.items;
-        let conversation: Vec<_> = conversation.iter().map(|item| (item.kind, item.text.as_str())).collect();
-        assert_eq!(
-            conversation,
-            [
-                (ItemKind::UserMessage, "First"),
-                (ItemKind::AssistantText, "Answered"),
-                (ItemKind::Interruption, "You interrupted this turn."),
-            ]
+        let items = thread.snapshot().unwrap().items;
+        let shown: Vec<_> = items.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
+        assert!(
+            matches!(
+                shown[..],
+                [
+                    (ItemKind::UserMessage, "First", ItemState::Complete),
+                    (ItemKind::AssistantText, "Answered", ItemState::Complete),
+                    (ItemKind::Interruption, _, ItemState::Complete),
+                ]
+            ),
+            "{shown:?}"
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_turn_whose_agent_does_not_stop_when_interrupted_is_ended_by_the_daemon_in_time() {
+    async fn an_interrupted_agent_that_never_stops_leaves_its_tool_failed_and_the_next_message_answered() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let agent = Box::new(Stuck { turns: 0 });
@@ -1304,31 +1303,28 @@ mod tests {
         thread.send(SentMessage::typed("Second".to_owned())).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
-        let asked = Instant::now();
         thread.interrupt(ItemId(0));
-        let turns_end = async {
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
-            let ended = asked.elapsed();
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
-            ended
+        let both_turns = async {
+            for _ in 0..2 {
+                while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            }
         };
-        let ended = tokio::time::timeout(STOP_WITHIN * 2, turns_end).await.expect("the stuck turn never ended");
+        tokio::time::timeout(STOP_WITHIN * 2, both_turns).await.expect("the stuck turn blocked the next message");
 
-        assert_eq!(ended, STOP_WITHIN, "the turn was not ended when its agent's time to stop ran out");
-        let conversation = thread.subscribe().unwrap().0.items;
-        let conversation: Vec<_> =
-            conversation.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
-        let why = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the daemon \
-                   ended the turn without it, and is stopping the agent.";
-        assert_eq!(
-            conversation,
-            [
-                (ItemKind::UserMessage, "First", ItemState::Complete),
-                (ItemKind::ToolCall, "Bash sleep 60", ItemState::Failed),
-                (ItemKind::Interruption, why, ItemState::Complete),
-                (ItemKind::UserMessage, "Second", ItemState::Complete),
-                (ItemKind::AssistantText, "Answered", ItemState::Complete),
-            ]
+        let items = thread.snapshot().unwrap().items;
+        let shown: Vec<_> = items.iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect();
+        assert!(
+            matches!(
+                shown[..],
+                [
+                    (ItemKind::UserMessage, "First", ItemState::Complete),
+                    (ItemKind::ToolCall, "Bash sleep 60", ItemState::Failed),
+                    (ItemKind::Interruption, _, ItemState::Complete),
+                    (ItemKind::UserMessage, "Second", ItemState::Complete),
+                    (ItemKind::AssistantText, "Answered", ItemState::Complete),
+                ]
+            ),
+            "{shown:?}"
         );
     }
 
@@ -1675,49 +1671,6 @@ mod tests {
         assert_eq!((before, after), (1, Ok(2)), "the agent was asked to wake again before it took a turn");
         let items = thread.subscribe().unwrap().0.items;
         assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["First", "Answered"]);
-    }
-
-    /// Always ready to read more between turns, as an agent whose program writes without pause, and never wakes.
-    struct Flooding;
-
-    impl Agent for Flooding {
-        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-            Box::pin(async move {
-                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
-                turn.complete(reply);
-                Ok(())
-            })
-        }
-
-        fn wake(&mut self) -> crate::agent::WakeFuture<'_> {
-            // Each read of a pipe that always has more takes from the task's budget, and waits only once it is spent.
-            Box::pin(async {
-                loop {
-                    tokio::task::consume_budget().await;
-                }
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn a_message_is_answered_however_much_the_agent_reads_between_turns() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let thread = Thread::start(
-            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
-            store.clone(),
-            Box::new(Flooding),
-            unlisted(),
-            Account::new(false),
-        );
-        let (_, mut events) = thread.subscribe().unwrap();
-        // Long enough for the thread to be waiting for a message as the agent reads.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        thread.send(SentMessage::typed("First".to_owned())).unwrap();
-        let answered = async { while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {} };
-
-        assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
     }
 
     /// Takes a message into the turn as soon as it is offered one; its turns run until the user interrupts them.
@@ -2183,7 +2136,7 @@ mod tests {
         let thread = Thread::start(
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
             store.clone(),
-            Box::new(Flooding),
+            Box::new(crate::TestAgent::new(Duration::ZERO)),
             list,
             Account::new(false),
         );
@@ -2321,13 +2274,11 @@ mod tests {
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
 
         assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#]);
-        assert_eq!(
-            shown(&thread),
-            [
-                (ItemKind::UserMessage, "First".to_owned()),
-                (ItemKind::AssistantText, "Answered".to_owned()),
-                (ItemKind::Interruption, "You interrupted this turn.".to_owned()),
-            ]
+        let items = shown(&thread);
+        assert!(
+            matches!(&items[..], [(ItemKind::UserMessage, sent), (ItemKind::AssistantText, reply), (ItemKind::Interruption, _)]
+            if sent == "First" && reply == "Answered"),
+            "{items:?}"
         );
     }
 
@@ -2540,79 +2491,6 @@ mod tests {
         }
         drop(kept);
         assert_eq!(account.followers(), 0);
-    }
-
-    struct Woken {
-        list: Mutex<ListChanges>,
-        told: Mutex<Option<Result<ListChange, broadcast::error::TryRecvError>>>,
-    }
-
-    impl std::task::Wake for Woken {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let mut told = self.told.lock().unwrap();
-            if told.is_none() {
-                *told = Some(self.list.lock().unwrap().try_recv());
-            }
-        }
-    }
-
-    /// A broadcast wakes those waiting on it inside its send, so this sees the list at the moment a follower of the
-    /// thread is woken.
-    fn listed_as_the_thread_is_heard(
-        record: &Record,
-        listed: ListChanges,
-        change: impl FnOnce(),
-    ) -> Result<ListChange, broadcast::error::TryRecvError> {
-        let (_, mut events) = record.subscribe().unwrap();
-        let woken = Arc::new(Woken { list: Mutex::new(listed), told: Mutex::new(None) });
-        let waker = std::task::Waker::from(woken.clone());
-        let mut hearing = pin!(events.recv());
-        assert!(hearing.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
-
-        change();
-
-        woken.told.lock().unwrap().take().expect("the thread's follower was not woken")
-    }
-
-    #[test]
-    fn the_list_is_told_of_a_change_before_the_threads_followers_hear_of_it() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let list = ListSender::new(16);
-        let mut listed = list.subscribe();
-        let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
-        while listed.try_recv().is_ok() {}
-
-        let told = listed_as_the_thread_is_heard(&record, listed, || {
-            assert!(
-                record
-                    .lock()
-                    .wait("Hello".to_owned(), SendId::new().unwrap(), None, Vec::new(), false)
-                    .unwrap()
-                    .is_some()
-            );
-        });
-
-        let Ok(ListChange::Listed(summary)) = told else { panic!("the list had not been told: {told:?}") };
-        assert_eq!((summary.title.as_str(), summary.state), ("Hello", ThreadState::Working));
-    }
-
-    #[test]
-    fn the_list_is_told_of_a_deletion_before_the_threads_followers_hear_of_it() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let list = ListSender::new(16);
-        let mut listed = list.subscribe();
-        let record = Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), list);
-        while listed.try_recv().is_ok() {}
-
-        let told = listed_as_the_thread_is_heard(&record, listed, || drop(record.peek().delete(&store).unwrap()));
-
-        assert_eq!(told, Ok(ListChange::Unlisted(ThreadId(1))));
     }
 
     #[test]

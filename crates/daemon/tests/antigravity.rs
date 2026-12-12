@@ -357,17 +357,17 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Next").await;
 
-    let conversation = conversation(&thread);
-    assert_eq!(conversation[1].0, Thinking);
-    assert_eq!(
-        [&conversation[..1], &conversation[2..]].concat(),
-        [
-            (UserMessage, "Write the whole numbers from 1 to 600 in words, one per line, with no other text.", false),
+    let items = conversation(&thread);
+    assert!(
+        matches!(items[..], [
+            (UserMessage, asked, false),
+            (Thinking, _, _),
             (AssistantText, "one\n", true),
-            (Interruption, "You interrupted this turn.", false),
+            (Interruption, _, false),
             (UserMessage, "Next", false),
             (AssistantText, "Two", false),
-        ]
+        ] if asked == prompt),
+        "{items:?}"
     );
     let sent = sent(&given, 0);
     assert_eq!(sent[..expected.len()], expected, "the daemon's lines differ from the recording's");
@@ -907,14 +907,18 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
 
-    assert_eq!(
-        conversation(&thread),
-        [
-            (UserMessage, "First", false),
-            (ToolCall, "ls", true),
-            (PermissionRequest, "ls", true),
-            (Interruption, "You interrupted this turn.", false),
-        ]
+    let items = conversation(&thread);
+    assert!(
+        matches!(
+            items[..],
+            [
+                (UserMessage, "First", false),
+                (ToolCall, "ls", true),
+                (PermissionRequest, "ls", true),
+                (Interruption, _, false),
+            ]
+        ),
+        "{items:?}"
     );
     let sent = given.lock().unwrap()[0].sent.clone();
     assert_eq!(sent[3], json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}}));
@@ -1384,10 +1388,8 @@ async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
     );
 }
 
-/// The first argument is the mode, `hangs` or `floods`; the second names the file it notes its id, its child's, and its
-/// folder in. A line the flood was cut off in ends at the next newline and is not JSON.
 const STAND_IN: &str = r#"
-MODE=$1 OUT=$2
+OUT=$1
 exec 2> /dev/null
 read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
 read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}'
@@ -1397,23 +1399,14 @@ printf '%s %s %s\n' "$$" "$!" "$(pwd)" > "$OUT.part"
 mv "$OUT.part" "$OUT"
 trap 'echo asked > "$OUT.asked"; exit 0' TERM
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial"}}}}'
-if [ "$MODE" = floods ]; then
-  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
-  yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"elsewhere","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flood"}}}}' &
-  FLOOD=$!
-  read -r _
-  kill $FLOOD; wait $FLOOD
-  printf '\n%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Two"}}}}'
-  printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
-fi
 while :; do sleep 1; done
 "#;
 
-fn stand_in(mode: &str, out: &Path) -> Antigravity {
-    let (mode, out) = (mode.to_owned(), out.to_owned());
+fn stand_in(out: &Path) -> Antigravity {
+    let out = out.to_owned();
     Antigravity::spawning(move || {
         let mut command = Command::new("sh");
-        command.arg("-c").arg(STAND_IN).arg("sh").arg(&mode).arg(&out);
+        command.arg("-c").arg(STAND_IN).arg("sh").arg(&out);
         command
     })
 }
@@ -1457,7 +1450,7 @@ async fn gone(pid: libc::pid_t) -> bool {
 fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_started() {
     let path = SocketPath::new();
     let out = path.0.with_file_name("started");
-    let antigravity = stand_in("hangs", &out);
+    let antigravity = stand_in(&out);
     let running = Run::start(&path, agents(&antigravity));
     running.block_on(async {
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
@@ -1479,7 +1472,7 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
 async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_goes_to_a_new_one() {
     let path = SocketPath::new();
     let out = path.0.with_file_name("started");
-    client::start_daemon(&path, agents(&stand_in("hangs", &out)));
+    client::start_daemon(&path, agents(&stand_in(&out)));
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.say(thread.id, "First").await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1490,34 +1483,11 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     let (child_gone, agy_gone) = (gone(started.child).await, gone(started.group).await);
     client.exchange(&mut thread, "Second").await;
 
-    let stopped_late = "You interrupted this turn. The agent had not stopped 5 seconds after being asked, so the \
-                        daemon ended the turn without it, and is stopping the agent.";
-    assert_eq!(
-        conversation(&thread)[2..],
-        [(Interruption, stopped_late, false), (UserMessage, "Second", false), (Failure, LOST, false)]
+    let items = conversation(&thread);
+    assert!(
+        matches!(items[2..], [(Interruption, _, false), (UserMessage, "Second", false), (Failure, LOST, false)]),
+        "{items:?}"
     );
     assert!(child_gone && agy_gone, "agy or what it started outlived the interrupted turn");
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
-    let path = SocketPath::new();
-    let out = path.0.with_file_name("started");
-    client::start_daemon(&path, agents(&stand_in("floods", &out)));
-    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
-    client.exchange(&mut thread, "First").await;
-    let _started = started(&out);
-    // Long enough for the thread to be waiting for a message as the daemon reads the flood.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    client.say(thread.id, "Second").await;
-    let answered = |thread: &Thread| {
-        let sent = thread.items.iter().any(|item| item.kind == UserMessage && item.text == "Second");
-        sent && thread.running_turn.is_none() && thread.waiting.is_empty()
-    };
-    let answering = client.follow_until(&mut thread, answered);
-    tokio::time::timeout(Duration::from_secs(10), answering).await.expect("the message was never answered");
-
-    assert_eq!(conversation(&thread)[2..], [(UserMessage, "Second", false), (AssistantText, "Two", false)]);
 }

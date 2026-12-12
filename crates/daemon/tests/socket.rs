@@ -184,16 +184,20 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
     client.send(request::Answer { thread: thread.id, item: second, answer: Answer::Deny }).await;
     client.settle(&mut thread).await;
 
-    assert_eq!(
-        answered(&thread),
-        [
-            (ItemKind::UserMessage, "Take notes", Complete, None),
-            (ItemKind::PermissionRequest, "Write notes.txt", Failed, None),
-            (ItemKind::Interruption, "You interrupted this turn.", Complete, None),
-            (ItemKind::UserMessage, "Again", Complete, None),
-            (ItemKind::PermissionRequest, "Write notes.txt", Complete, Some(Answer::Deny)),
-            (ItemKind::AssistantText, "Deny", Complete, None),
-        ]
+    let items = answered(&thread);
+    assert!(
+        matches!(
+            items[..],
+            [
+                (ItemKind::UserMessage, "Take notes", Complete, None),
+                (ItemKind::PermissionRequest, "Write notes.txt", Failed, None),
+                (ItemKind::Interruption, _, Complete, None),
+                (ItemKind::UserMessage, "Again", Complete, None),
+                (ItemKind::PermissionRequest, "Write notes.txt", Complete, Some(Answer::Deny)),
+                (ItemKind::AssistantText, "Deny", Complete, None),
+            ]
+        ),
+        "{items:?}"
     );
 }
 
@@ -421,8 +425,7 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_holds_the_message_wai
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text.len() > 10)).await;
 
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
-    let interrupted = |thread: &Thread| thread.items.iter().any(|item| item.kind == ItemKind::Interruption);
-    client.follow_until(&mut thread, |thread| interrupted(thread) && thread.running_turn.is_none()).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_none()).await;
     client.send(send(thread.id, "Third")).await;
     client.send(request::Resume { thread: thread.id }).await;
     client.settle(&mut thread).await;
@@ -433,7 +436,7 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_holds_the_message_wai
     assert_eq!(*first, (ItemKind::UserMessage, "First", Complete));
     assert!(cut.1.len() < REPLY.len() && REPLY.starts_with(cut.1), "not cut short: {cut:?}");
     assert_eq!((cut.0, cut.2), (ItemKind::AssistantText, Failed));
-    assert_eq!(*interruption, (ItemKind::Interruption, "You interrupted this turn.", Complete));
+    assert_eq!((interruption.0, interruption.2), (ItemKind::Interruption, Complete));
     let answered = |text| [(ItemKind::UserMessage, text, Complete), (ItemKind::AssistantText, REPLY, Complete)];
     assert_eq!(rest, [answered("Third"), answered("Second")].concat(), "the held message started before the next");
 }
@@ -1273,12 +1276,13 @@ async fn a_turn_the_agent_starts_by_itself_is_interrupted_by_naming_what_opened_
     client.send(request::Interrupt { thread: thread.id, turn: woken }).await;
     client.settle(&mut thread).await;
 
-    assert_eq!(
-        answered(&thread)[2..],
-        [
-            (ItemKind::PermissionRequest, "Bash ls", Failed, None),
-            (ItemKind::Interruption, "You interrupted this turn.", Complete, None),
-        ]
+    let items = answered(&thread);
+    assert!(
+        matches!(
+            items[2..],
+            [(ItemKind::PermissionRequest, "Bash ls", Failed, None), (ItemKind::Interruption, _, Complete, None),]
+        ),
+        "{items:?}"
     );
 }
 

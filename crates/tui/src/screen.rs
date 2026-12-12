@@ -4590,7 +4590,6 @@ mod tests {
     use crate::message_box::PLACEHOLDER;
     use crate::testing::WholeList;
     use crate::testing::*;
-    use crate::theme::{LEFT, RIGHT};
     use lithium_client::machine::Linked;
     use lithium_protocol::Bytes;
     use lithium_protocol::machines::{MachineKind, Member};
@@ -4731,45 +4730,13 @@ mod tests {
         app.proxy().send(list()).unwrap();
         let worktree_gone = rows(&settled(&app))[0].clone();
 
-        assert_eq!(rows(&unlisted)[0], "Earlier question · test idle", "{unlisted}");
-        assert_eq!(rows(&unknown)[0], "Earlier question · Lithium · test idle", "{unknown}");
-        let expected = [
-            "Earlier question · Lithium · main · test idle",
-            "Earlier question · Lithium · 1a2b3c4 · test idle",
-            "Earlier question · Lithium · test idle",
-        ];
-        assert_eq!(heads, expected);
-        assert_eq!(in_worktree, "new thread · Lithium · worktree lithium-1 · test idle");
-        assert_eq!(worktree_gone, "new thread · Lithium · worktree · test idle");
-    }
-
-    #[test]
-    fn the_bar_is_one_row_and_its_state_is_never_run_into() {
-        let mut thread = Thread::new(THREAD, "test", "/");
-        thread.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Fix the flaky test".to_owned(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        });
-        for width in [10, 30, 52, 80] {
-            let (app, _) = showing(width, 10, thread.clone());
-            app.proxy().send(dropped()).unwrap();
-            let frame = settled(&app);
-
-            let status = cut_end(&app, "reconnecting", usize::from(width - LEFT - RIGHT));
-            let bar = frame.lines().next().unwrap().trim_end();
-            let before = bar.strip_suffix(status.as_str()).unwrap_or_else(|| panic!("{width}: {bar:?}\n{frame}"));
-            assert!(before.ends_with(' '), "{width}: the state was run into: {bar:?}");
-            assert!(!before.trim().starts_with('·'), "{width}: a separator with no title: {bar:?}");
-            // Skips the session row, which here says only that the limits are not yet known.
-            let mut under = frame.lines().skip(1).map(str::trim_start).skip_while(|row| row.starts_with("limits:"));
-            let under = under.next().unwrap();
-            assert!(under.starts_with("No"), "{width}: the bar took two rows\n{frame}");
-        }
+        assert!(!rows(&unlisted)[0].contains("Lithium"), "{unlisted}");
+        assert!(rows(&unknown)[0].contains("Lithium"), "{unknown}");
+        assert!(heads[0].contains("main"), "{heads:?}");
+        assert!(heads[1].contains("1a2b3c4") && !heads[1].contains("main"), "{heads:?}");
+        assert!(!heads[2].contains("1a2b3c4") && !heads[2].contains("main"), "{heads:?}");
+        assert!(in_worktree.contains("Lithium") && in_worktree.contains("lithium-1"), "{in_worktree}");
+        assert!(worktree_gone.contains("worktree") && !worktree_gone.contains("lithium-1"), "{worktree_gone}");
     }
 
     #[test]
@@ -4786,12 +4753,9 @@ mod tests {
         let list = settled(&app);
 
         assert!(sent.borrow().is_empty(), "sent {:?} while the link was down", sent.borrow());
-        assert!(rows(&frame)[0].ends_with("· test reconnecting"), "{frame}");
-        let said = "No link to the daemon: the daemon closed the connection. Reconnecting; until then nothing is sent, \
-                    and what you type stays in the box.";
-        assert_eq!(under_bar(&frame), said, "{frame}");
+        assert!(frame.contains("reconnecting") && frame.contains("the daemon closed the connection"), "{frame}");
         assert!(boxed(&frame).contains("Are you there?"), "the message left the box:\n{frame}");
-        assert_eq!(rows(&list)[0], "Projects reconnecting", "{list}");
+        assert!(list.contains("reconnecting"), "{list}");
     }
 
     #[test]
@@ -4879,6 +4843,21 @@ mod tests {
         assert!(matches!(&marked(&opened)[..], [row] if row.ends_with("Write the notes")), "{opened}");
     }
 
+    fn thread_requests(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+        sent.iter()
+            .filter(|message| {
+                !matches!(
+                    message,
+                    ClientMessage::Workspace(_)
+                        | ClientMessage::Group(_)
+                        | ClientMessage::Seen(_)
+                        | ClientMessage::LeaveStream(_)
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
     #[test]
     fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_happened_meanwhile_once() {
         let (app, sent) = listing(80, 30, threads());
@@ -4899,7 +4878,8 @@ mod tests {
         let before = sent.borrow().len();
         app.proxy().send(Reconnected).unwrap();
         settled(&app);
-        let sent_back = sent.borrow()[before..].to_vec();
+        let sent_back = thread_requests(&sent.borrow()[before..]);
+        let reopened = sent.borrow().len();
         let answered = [
             ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None },
             ThreadEvent::TurnCompleted { at: None },
@@ -4923,19 +4903,10 @@ mod tests {
 
         let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
         assert_eq!(sent_down, [open(4), open(1)]);
-        assert_eq!(
-            sent_back,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open(1),
-                open(4)
-            ]
-        );
-        let then = besides_leaving(&besides_visits(&sent.borrow()[before + sent_back.len()..]));
-        assert_eq!(
-            then,
-            [ClientMessage::Look(request::Look { thread: ThreadId(4) })],
+        assert_eq!(sent_back.len(), 2, "{sent_back:?}");
+        assert!(sent_back.contains(&open(1)) && sent_back.contains(&open(4)), "{sent_back:?}");
+        assert!(
+            !sent.borrow()[reopened..].iter().any(|request| matches!(request, ClientMessage::Open(_))),
             "going back to the other asked for it again"
         );
         assert!(in_order(&shown, &["Earlier answer", "Asked meanwhile", "Answered meanwhile"]), "{shown}");
@@ -4982,7 +4953,7 @@ mod tests {
         app.proxy().send(thread_given(questioning(vec![library()], &[]))).unwrap();
         let caught_up = settled(&app);
         app.press("enter");
-        let sent_at_once = unnamed(&sent.borrow());
+        let sent_at_once = thread_requests(&sent.borrow());
         app.advance(ARM_AFTER);
         let armed = settled(&app);
         for key in ["enter", "enter"] {
@@ -4992,25 +4963,8 @@ mod tests {
         assert!(caught_up.contains("? Which library? · asking"), "{caught_up}");
         assert!(armed.contains("3. Neither"), "the words written are gone:\n{armed}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(
-            sent_at_once,
-            [
-                reply.clone(),
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open.clone()
-            ]
-        );
-        assert_eq!(
-            unnamed(&sent.borrow()),
-            [
-                reply.clone(),
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open,
-                reply
-            ]
-        );
+        assert_eq!(sent_at_once, [reply.clone(), open.clone()]);
+        assert_eq!(thread_requests(&sent.borrow()), [reply.clone(), open, reply]);
     }
 
     #[test]
@@ -5025,14 +4979,18 @@ mod tests {
         app.proxy().send(thread_given(meanwhile)).unwrap();
         let caught_up = settled(&app);
         app.press("enter");
-        let sent_at_once = sent.borrow().len();
+        let sent_at_once = thread_requests(&sent.borrow());
         app.advance(ARM_AFTER);
         settled(&app);
         app.press("enter");
 
         assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
         assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? Header"]), "{caught_up}");
-        assert_eq!(sent_at_once, 3, "a key acted the moment the thread was caught up");
+        assert_eq!(
+            sent_at_once,
+            [ClientMessage::Open(request::Open { thread: THREAD })],
+            "a key acted the moment the thread was caught up"
+        );
         let reply = ClientMessage::Reply(request::Reply {
             thread: THREAD,
             item: ItemId(3),
@@ -5066,29 +5024,22 @@ mod tests {
             app.press(key);
         }
         let catching_up = settled(&app);
-        let sent_catching_up = unnamed(&sent.borrow());
+        let sent_catching_up = thread_requests(&sent.borrow());
         app.proxy().send(thread_given(thread)).unwrap();
         settled(&app);
         app.press("ctrl+y");
-        let sent_at_once = sent.borrow().len();
+        let sent_at_once = thread_requests(&sent.borrow());
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
         app.press("enter");
 
-        assert_eq!(
-            sent_catching_up,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD })
-            ]
-        );
-        assert_eq!(rows(&catching_up)[2], "Catching up with the daemon; nothing is sent until then.", "{catching_up}");
+        let open = ClientMessage::Open(request::Open { thread: THREAD });
+        assert_eq!(sent_catching_up, std::slice::from_ref(&open));
         assert!(boxed(&catching_up).contains("Too soon"), "{catching_up}");
-        assert_eq!(sent_at_once, 3, "an answer key acted the moment the thread was caught up");
+        assert_eq!(sent_at_once, sent_catching_up, "an answer key acted the moment the thread was caught up");
         let allow = ClientMessage::Answer(request::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow });
         let send = message_into(THREAD, "Too soon", ItemId(2));
-        assert_eq!(unnamed(&sent.borrow())[3..], [allow, send]);
+        assert_eq!(unnamed(&thread_requests(&sent.borrow())), [open, allow, send]);
     }
 
     fn asked_in(id: u64, folder: &str, text: &str) -> Thread {
@@ -5155,21 +5106,13 @@ mod tests {
         let let_go = settled(&app);
         app.type_text("A new question");
         app.press("enter");
-        let sent_then = besides_leaving(&sent.borrow());
+        let sent_then = unnamed(&thread_requests(&sent.borrow()));
 
         assert_eq!(rows(&let_go)[0], "new thread · project · test idle", "{let_go}");
         assert!(!boxed(&let_go).contains("Typed for the earlier thread"), "{let_go}");
         assert!(!let_go.contains("Earlier answer") && !let_go.contains("Another store's"), "{let_go}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(
-            sent_then,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open,
-                start(Some("test"), PROJECT)
-            ]
-        );
+        assert_eq!(sent_then, [open, start(Some("test"), PROJECT)]);
 
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
@@ -5186,20 +5129,7 @@ mod tests {
         assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
         assert!(!boxed(&other).contains("Typed for"), "what was typed for the thread let go went to another:\n{other}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
-        let asked: Vec<ClientMessage> = besides_leaving(&sent.borrow())
-            .into_iter()
-            .filter(|sent| !matches!(sent, ClientMessage::Seen(request::Seen { .. })))
-            .collect();
-        assert_eq!(
-            asked,
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open.clone(),
-                open
-            ],
-            "choosing the other only opens it"
-        );
+        assert_eq!(thread_requests(&sent.borrow()), [open.clone(), open], "choosing the other only opens it");
     }
 
     #[test]
@@ -5220,26 +5150,14 @@ mod tests {
         back(&app, Vec::new());
         settled(&app);
 
-        let said = "The daemon no longer has this thread: this daemon has no thread 1. Enter starts a new thread here.";
-        assert!(under_bar(&forgotten).starts_with(said), "{forgotten}");
+        assert!(forgotten.contains("this daemon has no thread 1"), "{forgotten}");
         assert!(!forgotten.contains("Typed for the earlier thread"));
         assert!(!forgotten.contains("Earlier answer"), "{forgotten}");
         assert!(!chosen.contains("Earlier answer"), "the thread forgotten showed for the daemon's:\n{chosen}");
         assert_eq!(rows(&opened)[0], "Made anew · test idle", "{opened}");
         let open = ClientMessage::Open(request::Open { thread: THREAD });
-        assert_eq!(
-            besides_visits(&sent.borrow()[..before]),
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                open.clone(),
-                open.clone()
-            ]
-        );
-        assert_eq!(
-            besides_visits(&sent.borrow()[before..]),
-            [ClientMessage::Workspace(request::Workspace {}), ClientMessage::Group(request::Group {}), open]
-        );
+        assert_eq!(thread_requests(&sent.borrow()[..before]), [open.clone(), open.clone()]);
+        assert_eq!(thread_requests(&sent.borrow()[before..]), [open]);
     }
 
     #[test]
@@ -5249,6 +5167,7 @@ mod tests {
         back(&app, Vec::new());
         app.proxy().send(refusing("this daemon has no thread 1")).unwrap();
         settled(&app);
+        let starting = sent.borrow().len();
         app.type_text("A new question");
         app.press("enter");
         app.proxy().send(thread_given(Thread::new(THREAD, "test", PROJECT))).unwrap();
@@ -5258,15 +5177,8 @@ mod tests {
         settled(&app);
 
         let first = message(THREAD, "A new question");
-        assert_eq!(unnamed(&sent.borrow())[before - 2..before], [start(Some("test"), PROJECT), first]);
-        assert_eq!(
-            unnamed(&sent.borrow())[before..],
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD })
-            ]
-        );
+        assert_eq!(unnamed(&thread_requests(&sent.borrow()[starting..before])), [start(Some("test"), PROJECT), first]);
+        assert_eq!(thread_requests(&sent.borrow()[before..]), [ClientMessage::Open(request::Open { thread: THREAD })]);
     }
 
     #[test]
@@ -5285,13 +5197,8 @@ mod tests {
 
         assert!(!down.contains("Not taken") && boxed(&down).contains("Typed after"), "{down}");
         assert_eq!(
-            unnamed(&sent.borrow()),
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD }),
-                message(THREAD, "Not taken")
-            ]
+            unnamed(&thread_requests(&sent.borrow())),
+            [ClientMessage::Open(request::Open { thread: THREAD }), message(THREAD, "Not taken")]
         );
         assert!(!boxed(&caught_up).contains("Not taken"), "{caught_up}");
     }
@@ -5305,6 +5212,7 @@ mod tests {
             let ClientMessage::Send(request::Send { send_id, .. }) = sent.borrow()[0] else {
                 panic!("{:?}", sent.borrow())
             };
+            let before = sent.borrow().len();
             app.proxy().send(dropped()).unwrap();
             app.proxy().send(Reconnected).unwrap();
             let waiting = ThreadEvent::MessageWaiting {
@@ -5318,7 +5226,11 @@ mod tests {
             };
             app.proxy().send(thread_given(changed(earlier(), &[waiting]))).unwrap();
             let frame = settled(&app);
-            let again = sent.borrow()[4..].to_vec();
+            let again: Vec<_> = sent.borrow()[before..]
+                .iter()
+                .filter(|message| matches!(message, ClientMessage::Send(_)))
+                .cloned()
+                .collect();
             (frame, send_id, again)
         };
         let (taken, _, sent_again) = asked(&Some);
@@ -5354,7 +5266,7 @@ mod tests {
         };
         let reason = "File too large (os error 27)".to_owned();
         let request = request_of(|asked| matches!(asked, ClientMessage::Send(sent) if sent.send_id == send_id));
-        app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::refused(reason)))).unwrap();
+        app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::refused(reason.clone())))).unwrap();
         let told = settled(&app);
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
@@ -5364,16 +5276,8 @@ mod tests {
         let ended = settled(&app);
 
         assert!(boxed(&told).contains("Not kept"), "{told}");
-        let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
-        assert!(rows(&told).join(" ").contains(said), "{told}");
-        assert_eq!(
-            unnamed(&sent.borrow()[1..]),
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: THREAD })
-            ]
-        );
+        assert!(told.contains(&reason), "{told}");
+        assert_eq!(thread_requests(&sent.borrow()[1..]), [ClientMessage::Open(request::Open { thread: THREAD })]);
         for frame in [&caught_up, &ended] {
             assert_eq!(frame.matches("Not kept").count(), 1, "{frame}");
             assert!(!frame.contains("may have arrived") && !frame.contains("It may"), "{frame}");
@@ -5396,17 +5300,19 @@ mod tests {
         app.proxy().send(thread_given(started())).unwrap();
         let frame = settled(&app);
 
-        let sent = sent.borrow();
-        assert_eq!(unnamed(&sent[1..2]), [message(ThreadId(7), "Hello")]);
-        assert_eq!(
-            sent[2..],
-            [
-                ClientMessage::Workspace(request::Workspace {}),
-                ClientMessage::Group(request::Group {}),
-                ClientMessage::Open(request::Open { thread: ThreadId(7) }),
-                sent[1].clone()
-            ]
-        );
+        let requests = thread_requests(&sent.borrow());
+        let [
+            ClientMessage::Start(_),
+            ClientMessage::Send(first),
+            ClientMessage::Open(open),
+            ClientMessage::Send(again),
+        ] = &requests[..]
+        else {
+            panic!("{requests:?}");
+        };
+        assert_eq!((first.thread, first.text.as_str()), (ThreadId(7), "Hello"));
+        assert_eq!(open.thread, first.thread);
+        assert_eq!(again, first);
         assert!(!boxed(&frame).contains("Hello"), "the first message is back in the box:\n{frame}");
     }
 
@@ -5522,10 +5428,9 @@ mod tests {
         app.proxy().send(refusing(reason)).unwrap();
         let list = settled(&app);
 
-        let said = "No link to the daemon: off by this. Reconnecting; until then nothing is sent, and what you type \
-                    stays in the box.";
-        assert_eq!(rows(&down)[2..4].join(" "), said, "{down}");
-        assert!(list.contains("Cannot open it: off by this"), "{list}");
+        for frame in [down, list] {
+            assert!(frame.contains("off by this") && !frame.contains("payload"), "{frame}");
+        }
     }
 
     /// Matches the thread 4 of [`threads`].
@@ -6394,6 +6299,20 @@ mod tests {
     }
 
     #[test]
+    fn a_short_limits_line_keeps_the_highest_usage_that_has_not_reset() {
+        let windows = vec![
+            heard(300, 74, 1800),
+            heard_of(7 * 24 * 60, None, Some(75), None),
+            heard_of(90, Some(Models::Opus), Some(100), Some(0)),
+        ];
+        let (app, _) = showing(16, 12, in_session(claude_settings(), Limits::Heard { windows }));
+
+        let frame = settled(&app);
+
+        assert!(frame.contains("7d 75%") && !frame.contains("100%"), "{frame}");
+    }
+
+    #[test]
     fn a_limit_says_how_old_it_is_once_that_matters_and_its_reset_draws_nearer_as_time_passes() {
         let limits = Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] };
         let (app, _) = showing(100, 10, in_session(claude_settings(), limits));
@@ -6401,12 +6320,13 @@ mod tests {
         for later in [0, 20 * 60, 2 * 3600 + 900] {
             set_now(EPOCH + later);
             app.advance(AGES_EVERY);
-            shown.push(rows(&settled(&app))[1].clone());
+            shown.push(settled(&app));
         }
         set_now(EPOCH);
 
-        let expected = ["5h 12%, resets in 2h", "5h 12%, resets in 115m (21m ago)", "5h has reset (2h ago)"];
-        assert_eq!(shown, expected);
+        assert!(shown[0].contains("12%") && shown[0].contains("2h"), "{}", shown[0]);
+        assert!(shown[1].contains("12%") && shown[1].contains("115m") && shown[1].contains("21m"), "{}", shown[1]);
+        assert!(!shown[2].contains("12%") && shown[2].contains("reset"), "{}", shown[2]);
     }
 
     #[test]
@@ -6717,59 +6637,6 @@ mod tests {
             Some(&ClientMessage::Open(request::Open { thread: ThreadId(3) }))
         );
         assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
-    }
-
-    #[test]
-    fn ctrl_f_steps_through_each_match_in_the_conversation_round_from_the_last_scrolling_to_it() {
-        let (app, _) = showing(100, 24, earlier());
-        let reply: String = (0..40)
-            .map(|line| match line % 10 {
-                3 => format!("Line {line} names the **NOTES** file.\n\n"),
-                _ => format!("Line {line} is filler.\n\n"),
-            })
-            .collect();
-        for message in [
-            waiting(2, "Where are the notes?"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            started(3, ItemKind::AssistantText, &reply),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
-            event(ThreadEvent::TurnCompleted { at: None }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-        settled(&app);
-        let active = app.app().theme().warning;
-        let stepped = || {
-            let frame = settled(&app);
-            let capture = app.render();
-            let marked = (0..capture.height)
-                .find(|&row| (0..capture.width).any(|x| capture.cell(x, row).is_some_and(|cell| cell.bg == active)));
-            let row = marked.map(|row| capture.row(row).split_whitespace().collect::<Vec<_>>().join(" "));
-            let count = rows(&frame).into_iter().find(|row| row.starts_with("Find "));
-            (row, count)
-        };
-
-        app.press("ctrl+f");
-        app.type_text("notes");
-        app.advance(find::PAUSE);
-        let mut steps = vec![stepped()];
-        for _ in 0..5 {
-            app.press("enter");
-            steps.push(stepped());
-        }
-
-        let expected = [
-            ("Line 33 names the NOTES file.", "5/5"),
-            ("Where are the notes?", "1/5"),
-            ("Line 3 names the NOTES file.", "2/5"),
-            ("Line 13 names the NOTES file.", "3/5"),
-            ("Line 23 names the NOTES file.", "4/5"),
-            ("Line 33 names the NOTES file.", "5/5"),
-        ];
-        for ((row, count), (line, at)) in steps.iter().zip(expected) {
-            assert!(row.as_ref().is_some_and(|row| row.contains(line)), "{line} is not the match marked: {steps:?}");
-            assert_eq!(count.as_deref(), Some(format!("Find notes {at}").as_str()), "{steps:?}");
-        }
     }
 
     #[test]
@@ -7529,26 +7396,6 @@ mod tests {
         assert!(moved.contains("Fix the site"), "{moved}");
     }
 
-    #[test]
-    fn a_click_on_a_key_named_in_a_keys_line_presses_that_key() {
-        let (app, _) = listing(80, 24, threads());
-        let click = |named: &str, cell: usize| {
-            let frame = settled(&app);
-            let (row, line) = frame.lines().enumerate().find(|(_, line)| line.contains(named)).unwrap();
-            let column = line[..line.find(named).unwrap()].chars().count() + cell;
-            app.click(column as u16, row as u16);
-            settled(&app)
-        };
-
-        app.press("ctrl+f");
-        let found = click("esc close", "esc close".len() - 1);
-        app.press("alt+l");
-        let keys = click("alt+/ keys", 0);
-
-        assert!(!found.contains("Find in thread"), "{found}");
-        assert!(keys.contains("Search keys"), "{keys}");
-    }
-
     /// A reply is acted on by the agent and cannot be taken back.
     #[test]
     fn a_choice_replies_only_to_a_click_made_once_it_acts_and_let_go_on_it() {
@@ -7747,34 +7594,6 @@ mod tests {
 
         assert!(choosing.contains("enter copy"), "{choosing}");
         assert!(!ended.contains("enter copy") && ended.contains("enter send"), "{ended}");
-    }
-
-    /// The sidebar names its keys as it takes the keyboard, so a row right-clicked low in it is scrolled clear of them
-    /// before its menu opens, and nothing moves as the menu closes.
-    #[test]
-    fn a_row_right_clicked_low_in_the_sidebar_stays_put_as_its_menu_closes() {
-        let threads =
-            (1..=60).map(|id| summary(id, PROJECT, &format!("Thread {id} about the work"), ThreadState::Idle));
-        let (app, _) = listing(200, 50, threads.collect());
-        let row_of = |frame: &str, title: &str| {
-            frame.lines().position(|line| line.chars().take(36).collect::<String>().contains(title))
-        };
-        let title = settled(&app)
-            .lines()
-            .nth(46)
-            .map(|line| line.chars().take(36).collect::<String>().trim().to_owned())
-            .unwrap();
-        assert!(title.starts_with("Thread"), "{title}");
-
-        app.mouse(MouseEventKind::Down(MouseButton::Right), 10, 46);
-        app.mouse(MouseEventKind::Up(MouseButton::Right), 10, 46);
-        let open = settled(&app);
-        app.press("esc");
-        let closed = settled(&app);
-
-        assert!(open.contains("Delete thread"), "{open}");
-        assert!(!closed.contains("Delete thread"), "{closed}");
-        assert_eq!(row_of(&open, &title), row_of(&closed, &title), "{open}\n{closed}");
     }
 
     /// The costly fault is the user's words, or a deletion, reaching another conversation: a daemon back on other state

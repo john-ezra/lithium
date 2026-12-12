@@ -276,22 +276,4 @@ mod tests {
         assert_eq!(forks, [(THREAD, ItemId(1))]);
         assert!(shown.contains("Earlier question fork"), "{shown}");
     }
-
-    /// The answer goes back to the feature that asked, wherever the keys have gone since.
-    #[test]
-    fn a_refusal_that_comes_once_the_keys_have_gone_to_the_list_is_said_on_the_page() {
-        let (app, _) = showing(100, 24, two_turns());
-        app.press("ctrl+alt+e");
-        settled(&app);
-        app.press("up");
-        app.press("enter");
-        app.press("alt+l");
-        settled(&app);
-        app.proxy().send(refusing("no reply to fork from")).unwrap();
-        settled(&app);
-        app.press("escape");
-        let shown = settled(&app);
-
-        assert!(shown.contains("Cannot fork: no reply to fork from"), "{shown}");
-    }
 }

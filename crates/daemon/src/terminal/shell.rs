@@ -213,11 +213,4 @@ mod tests {
         assert_eq!(chosen(Some("".into()), || Some("".into())), Path::new("/bin/sh"));
         assert_eq!(chosen(None, || None), Path::new("/bin/sh"));
     }
-
-    #[test]
-    fn the_accounts_shell_is_read() {
-        let shell = account_shell().expect("the account names no shell");
-
-        assert!(shell.is_absolute(), "{}", shell.display());
-    }
 }

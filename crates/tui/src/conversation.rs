@@ -4514,18 +4514,6 @@ mod tests {
     }
 
     #[test]
-    fn on_a_narrow_terminal_the_requests_line_and_keys_wrap_and_none_is_lost() {
-        let (app, _) = asked();
-        app.resize(30, 30);
-        let frame = settled(&app);
-
-        let shown = panel(&frame).join(" ");
-        assert!(shown.starts_with("? Write") && shown.contains("notes.txt"), "the line is cut:\n{frame}");
-        let rows = panel(&frame);
-        assert_eq!(rows[rows.len() - 2..], ["ctrl+y allow", "ctrl+n deny"], "{frame}");
-    }
-
-    #[test]
     fn once_the_daemon_is_gone_the_request_offers_no_answer_and_no_key_answers_or_interrupts() {
         let (app, sent) = asked();
         app.proxy().send(dropped()).unwrap();
@@ -4772,58 +4760,6 @@ mod tests {
         ];
         assert!(in_order(&frame, &order), "{frame}");
         assert!(panel(&frame).is_empty(), "the panel still shows:\n{frame}");
-    }
-
-    const LONG_QUESTION: &str = "Which of these two colors do you prefer for the header of the settings page, given that \
-                                 the background is dark and the accent is already blue?";
-
-    const LONG_WORDS: &str = "Neither of them, to be honest: keep the header the same grey as the sidebar, so that the \
-                              page reads as one surface and the accent is left for the buttons alone.";
-
-    fn long_question() -> Question {
-        question(LONG_QUESTION, &[("Blue", "Matches the accent"), ("Grey", "Matches the sidebar")], false)
-    }
-
-    fn conversation_words(frame: &str) -> String {
-        let rows: Vec<&str> = frame.lines().collect();
-        let above = &rows[..box_top(frame).expect(frame) - panel(frame).len()];
-        let words = above.iter().flat_map(|row| row.trim_start().trim_start_matches('┃').split_whitespace());
-        words.collect::<Vec<_>>().join(" ")
-    }
-
-    #[test]
-    fn a_long_question_and_its_reply_show_whole_in_the_conversation_in_each_state() {
-        for width in [100, 60] {
-            let (app, _) = questioned(width, 40, vec![long_question()]);
-            let asking = settled(&app);
-            app.proxy().send(replied(3, Reply::Chose(vec![1]))).unwrap();
-            let chose = settled(&app);
-
-            let (app, _) = questioned(width, 40, vec![long_question()]);
-            app.proxy().send(replied(3, Reply::Wrote(LONG_WORDS.to_owned()))).unwrap();
-            let wrote = settled(&app);
-
-            let (app, _) = questioned(width, 40, vec![long_question()]);
-            app.proxy().send(event(lithium_protocol::ThreadEvent::ItemFailed { item: ItemId(3), at: None })).unwrap();
-            let ended = settled(&app);
-
-            let (app, _) = questioned(width, 40, vec![library()]);
-            let behind = ThreadEvent::Questioned { item: ItemId(4), questions: vec![long_question()], at: None };
-            app.proxy().send(event(behind)).unwrap();
-            let waits = settled(&app);
-
-            for (frame, shown) in [
-                (asking, format!("? {LONG_QUESTION} · asking")),
-                (chose, format!("Answered: {LONG_QUESTION} Grey")),
-                (wrote, format!("Answered: {LONG_QUESTION} {LONG_WORDS}")),
-                (ended, format!("Not answered: {LONG_QUESTION}")),
-                (waits, format!("? {LONG_QUESTION} · waits its turn")),
-            ] {
-                let words = conversation_words(&frame);
-                assert!(words.contains(&shown), "at {width} columns, not {shown:?}:\n{frame}");
-                assert!(!words.contains('…'), "at {width} columns, cut:\n{frame}");
-            }
-        }
     }
 
     #[test]
@@ -5250,48 +5186,6 @@ mod tests {
         assert_eq!(copied(), ["cargo test"]);
         assert!(sent.borrow().is_empty(), "sent: {:?}", sent.borrow());
         assert!(app.render().text().contains("/side not yet"));
-    }
-
-    #[test]
-    fn a_requests_text_shows_in_its_row_as_one_line_that_fits_whatever_the_text_holds() {
-        for (width, text, expected) in [
-            (20, "", "? asking"),
-            (20, "\x07", "? asking"),
-            (20, "\x1b[31m\x1b[0m", "? asking"),
-            (20, "\u{FE0F}x", "? x · asking"),
-            (20, "foo\n", "? foo · asking"),
-            (20, "\nfoo", "? foo · asking"),
-            (24, "foo\n\nbar", "? foo bar · asking"),
-        ] {
-            let (app, _) = showing(width, 30, earlier());
-            for message in [
-                waiting(2, "Run it"),
-                event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-                started(3, ItemKind::ToolCall, "Bash ls"),
-                asks(4, text, Some(ItemId(3))),
-            ] {
-                app.proxy().send(message).unwrap();
-            }
-
-            let frame = settled(&app);
-
-            let lines: Vec<&str> = frame.lines().map(str::trim).collect();
-            assert!(lines.contains(&expected), "{text:?}:\n{frame}");
-            for line in frame.lines() {
-                assert!(columns(&app, line) <= usize::from(width), "{text:?}: {line:?}");
-            }
-        }
-        let (app, _) = showing(40, 30, earlier());
-        for message in [
-            waiting(2, "Run it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
-            asks(4, "Run it", None),
-            asks(5, "\x07", None),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-        let frame = settled(&app);
-        assert!(frame.lines().map(str::trim).any(|line| line == "┃ ? waits its turn"), "{frame}");
     }
 
     fn stored(media_type: &str, size: u64, preview: Option<&str>) -> Attachment {

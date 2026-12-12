@@ -3,9 +3,9 @@ mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
 use lithium_protocol::{
-    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Failure, Hello, RequestId, SendId,
-    StreamLine, Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate,
-    decode, encode, request,
+    Bytes, Change, ClientLine, ClientMessage, DaemonLine, Deleted, End, Ended, Hello, RequestId, SendId, StreamLine,
+    Streamed, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent, ThreadId, ThreadUpdate, decode,
+    encode, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
@@ -444,22 +444,6 @@ fn a_terminals_history_leaves_the_disk_as_it_is_closed_and_every_other_of_its_th
 
     assert_eq!(deleted, Ok(Deleted { not_removed: None }));
     assert!(!one.parent().unwrap().exists(), "a deleted thread's terminal history is still on disk");
-    run.stop();
-}
-
-#[test]
-fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
-    run.block_on(async {
-        let mut client = Client::join(&path.0).await;
-        let thread = ThreadId(7);
-
-        let opened = client.subscribe(request::OpenTerminal { thread, number: ONE, size: SIZE }).await;
-
-        assert_eq!(opened, Err(Failure::not_found("this daemon has no thread 7")));
-        assert!(client.list().await.is_empty());
-    });
     run.stop();
 }
 

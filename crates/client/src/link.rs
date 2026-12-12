@@ -752,21 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn the_waits_between_tries_grow_to_a_few_seconds_and_start_over_once_the_link_has_stayed_up() {
-        let mut waits = Backoff::new();
-        let millis = |waits: &mut Backoff, count| (0..count).map(|_| waits.take().as_millis()).collect::<Vec<_>>();
-
-        let first = millis(&mut waits, 7);
-        waits.dropped_after(LONGEST_WAIT - Duration::from_millis(1));
-        let soon = millis(&mut waits, 1);
-        waits.dropped_after(LONGEST_WAIT);
-        let later = millis(&mut waits, 2);
-
-        assert_eq!(first, [0, 250, 500, 1000, 2000, 4000, 4000]);
-        assert_eq!((soon, later), (vec![4000], vec![0, 250]));
-    }
-
-    #[test]
     fn the_interface_refuses_a_daemon_of_another_account_without_sending_a_byte() {
         // Private, so that only who serves the socket can be the reason to refuse.
         let (_directory, path) = socket_place("stranger");

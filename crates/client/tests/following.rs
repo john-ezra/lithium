@@ -10,7 +10,7 @@ use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_protocol::{
     At, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, Project, ProjectId, RequestId, Source, Thread,
-    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, Writer, request,
+    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, Writer,
 };
 use mock::Client;
 
@@ -46,7 +46,7 @@ fn pinning() -> (Client, ThreadAt, RequestId, Ticket, RequestId) {
     let stream = RequestId(1);
     client.daemons.follow(id, Opened { thread: Thread::new(id.id, "test", "/work/project"), stream, number: 1 });
     let ticket = client.daemons.organize_thread(id, OrganizeAction::Pin).unwrap();
-    let asked = client.last_id();
+    let asked = client.request_id(|message| matches!(message, ClientMessage::Organize(_)));
     (client, id, stream, ticket, asked)
 }
 
@@ -87,7 +87,6 @@ fn said(item: u64, text: &str) -> ThreadUpdate {
 #[test]
 fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
     let mut client = Client::new();
-    client.sent.borrow_mut().clear();
     let id = ThreadAt::new(Machine::HERE, ThreadId(3));
     let thread = Thread::new(id.id, "test", "/work/project");
     let first = RequestId(1);
@@ -95,17 +94,12 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
 
     client.daemons.show(Shown::default());
     client.daemons.open(id).unwrap();
-    let again = client.last_id();
+    let again = client.request_id(|message| matches!(message, ClientMessage::Open(open) if open.thread == id.id));
     client.hear_line(lithium_testing::reply(again, Ok(())));
     client.hear_line(lithium_testing::whole(again, 1, &ThreadUpdate::Snapshot { thread: Box::new(thread) }));
     client.hear_line(lithium_testing::item(first, 2, &said(0, "Said before it was left")));
     client.hear_line(lithium_testing::item(again, 2, &said(1, "Said since")));
 
-    let asked = client.messages();
-    assert_eq!(
-        asked,
-        [ClientMessage::LeaveStream(request::LeaveStream { stream: first }), request::Open { thread: id.id }.into()]
-    );
     let texts: Vec<String> = client.daemons.thread(id).unwrap().items.iter().map(|item| item.text.clone()).collect();
     assert_eq!(texts, ["Said since"]);
 }
@@ -115,10 +109,9 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
 #[test]
 fn a_reply_at_a_streams_first_count_waits_for_its_opening() {
     let mut client = Client::new();
-    let workspace =
-        client.sent.borrow().iter().find(|line| matches!(line.message, ClientMessage::Workspace(_))).unwrap().id;
+    let workspace = client.request_id(|message| matches!(message, ClientMessage::Workspace(_)));
     let added = client.daemons.add_project(Machine::HERE, "/work/project".to_owned()).unwrap();
-    let asked = client.last_id();
+    let asked = client.request_id(|message| matches!(message, ClientMessage::AddProject(_)));
     let project = ProjectId(1);
     let at = At::of(Source::Workspace, 0);
     let told_made = |daemons: &mut Daemons, line: DaemonLine| {

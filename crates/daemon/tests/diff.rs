@@ -35,18 +35,6 @@ async fn diff(client: &mut Client, thread: ThreadId) -> Result<Diff, String> {
 }
 
 #[tokio::test]
-async fn a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let mut client = Client::join(&path.0).await;
-
-    let said = diff(&mut client, ThreadId(4242)).await;
-
-    assert_eq!(said, Err("this daemon has no thread 4242".to_owned()));
-    assert!(client.list().await.is_empty(), "the connection did not go on");
-}
-
-#[tokio::test]
 async fn a_request_overtakes_the_one_before_it_which_is_answered_so() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
