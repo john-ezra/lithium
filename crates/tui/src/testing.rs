@@ -512,97 +512,62 @@ pub(crate) fn requests() -> Vec<(RequestId, ClientMessage)> {
     LINES.with_borrow(|lines| lines.iter().map(|(_, id, sent)| (*id, sent.clone())).collect())
 }
 
+fn on_machine<M: Send + Sync + 'static>(app: &App, handle: impl Fn(&App, Machine, &M) + Clone + 'static) {
+    let here = handle.clone();
+    app.on_message(move |cx, message: &M| here(cx.app(), Machine::HERE, message));
+    app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<M>| handle(cx.app(), *machine, said));
+}
+
 /// What a test sends the app reaches the library's inbox as the links would hand it over, in the order sent, and the
 /// screen takes it in the same turn, as it takes what the links hear in the turn the links' wake comes in.
 pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clone + 'static) {
-    let hear = |inbox: &Inbox| {
+    let hear = || {
         let (inbox, take) = (inbox.clone(), take.clone());
         move |app: &App, machine, heard| {
             _ = inbox.hear(machine, heard);
             take(app);
         }
     };
-    let said = hear(inbox);
-    app.on_message(move |cx, list: &WholeList| {
-        let line = of_workspace(Machine::HERE, &list.clone().into());
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
+    let say = || {
+        let hear = hear();
+        move |app: &App, machine, line| hear(app, machine, Heard::Said(Box::new(line)))
+    };
+    let said = say();
+    on_machine(app, move |app, machine, list: &WholeList| {
+        said(app, machine, of_workspace(machine, &list.clone().into()));
     });
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: list }: &FromMachine<WholeList>| {
-        let line = of_workspace(*machine, &list.clone().into());
-        said(cx.app(), *machine, Heard::Said(Box::new(line)));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, update: &WorkspaceUpdate| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_workspace(Machine::HERE, update))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: update }: &FromMachine<WorkspaceUpdate>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(of_workspace(*machine, update))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, update: &GroupUpdate| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_group(update))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, tasks: &ScheduleList| {
-        said(cx.app(), Machine::HERE, Heard::Said(Box::new(of_schedules(Machine::HERE, tasks))));
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: tasks }: &FromMachine<ScheduleList>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(of_schedules(*machine, tasks))));
-    });
+    let said = say();
+    on_machine(app, move |app, machine, update: &WorkspaceUpdate| said(app, machine, of_workspace(machine, update)));
+    let said = say();
+    app.on_message(move |cx, update: &GroupUpdate| said(cx.app(), Machine::HERE, of_group(update)));
+    let said = say();
+    on_machine(app, move |app, machine, tasks: &ScheduleList| said(app, machine, of_schedules(machine, tasks)));
+
     let streams = ThreadStreams::default();
     LAST_BUILT.set(streams.clone());
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, reply: &Replying| {
-        for line in replied(Machine::HERE, reply.clone(), &of) {
-            said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
+    let (said, of) = (say(), streams.clone());
+    on_machine(app, move |app, machine, reply: &Replying| {
+        for line in replied(machine, reply.clone(), &of) {
+            said(app, machine, line);
         }
     });
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, FromMachine { machine, said: reply }: &FromMachine<Replying>| {
-        for line in replied(*machine, reply.clone(), &of) {
-            said(cx.app(), *machine, Heard::Said(Box::new(line)));
+    let (said, of) = (say(), streams.clone());
+    on_machine(app, move |app, machine, of_thread: &ThreadSaid| {
+        if let Some(line) = thread_line(machine, of_thread, &of) {
+            said(app, machine, line);
         }
     });
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, of_thread: &ThreadSaid| {
-        if let Some(line) = thread_line(Machine::HERE, of_thread, &of) {
-            said(cx.app(), Machine::HERE, Heard::Said(Box::new(line)));
-        }
+    let said = say();
+    on_machine(app, move |app, machine, line: &DaemonLine| said(app, machine, line.clone()));
+    let dropped = hear();
+    on_machine(app, move |app, machine, disconnected: &Disconnected| {
+        unanswered_dropped(machine);
+        streams.dropped(machine);
+        dropped(app, machine, Heard::Dropped(disconnected.clone()));
     });
-    let (said, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, FromMachine { machine, said: of_thread }: &FromMachine<ThreadSaid>| {
-        if let Some(line) = thread_line(*machine, of_thread, &of) {
-            said(cx.app(), *machine, Heard::Said(Box::new(line)));
-        }
-    });
-    let said = hear(inbox);
-    app.on_message(move |cx, line: &DaemonLine| said(cx.app(), Machine::HERE, Heard::Said(Box::new(line.clone()))));
-    let said = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said: line }: &FromMachine<DaemonLine>| {
-        said(cx.app(), *machine, Heard::Said(Box::new(line.clone())));
-    });
-    let (dropped, of) = (hear(inbox), streams.clone());
-    app.on_message(move |cx, disconnected: &Disconnected| {
-        unanswered_dropped(Machine::HERE);
-        of.dropped(Machine::HERE);
-        dropped(cx.app(), Machine::HERE, Heard::Dropped(disconnected.clone()));
-    });
-    let dropped = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, said }: &FromMachine<Disconnected>| {
-        unanswered_dropped(*machine);
-        streams.dropped(*machine);
-        dropped(cx.app(), *machine, Heard::Dropped(said.clone()));
-    });
-    let back = hear(inbox);
-    app.on_message(move |cx, Reconnected: &Reconnected| back(cx.app(), Machine::HERE, Heard::Reconnected));
-    let back = hear(inbox);
-    app.on_message(move |cx, FromMachine { machine, .. }: &FromMachine<Reconnected>| {
-        back(cx.app(), *machine, Heard::Reconnected);
-    });
-    let answered = hear(inbox);
+    let back = hear();
+    on_machine(app, move |app, machine, _: &Reconnected| back(app, machine, Heard::Reconnected));
+    let answered = hear();
     app.on_message(move |cx, reply: &MachinesReply| answered(cx.app(), Machine::HERE, Heard::Machines(reply.clone())));
 }
 
