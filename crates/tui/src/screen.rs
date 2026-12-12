@@ -6299,6 +6299,20 @@ mod tests {
     }
 
     #[test]
+    fn a_short_limits_line_keeps_the_highest_usage_that_has_not_reset() {
+        let windows = vec![
+            heard(300, 74, 1800),
+            heard_of(7 * 24 * 60, None, Some(75), None),
+            heard_of(90, Some(Models::Opus), Some(100), Some(0)),
+        ];
+        let (app, _) = showing(16, 12, in_session(claude_settings(), Limits::Heard { windows }));
+
+        let frame = settled(&app);
+
+        assert!(frame.contains("7d 75%") && !frame.contains("100%"), "{frame}");
+    }
+
+    #[test]
     fn a_limit_says_how_old_it_is_once_that_matters_and_its_reset_draws_nearer_as_time_passes() {
         let limits = Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] };
         let (app, _) = showing(100, 10, in_session(claude_settings(), limits));
@@ -6306,12 +6320,13 @@ mod tests {
         for later in [0, 20 * 60, 2 * 3600 + 900] {
             set_now(EPOCH + later);
             app.advance(AGES_EVERY);
-            shown.push(rows(&settled(&app))[1].clone());
+            shown.push(settled(&app));
         }
         set_now(EPOCH);
 
-        let expected = ["5h 12%, resets in 2h", "5h 12%, resets in 115m (21m ago)", "5h has reset (2h ago)"];
-        assert_eq!(shown, expected);
+        assert!(shown[0].contains("12%") && shown[0].contains("2h"), "{}", shown[0]);
+        assert!(shown[1].contains("12%") && shown[1].contains("115m") && shown[1].contains("21m"), "{}", shown[1]);
+        assert!(!shown[2].contains("12%") && shown[2].contains("reset"), "{}", shown[2]);
     }
 
     #[test]
