@@ -245,7 +245,7 @@ impl Daemon {
         let table = Arc::new(ThreadTable::default());
         let mut threads = table.lock().expect("the thread table is consistent");
         let list = ListSender::new(LIST_BACKLOG);
-        let machines = Arc::new(Machines::new(store.machines().to_owned()));
+        let machines = Arc::new(Machines::new(store.machines().to_owned(), list.clone()));
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
         let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents, list.clone())?;

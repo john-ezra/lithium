@@ -144,6 +144,10 @@ enum Line {
 const KEYS: &[Hint] =
     &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
+pub(crate) fn favorite_hint(starred: bool) -> Hint {
+    Hint::own("f", if starred { "unfavorite" } else { "favorite" })
+}
+
 /// The cursor's mark and the mark of what is chosen.
 const MARKS: usize = 4;
 
@@ -174,7 +178,7 @@ pub struct Chooser {
     /// By the agent's name.
     names: BTreeMap<String, String>,
     cursor: Option<Choice>,
-    /// Whether the cursor has been put on the model in use, or moved by the user, since the chooser showed.
+    /// Until the user acts, follow the first available favorite as providers answer.
     placed: bool,
     /// Whether the cursor is to go on how hard the model in use reasons, rather than on the model, once listed.
     effort: bool,
@@ -240,7 +244,6 @@ impl Chooser {
         self.window.to_first();
         match choosing {
             ChooserSubject::Model { agents, agent, selection, reported, effort } => {
-                // No cursor until the model in use is listed.
                 (self.cursor, self.placed, self.effort) = (None, false, effort);
                 (self.agents, self.agent, self.selection, self.reported) = (agents, Some(agent), selection, reported);
                 self.shows = ChooserList::Model;
@@ -276,16 +279,26 @@ impl Chooser {
         &self.agents
     }
 
-    /// The cursor goes to the model in use once its agent's models are listed.
     fn place(&mut self) {
-        let Some((agent, model)) = self.current().filter(|_| !self.placed) else { return };
+        if self.placed {
+            return;
+        }
+        if !self.effort {
+            for agent in &self.agents {
+                if let Some(model) = self.listed_models(agent).into_iter().find(|m| self.favorite(agent, m)) {
+                    self.cursor = Some(Choice::Model(agent.clone(), model));
+                    return;
+                }
+            }
+        }
+        let Some((agent, model)) = self.current() else { return };
         if self.list(&agent).is_none() {
             return;
         }
         let listed = self.listed_models(&agent).into_iter().find(|listed| listed.id == model);
         let reasoning = self.effort.then(|| self.reasoning()).flatten();
         if let Some(choice) = reasoning.or_else(|| Some(Choice::Model(agent, listed?))) {
-            (self.cursor, self.placed) = (Some(choice), true);
+            self.cursor = Some(choice);
         }
     }
 
@@ -298,6 +311,7 @@ impl Chooser {
             () if key.matches("down") => 1,
             () if key.matches("enter") => {
                 let chose = self.take(&choices[at?]);
+                self.placed = true;
                 self.draw(app);
                 return chose;
             }
@@ -388,6 +402,10 @@ impl Chooser {
         }
     }
 
+    fn favorite(&self, agent: &str, model: &Model) -> bool {
+        self.models.favorite(self.on, agent, &model.id)
+    }
+
     fn offered(&self) -> Vec<ModelOption> {
         let Some((agent, model)) = self.current() else { return Vec::new() };
         match self.list(&agent) {
@@ -441,24 +459,40 @@ impl Chooser {
                 option.values.iter().map(|value| Line::Choice(Choice::Value(option.id.clone(), value.clone()))),
             );
         }
-        lines.push(Line::Heading("Model".to_owned()));
-        if self.defaults() {
-            lines.push(Line::Choice(Choice::NoModel));
-        }
-        let several = self.agents.len() > 1;
+        let mut favorites = Vec::new();
+        let mut others = Vec::new();
         for agent in &self.agents {
-            let said = match self.list(agent).as_ref() {
+            let list = self.list(agent);
+            let mut rows = Vec::new();
+            let said = match list {
                 None => Some("Asking the agent which models it offers.".to_owned()),
-                Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
-                Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The agent lists none.".to_owned()),
+                Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, &reason)),
+                Some(ModelList::Listed { models, .. }) if models.is_empty() => Some("The agent lists none.".to_owned()),
+                Some(ModelList::Listed { models, .. }) => {
+                    for model in models {
+                        let target = if self.favorite(agent, &model) { &mut favorites } else { &mut rows };
+                        target.push(Line::Choice(Choice::Model(agent.clone(), model)));
+                    }
+                    None
+                }
             };
-            if several {
+            if self.agents.len() > 1 && (said.is_some() || !rows.is_empty()) {
                 let name = self.names.get(agent).unwrap_or(agent);
-                lines.push(Line::Heading(format!("  {}", one_line(app, name))));
+                others.push(Line::Heading(format!("  {}", one_line(app, name))));
             }
-            lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
-            let models = self.listed_models(agent).into_iter();
-            lines.extend(models.map(|model| Line::Choice(Choice::Model(agent.clone(), model))));
+            others.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
+            others.extend(rows);
+        }
+        if !favorites.is_empty() {
+            lines.push(Line::Heading("Favorites".to_owned()));
+            lines.extend(favorites);
+        }
+        if !others.is_empty() || self.defaults() {
+            lines.push(Line::Heading("Model".to_owned()));
+            if self.defaults() {
+                lines.push(Line::Choice(Choice::NoModel));
+            }
+            lines.extend(others);
         }
     }
 
@@ -492,7 +526,17 @@ impl Chooser {
 
     fn named(&self, app: &App, choice: &Choice) -> (String, String) {
         match choice {
-            Choice::Model(_, model) => (one_line(app, &model.name), one_line(app, &model.description)),
+            Choice::Model(agent, model) => {
+                let mut name = one_line(app, &model.name);
+                if self.favorite(agent, model) {
+                    name = format!("★ {name}");
+                    if self.agents.len() > 1 {
+                        let account = one_line(app, self.names.get(agent).unwrap_or(agent));
+                        name.push_str(&format!(" · {account}"));
+                    }
+                }
+                (name, one_line(app, &model.description))
+            }
             Choice::Value(_, value) => (one_line(app, &value.label), one_line(app, &value.description)),
             Choice::Mode(mode) => (mode_name(*mode).to_owned(), mode_description(*mode).to_owned()),
             Choice::Plan => (PLAN.to_owned(), PLAN_DESCRIPTION.to_owned()),
@@ -528,7 +572,11 @@ impl Chooser {
             ChooserList::RunOn { .. } => "Run context".to_owned(),
         };
         self.title.set_text(cut_end(app, &title, inside));
-        self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
+        let mut keys = KEYS.to_vec();
+        if let Some(Choice::Model(agent, model)) = &self.cursor {
+            keys.insert(1, favorite_hint(self.favorite(agent, model)));
+        }
+        self.keys.set_text(self.named.row(app, keys, usize::from(width)));
         let lines: Vec<ChooserLine> = self
             .lines(app, inside)
             .into_iter()
@@ -601,6 +649,14 @@ impl Dialog for Chooser {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if key.matches("f")
+            && !back
+            && let Some(Choice::Model(agent, model)) = &self.cursor
+        {
+            self.placed = true;
+            around.daemons().toggle_favorite(self.on, agent, &model.id);
+            return DialogOutcome::Took;
+        }
         match Chooser::key(self, app, key, back) {
             Some(ChooserChoice::Took { agent, selection, part }) => {
                 take(around, agent, selection, part);

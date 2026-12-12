@@ -5,7 +5,9 @@
 use super::streams::Reading;
 use super::{Daemons, Gone, MachinesListed, Notice, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
-use lithium_protocol::{Account, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request};
+use lithium_protocol::{
+    Account, Favorites, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request,
+};
 
 /// Folds into a copy the library holds, told under no ticket.
 const QUIET: Reading = Reading { told: false, held: true };
@@ -35,6 +37,7 @@ impl Daemons {
     fn workspace_changed(&mut self, machine: Machine, update: WorkspaceUpdate) {
         match update {
             WorkspaceUpdate::Snapshot { workspace } => self.workspace(machine, *workspace),
+            WorkspaceUpdate::Favorites { favorites } => self.favorites(machine, favorites),
             WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
                 self.accounts_told(machine, &accounts);
                 self.offered_mut(machine, |offered| {
@@ -86,6 +89,7 @@ impl Daemons {
             accounts,
             projects,
             remembered,
+            favorites,
             threads,
             default_mode,
             last_agent,
@@ -95,6 +99,7 @@ impl Daemons {
             not_loaded,
         } = workspace;
         self.daemon(machine);
+        self.favorites(machine, favorites);
         self.accounts_told(machine, &accounts);
         self.list.relist(machine, &projects, &threads);
         self.offered_mut(machine, |offered| {
@@ -108,6 +113,13 @@ impl Daemons {
         self.ask_repositories(machine);
         self.offered_mut(machine, |offered| offered.scratch = scratch);
         self.list.change(|list| list.not_loaded(machine, &not_loaded));
+    }
+
+    fn favorites(&self, machine: Machine, favorites: Favorites) {
+        // A controller cannot be dialed. It hears changes over the links it opened itself.
+        if self.models.merge_favorites(&favorites) && machine != Machine::HERE {
+            let _ = self.tell(Machine::HERE, request::MergeFavorites { favorites });
+        }
     }
 
     fn group_changed(&mut self, update: GroupUpdate) {

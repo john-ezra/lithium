@@ -110,7 +110,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     schedules.json       the scheduled tasks
     defaults.json        the permission mode new threads start in
     linear.json          the Linear API key and each project's teams
-    machines/            this machine's key and its group
+    machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
     interface.json       which columns are hidden, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
   worktrees/             the worktrees the daemon makes for threads
@@ -139,6 +139,8 @@ A daemon run as a service takes these from the service, not from the shell, as [
 ## Keys
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
+
+In the model picker, press F on a model to add it to favorites or remove it.
 
 Type `/handoff` in an idle thread to request a briefing for a fresh thread. Open Agents to move between the two threads.
 

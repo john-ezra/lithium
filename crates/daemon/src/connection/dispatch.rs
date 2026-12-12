@@ -256,6 +256,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let looked = looked.ok_or_else(|| Failure::not_found(no_such_thread(asked.thread)));
                 Replying::Now(reply.reply(looked))
             }
+            ClientMessage::MergeFavorites(asked) => {
+                let reply = asked.replier(request);
+                Replying::Now(reply.reply(listed(daemon.machines.merge_favorites(asked.favorites))))
+            }
             ClientMessage::SetWriter(asked) => {
                 let reply = asked.replier(request);
                 let agent = asked.writer.agent.clone();

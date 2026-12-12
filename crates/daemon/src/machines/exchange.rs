@@ -4,7 +4,7 @@
 
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
-use super::roster::{Entry, Roster};
+use super::roster::{Roster, Shared};
 use super::{Machines, lock};
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind};
 use lithium_protocol::{decode, encode};
@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
     /// The target takes it, answering with its own.
-    Roster { members: Vec<Entry> },
+    Roster(Shared),
     /// The target's own, where the caller is a member. Answered with the target's roster once set or refused, which
     /// says its kind as it then stands.
     SetKind { kind: MachineKind },
@@ -33,9 +33,7 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
-    Roster {
-        members: Vec<Entry>,
-    },
+    Roster(Shared),
     /// The answer to a request of a `type` this daemon does not know.
     Unknown,
 }
@@ -192,7 +190,7 @@ impl Machines {
 
     async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), ExchangeFailure> {
         let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        if let Answer::Roster { members } = connection.ask(&Request::Roster { members: roster.told_to(key) }).await?
+        if let Answer::Roster(members) = connection.ask(&Request::Roster(roster.told_to(key))).await?
             && let Err(error) = self.take(*key, members)
         {
             eprintln!("lithiumd: cannot keep what another member of the group answered: {error}");
@@ -201,7 +199,7 @@ impl Machines {
     }
 
     /// Holds that member as given the present roster only where it answered with that roster whole.
-    pub(super) fn take(&self, key: PublicKey, members: Vec<Entry>) -> Result<(), String> {
+    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<(), String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
             roster.merge(members.clone(), &own);
@@ -239,9 +237,7 @@ impl Machines {
                     }
                     return;
                 }
-                Some(Request::Roster { members }) => {
-                    self.answer_roster(caller, members).map(|members| Answer::Roster { members })
-                }
+                Some(Request::Roster(members)) => self.answer_roster(caller, members).map(Answer::Roster),
                 None => Ok(Answer::Unknown),
             };
             let answer = match answered {
@@ -268,14 +264,14 @@ impl Machines {
                 eprintln!("lithiumd: cannot take the kind another member of the group asked for: {error}");
             }
             if let Ok(roster) = machines.roster() {
-                let _ = send(&mut stream, &mut transport, &Answer::Roster { members: roster.told_to(&caller) }).await;
+                let _ = send(&mut stream, &mut transport, &Answer::Roster(roster.told_to(&caller))).await;
             }
             let _ = stream.shutdown().await;
         });
     }
 
     /// To a machine removed here, answers its own entry alone and takes nothing from it.
-    fn answer_roster(&self, caller: PublicKey, members: Vec<Entry>) -> Result<Vec<Entry>, String> {
+    fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
         if roster.of(&caller).is_some_and(|kept| kept.entry.removed) {
@@ -288,7 +284,7 @@ impl Machines {
         if taken.roster.is_member(&caller) {
             self.exchanges.give(caller, taken.present);
         }
-        Ok(taken.roster.entries())
+        Ok(taken.roster.told_to(&caller))
     }
 }
 

@@ -480,6 +480,12 @@ impl Offers {
         self.0.borrow().of.get(&machine).is_some_and(|offer| offer.scratch.as_deref() == Some(folder))
     }
 
+    pub(crate) fn provider(&self, machine: Machine, agent: &str) -> String {
+        let held = self.0.borrow();
+        let account = held.of.get(&machine).and_then(|offer| offer.accounts.iter().find(|a| a.id == agent));
+        account.map_or(agent, |account| account.provider.as_str()).to_owned()
+    }
+
     /// Whether the machine's daemon lets the user choose the agent's model and settings.
     pub fn chooses(&self, machine: Machine, agent: &str) -> bool {
         self.0.borrow().of.get(&machine).is_some_and(|offer| offer.choosing.iter().any(|chooses| chooses == agent))
@@ -567,8 +573,8 @@ impl Daemons {
             inbox,
             each: HashMap::new(),
             grouping: Grouping::new(offers.clone()),
+            models: Catalog::new(offers.clone()),
             offers,
-            models: Catalog::default(),
             commands: CommandLists::default(),
             machines,
             asked: RefCell::default(),

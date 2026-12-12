@@ -49,7 +49,7 @@ impl Machines {
             return Err(format!("{name} cannot be dialed, as the group knows nowhere it listens: {on_itself}"));
         }
         match self.ask(&key, addresses, &Request::SetKind { kind }).await {
-            Ok(Answer::Roster { members }) => {
+            Ok(Answer::Roster(members)) => {
                 self.take(key, members)?;
                 // Told even where nothing changed, so that whoever asked hears how it stands.
                 self.changed.send_replace(());

@@ -50,7 +50,7 @@ pub use account::{Account, AccountChange, SignIn};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
-pub use choice::{ModelOption, OptionValue, Options, RememberedChoice, Writer};
+pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{Branch, BranchList, ChangedFile, GitAct, GitAction, GitDone, GitStatus};
@@ -86,7 +86,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 106;
+pub const PROTOCOL_VERSION: u32 = 107;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +223,7 @@ requests! {
         RemoveProject => (),
         SetDefaultMode => (),
         SetWriter => (),
+        MergeFavorites => (),
         ChangeAccount => (),
         Schedule => (),
     }
@@ -374,6 +375,8 @@ pub struct AcceptedAnswers {
 /// run on; `remembered` holds, by agent name, the choices remembered for each it remembers anything of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
+    #[serde(default, skip_serializing_if = "Favorites::is_empty")]
+    pub favorites: Favorites,
     pub agents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choosing: Vec<String>,
@@ -405,6 +408,9 @@ pub struct Workspace {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkspaceUpdate {
+    Favorites {
+        favorites: Favorites,
+    },
     /// Replaces the client's copy; the changes after it apply to it. The stream's first item, and sent again in place
     /// of the changes a connection fell too far behind to be sent, deletions among them, so a copy must be kept from
     /// both, never from changes alone.

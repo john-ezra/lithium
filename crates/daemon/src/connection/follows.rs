@@ -94,6 +94,7 @@ async fn whole(daemon: &Daemon) -> (u64, Workspace, ListChanges) {
     let (threads, changes, projects) = daemon.list();
     let (agents, remembered) = (daemon.agents(), daemon.remembered());
     let workspace = Workspace {
+        favorites: daemon.machines.favorites(),
         agents: agents.names(),
         choosing: agents.choosing(),
         accounts: daemon.accounts().listed(agents),
@@ -128,6 +129,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
         },
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
+        ListChange::Favorites(favorites) => WorkspaceUpdate::Favorites { favorites },
         ListChange::Writer(writer) => WorkspaceUpdate::Writer { writer, writers: daemon.agents().writers() },
     }
 }

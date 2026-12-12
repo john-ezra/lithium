@@ -113,7 +113,7 @@ fn initial(directory: &std::path::Path) -> std::io::Result<Option<Own>> {
     if let Some(own) = files::read_reachable(directory)? {
         return Ok(Some(own));
     }
-    let roster = Roster::new(files::read_group(directory)?);
+    let roster = files::read_group(directory)?;
     Ok(roster.members().next().map(|_| Own::default()))
 }
 

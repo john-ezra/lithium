@@ -7,6 +7,11 @@ use crate::response::{self, Response};
 use lithium_protocol::{AccountChange, Failure, ModelList, Writer, request};
 
 impl Daemons {
+    pub fn toggle_favorite(&self, machine: Machine, agent: &str, id: &str) {
+        let favorites = self.models().toggle(machine, agent, id);
+        let _ = self.tell(Machine::HERE, request::MergeFavorites { favorites });
+    }
+
     /// Asked even where the list is held or already asked for, unlike [`Daemons::ask_models`]: the daemon answers from
     /// what it holds, which it lists afresh once the agent's account changes. The answer is held in
     /// [`Daemons::models`].

@@ -16,6 +16,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 - Lets you act on a thread's pull request from its pane: merge it, comment, reply to and resolve review threads, mark it ready or draft, close or reopen it, re-run failed checks, and have the agent watch it. Each goes through your own `gh`, as the agent's tools do.
 - Shows as pictures the images you attach to a message, in the message box as you write it and in the conversation once it is sent, the images an agent looks at as it works, and the images it puts in its reply. Any of them opens large, by keyboard or with a click, with the others of its message a key away.
 - Opens the files and web addresses an agent names, by keyboard or with a click on an address: a file in a pane beside the conversation, at the line it names, or in your editor, a pull request in its pane, and any other address in your browser.
+- Lets you star models with F in the model picker and shares favorites across linked machines.
 - Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
 - Pairs your machines into one group, so each of them shows and runs the threads of all of them.
 - Keeps the usage limits of the thread's provider in view.

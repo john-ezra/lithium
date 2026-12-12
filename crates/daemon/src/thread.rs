@@ -153,6 +153,7 @@ pub(crate) enum ListChange {
     NewThreads(RuntimeMode, Option<String>),
     Accounts,
     Writer(Writer),
+    Favorites(lithium_protocol::Favorites),
 }
 
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
