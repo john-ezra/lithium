@@ -3,6 +3,7 @@
 //! attaches those files.
 
 use lithium_client::data::{Attachment, Bytes, Upload};
+use lithium_client::unsent::DraftOf;
 use opentui::native::ClipboardOutcome;
 use opentui::prelude::App;
 use std::path::{Path, PathBuf};
@@ -241,11 +242,11 @@ fn clipboard(outcome: ClipboardOutcome) -> Result<(String, Vec<u8>), String> {
 }
 
 /// What the clipboard held, as [`clip`] asked for it.
-pub struct Clipped(pub ClipboardOutcome);
+pub struct Clipped(pub DraftOf, pub ClipboardOutcome);
 
 /// The clipboard's image is asked for, and comes back to the app as [`Clipped`].
-pub fn clip(app: &App) {
-    app.read_clipboard_as(&CLIPBOARD_IMAGES, |cx, outcome| {
-        let _ = cx.app().proxy().send(Clipped(outcome));
+pub fn clip(app: &App, of: DraftOf) {
+    app.read_clipboard_as(&CLIPBOARD_IMAGES, move |cx, outcome| {
+        let _ = cx.app().proxy().send(Clipped(of, outcome));
     });
 }

@@ -3,7 +3,10 @@
 
 use crate::attach;
 use crate::click::{Click, Clicks, RowClick};
+use crate::dialogs::DialogOpen;
+use crate::feature::{Ask, Context};
 use crate::fit::{columns, cut_start};
+use crate::large;
 use crate::picture::{self, Picture, Shape};
 use lithium_client::comments::MessageContext;
 use lithium_client::data::Upload;
@@ -66,8 +69,36 @@ impl Tray {
         Self { view, strip, earlier, thumbnails, clicks, among, made, strip_mark, chips, chips_mark, chips_row, cells }
     }
 
+    pub fn has_images(draft: &Draft) -> bool {
+        draft.files.iter().any(thumbnailed)
+    }
+
+    pub fn unattaches(draft: &Draft, message: &Textarea) -> bool {
+        draft.carries() && message.is_focused() && message.text().is_empty()
+    }
+
+    /// The text keeps a row of the box's, and what goes with it shows above it in the rest.
+    pub fn fit(&self, app: &App, draft: &Draft, message: &Textarea, inside: u16, rows: u16, wanted: u16) {
+        let tray = wanted.min(rows.saturating_sub(1));
+        let tray = self.show(app, draft, inside, tray, tray > 0 && Self::unattaches(draft, message));
+        message.height(rows - tray);
+    }
+
+    /// The draft's images shown large, at the one given, or else at the last.
+    pub fn enlarge(&self, app: &App, draft: &Draft, at: Option<usize>, cx: &mut dyn Context) {
+        let pictures = self.enlarged(app, draft);
+        let at = at.unwrap_or(pictures.len().saturating_sub(1));
+        cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at })));
+    }
+
+    pub fn point(&self, app: &App, row: RowClick, draft: &Draft, cx: &mut dyn Context) -> bool {
+        let Some(at) = self.pointed(row, draft) else { return false };
+        self.enlarge(app, draft, Some(at), cx);
+        true
+    }
+
     /// The images of `draft`, each anew for whoever shows them large, with what a thumbnail already holds decoded.
-    pub fn enlarged(&self, app: &App, draft: &Draft) -> Vec<Picture> {
+    fn enlarged(&self, app: &App, draft: &Draft) -> Vec<Picture> {
         let thumbnails = self.thumbnails.borrow();
         let anew = |file: &Upload| {
             let held = thumbnails.iter().find(|thumbnail| thumbnail.file == *file);
@@ -83,7 +114,7 @@ impl Tray {
     }
 
     /// Which of the images of `draft` the thumbnail clicked shows.
-    pub fn pointed(&self, row: RowClick, draft: &Draft) -> Option<usize> {
+    fn pointed(&self, row: RowClick, draft: &Draft) -> Option<usize> {
         let thumbnails = self.thumbnails.borrow();
         let clicked = thumbnails.iter().find(|thumbnail| row.among == self.among && row.at == thumbnail.row)?;
         draft.files.iter().filter(|file| thumbnailed(file)).position(|file| *file == clicked.file)
@@ -91,7 +122,7 @@ impl Tray {
 
     /// The rows it shows all of what `draft` carries in.
     pub fn rows_wanted(draft: &Draft) -> u16 {
-        let strip = if draft.files.iter().any(thumbnailed) { THUMBNAIL_ROWS } else { 0 };
+        let strip = if Self::has_images(draft) { THUMBNAIL_ROWS } else { 0 };
         let chips = draft.files.iter().any(|file| !thumbnailed(file)) || !draft.contexts.is_empty();
         strip + u16::from(chips)
     }
@@ -103,7 +134,7 @@ impl Tray {
 
     /// What `draft` carries, in as many of `rows` as it takes, which it says, and in `inside` columns: with fewer rows
     /// than it wants, every file is a chip, in the one row. Backspace takes the last of them where `unattaches`.
-    pub fn show(&self, app: &App, draft: &Draft, inside: u16, rows: u16, unattaches: bool) -> u16 {
+    fn show(&self, app: &App, draft: &Draft, inside: u16, rows: u16, unattaches: bool) -> u16 {
         let pictures = rows >= Self::rows_wanted(draft);
         let rows = if pictures { Self::rows_wanted(draft) } else { rows.min(1) };
         let (pictured, chipped): (Vec<&Upload>, Vec<&Upload>) =

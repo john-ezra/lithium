@@ -5,16 +5,14 @@
 use crate::attach;
 use crate::click::{Clicks, RowClick};
 use crate::conversation::Conversation;
-use crate::dialogs::{DialogKind, DialogOpen};
+use crate::dialogs::DialogKind;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
 use crate::keys::{Command, Hint};
-use crate::large;
 use crate::menu::{self, Menu, MenuKeyOutcome, Then};
 use crate::page;
 use crate::panes::Companion;
-use crate::picture;
 use crate::recall::{self, Direction};
 use crate::slash::{self, Does, Typed};
 use crate::theme::{self, Themed};
@@ -30,7 +28,7 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use opentui::input::KeyEvent;
-use opentui::native::{ClipboardOutcome, EditorQuery};
+use opentui::native::EditorQuery;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -104,27 +102,17 @@ impl MessageBox {
     }
 
     /// A waiting message's files stay as they were sent, so none attach while `editing` one.
-    pub fn attaching(&self, editing: bool) -> bool {
+    fn attaching(&self, editing: bool) -> bool {
         self.message.is_focused() && !editing
     }
 
-    /// The draft's images shown large, at the one given, or else at the last, which is the one backspace would take.
-    fn enlarge(&self, app: &App, at: Option<usize>, cx: &mut dyn Context) {
-        let pictures = self.tray.enlarged(app, &cx.model().draft());
-        let at = at.unwrap_or(pictures.len().saturating_sub(1));
-        cx.queue(Ask::OpenDialog(DialogOpen::Large(large::Set { pictures, at })));
-    }
-
-    /// Whether the click was on one of the box's thumbnails, which it opens large.
     pub fn point(&self, app: &App, row: RowClick, cx: &mut dyn Context) -> bool {
-        let Some(at) = self.tray.pointed(row, &cx.model().draft()) else { return false };
-        self.enlarge(app, Some(at), cx);
-        true
+        self.tray.point(app, row, &cx.model().draft(), cx)
     }
 
     /// Whether backspace takes the last of what `draft` carries, as the box holds no text.
     pub fn unattaches(&self, draft: &Draft, editing: bool) -> bool {
-        draft.carries() && self.attaching(editing) && self.text().is_empty()
+        !editing && Tray::unattaches(draft, &self.message)
     }
 
     /// Shows `text` where the box holds anything else, which leaves the cursor where it was where it holds that.
@@ -287,10 +275,7 @@ impl MessageBox {
         if keyboard && !self.message.is_focused() {
             self.message.focus();
         }
-        // The text keeps a row of the box's, and what goes with it shows above it in the rest.
-        let tray = tray.min(rows.saturating_sub(1));
-        let tray = self.tray.show(app, draft, inside, tray, tray > 0 && self.unattaches(draft, false));
-        self.message.height(rows - tray);
+        self.tray.fit(app, draft, &self.message, inside, rows, tray);
         self.view.height(rows + page::BOX_ROWS + footer);
         self.given_rows.set(rows > 0);
     }
@@ -443,16 +428,6 @@ impl MessageBox {
         self.show(&draft.shown());
         cx.queue(Ask::Typed);
     }
-
-    /// An image the clipboard held, as asked by [`attach::clip`], goes with the box's message.
-    pub fn clipped(&mut self, outcome: ClipboardOutcome, cx: &mut dyn Context) {
-        let model = cx.model();
-        let page = model.page();
-        match attach::clipboard_image(outcome, &model.draft().files) {
-            Ok(file) => cx.daemons().attach_files(page, vec![file]),
-            Err(why) => cx.note(why),
-        }
-    }
 }
 
 impl Feature for MessageBox {
@@ -484,7 +459,7 @@ impl Feature for MessageBox {
             Command::SendInBackground => model.reachable() && to_start(model) && typed_any(),
             Command::SendAndNew => takes() && !editing() && typed_any(),
             Command::Image => self.attaching(editing()),
-            Command::OpenImage => model.draft().files.iter().any(|file| picture::decodes(&file.media_type)),
+            Command::OpenImage => Tray::has_images(&model.draft()),
             Command::SideChat => side_chats(model),
             Command::NewLocal => model.shown().is_some(),
             _ => false,
@@ -506,8 +481,8 @@ impl Feature for MessageBox {
                     self.edit_shown(&text, cx);
                 }
             }
-            Command::Image => attach::clip(app),
-            Command::OpenImage => self.enlarge(app, None, cx),
+            Command::Image => attach::clip(app, cx.model().page()),
+            Command::OpenImage => self.tray.enlarge(app, &cx.model().draft(), None, cx),
             Command::NewLocal => cx.queue(Ask::NewHere),
             Command::SideChat => {
                 let text = self.text();
