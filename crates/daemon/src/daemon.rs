@@ -35,6 +35,8 @@ use tokio::task::JoinHandle;
 
 const LIST_BACKLOG: usize = 1024;
 
+pub(crate) type ThreadTable = Mutex<HashMap<ThreadId, ServedThread>>;
+
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
@@ -43,7 +45,7 @@ pub(crate) struct Daemon {
     pub(crate) machines: Arc<Machines>,
     /// Held while a thread joins it and while the list is taken, so that a client taking the list is told of every
     /// thread, as it stands or as it joins.
-    threads: Mutex<HashMap<ThreadId, ServedThread>>,
+    threads: Arc<ThreadTable>,
     /// Each start's one place its outcome comes to, so that a start sent again while under way is answered with that
     /// outcome. Taken before `threads`, never after.
     starting: Mutex<HashMap<SendId, Arc<PendingStart>>>,
@@ -196,6 +198,7 @@ pub(crate) struct ServedThread {
 }
 
 struct ThreadServices<'a> {
+    threads: &'a Arc<ThreadTable>,
     store: &'a Store,
     list: &'a ListSender,
     git: &'a Git,
@@ -212,7 +215,7 @@ impl ServedThread {
         serving: ThreadServices<'_>,
         setting_up: bool,
     ) -> Self {
-        let ThreadServices { store, list, git, syncing, natives } = serving;
+        let ThreadServices { threads, store, list, git, syncing, natives } = serving;
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         stored.thread.rewinds = agent.rewinds();
@@ -231,7 +234,7 @@ impl ServedThread {
             setting_up,
         ));
         crate::sync::follow(&thread, syncing);
-        Self { head: Heads::follow(&thread, git.clone()), thread, origin, checkpoints }
+        Self { head: Heads::follow(&thread, git.clone(), Arc::downgrade(threads)), thread, origin, checkpoints }
     }
 }
 
@@ -239,7 +242,8 @@ impl Daemon {
     /// Must be called inside a Tokio runtime. A thread file that cannot be read, or whose agent is not among `agents`,
     /// is reported on stderr and to every list, and left as it is.
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
-        let mut threads = HashMap::new();
+        let table = Arc::new(ThreadTable::default());
+        let mut threads = table.lock().expect("the thread table is consistent");
         let list = ListSender::new(LIST_BACKLOG);
         let machines = Arc::new(Machines::new(store.machines().to_owned()));
         let projects =
@@ -296,8 +300,14 @@ impl Daemon {
             let chooses = agents.chooses(&stored.thread.agent);
             let account = accounts.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
-            let serving =
-                ThreadServices { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
+            let serving = ThreadServices {
+                threads: &table,
+                store: &store,
+                list: &list,
+                git: &git,
+                syncing: &syncing,
+                natives: &natives,
+            };
             let folder = stored.thread.folder.clone();
             let served = ServedThread::taken_up(stored, agent, chooses, account, serving, false);
             if let Some(point) = &forked {
@@ -306,6 +316,7 @@ impl Daemon {
             threads.insert(id, served);
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &ServedThread| served.thread.clone()).collect();
+        drop(threads);
         tokio::spawn(relist_as_kind_changes(projects.clone(), machines.follow_reachability()));
         let listing = |agent: String| -> ListFuture { Box::pin(agents.models(agent)) };
         crate::delegation::resume(&store, &machines, &loaded, &listing);
@@ -321,7 +332,7 @@ impl Daemon {
             store,
             git,
             terminals,
-            threads: Mutex::new(threads),
+            threads: table,
             starting: Mutex::default(),
             list,
             projects,
@@ -817,23 +828,12 @@ impl Daemon {
             WorkTree::Unsaid => return GitStanding::Unsaid,
         };
         let Some(head) = self.git.head(folder).await else { return GitStanding::Unsaid };
-        let mut sharing: HashMap<PathBuf, Vec<Arc<Thread>>> = HashMap::new();
-        for served in self.lock().values() {
-            served.thread.glance(|thread| {
-                let path = Path::new(&thread.folder);
-                if thread.head.as_ref() != Some(&head) && path.starts_with(&top) {
-                    sharing.entry(path.to_owned()).or_default().push(served.thread.clone());
-                }
-            });
-        }
-        for (path, threads) in sharing {
-            if path == top || path == folder || self.git.top(&path).await.as_ref() == Some(&top) {
-                for thread in threads {
-                    thread.set_head(Some(head.clone()));
-                }
-            }
-        }
+        crate::head::share(&self.threads, &self.git, folder, &top, &head).await;
         GitStanding::At(head)
+    }
+
+    pub(crate) async fn refresh_head(&self, thread: &Thread) {
+        crate::head::refresh(thread, &self.git, Some(&self.threads)).await;
     }
 
     /// The title and folder of each thread at work.
@@ -890,6 +890,7 @@ impl Daemon {
 
     fn serving(&self) -> ThreadServices<'_> {
         ThreadServices {
+            threads: &self.threads,
             store: &self.store,
             list: &self.list,
             git: &self.git,
@@ -946,7 +947,7 @@ impl Daemon {
     }
 
     pub(crate) fn read_heads(&self) {
-        self.lock().values().for_each(|served| served.head.read());
+        self.lock().values().for_each(|served| served.head.read_for_list());
     }
 
     pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<RemovableWorktree>> + Send + 'static {

@@ -57,8 +57,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     let asked = std::mem::take(&mut daemon.syncing().asked().branches);
     // A turn may leave its thread's folder on a branch it made, which the thread has yet to hear of.
     for thread in asked.iter().filter_map(|id| daemon.thread(*id)) {
-        let head = daemon.git().head(Path::new(&thread.folder())).await;
-        thread.set_head(head);
+        daemon.refresh_head(&thread).await;
     }
     let mut groups: HashMap<Branch, Group> = HashMap::new();
     for thread in daemon.threads() {
