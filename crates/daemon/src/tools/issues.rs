@@ -232,14 +232,20 @@ struct Context {
 }
 
 impl Context {
-    fn of(caller: &Caller, arguments: &Map<String, Value>) -> Result<Self, Failure> {
+    async fn of(caller: &Caller, arguments: &Map<String, Value>) -> Result<Self, Failure> {
         let named = number(arguments, "projectId")?.map(ProjectId);
         let project = named.or_else(|| caller.daemon.thread(caller.thread).map(|thread| thread.project()));
-        let connected = match caller.daemon.linear().connected() {
-            Ok(mut connected) => {
-                connected.bindings.retain(|binding| caller.daemon.project(binding.project).is_some());
-                Some(connected)
-            }
+        let daemon = &caller.daemon;
+        let projects = if arguments.contains_key("url") {
+            daemon.projects().repositories(daemon.git()).await
+        } else if let Some(held) = project.and_then(|id| daemon.project(id)) {
+            let repository = daemon.git().repository(std::path::Path::new(&held.folder)).await;
+            vec![lithium_protocol::ProjectRepository { project: held.id, repository }]
+        } else {
+            Vec::new()
+        };
+        let connected = match daemon.linear().connected(&projects) {
+            Ok(connected) => Some(connected),
             // With no key kept, no project is bound to a team either.
             Err(refusal) if refusal.reason == Reason::Unauthenticated => None,
             Err(refusal) => return Err(refused("scope", refusal)),
@@ -359,7 +365,7 @@ fn calling(
     call: impl FnOnce(&Linear, &Context, &Map<String, Value>) -> Result<Value, Failure> + Send + 'static,
 ) -> CallFuture {
     Box::pin(async move {
-        let context = Context::of(&caller, &arguments)?;
+        let context = Context::of(&caller, &arguments).await?;
         let linear = caller.daemon.linear();
         let ran = linear.run(move |linear| call(linear, &context, &arguments)).await;
         ran.map_err(|reason| Failure { code: "internal_error", message: reason })?
@@ -530,7 +536,7 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let thread = thread_of(&caller, &arguments)?;
         let arguments = with_project(arguments, &thread);
-        let context = Context::of(&caller, &arguments)?;
+        let context = Context::of(&caller, &arguments).await?;
         let read = caller.daemon.linear().run(move |linear| {
             let target = resolve(linear, &context, &arguments)?;
             // Reading the issue proves it is there and names it for the thread.
@@ -568,7 +574,7 @@ fn unlink(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let thread = thread_of(&caller, &arguments)?;
         let arguments = with_project(arguments, &thread);
-        let context = Context::of(&caller, &arguments)?;
+        let context = Context::of(&caller, &arguments).await?;
         let resolved = caller.daemon.linear().run(move |linear| resolve(linear, &context, &arguments));
         let target = resolved.await.map_err(|reason| Failure { code: "internal_error", message: reason })??;
         let mut said = target.identity();

@@ -1340,3 +1340,82 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
     client.follow_until(&mut thread, |thread| !thread.issues.is_empty()).await;
     interrupt(&mut client, &mut thread).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_project_numbers_overlap() {
+    let (home, worker) = (SocketPath::new(), SocketPath::new());
+    let (url, _) = linear_stand_in().await;
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let (owner, _owner) = agents(&home, Duration::from_millis(5));
+    let (other, _other) = agents(&worker, Duration::from_millis(5));
+    client::start_daemon_listening(&home, owner.reaching_linear_at(url.clone()), loopback);
+    client::start_daemon_listening(&worker, other.reaching_linear_at(url), loopback);
+    let mut client = Client::join(&home.0).await;
+    let first = client.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let clone = |path: &SocketPath| {
+        let folder = repository(path, "atlas");
+        git(&folder, &["remote", "add", "origin", "https://example.com/org/atlas.git"]);
+        text(&folder).to_owned()
+    };
+    let atlas = client.call(request::AddProject { folder: clone(&home) }).await.unwrap();
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    for (project, team) in [(first, "OPS"), (atlas, "ENG")] {
+        linear_ask(&mut client, LinearAsk::Bind { project, teams: vec![team.to_owned()] }).await;
+    }
+    let (code, address) = code_from(&home, "worker").await;
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, code };
+    assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
+    let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
+    assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
+    let (mut there, thread) = Client::with_thread(&worker.0, "claude", &clone(&worker)).await;
+    assert_eq!(thread.project, first);
+    until("shared the project's team", async || {
+        let (reply, _) = linear_ask(&mut there, LinearAsk::Status).await;
+        let LinearAnswer::Status { status } = reply else { unreachable!() };
+        (!status.bindings.is_empty()).then_some(())
+    })
+    .await;
+    drop(client);
+    drop(home);
+    let (reply, _) = linear_ask(&mut there, LinearAsk::Issues { state: lithium_protocol::IssueListState::Open }).await;
+    let LinearAnswer::Issues { teams } = reply else { unreachable!() };
+    assert_eq!(teams.len(), 1);
+    assert_eq!((&teams[0].team[..], teams[0].project), ("ENG", first));
+    send(&mut there, &thread, HOLD).await;
+    let mut bridge = Bridged::start(&server(&worker).await);
+    bridge.initialize().await;
+    let listed = issue_tool(&mut bridge, "list_issues", json!({})).await;
+    assert_eq!(listed["issues"][0]["key"], "ENG-7");
+    assert_eq!(listed["issues"][0]["projectId"], first.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_teams_when_the_same_key_returns() {
+    let (home, away) = (SocketPath::new(), SocketPath::new());
+    let (url, _) = linear_stand_in().await;
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    client::start_daemon_listening(&home, Agents::new().reaching_linear_at(url.clone()), loopback);
+    client::start_daemon(&away, Agents::new().reaching_linear_at(url));
+    let mut here = Client::join(&home.0).await;
+    let mut there = Client::join(&away.0).await;
+    let project = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let connect = || LinearAsk::Connect { key: LINEAR_KEY.to_owned() };
+    linear_ask(&mut here, connect()).await;
+    let (code, address) = code_from(&home, "away").await;
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, code };
+    assert_eq!(Client::ask_machines(&away.0, &pair).await, MachinesAnswer::Done);
+    let switch = |on| MachinesRequest::Switch { name: "home".to_owned(), on };
+    let connected = async |client: &mut Client| {
+        let (reply, _) = linear_ask(client, LinearAsk::Status).await;
+        let LinearAnswer::Status { status } = reply else { unreachable!() };
+        status.account.map(|_| status.bindings)
+    };
+    until("connected to Linear", async || connected(&mut there).await).await;
+    Client::ask_machines(&away.0, &switch(false)).await;
+    linear_ask(&mut there, LinearAsk::Bind { project, teams: vec!["OPS".to_owned()] }).await;
+    linear_ask(&mut here, LinearAsk::Disconnect).await;
+    linear_ask(&mut here, connect()).await;
+    assert_eq!(connected(&mut there).await.unwrap()[0].teams, ["OPS"]);
+    Client::ask_machines(&away.0, &switch(true)).await;
+    until("cleared the old binding", async || connected(&mut there).await.filter(Vec::is_empty)).await;
+}

@@ -454,7 +454,8 @@ impl Issues {
         let color = if self.typed.is_empty() { theme.muted } else { theme.foreground };
         vec![
             Line::text(" Personal API key", theme.foreground),
-            Line::text(cut_end(app, &format!(" Stored on the server. Create one: {KEY_HELP}"), inside), theme.muted),
+            Line::text(" Shared with all paired machines.", theme.muted),
+            Line::text(cut_end(app, &format!(" Create one: {KEY_HELP}"), inside), theme.muted),
             Line::blank(),
             Line::text(cut_end(app, &format!(" › {typed}"), inside), color),
         ]
@@ -529,7 +530,7 @@ impl Issues {
                     (reachable && chosen.is_some() && here.starts).then_some(Hint::own("n", "new thread")),
                     (reachable && self.connected() && here.project.is_some()).then_some(Hint::own("t", "teams")),
                     reachable.then_some(Hint::own("r", "refresh")),
-                    (reachable && connected).then_some(Hint::own("x", "disconnect")),
+                    (reachable && connected).then_some(Hint::own("x", "disconnect group")),
                     Some(Hint::own("esc", "back")),
                     Some(Hint::own("ctrl+c", "quit")),
                 ]

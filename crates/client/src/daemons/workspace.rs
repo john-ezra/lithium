@@ -37,6 +37,12 @@ impl Daemons {
     fn workspace_changed(&mut self, machine: Machine, update: WorkspaceUpdate) {
         match update {
             WorkspaceUpdate::Snapshot { workspace } => self.workspace(machine, *workspace),
+            WorkspaceUpdate::LinearChanged => {
+                // A controller has no listener. It must initiate the encrypted exchange itself.
+                if machine != Machine::HERE {
+                    let _ = self.tell(Machine::HERE, request::Linear { ask: lithium_protocol::LinearAsk::Sync });
+                }
+            }
             WorkspaceUpdate::Favorites { favorites } => self.favorites(machine, favorites),
             WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
                 self.accounts_told(machine, &accounts);

@@ -50,6 +50,7 @@ const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct Machines {
+    pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
     list: ListSender,
     lifetime: Duration,
@@ -124,9 +125,10 @@ struct Code {
 }
 
 impl Machines {
-    pub(crate) fn new(directory: PathBuf, list: ListSender) -> Self {
+    pub(crate) fn new(store: &crate::store::Store, list: ListSender, endpoint: &str) -> Self {
         Self {
-            directory,
+            linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
+            directory: store.machines().to_owned(),
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
@@ -262,7 +264,9 @@ impl Machines {
             local.off = !on;
             Ok(key)
         })?;
-        if !on {
+        if on {
+            self.exchange_with(&key, true);
+        } else {
             self.cut_links(key);
         }
         Ok(())

@@ -119,7 +119,7 @@ pub enum MachinesAnswer {
         listening: Vec<SocketAddr>,
     },
     /// `not_told` counts tasks the machine could not be told to stop, which may still run there. Both ended here as
-    /// cancelled. Switching on tells the machine nothing.
+    /// cancelled. Switching on starts a group exchange.
     Switched {
         told: u32,
         not_told: u32,

@@ -153,6 +153,7 @@ pub(crate) enum ListChange {
     NewThreads(RuntimeMode, Option<String>),
     Accounts,
     Writer(Writer),
+    LinearChanged,
     Favorites(lithium_protocol::Favorites),
 }
 

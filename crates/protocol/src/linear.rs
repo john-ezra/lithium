@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LinearAsk {
+    /// Ask this daemon to exchange with the group after a remote change. Carries no credentials.
+    Sync,
     /// The daemon asks Linear who the key is each time.
     Status,
-    /// Kept only once Linear says whom it signs in as, in place of any key before. The key goes nowhere but to Linear,
+    /// Kept only once Linear says whom it signs in as, in place of any key before. The key goes only to Linear and group members,
     /// and never back to a client.
     Connect {
         key: String,
@@ -48,6 +50,7 @@ pub enum IssueListState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LinearAnswer {
+    Syncing,
     Status { status: LinearStatus },
     Issues { teams: Vec<TeamIssues> },
     Linked,

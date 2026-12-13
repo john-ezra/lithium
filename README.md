@@ -20,7 +20,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 - Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
 - Pairs your machines into one group, so each of them shows and runs the threads of all of them.
 - Keeps the usage limits of the thread's provider in view.
-- Shows a project's Linear issues, and lets agents read and file them.
+- Connects Linear once across paired machines. Choose teams per project so agents can read and file issues from any checkout.
 - Starts agents on a schedule.
 
 ## Installing

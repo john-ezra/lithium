@@ -93,6 +93,9 @@ pub async fn serve(
     listen: Vec<ListenAddress>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    if let Err(error) = daemon.linear().upgrade(&daemon).await {
+        eprintln!("lithiumd: upgrading Linear settings failed: {error}");
+    }
     daemon.set_up_again();
     // Dropped with the future, which stops the scheduled tasks from running.
     let mut scheduling = tokio::task::JoinSet::new();

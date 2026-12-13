@@ -54,7 +54,6 @@ pub(crate) struct Daemon {
     projects: Arc<Projects>,
     accounts: Accounts,
     remembered: Remembered,
-    linear: Arc<Linear>,
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
     scratch: Scratch,
@@ -245,7 +244,8 @@ impl Daemon {
         let table = Arc::new(ThreadTable::default());
         let mut threads = table.lock().expect("the thread table is consistent");
         let list = ListSender::new(LIST_BACKLOG);
-        let machines = Arc::new(Machines::new(store.machines().to_owned(), list.clone()));
+        let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT);
+        let machines = Arc::new(Machines::new(&store, list.clone(), endpoint));
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
         let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents, list.clone())?;
@@ -320,11 +320,8 @@ impl Daemon {
         tokio::spawn(relist_as_kind_changes(projects.clone(), machines.follow_reachability()));
         let listing = |agent: String| -> ListFuture { Box::pin(agents.models(agent)) };
         crate::delegation::resume(&store, &machines, &loaded, &listing);
-        let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT).to_owned();
-        let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         let terminals = ThreadTerminals::new(terminals, Histories::in_userdata(&store.home().userdata()));
         Ok(Self {
-            linear,
             agents,
             machines,
             remembered: Remembered::open(&store, list.clone()),
@@ -816,7 +813,7 @@ impl Daemon {
     }
 
     pub(crate) fn linear(&self) -> &Arc<Linear> {
-        &self.linear
+        &self.machines.linear
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {

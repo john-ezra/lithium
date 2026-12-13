@@ -12,23 +12,34 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
     let linear = daemon.linear().clone();
     let status =
         |done: Result<lithium_protocol::LinearStatus, String>| done.map(|status| LinearAnswer::Status { status });
+    let projects = match &ask {
+        LinearAsk::Sync | LinearAsk::Disconnect | LinearAsk::Link { .. } | LinearAsk::Unlink { .. } => Vec::new(),
+        _ => daemon.projects().repositories(daemon.git()).await,
+    };
+    let changed = matches!(ask, LinearAsk::Connect { .. } | LinearAsk::Disconnect | LinearAsk::Bind { .. });
     let answered = match ask {
-        LinearAsk::Status => linear.run(|linear| Ok(LinearAnswer::Status { status: linear.status() })).await,
-        LinearAsk::Connect { key } => linear.run(move |linear| status(linear.connect(&key))).await,
+        LinearAsk::Sync => {
+            daemon.machines.exchange_with_all(true);
+            return (Ok(LinearAnswer::Syncing), At::default());
+        }
+        LinearAsk::Status => {
+            linear.run(move |linear| Ok(LinearAnswer::Status { status: linear.status(&projects) })).await
+        }
+        LinearAsk::Connect { key } => linear.run(move |linear| status(linear.connect(&key, &projects))).await,
         LinearAsk::Disconnect => linear.run(move |linear| status(linear.disconnect())).await,
         LinearAsk::Bind { project, teams } => {
-            if daemon.project(project).is_none() {
+            let Some(at) = projects.iter().position(|entry| entry.project == project) else {
                 return refused(Failure::not_found(crate::projects::no_such_project(project)));
-            }
-            linear.run(move |linear| status(linear.bind(project, teams).map(|()| linear.status()))).await
+            };
+            linear.run(move |linear| status(linear.bind(&projects[at], teams).map(|()| linear.status(&projects)))).await
         }
         LinearAsk::Issues { state } => {
-            let bound = match linear.connected() {
+            let bound = match linear.connected(&projects) {
                 Ok(connected) => connected,
                 Err(refusal) => return refused(Failure::failed(refusal.detail)),
             };
             let mut teams: Vec<(String, lithium_protocol::ProjectId)> = Vec::new();
-            for binding in bound.bindings.iter().filter(|binding| daemon.project(binding.project).is_some()) {
+            for binding in &bound.bindings {
                 for team in &binding.teams {
                     // A team bound to several projects is read once.
                     if !teams.iter().any(|(held, _)| held.eq_ignore_ascii_case(team)) {
@@ -83,6 +94,9 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> (Result<Linea
             return linked(&held, held.issues().unlink(&team, &key).is_some());
         }
     };
+    if changed && matches!(answered, Ok(Ok(_))) {
+        daemon.machines.linear_changed();
+    }
     (answered.and_then(|answered| answered).map_err(Failure::failed), At::default())
 }
 

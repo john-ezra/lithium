@@ -6,6 +6,7 @@ use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
 use super::roster::{Roster, Shared};
 use super::{Machines, lock};
+use crate::linear;
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
@@ -25,15 +26,19 @@ use tokio::task::JoinSet;
 pub(super) enum Request {
     /// The target takes it, answering with its own.
     Roster(Shared),
+    Linear(linear::Shared),
     /// The target's own, where the caller is a member. Answered with the target's roster once set or refused, which
     /// says its kind as it then stands.
-    SetKind { kind: MachineKind },
+    SetKind {
+        kind: MachineKind,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
     Roster(Shared),
+    Linear(linear::Shared),
     /// The answer to a request of a `type` this daemon does not know.
     Unknown,
 }
@@ -112,12 +117,36 @@ impl Machines {
     }
 
     /// Every member where `all`, or else each that has yet to be given the present roster.
-    pub(super) fn exchange_with_all(&self, all: bool) {
+    pub(crate) fn exchange_with_all(&self, all: bool) {
         self.ask_exchanges(|_| true, all);
     }
 
-    pub(super) fn exchange_if_due(&self, key: &PublicKey) {
-        self.ask_exchanges(|member| member == key, false);
+    pub(super) fn exchange_with(&self, key: &PublicKey, force: bool) {
+        self.ask_exchanges(|member| member == key, force);
+    }
+
+    pub(crate) fn linear_changed(&self) {
+        self.list.send(crate::thread::ListChange::LinearChanged);
+        self.exchange_with_all(true);
+    }
+
+    // Membership must still hold when taking or copying the key, even for an exchange
+    // started before a removal. No network operation holds the roster lock.
+    fn linear_for(
+        &self,
+        member: &PublicKey,
+        incoming: Option<linear::Shared>,
+    ) -> Result<Option<linear::Shared>, String> {
+        let _writing = lock(&self.writing);
+        if self.roster()?.of(member).and_then(|kept| kept.here.as_ref()).is_none_or(|local| local.off) {
+            return Ok(None);
+        }
+        if let Some(shared) = incoming
+            && self.linear.merge(shared)?
+        {
+            self.linear_changed();
+        }
+        self.linear.shared().map(Some)
     }
 
     /// So that it learns of its removal.
@@ -190,10 +219,16 @@ impl Machines {
 
     async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), ExchangeFailure> {
         let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        if let Answer::Roster(members) = connection.ask(&Request::Roster(roster.told_to(key))).await?
-            && let Err(error) = self.take(*key, members)
-        {
-            eprintln!("lithiumd: cannot keep what another member of the group answered: {error}");
+        let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
+        if let Answer::Roster(members) = connection.ask(&Request::Roster(roster.told_to(key))).await? {
+            self.take(*key, members).map_err(failed)?;
+            // Removed machines can still exchange removal notices. Only send credentials once
+            // both sides have exchanged membership, including any removal of this machine.
+            if let Some(shared) = self.linear_for(key, None).map_err(failed)?
+                && let Answer::Linear(other) = connection.ask(&Request::Linear(shared)).await?
+            {
+                self.linear_for(key, Some(other)).map_err(failed)?;
+            }
         }
         Ok(())
     }
@@ -202,7 +237,9 @@ impl Machines {
     pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<(), String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
-            roster.merge(members.clone(), &own);
+            if roster.is_member(&key) {
+                roster.merge(members.clone(), &own);
+            }
             Ok(())
         })?;
         if taken.roster.holds_exactly(&members) {
@@ -231,6 +268,9 @@ impl Machines {
                     Ok(Err(_)) | Err(_) => return,
                 };
             let answered = match request {
+                Some(Request::Linear(shared)) => {
+                    self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
+                }
                 Some(Request::SetKind { kind }) => {
                     if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
                         self.answer_kind(GroupConnection { stream, transport, caller }, kind);
@@ -273,12 +313,10 @@ impl Machines {
     /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let own = self.key()?.public();
-        let roster = self.roster()?;
-        if roster.of(&caller).is_some_and(|kept| kept.entry.removed) {
-            return Ok(roster.told_to(&caller));
-        }
         let taken = self.rewrite(|roster| {
-            roster.merge(members, &own);
+            if roster.is_member(&caller) {
+                roster.merge(members, &own);
+            }
             Ok(())
         })?;
         if taken.roster.is_member(&caller) {

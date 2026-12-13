@@ -129,6 +129,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
         },
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
         ListChange::NewThreads(mode, agent) => WorkspaceUpdate::NewThreads { mode, agent },
+        ListChange::LinearChanged => WorkspaceUpdate::LinearChanged,
         ListChange::Favorites(favorites) => WorkspaceUpdate::Favorites { favorites },
         ListChange::Writer(writer) => WorkspaceUpdate::Writer { writer, writers: daemon.agents().writers() },
     }

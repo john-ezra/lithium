@@ -94,6 +94,14 @@ By default the agent starts beside it. With "Wait for it to finish before the ag
 
 A worktree an agent asks for, for a task it delegates or a thread it launches, runs the command only where that agent works in full access and not in plan mode. A scheduled task's worktree follows the task's own permissions the same way. A daemon stopped while the command runs ends it. When the daemon starts again, it runs the command again only where the agent was still waiting for it.
 
+### Linear
+
+In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
+
+Each paired machine stores the key privately and calls Linear directly, even while another machine is offline. New members receive it over the encrypted group connection. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
+
+If machines already had different keys before upgrading, reconnect with the key you want the group to use and choose teams again.
+
 ### Where things are
 
 The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Where that path is longer than a socket's may be, 103 bytes on macOS and 107 on Linux, they meet at `lithiumd.sock` in Lithium's home instead. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
@@ -109,7 +117,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
     defaults.json        the permission mode new threads start in
-    linear.json          the Linear API key and each project's teams
+    linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
     interface.json       which columns are hidden, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used

@@ -1,4 +1,4 @@
-//! The key leaves the daemon only for Linear's API, in each call's `authorization` header, and never reaches a client,
+//! The key leaves the daemon only for Linear and other members over encrypted group connections. It never reaches a client,
 //! the log, a thread's file, or what an agent is told. Its file, `linear.json` in the state directory, is readable only
 //! by the user, and is written whole beside itself and renamed into place. Linear is reached only when a client or an
 //! agent asks something of it, never by the daemon itself.
@@ -11,9 +11,12 @@ pub(crate) use asked::answer;
 
 pub(crate) use api::{Api, Reason, Refusal};
 
+use crate::projects::now;
+use lithium_protocol::ProjectRepository;
 use lithium_protocol::{Binding, LinearStatus, ProjectId, Team};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -21,7 +24,9 @@ use std::sync::{Arc, Mutex};
 pub const ENDPOINT: &str = "https://api.linear.app/graphql";
 
 const FORMAT: &str = "lithium-linear";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LEGACY: u64 = 1;
+const CONFLICT: u64 = 2;
 
 const LONGEST_KEY: usize = 4_096;
 
@@ -37,8 +42,95 @@ pub(crate) struct Linear {
 struct LinearFile {
     format: String,
     version: u32,
-    key: String,
+    #[serde(flatten)]
+    shared: Shared,
+    // Only projects without a matching remote. Project numbers never cross a group connection.
     projects: Vec<Binding>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Shared {
+    #[serde(default)]
+    stamp: u64,
+    // Changes when team selections are cleared, even if a member misses the disconnect itself.
+    #[serde(default)]
+    reset: u64,
+    key: Option<String>,
+    workspace: Option<String>,
+    #[serde(default)]
+    repositories: BTreeMap<String, Choice>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Choice {
+    stamp: u64,
+    teams: Vec<String>,
+}
+
+fn next(stamp: u64) -> u64 {
+    now().max(stamp.saturating_add(1))
+}
+
+impl Shared {
+    fn generation(&self) -> (u64, bool, &Option<String>) {
+        (self.stamp, self.key.is_none(), &self.key)
+    }
+
+    fn same_choices(&self, other: &Self) -> bool {
+        self.reset == other.reset
+            && (self.key == other.key || (self.workspace.is_some() && self.workspace == other.workspace))
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        // Different credentials predating group sync have no ordering. Require a deliberate
+        // connection instead of silently choosing an account for writes.
+        if self.stamp == LEGACY && other.stamp == LEGACY && self.key != other.key {
+            *self = Self { stamp: CONFLICT, ..Self::default() };
+            return;
+        }
+        if other.generation() > self.generation() {
+            std::mem::swap(self, &mut other);
+        }
+        // A rotation within a workspace preserves concurrent edits. A disconnect or change
+        // of workspace starts fresh, even if a member was away for the entire transition.
+        if self.same_choices(&other) {
+            for (repository, choice) in other.repositories {
+                let held = self.repositories.entry(repository).or_insert_with(|| choice.clone());
+                if choice > *held {
+                    *held = choice;
+                }
+            }
+        }
+    }
+}
+
+impl LinearFile {
+    fn bindings(&self, projects: &[ProjectRepository]) -> Vec<Binding> {
+        let mut bindings = Vec::new();
+        for entry in projects {
+            let project = entry.project;
+            let teams = match &entry.repository {
+                Some(repository) => self.shared.repositories.get(repository).map(|choice| &choice.teams),
+                None => self.projects.iter().find(|b| b.project == project).map(|b| &b.teams),
+            };
+            if let Some(teams) = teams.filter(|teams| !teams.is_empty()) {
+                bindings.push(Binding { project, teams: teams.clone() });
+            }
+        }
+        bindings
+    }
+
+    fn replace(&mut self, shared: Shared) {
+        // Keep each old configuration private and inactive until the user chooses a key.
+        if shared.stamp == CONFLICT {
+            self.shared.stamp = CONFLICT;
+            return;
+        }
+        if shared.key.is_none() || !self.shared.same_choices(&shared) {
+            self.projects.clear();
+        }
+        self.shared = shared;
+    }
 }
 
 pub(crate) struct LinearConnection {
@@ -61,34 +153,87 @@ impl Linear {
         Self { file, endpoint, agent: ureq::Agent::new_with_config(config), writing: Mutex::new(()) }
     }
 
-    fn read(&self) -> Result<Option<LinearFile>, String> {
+    fn read(&self) -> Result<LinearFile, String> {
         let unreadable = || "The stored credential could not be read.".to_owned();
         let bytes = match std::fs::read(&self.file) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LinearFile {
+                    format: FORMAT.to_owned(),
+                    version: VERSION,
+                    shared: Shared::default(),
+                    projects: Vec::new(),
+                });
+            }
             Err(_) => return Err(unreadable()),
             Ok(bytes) => bytes,
         };
         let kept: LinearFile = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
-        (kept.format == FORMAT && kept.version == VERSION).then_some(Some(kept)).ok_or_else(unreadable)
+        (kept.format == FORMAT && matches!(kept.version, 1 | VERSION)).then_some(kept).ok_or_else(unreadable)
     }
 
-    fn write(&self, kept: Option<&LinearFile>) -> Result<(), String> {
-        let written = match kept {
-            Some(kept) => crate::store::replace(&self.file, &lithium_protocol::encode(kept)),
-            None => match std::fs::remove_file(&self.file) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                removed => removed,
-            },
-        };
-        written.map_err(|_| "The credential could not be stored.".to_owned())
+    fn write(&self, kept: &LinearFile) -> Result<(), String> {
+        crate::store::replace(&self.file, &lithium_protocol::encode(kept))
+            .map_err(|_| "The credential could not be stored.".to_owned())
     }
 
-    pub(crate) fn connected(&self) -> Result<LinearConnection, Refusal> {
-        match self.read() {
-            Ok(Some(kept)) => Ok(LinearConnection { key: kept.key, bindings: kept.projects }),
-            Ok(None) => Err(Refusal { reason: Reason::Unauthenticated, detail: "Linear is not connected.".to_owned() }),
-            Err(detail) => Err(Refusal::failed(detail)),
+    /// Run before the first exchange. A pre-group connection ranks below every explicit group change.
+    pub(crate) async fn upgrade(&self, daemon: &crate::daemon::Daemon) -> Result<(), String> {
+        let mut kept = self.read()?;
+        if kept.version == VERSION {
+            return Ok(());
         }
+        kept.version = VERSION;
+        kept.shared.stamp = LEGACY;
+        kept.shared.reset = LEGACY;
+        for binding in std::mem::take(&mut kept.projects) {
+            let Some(project) = daemon.project(binding.project) else { continue };
+            match daemon.git().repository(std::path::Path::new(&project.folder)).await {
+                Some(repo) => {
+                    kept.shared.repositories.insert(repo, Choice { stamp: LEGACY, teams: binding.teams });
+                }
+                None => kept.projects.push(binding),
+            }
+        }
+        self.write(&kept)
+    }
+
+    pub(crate) fn shared(&self) -> Result<Shared, String> {
+        let shared = self.read()?.shared;
+        if shared.stamp == CONFLICT {
+            return Ok(Shared { stamp: CONFLICT, ..Shared::default() });
+        }
+        Ok(shared)
+    }
+
+    pub(crate) fn merge(&self, other: Shared) -> Result<bool, String> {
+        let _writing = self.writing.lock().expect("the file's writer is consistent");
+        let mut kept = self.read()?;
+        if kept.shared.stamp == CONFLICT && other.stamp <= CONFLICT {
+            return Ok(false);
+        }
+        let mut shared = kept.shared.clone();
+        shared.merge(other);
+        if shared == kept.shared {
+            return Ok(false);
+        }
+        kept.replace(shared);
+        self.write(&kept)?;
+        Ok(true)
+    }
+
+    pub(crate) fn connected(&self, projects: &[ProjectRepository]) -> Result<LinearConnection, Refusal> {
+        let kept = self.read().map_err(Refusal::failed)?;
+        if kept.shared.stamp == CONFLICT {
+            return Err(Refusal::failed(
+                "Paired machines had different Linear keys. Connect the group with the key to use.".to_owned(),
+            ));
+        }
+        let bindings = kept.bindings(projects);
+        let key = kept.shared.key.ok_or_else(|| Refusal {
+            reason: Reason::Unauthenticated,
+            detail: "Linear is not connected.".to_owned(),
+        })?;
+        Ok(LinearConnection { key, bindings })
     }
 
     pub(crate) fn api<'a>(&'a self, key: &'a str) -> Api<'a> {
@@ -106,46 +251,76 @@ impl Linear {
     }
 
     /// Asks Linear who the key is.
-    pub(crate) fn status(&self) -> LinearStatus {
-        let kept = match self.read() {
-            Ok(Some(kept)) => kept,
-            Ok(None) => return LinearStatus::default(),
-            Err(detail) => return LinearStatus { connected: true, detail: Some(detail), ..LinearStatus::default() },
+    pub(crate) fn status(&self, projects: &[ProjectRepository]) -> LinearStatus {
+        let connected = match self.connected(projects) {
+            Ok(connected) => connected,
+            Err(refusal) if refusal.reason == Reason::Unauthenticated => return LinearStatus::default(),
+            Err(refusal) => {
+                return LinearStatus { connected: true, detail: Some(refusal.detail), ..LinearStatus::default() };
+            }
         };
-        let mut status = match self.api(&kept.key).viewer() {
+        let mut status = match self.api(&connected.key).viewer() {
             Ok(viewer) => probed(&viewer),
             Err(refusal) => LinearStatus { connected: true, detail: Some(refusal.detail), ..LinearStatus::default() },
         };
-        status.bindings = kept.projects;
+        status.bindings = connected.bindings;
         status
     }
 
-    /// Keeps `key` only once Linear has said whom it signs in as, and keeps the projects' teams.
-    pub(crate) fn connect(&self, key: &str) -> Result<LinearStatus, String> {
+    pub(crate) fn connect(&self, key: &str, projects: &[ProjectRepository]) -> Result<LinearStatus, String> {
         let key = key.trim();
         if key.is_empty() || key.chars().count() > LONGEST_KEY {
             return Err("A personal API key is needed.".to_owned());
         }
-        // Linear is asked before the file is held, so that a slow answer holds up no other change.
         let mut status = probed(&self.api(key).viewer().map_err(|refusal| refusal.detail)?);
+        let previous = self.shared()?;
+        let legacy_workspace = if previous.stamp == LEGACY && previous.key.as_deref() != Some(key) {
+            previous
+                .key
+                .as_deref()
+                .and_then(|old| self.api(old).viewer().ok())
+                .and_then(|viewer| probed(&viewer).workspace)
+        } else {
+            None
+        };
         let _writing = self.writing.lock().expect("the file's writer is consistent");
-        let projects = self.read().ok().flatten().map(|kept| kept.projects).unwrap_or_default();
-        let kept = LinearFile { format: FORMAT.to_owned(), version: VERSION, key: key.to_owned(), projects };
-        self.write(Some(&kept))?;
-        status.bindings = kept.projects;
+        let mut kept = self.read()?;
+        if kept.shared.generation() == previous.generation() && legacy_workspace.is_some() {
+            kept.shared.workspace = legacy_workspace;
+        }
+        let mut shared = Shared {
+            stamp: next(kept.shared.stamp),
+            key: Some(key.to_owned()),
+            workspace: status.workspace.clone(),
+            ..Shared::default()
+        };
+        if shared.key == kept.shared.key || (shared.workspace.is_some() && shared.workspace == kept.shared.workspace) {
+            shared.reset = kept.shared.reset;
+            shared.repositories = std::mem::take(&mut kept.shared.repositories);
+        } else {
+            shared.reset = shared.stamp;
+        }
+        kept.replace(shared);
+        self.write(&kept)?;
+        status.bindings = kept.bindings(projects);
         Ok(status)
     }
 
-    /// Forgets the projects' teams with the key.
     pub(crate) fn disconnect(&self) -> Result<LinearStatus, String> {
         let _writing = self.writing.lock().expect("the file's writer is consistent");
-        self.write(None)?;
+        let mut kept = self.read()?;
+        kept.replace(Shared { stamp: next(kept.shared.stamp), ..Shared::default() });
+        self.write(&kept)?;
         Ok(LinearStatus::default())
     }
 
-    pub(crate) fn bind(&self, project: ProjectId, teams: Vec<String>) -> Result<(), String> {
+    pub(crate) fn bind(&self, entry: &ProjectRepository, teams: Vec<String>) -> Result<(), String> {
+        let project = entry.project;
         let _writing = self.writing.lock().expect("the file's writer is consistent");
-        let Some(mut kept) = self.read()? else { return Err("Linear is not connected.".to_owned()) };
+        let mut kept = self.read()?;
+        if kept.shared.key.is_none() || kept.shared.stamp == CONFLICT {
+            return Err("Linear is not connected.".to_owned());
+        }
         let mut keys: Vec<String> = Vec::new();
         for team in teams.iter().map(|team| team.trim().to_uppercase()).filter(|team| !team.is_empty()) {
             if !keys.contains(&team) {
@@ -153,11 +328,15 @@ impl Linear {
             }
         }
         kept.projects.retain(|binding| binding.project != project);
-        if !keys.is_empty() {
+        if let Some(repo) = &entry.repository {
+            let choices = &mut kept.shared.repositories;
+            let stamp = next(choices.get(repo).map_or(0, |choice| choice.stamp));
+            choices.insert(repo.clone(), Choice { stamp, teams: keys });
+        } else if !keys.is_empty() {
             kept.projects.push(Binding { project, teams: keys });
             kept.projects.sort_by_key(|binding| binding.project);
         }
-        self.write(Some(&kept)).map_err(|_| "The project binding could not be saved.".to_owned())
+        self.write(&kept).map_err(|_| "The project binding could not be saved.".to_owned())
     }
 }
 

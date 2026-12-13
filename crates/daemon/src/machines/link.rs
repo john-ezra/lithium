@@ -66,7 +66,7 @@ impl StandingLink {
             }
             machines.changed.send_replace(());
         }
-        machines.exchange_if_due(&key);
+        machines.exchange_with(&key, first);
         Self { machines, key }
     }
 }
