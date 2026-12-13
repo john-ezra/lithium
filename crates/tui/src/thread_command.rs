@@ -4,21 +4,20 @@ use lithium_client::data::runs::{Run, RunStatus, is_message};
 use lithium_client::data::{ItemId, ItemKind, SendId, Thread, ThreadId};
 use lithium_client::link::{Followed, Link, Opened};
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
-pub const SYNOPSIS: &str = "       \
-lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
-       lithium thread show [--on <machine>] <id> [--messages <n>] [--json]";
+pub const HELP: &str = "\
+Usage: lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
+       lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 
-pub const ABOUT: &str = "\
-lithium thread send sends <message>, or with - what stdin holds, to the thread <id>, which takes it as its next turn,
-interrupting nothing, and prints Sent., or Queued. where a turn runs before it. With --wait it prints the agent's reply
-once the turn ends, following what the turn delegated where the thread was idle, and exits 1 if the turn does not
-complete and 2 if the thread waits for an answer. lithium thread show prints the thread's title, where it stands, and
-its latest <n> messages, 10 unless told. --json prints JSON instead. With --on, <id> is a thread of <machine>, a
-machine this one pairs with, reached through this machine's daemon.";
+  send            Send or queue a message. Use - to read from stdin.
+  show            Show the thread's title, status and latest messages.
+
+  --on <machine>  Use a thread on a linked machine
+  --wait          Print the reply. Exit 1 if incomplete or 2 if input is needed.
+  --messages <n>  Show the last n messages (default 10)
+  --json          Print JSON";
 
 type Daemon<'a> = (&'a Path, Option<&'a str>);
 
@@ -53,38 +52,39 @@ impl Outcome {
     }
 }
 
-pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<String>, ThreadCommand), String> {
-    let args = args
-        .into_iter()
-        .map(|arg| arg.into_string().map_err(|_| "an argument is not UTF-8".to_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut args = args.into_iter();
-    let action = args.next();
+pub fn command(args: &[&str]) -> Result<(Option<String>, ThreadCommand), String> {
+    let Some((&action, rest)) = args.split_first() else {
+        return Err("choose 'thread send' or 'thread show'".to_owned());
+    };
+    if !matches!(action, "send" | "show") {
+        return Err(format!("unknown thread command '{action}'"));
+    }
+    let mut args = rest.iter().copied().peekable();
     let (mut given, mut json, mut wait, mut messages, mut on) = (Vec::new(), false, false, None, None);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        match arg {
             "--json" => json = true,
-            "--on" => on = Some(args.next().ok_or("--on needs the name of a machine this one pairs with")?),
-            "--wait" if action.as_deref() == Some("send") => wait = true,
-            "--messages" if action.as_deref() == Some("show") => {
+            "--on" => {
+                on =
+                    Some(args.next_if(|word| !word.starts_with("--")).ok_or("--on requires a machine name")?.to_owned())
+            }
+            "--wait" if action == "send" => wait = true,
+            "--messages" if action == "show" => {
                 let count = args.next().ok_or("--messages needs a number")?;
                 messages = Some(count.parse().map_err(|_| "--messages needs a number".to_owned())?);
             }
-            flag if flag.starts_with('-') && flag != "-" => return Err(format!("there is no option {flag}")),
+            flag if flag.starts_with('-') && flag != "-" => return Err(format!("unknown option '{flag}'")),
             _ => given.push(arg),
         }
     }
     let thread = |id: &str| id.trim().parse().map(ThreadId).map_err(|_| format!("'{id}' is not a thread id."));
-    let command = match (action.as_deref(), &given[..]) {
-        (Some("send"), [id, message]) => {
-            ThreadCommand::Send { thread: thread(id)?, message: message.clone(), wait, json }
+    let command = match (action, &given[..]) {
+        ("send", [id, message]) => {
+            ThreadCommand::Send { thread: thread(id)?, message: (*message).to_owned(), wait, json }
         }
-        (Some("show"), [id]) => ThreadCommand::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json },
-        _ => {
-            return Err(
-                "lithium thread takes send with a thread's id and a message, or show with a thread's id".to_owned()
-            );
-        }
+        ("show", [id]) => ThreadCommand::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json },
+        ("send", _) => return Err("thread send requires a thread ID and a message".to_owned()),
+        _ => return Err("thread show requires a thread ID".to_owned()),
     };
     Ok((on, command))
 }

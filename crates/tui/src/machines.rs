@@ -6,63 +6,35 @@ use lithium_client::data::{Availability, MachineKind, Member, PairingCode, Reach
 use lithium_client::link::Link;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
-use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SYNOPSIS: &str = "       \
-lithium pair --allow <name> [--kind <kind>]
-       lithium pair <name> <ip:port> <code> [--kind <kind>]
-       lithium pair <name> <pairing link> [--kind <kind>]
-       lithium pair --tailscale [<device> [<name>] [--port <port>] [--kind <kind>]]
-       lithium pair --list
-       lithium pair --forget <name>
-       lithium pair (--switch-off | --switch-on) <name>
-       lithium pair --revoke <number>
-       lithium pair --kind
-       lithium pair --kind (controller | worker | both) [--of <name>]
-       lithium pair --reachable-by (code | tailscale)";
+pub const HELP: &str = "\
+Usage: lithium pair <action>
 
-pub const ABOUT: &str = "\
-Pair once with a worker or a machine that does both to join its group. Each member learns who joins and leaves.
-When pairing, --kind sets this machine before it pairs. The first pairing asks if no kind was chosen. A controller
-initiates pairing, so make the code on the other machine. Choosing worker or both enables listening on Tailscale
-where installed, unless configured otherwise. Your other devices signed in as you can then pair without a code.
-lithium pair --allow prints a code with which one other machine pairs with this one, good once and for five minutes;
-it joins this machine's group, and this machine knows it as <name> from then on. It prints a pairing link beside it
-for each address the daemon listens at, which holds the address and the code. On the other machine, lithium pair
-pairs with the daemon at <ip:port> with the code, or at the address of the pairing link with its code, and knows
-that machine as <name>. A member another member added is known here by the name that member gave it, with a number
-after it where another member here has that name. --kind shows what each machine of the group is for, this machine
-as its daemon keeps it and each other member as the group last heard it from that machine. Given a kind, it sets this
-machine's, or with --of, that member's, which its daemon is asked to set: controller, for a machine that is sat at and
-sends work, so that its daemon listens nowhere, every link another machine holds to it ends, no agent may be delegated
-to it, and a new thread starts on another machine unless this one is picked; worker, for a machine that takes work and
-sends none, so that the agents of every other machine of the group may work on it, its own agents work on no other
-machine, and new conversations start elsewhere; or both, for a machine that sends and takes work. A controller,
-which nothing can dial, is changed only on itself. The kinds alone decide where agents may work:
-those of every machine but a worker may work on every other machine but a controller.
---reachable-by sets how another machine pairs with this one, kept from then on over what the daemon was started with:
-code, so that it pairs only with a code; or tailscale, so that your devices on Tailscale pair with it with no code
-too. Before you choose a kind or set how to reach this machine, a fresh daemon listens only where LITHIUM_LISTEN
-names, taking pairings as tailscale does. While machines can reach it, it listens at the addresses named, or with none
-named, at this machine's Tailscale address, port 7300, and the group dials it at each of those that is a particular
-address.
---tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
-given one of them, by its name or its address, it adds it to the group with no code, dialing it at port 7300 or the
---port given. This machine knows it as its own Tailscale names it, unless given <name>, or by the name it knows it by
-already, and it knows this machine as its Tailscale names this one. --list shows each member's kind, availability in
-the group, known connections, addresses and local switch. Online means a live Lithium link to any member. Unknown
-means this machine cannot tell. The list also shows where members dial this machine, unused codes and their time
-left, this machine's kind, how it can be reached, and where its daemon listens. --forget removes
-a member from the group, for every member: each link to it ends, and it keeps a group of itself alone. --switch-off
-keeps a member, by its name, and links nothing here to it: each task delegated there from this machine is told to
-stop, and it says how many, its threads are not shown, and no agent here works there, until --switch-on, with nothing
-paired anew. The switch is this machine's alone: the member can still link to this machine, until it switches this one
-off in turn.
---revoke takes back the code of that number, so that no machine can pair with it. An interface already open shows
-each change at once.";
+Join a group:
+  --allow <name>               Create a one-use code valid for five minutes
+  <name> <ip:port> <code>      Pair by code
+  <name> <link>                Pair by link
+  --tailscale                  List your Tailscale devices
+  --tailscale <device> [<name>] [--port <port>]
+
+Append --kind <kind> when pairing to set this machine's role first.
+
+Manage machines:
+  --list                       Show machines, connections and unused codes
+  --kind                       Show machine roles
+  --kind <kind> [--of <name>]  Set the role here or on another machine
+  --reachable-by <mode>        Choose how machines can pair with this one
+  --revoke <number>            Revoke an unused code from --list
+  --switch-off <name>          Unlink locally and stop work sent from here
+  --switch-on <name>           Reconnect locally
+  --forget <name>              Remove a machine from the whole group
+
+Kinds: controller (send), worker (receive), both
+Modes: code, tailscale
+By default, worker and both let your Tailscale devices pair without a code.";
 
 const LINK_SCHEME: &str = "lithium://";
 
@@ -261,15 +233,11 @@ pub fn clock(at: u64) -> String {
     at.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
-pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(PairCommand, Option<MachineKind>), String> {
-    let args = args
-        .into_iter()
-        .map(|arg| arg.into_string().map_err(|_| "an argument is not UTF-8".to_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (args, kind) = match &args[..] {
+pub fn command(args: &[&str]) -> Result<(PairCommand, Option<MachineKind>), String> {
+    let (args, kind) = match args {
+        [_, .., "--kind"] => return Err("--kind requires controller, worker or both when pairing".to_owned()),
         [args @ .., "--kind", kind] if !args.is_empty() => (args, Some(kind.parse()?)),
-        _ => (&args[..], None),
+        _ => (args, None),
     };
     let command = parse(args)?;
     if kind.is_some() && !command.pairs() {
@@ -291,11 +259,9 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         }
         ["--switch-off", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: false }),
         ["--switch-on", switched] => Ok(PairCommand::Switch { name: switched.to_owned(), on: true }),
-        [gone @ ("--agents" | "--agents-on" | "--agents-off" | "--from" | "--here"), ..] => Err(format!(
-            "lithium pair no longer takes {gone}: there are no agent links now. A machine's kind alone decides where \
-             agents may work: those of every machine but a worker may work on every other machine but a controller. \
-             lithium pair --kind shows each machine's kind and sets it"
-        )),
+        [gone @ ("--agents" | "--agents-on" | "--agents-off" | "--from" | "--here"), ..] => {
+            Err(format!("{gone} was removed. Use 'lithium pair --kind' to manage machine roles."))
+        }
         ["--revoke", number] => {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
             Ok(PairCommand::Revoke(code))
@@ -312,11 +278,16 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             let (address, code) = read_pairing_link(link)?;
             Ok(PairCommand::Pair { name: reached.to_owned(), address, code })
         }
-        _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
-                  --tailscale, --list, --forget and a name, --switch-off or --switch-on and a name, --revoke and a \
-                  code's number, --kind, and controller, worker, or both, and --of and a name, if any, or \
-                  --reachable-by and code or tailscale"
-            .to_owned()),
+        [] => Err("choose a pairing action".to_owned()),
+        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on")] => {
+            Err(format!("{action} requires a name. Try 'lithium pair {action} <name>'."))
+        }
+        ["--revoke"] => Err("--revoke requires a code number from 'lithium pair --list'".to_owned()),
+        ["--reachable-by"] => Err("--reachable-by requires code or tailscale".to_owned()),
+        ["--kind", _, "--of"] => Err("--of requires a machine name".to_owned()),
+        [flag] if flag.starts_with('-') => Err("unknown pairing option".to_owned()),
+        [_] => Err("give a pairing link or an address and code after the name".to_owned()),
+        _ => Err("unexpected pairing arguments".to_owned()),
     }
 }
 
@@ -324,9 +295,7 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
     match word {
         "code" => Ok(ReachableBy::Code),
         "tailscale" => Ok(ReachableBy::Tailscale),
-        "nobody" => Err("lithium pair --reachable-by takes code or tailscale: a machine no other machine reaches is \
-                         a controller, which lithium pair --kind controller makes it"
-            .to_owned()),
+        "nobody" => Err("use 'lithium pair --kind controller' to stop accepting connections".to_owned()),
         _ => Err("lithium pair --reachable-by takes code or tailscale".to_owned()),
     }
 }
@@ -368,7 +337,9 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
                 let given = args.next().ok_or("--port needs a port")?;
                 port = Some(given.parse().ok().filter(|port| *port != 0).ok_or("a port is a number from 1 to 65535")?);
             }
-            flag if flag.starts_with('-') => return Err(format!("lithium pair --tailscale takes no {flag}")),
+            flag if flag.starts_with('-') => {
+                return Err("unknown option for --tailscale. Use --port or --kind".to_owned());
+            }
             _ => named.push(arg),
         }
     }

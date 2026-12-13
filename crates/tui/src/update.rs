@@ -10,20 +10,17 @@ use lithium_client::link::Link;
 use lithium_client::local::{Home, RESTART_PENDING, started_as};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const SYNOPSIS: &str = "       lithium update [--yes]";
+pub const HELP: &str = "\
+Usage: lithium update [--yes]
 
-pub const ABOUT: &str = "\
-lithium update upgrades Lithium through what installed it, its install script or mise, looking afresh for a newer
-release, and says which version it is now. Where that installed a newer version, or an update before it left the daemon
-running an older one, it names the daemon's threads at work, says that a restart ends their turns and every process in
-the threads' terminals, and asks whether to restart the daemon's service, as lithiumd service restart does, so that the
-daemon runs the newest. With --yes it restarts without asking, as a script, which has no terminal to ask at, needs it
-to. After that restart, or where no daemon is running, the older versions the install script unpacked are removed.";
+Upgrade Lithium and ask before restarting the daemon.
+A restart ends running turns and every process in thread terminals.
+
+  --yes  Restart without asking";
 
 pub struct Update {
     pub installer: Installer,
@@ -65,15 +62,11 @@ struct InstalledVersion {
     install_path: PathBuf,
 }
 
-pub fn command(args: impl Iterator<Item = OsString>) -> Result<bool, String> {
-    let mut yes = false;
-    for arg in args {
-        match arg.to_str() {
-            Some("--yes") => yes = true,
-            _ => return Err(format!("lithium update takes --yes alone, and was given {}", arg.to_string_lossy())),
-        }
+pub fn command(args: &[&str]) -> Result<bool, String> {
+    match args.iter().find(|arg| **arg != "--yes") {
+        Some(arg) => Err(format!("unexpected argument '{arg}'. The only option is --yes")),
+        None => Ok(!args.is_empty()),
     }
-    Ok(yes)
 }
 
 impl Update {

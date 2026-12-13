@@ -82,7 +82,7 @@ mod worktree;
 mod writer;
 
 use interface::Interface;
-use lithium_client::data::{MachineKind, Project, ProjectId, ThreadId, ThreadSummary};
+use lithium_client::data::{MachineKind, Project, ThreadId};
 use lithium_client::inbox::Inbox;
 use lithium_client::link::{Link, Links, Transport};
 use lithium_client::local::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
@@ -90,7 +90,6 @@ use lithium_client::machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
 use screen::StartPage;
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -100,29 +99,24 @@ use tokio::runtime::Runtime;
 use update::Update;
 use waker::AppWaker;
 
-const SYNOPSIS: &str = "\
-usage: lithium [--on <machine>] [--agent <name>] [<folder>]
-       lithium [--on <machine>] --thread <id>";
+const HELP: &str = "\
+Usage: lithium [options]
+       lithium <command> [options]
 
-const ABOUT: &str = "\
-Shows a new thread in the project a message was last sent in from this machine's interface, on whichever member of
-this machine's group has it, which starts with the first message sent to it, or, where there is no such project, in the
-project the group has had most recently at work, or else without a project. The thread starts on the agent the daemon
-knows as <name>, or else on the agent a new thread in the project starts on: the project's own default, the agent last
-used, or the daemon's first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
-given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, alt+l lists every project the
-daemon has, with its threads, and those of every other member of this machine's group, to open another, start one, or add,
-rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
-member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its
-absolute path, and without <folder> the new thread is in the project <machine> has had most recently at work. A folder
-whose repository another machine of the group keeps as a project is a checkout of that project, as is every folder of a
-worker, which keeps no projects, and the new thread is in its project, on the machine that keeps it.";
+Open a new thread in your last project. Press Alt+L to choose or add a project.
 
-fn usage() -> String {
-    let (machines, threads, update) = (machines::SYNOPSIS, thread_command::SYNOPSIS, update::SYNOPSIS);
-    let abouts = [ABOUT, machines::ABOUT, thread_command::ABOUT, update::ABOUT];
-    format!("{SYNOPSIS}\n{machines}\n{threads}\n{update}\n\n{}", abouts.join("\n\n"))
-}
+Commands:
+  pair            Manage linked machines
+  thread          Send a message or read a thread
+  update          Upgrade Lithium
+
+Options:
+  --on <machine>  Open on a linked machine
+  --agent <name>  Choose the agent for a new thread
+  --thread <id>   Open an existing thread
+  -h, --help      Show help
+
+Run 'lithium <command> --help' for details.";
 
 fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
@@ -131,27 +125,41 @@ fn main() -> ExitCode {
         eprintln!("{}", failure(&unread));
         return ExitCode::FAILURE;
     }
-    let mut args = std::env::args_os().skip(1).peekable();
-    if args.next_if(|first| first == "pair").is_some() {
-        return pair(args);
-    }
-    if args.next_if(|first| first == "thread").is_some() {
-        return thread(args);
-    }
-    if args.next_if(|first| first == "update").is_some() {
-        return update(args);
-    }
-    let (on, request) = match Request::from_args(args) {
-        Ok(Some(request)) => request,
-        Ok(None) => {
-            println!("{}", usage());
-            return ExitCode::SUCCESS;
-        }
-        Err(error) => {
-            eprintln!("{}\n\n{}", failure(&error), usage());
-            return ExitCode::FAILURE;
-        }
+    let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
+    let Ok(args) = args else {
+        eprintln!("lithium: an argument is not UTF-8");
+        return ExitCode::FAILURE;
     };
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match &args[..] {
+        ["pair", rest @ ..] => invoke("lithium pair", machines::HELP, rest, machines::command, pair),
+        ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
+        ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
+        _ => invoke("lithium", HELP, &args, Request::from_args, open),
+    }
+}
+
+fn invoke<T>(
+    name: &str,
+    help: &str,
+    args: &[&str],
+    parse: impl FnOnce(&[&str]) -> Result<T, String>,
+    execute: impl FnOnce(T) -> ExitCode,
+) -> ExitCode {
+    if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+        println!("{help}");
+        return ExitCode::SUCCESS;
+    }
+    match parse(args) {
+        Ok(command) => execute(command),
+        Err(error) => {
+            eprintln!("{}\n\nRun '{name} --help' for usage.", failure(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open((on, request): (Option<String>, Request)) -> ExitCode {
     match run(on, request) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -161,14 +169,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let command = match machines::command(args) {
-        Ok(command) => command,
-        Err(error) => {
-            eprintln!("{}\n\n{}", failure(&error), usage());
-            return ExitCode::FAILURE;
-        }
-    };
+fn pair(command: (machines::PairCommand, Option<MachineKind>)) -> ExitCode {
     let done = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -186,14 +187,7 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let (on, command) = match thread_command::command(args) {
-        Ok(asked) => asked,
-        Err(error) => {
-            eprintln!("{}\n\nusage: {}", failure(&error), thread_command::SYNOPSIS.trim_start());
-            return ExitCode::FAILURE;
-        }
-    };
+fn thread((on, command): (Option<String>, thread_command::ThreadCommand)) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -214,14 +208,7 @@ fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn update(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let yes = match update::command(args) {
-        Ok(yes) => yes,
-        Err(error) => {
-            eprintln!("{}\n\n{}", failure(&error), usage());
-            return ExitCode::FAILURE;
-        }
-    };
+fn update(yes: bool) -> ExitCode {
     let done = Update::of_this_program(yes).and_then(|update| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let runtime = runtime.map_err(|error| error.to_string())?;
@@ -243,66 +230,36 @@ fn failure(error: &dyn std::fmt::Display) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    Home {
-        agent: Option<String>,
-    },
-    /// `folder` is an absolute path.
-    Start {
-        agent: Option<String>,
-        folder: String,
-    },
+    Home { agent: Option<String> },
     Open(ThreadId),
 }
 
 impl Request {
-    /// `None` asks for the usage.
-    fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<(Option<String>, Self)>, String> {
-        let mut on = None;
-        let mut agent = None;
-        let mut folder = None;
-        let mut thread = None;
-        let mut args = args.into_iter();
+    fn from_args(args: &[&str]) -> Result<(Option<String>, Self), String> {
+        let (mut on, mut agent, mut thread) = (None, None, None);
+        let mut args = args.iter().copied().peekable();
         while let Some(arg) = args.next() {
-            match arg.to_str() {
-                Some("-h" | "--help") => return Ok(None),
-                Some("--on") => {
-                    let name = args.next().ok_or("--on needs the name of a member of this machine's group")?;
-                    on = Some(name.into_string().map_err(|_| "the machine's name is not UTF-8")?);
+            let mut value = || args.next_if(|word| !word.starts_with("--"));
+            match arg {
+                "--on" => on = Some(value().ok_or("--on requires a machine name")?.to_owned()),
+                "--agent" => agent = Some(value().ok_or("--agent requires an agent name")?.to_owned()),
+                "--thread" => {
+                    let id = value().ok_or("--thread requires a thread ID")?;
+                    thread = Some(ThreadId(id.parse().map_err(|_| "a thread ID must be a number")?));
                 }
-                Some("--agent") => {
-                    let name = args.next().ok_or("--agent needs the name of an agent")?;
-                    agent = Some(name.into_string().map_err(|_| "the agent's name is not UTF-8")?);
+                flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
+                path if path.contains('/') || matches!(path, "." | ".." | "~") => {
+                    return Err("unexpected folder argument. Press Alt+L in Lithium to choose a project".to_owned());
                 }
-                Some("--thread") => {
-                    let id = args.next().ok_or("--thread needs a thread's id")?;
-                    let id = id.to_str().and_then(|id| id.parse().ok()).ok_or("a thread's id is a number")?;
-                    thread = Some(ThreadId(id));
-                }
-                Some(flag) if flag.starts_with('-') => return Err(format!("there is no option {flag}")),
-                _ if folder.is_some() => return Err("give at most one folder".to_owned()),
-                _ => folder = Some(arg),
+                word => return Err(format!("unknown command '{word}'")),
             }
         }
-        if let Some(thread) = thread {
-            if agent.is_some() || folder.is_some() {
-                return Err("a thread opened by its id already has its agent and folder".to_owned());
-            }
-            return Ok(Some((on, Self::Open(thread))));
-        }
-        let Some(folder) = folder else { return Ok(Some((on, Self::Home { agent }))) };
-        let folder = PathBuf::from(folder);
-        // Another machine's daemon reads the folder from its root, not from this machine's current directory.
-        let folder = match on {
-            Some(_) if !folder.is_absolute() => {
-                return Err("with --on, the folder is named by its absolute path on that machine".to_owned());
-            }
-            Some(_) => folder,
-            None => std::env::current_dir()
-                .map_err(|error| format!("cannot find the current directory: {error}"))?
-                .join(folder),
+        let request = match thread {
+            Some(_) if agent.is_some() => return Err("--thread and --agent cannot be used together".to_owned()),
+            Some(id) => Self::Open(id),
+            None => Self::Home { agent },
         };
-        let folder = folder.into_os_string().into_string().map_err(|_| "the folder's path is not UTF-8")?;
-        Ok(Some((on, Self::Start { agent, folder })))
+        Ok((on, request))
     }
 }
 
@@ -340,25 +297,6 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             let avoided = machines.avoided().contains(&Machine::HERE);
             home_page(agent, &interface, avoided, || Ok(runtime.block_on(link.list())?.0))?
         }
-        Request::Start { agent, folder } => {
-            // Listed first, since the daemon answers with a project it had as it does with one it makes.
-            let had: Vec<ProjectId> = runtime.block_on(link.list())?.0.iter().map(|project| project.id).collect();
-            // `project.folder`, not `folder`, is the daemon's name for it, with every link in its path resolved.
-            let added = runtime.block_on(link.add_project(&folder))?;
-            let (projects, threads) = runtime.block_on(link.list())?;
-            let project = projects.into_iter().find(|project| project.id == added);
-            let project = project.ok_or("the daemon added the project, then listed it no more")?;
-            // A named agent asks for a new thread on it, which no existing thread of the project is.
-            let first = match agent {
-                Some(_) => None,
-                None => first_thread(&threads, project.id),
-            };
-            match first {
-                Some(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),
-                None if had.contains(&added) => StartPage::New { agent, folder: project.folder },
-                None => StartPage::Added { agent, folder: project.folder, project: added },
-            }
-        }
         Request::Open(thread) => StartPage::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
 
@@ -380,7 +318,7 @@ async fn group(path: &Path) -> io::Result<(Vec<lithium_client::machine::Linked>,
     Ok((link.linked_machines().await?, link.own_kind().await?))
 }
 
-/// Where `lithium` opens when given no folder. The project last used is settled here where it is this machine's and
+/// The project last used is settled here where it is this machine's and
 /// its daemon still has it, so that the first frame is drawn in the project; the screen finds any other home as the
 /// group's machines list. Starting `lithium` picks no machine, so where no thread starts on this one unasked, having
 /// used it last settles nothing.
@@ -396,13 +334,6 @@ fn home_page(
         true => StartPage::New { agent, folder },
         false => StartPage::Home { agent },
     })
-}
-
-/// The oldest, where T3 Code opens the least recently changed: Lithium does not keep when a thread last changed.
-fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadId> {
-    let own = |thread: &&ThreadSummary| thread.project == project && thread.parent.is_none();
-    let listed = threads.iter().filter(own).filter(|thread| thread.place.archived.is_none());
-    listed.map(|thread| thread.id).min_by_key(|id| id.0)
 }
 
 /// The user's own places: their home, by which folders are named as shown, and where the interface keeps what it keeps.
@@ -476,30 +407,20 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
 
-    fn request(args: &[&str]) -> Result<Option<Request>, String> {
-        Request::from_args(args.iter().map(OsString::from)).map(|asked| asked.map(|(_, request)| request))
-    }
-
-    fn start(agent: Option<&str>, folder: &str) -> Option<Request> {
-        Some(Request::Start { agent: agent.map(str::to_owned), folder: folder.to_owned() })
+    fn request(args: &[&str]) -> Result<Request, String> {
+        Request::from_args(args).map(|(_, request)| request)
     }
 
     #[test]
-    fn the_command_line_may_name_the_agent_and_the_folder_and_without_a_folder_asks_for_the_latest_project() {
-        let here = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
-
-        assert_eq!(request(&[]), Ok(Some(Request::Home { agent: None })));
-        assert_eq!(request(&["--agent", "test"]), Ok(Some(Request::Home { agent: Some("test".to_owned()) })));
-        assert_eq!(request(&["--agent", "test", "/"]), Ok(start(Some("test"), "/")));
-        assert_eq!(request(&["src"]), Ok(start(None, &format!("{here}/src"))));
-        assert_eq!(request(&["--help"]), Ok(None));
-        assert!(request(&["--agent"]).is_err() && request(&["a", "b"]).is_err() && request(&["--model"]).is_err());
-        assert!(request(&["--on", "mini", "src"]).is_err());
+    fn a_mistyped_command_or_folder_cannot_start_a_project() {
+        for args in [&["udpate"][..], &["./project"], &["--on", "mini", "/work/project"]] {
+            assert!(request(args).is_err(), "{args:?} was accepted");
+        }
     }
 
     #[test]
     fn the_command_line_opens_a_thread_by_its_id_and_nothing_else_with_it() {
-        assert_eq!(request(&["--thread", "12"]), Ok(Some(Request::Open(ThreadId(12)))));
+        assert_eq!(request(&["--thread", "12"]), Ok(Request::Open(ThreadId(12))));
         for wrong in [&["--thread"][..], &["--thread", "twelve"], &["--thread", "-3"], &["--thread", "12", "work"]] {
             assert!(request(wrong).is_err(), "{wrong:?} was taken");
         }

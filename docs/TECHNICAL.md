@@ -67,7 +67,7 @@ cargo run --bin lithium
 Installed, the service already runs the daemon, and `lithium` is all there is to type.
 
 ```
-lithium [--on <machine>] [--agent <name>] [<folder>]
+lithium [--on <machine>] [--agent <name>]
 lithium [--on <machine>] --thread <id>
 lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
@@ -78,10 +78,11 @@ lithiumd (--help | --version)
 lithiumd service (install | restart | uninstall)
 ```
 
-`lithium --help` lists the interface's commands. `lithiumd --help` lists the daemon's commands and `lithiumd --version` prints its version. In short:
+`lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd --version` prints the daemon version.
 
-- `lithium` shows a new thread in the project you last sent a message in from this machine, on whichever machine of the group has it, or else in the project the group had at work most recently. Given `<folder>`, it shows that folder's project, which the daemon adds if it has none. `--thread <id>` opens a thread the daemon already has, and `--agent <name>` starts the new thread on that agent.
-- `--on <machine>` does the same on another machine of the group, by the name this machine knows it by, as [Pairing machines](#pairing-machines) says. The folder is then a folder there, named by its absolute path.
+- `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
+- `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
+- The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
 
 ### A project's setup command

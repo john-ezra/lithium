@@ -14,30 +14,45 @@ use tokio::signal::unix::{SignalKind, signal};
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
-const USAGE: &str = "\
-usage: lithiumd [--login]
-       lithiumd service (install | restart | uninstall)
-       lithiumd --help
-       lithiumd --version
+const HELP: &str = "\
+Usage: lithiumd [--login]
+       lithiumd service <command>
 
-Run the daemon in the foreground. With --login, use the login shell's PATH.";
+Run the daemon in the foreground.
+
+  --login        Use the login shell's PATH
+  -h, --help     Show help
+  -V, --version  Show the daemon version
+
+Run 'lithiumd service --help' to manage the login service.";
 
 /// `lithiumd tools` starts no runtime.
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    match args.next() {
+    let first = args.next();
+    if first.as_deref().is_some_and(|word| word == TOOLS_MODE) {
+        return bridge();
+    }
+    if first.as_deref().is_some_and(|word| word == SERVICE_COMMAND) {
+        return service(args);
+    }
+    let login = first.as_deref().is_some_and(|word| word == LOGIN);
+    let flag = if login { args.next() } else { first };
+    match flag {
         Some(flag) if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
+            println!("{HELP}");
             ExitCode::SUCCESS
         }
         Some(flag) if flag == "--version" || flag == "-V" => {
             println!("lithiumd {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some(mode) if mode == TOOLS_MODE => bridge(),
-        Some(command) if command == SERVICE_COMMAND => service(args),
-        first => {
-            if first.is_some_and(|first| first == LOGIN) {
+        Some(_) => {
+            eprintln!("lithiumd: unexpected argument\n\nRun 'lithiumd --help' for usage.");
+            ExitCode::FAILURE
+        }
+        None => {
+            if login {
                 take_login_environment();
             }
             raise_open_files_limit();
