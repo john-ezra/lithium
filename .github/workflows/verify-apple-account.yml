@@ -21,13 +21,13 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Developer ID Application: Example (AB12345678)/OU=AB12345678' \
             -addext extendedKeyUsage=codeSigning -addext keyUsage=digitalSignature -keyout test.key -out test.crt 2>/dev/null
           export DEVELOPER_ID_PASSWORD=sample
-          openssl pkcs12 -export -legacy -inkey test.key -in test.crt -out test.p12 -passout env:DEVELOPER_ID_PASSWORD
+          openssl pkcs12 -export -inkey test.key -in test.crt -out test.p12 -passout env:DEVELOPER_ID_PASSWORD
           export DEVELOPER_ID_P12="$(base64 < test.p12)"
           export NOTARY_APPLE_ID=example@example.invalid NOTARY_PASSWORD=abcd-efgh-ijkl-mnop
           # Include the untrusted test certificate. Never contact Apple with test credentials.
           security() {
             if [ "$1" = find-identity ]; then
-              command security find-identity -p codesigning "$5" | sed -n '1,/Valid identities only/p'
+              command security find-identity -p codesigning "$5" | sed -n '1,/Valid identities only/{s/" (CSSMERR.*$/"/;p;}'
             else
               command security "$@"
             fi
