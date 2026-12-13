@@ -1249,6 +1249,21 @@ fn linear_answer(body: &Value) -> Value {
         }),
         "IssueCreate" => json!({"issueCreate": {"success": true,
             "issue": {"identifier": "OPS-2", "url": "https://linear.app/stand-in/issue/OPS-2/found"}}}),
+        "IssueRelations" => {
+            let inverse = query.contains("inverseRelations(");
+            let links = if inverse && variables["after"].is_string() {
+                vec![
+                    json!({"id":"block-1","type":"blocks","other":{"id":"issue-eng-7","identifier":"ENG-7"}}),
+                    json!({"id":"duplicate-1","type":"duplicate","other":{"id":"issue-eng-5","identifier":"ENG-5"}}),
+                ]
+            } else {
+                vec![]
+            };
+            let more = inverse && variables["after"].is_null();
+            json!({"issue":{"links":{"nodes":links,"pageInfo":{"hasNextPage":more,"endCursor":"second"}}}})
+        }
+        "IssueRelationCreate" => json!({"issueRelationCreate":{"success":true}}),
+        "IssueRelationDelete" => json!({"issueRelationDelete":{"success":true}}),
         "CommentCreate" => json!({"commentCreate": {"success": true}}),
         other => panic!("the stand-in for Linear was asked {other}"),
     };
@@ -1271,6 +1286,48 @@ async fn issue_tool(bridge: &mut Bridged, name: &str, arguments: Value) -> Value
     let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
     assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
     answer["result"]["structuredContent"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_dependencies_respects_both_bound_teams_and_the_direction_of_a_blocker() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams: vec!["OPS".into(), "ENG".into()] }).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let links = issue_tool(&mut bridge, "list_issue_relations", json!({"key":"OPS-1"})).await;
+    assert_eq!(links["relations"][0]["relation"], "blockedBy");
+    assert_eq!(links["relations"][1]["relation"], "duplicatedBy");
+    let mut change = json!({"key":"OPS-1","otherKey":"ENG-7","relation":"blockedBy","action":"remove"});
+    issue_tool(&mut bridge, "set_issue_relation", change.clone()).await;
+    change["action"] = json!("add");
+    for (key, relation) in [("ENG-7", "blocks"), ("OUT-8", "blockedBy")] {
+        let mut other = change.clone();
+        other["otherKey"] = json!(key);
+        other["relation"] = json!(relation);
+        let request = json!({"name":"set_issue_relation","arguments":other});
+        assert_eq!(bridge.ask("tools/call", request).await["result"]["isError"], true);
+    }
+    change["otherKey"] = json!("ENG-8");
+    issue_tool(&mut bridge, "set_issue_relation", change).await;
+    let requests = asked.lock().unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|(_, b)| b["query"].as_str().unwrap().starts_with("mutation"))
+        .map(|(_, b)| &b["variables"])
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            &json!({"id":"block-1"}),
+            &json!({"input":{"issueId":"issue-eng-8","relatedIssueId":"issue-ops-1","type":"blocks"}})
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

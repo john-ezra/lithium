@@ -98,6 +98,8 @@ A worktree an agent asks for, for a task it delegates or a thread it launches, r
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
+Agents can inspect both directions of an issue link with `list_issue_relations`. Use `set_issue_relation` to add or remove a link. For example, when A must finish before B, use A as `key`, B as `otherKey` and `blocks` as the relation. Both teams must be selected for the Lithium project. Remove an existing link explicitly before changing its kind or direction.
+
 Each paired machine stores the key privately and calls Linear directly, even while another machine is offline. New members receive it over the encrypted group connection. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
 
 If machines already had different keys before upgrading, reconnect with the key you want the group to use and choose teams again.

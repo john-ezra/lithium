@@ -42,7 +42,7 @@ const ISSUE: &str = "id identifier number title url createdAt updatedAt complete
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 
 impl Api<'_> {
-    fn call(&self, query: &str, variables: Value) -> Result<Value, Refusal> {
+    pub(super) fn call(&self, query: &str, variables: Value) -> Result<Value, Refusal> {
         let body = json!({"query": query, "variables": variables}).to_string();
         let sent = self
             .agent
@@ -152,7 +152,7 @@ impl Api<'_> {
     }
 }
 
-fn applied(result: &Value) -> Result<(), Refusal> {
+pub(super) fn applied(result: &Value) -> Result<(), Refusal> {
     match result["success"] {
         Value::Bool(true) => Ok(()),
         _ => Err(Refusal::failed("Linear did not apply the change.")),
