@@ -219,10 +219,8 @@ pub struct Conversation {
     /// How many times taller than wide the terminal's cells are, as the pictures were last fitted by. The terminal says
     /// it a moment after the interface starts and after each resize.
     cells: f64,
-    /// In the place the finished turn's fold will take.
-    working: Option<Working>,
-    /// After the last item when no visible step or reply says what the agent is doing.
-    answering: Text,
+    activity: Activity,
+    zen_preview: Text,
     waiting: View,
     /// Oldest first.
     waiting_messages: Vec<WaitingRow>,
@@ -233,7 +231,7 @@ pub struct Conversation {
     /// While a link is chosen, those of the replies shown when choosing began, in the order they read, and which one.
     links: Option<(Vec<FoundLink>, usize)>,
     scroll: ScrollBox,
-    /// Holds the scrolled conversation, and the rows kept clear above and below it.
+    /// The activity line stays below the scroll area even while reading earlier messages.
     around: View,
     panel: Panel,
     pub view: View,
@@ -257,13 +255,15 @@ impl Conversation {
     ) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let band = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
-        let answering = Text::new(app, "").padding_edge(Edge::Left, INDENT).wrap(WrapMode::None).visible(false);
+        let activity = Activity::new(app);
+        let zen_preview = Text::new(app, "").padding_edge(Edge::Left, INDENT).wrap(WrapMode::None).visible(false);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
-        let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
-        scroll.add(&column).add(&answering).add(&waiting);
+        let scroll =
+            ScrollBox::new(app).grow(1.0).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
+        scroll.add(&column).add(&zen_preview).add(&waiting);
         let panel = Panel::new(app, clicks);
-        let around = View::new(app).child(&scroll);
+        let around = View::new(app).column().child(&scroll).child(&activity.view);
         let view = View::new(app).column().child(&around).child(&panel.view);
         let linking = Rc::new(RefCell::new(LinkContext::new(thread.read().folder.clone(), children.here())));
         let conversation = Rc::new_cyclic(|me| {
@@ -320,8 +320,8 @@ impl Conversation {
                 }),
                 reading: HashMap::new(),
                 cells: app.session().cell_aspect(),
-                working: None,
-                answering,
+                activity,
+                zen_preview,
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
@@ -373,7 +373,7 @@ impl Conversation {
         if self.reachable != reachable {
             self.reachable = reachable;
             self.draw_waiting(app);
-            self.draw_answering(app);
+            self.draw_activity(app);
             for run in self.runs.iter().filter(|run| run.live) {
                 self.draw_run(app, run.head());
             }
@@ -584,9 +584,10 @@ impl Conversation {
         }
         let was = self.in_view();
         self.given = rows;
-        let clear = u16::from(rows.conversation >= CLEAR_FROM);
-        self.around.padding_y(clear).height(rows.conversation).visible(rows.conversation > 0);
-        self.scroll.height(rows.conversation - 2 * clear);
+        let gap = u16::from(rows.conversation >= CLEAR_FROM);
+        let reserved = if self.activity.state.is_some() { 1 + gap } else { 0 };
+        let clear = u16::from(rows.conversation >= CLEAR_FROM + reserved);
+        self.around.padding_y(clear).gap(gap).height(rows.conversation).visible(rows.conversation > 0);
         // As wide as both where no scrollbar shows, so that a message ends in the same column either way.
         let right = if self.scrolls() { 1 } else { 2 };
         self.scroll.content_view().padding_edge(Edge::Right, right);
@@ -659,7 +660,7 @@ impl Conversation {
         for group in 0..self.groups.len() {
             self.draw_group(app, group);
         }
-        self.draw_answering(app);
+        self.draw_activity(app);
         self.once_laid_out(app, Self::place_band);
     }
 
@@ -679,7 +680,6 @@ impl Conversation {
         self.folds.clear();
         self.fold_lines.clear();
         self.under.clear();
-        self.working = None;
         self.folded.clear();
         self.folded_cards.clear();
         self.delegations.clear();
@@ -817,31 +817,35 @@ impl Conversation {
         }
     }
 
+    fn starting(&self, thread: &Thread) -> Option<ItemId> {
+        if !self.reachable || thread.running_turn.is_some() {
+            return None;
+        }
+        let message = thread.next_waiting()?;
+        (thread.starting.is_some() || self.open_setup().is_none()).then_some(message.id)
+    }
+
     fn draw_waiting(&mut self, app: &App) {
         let thread = self.thread.read();
         let waiting = &thread.waiting;
         let theme = self.theme(app);
         let muted = theme.muted;
         let editing = self.editing;
-        let given = thread.next_waiting().map(|message| message.id).filter(|_| {
-            self.reachable
-                && thread.running_turn.is_none()
-                && (thread.starting.is_some() || self.open_setup().is_none())
-        });
+        let starting = self.starting(&thread);
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
             let text = wake_line(app, &thread, message.id).unwrap_or_else(|| comments::shown(&message.text));
             let edited = editing == Some(row.id);
             let label = match (edited, message.held) {
                 (true, ..) => "editing",
                 (false, true) => "queue paused",
-                (false, false) if given == Some(message.id) => "Thinking",
+                (false, false) if starting == Some(message.id) => "",
                 (false, false) => "waiting",
             };
             let shown = (text, edited, label.to_owned());
             if row.shown.as_ref() != Some(&shown) {
                 let color = if edited { theme.accent } else { muted };
                 row.text.set_text(shown.0.clone());
-                row.label.set_text(label);
+                row.label.set_text(label).visible(!label.is_empty());
                 row.view.border_color(color);
                 row.shown = Some(shown);
             }
@@ -968,49 +972,31 @@ impl Conversation {
         self.lay_out(app);
     }
 
-    fn draw_answering(&mut self, app: &App) {
+    fn draw_activity(&mut self, app: &App) {
         let thread = self.thread.read();
         let turn = thread.running_turn.filter(|_| self.reachable);
-        let theme = self.theme(app);
-        let state = turn.map(|_| thread.state());
-        if self.working.as_ref().map(|row| row.turn) != turn {
-            if let Some(row) = self.working.take()
-                && let Some(under) = self.under.get(&row.turn)
-            {
-                under.clear().visible(false);
-            }
-            if let (Some(turn), Some(state)) = (turn, state)
-                && let Some(under) = self.under.get(&turn)
-            {
-                let started = item_at(&thread, &self.at, turn).and_then(|item| item.started);
-                let row = Working::new(app, under, theme.muted, turn, started, state);
-                row.tick((self.now)());
-                self.working = Some(row);
-            }
-        } else if let (Some(row), Some(state)) = (&mut self.working, state)
-            && row.state != state
-        {
-            row.state = state;
-            row.mark.set_text(ThreadStanding::In(state).mark(0));
+        let starting = self.starting(&thread).is_some();
+        let state = (starting || turn.is_some()).then(|| thread.state());
+        let started = turn.and_then(|id| item_at(&thread, &self.at, id)?.started);
+        let thinking = starting || state == Some(ThreadState::Working) && steps::thinking(&thread, &self.left_out);
+        let muted = self.theme(app).muted;
+        self.activity.show(state, started, thinking, muted, self.now_ms());
+
+        let preview = (thinking && self.in_force() == Visibility::Zen).then(|| steps::live_answer(&thread)).flatten();
+        self.zen_preview.visible(preview.is_some());
+        if let Some(preview) = preview {
+            let room = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
+            let rows = wrapped_within(app, &one_line(app, &preview), room, THOUGHT_ROWS);
+            let continuation = format!("\n{}", " ".repeat(GLANCE_INDENT.into()));
+            self.zen_preview.set_text(format!("{THOUGHT} {}", rows.join(&continuation)).fg(muted));
         }
-        let live = state == Some(ThreadState::Working) && steps::thinking(&thread, &self.left_out);
-        self.answering.visible(live);
-        if !live {
-            return;
-        }
-        let room = self.conversation_room().saturating_sub(GLANCE_INDENT.into());
-        let said = (self.in_force() == Visibility::Zen).then(|| steps::live_answer(&thread)).flatten();
-        let rows = said.map(|said| wrapped_within(app, &one_line(app, &said), room, THOUGHT_ROWS)).unwrap_or_default();
-        let indent = " ".repeat(GLANCE_INDENT.into());
-        let under: String = rows.iter().map(|row| format!("\n{indent}{row}")).collect();
-        self.answering.set_text(vec![THOUGHT.fg(theme.muted), " Thinking".into(), under.fg(theme.muted)]);
     }
 
     pub fn spin(&self, turn: usize) {
-        if let Some(row) = &self.working
-            && ThreadStanding::In(row.state).turns()
+        if let Some(state) = self.activity.state
+            && ThreadStanding::In(state).turns()
         {
-            row.mark.set_text(ThreadStanding::In(row.state).mark(turn));
+            self.activity.mark.set_text(ThreadStanding::In(state).mark(turn));
         }
     }
 
@@ -1054,9 +1040,7 @@ impl Conversation {
     }
 
     pub fn tick(&self, app: &App) {
-        if let Some(row) = &self.working {
-            row.tick((self.now)());
-        }
+        self.activity.tick(self.now_ms());
         let running: Vec<u32> =
             self.thread.read().tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.id).collect();
         for task in running {
@@ -1329,7 +1313,7 @@ impl Conversation {
         self.left_out = left_out;
         let cards_out = visibility == Visibility::Zen;
         let cards_changed = std::mem::replace(&mut self.cards_out, cards_out) != cards_out;
-        self.draw_answering(app);
+        self.draw_activity(app);
         let refolded = self.refold(app, folds);
         self.regather(app, runs);
         if !came_or_went.is_empty() {
@@ -1581,15 +1565,18 @@ impl Conversation {
             return;
         }
         let Some(now) = steps::now(&steps) else { return };
-        match now.kind {
-            ItemKind::Thinking => line.lines.show(app, room, THOUGHT.fg(theme.muted), "Thinking", "", false),
-            _ => line.lines.show(app, room, call_mark(now.state, theme), &now.text, "", false),
-        }
         let thought = steps::last_thought(&steps).filter(|_| !opened);
         let opening = thought.map(|thought| one_line(app, &steps::preview(thought)));
-        let room = room.saturating_sub(GLANCE_INDENT.into());
-        let rows = opening.map(|opening| wrapped_within(app, &opening, room, THOUGHT_ROWS)).unwrap_or_default();
-        line.lines.under.set_text(rows.join("\n").fg(theme.muted)).visible(!rows.is_empty());
+        let width = room.saturating_sub(GLANCE_INDENT.into());
+        let rows = opening.map(|opening| wrapped_within(app, &opening, width, THOUGHT_ROWS)).unwrap_or_default();
+        let mut preview = rows.as_slice();
+        if now.kind == ItemKind::Thinking {
+            let lead = preview.split_off_first().map_or("Thought", String::as_str);
+            line.lines.show(app, room, THOUGHT.fg(theme.muted), lead, "", true);
+        } else {
+            line.lines.show(app, room, call_mark(now.state, theme), &now.text, "", false);
+        }
+        line.lines.under.set_text(preview.join("\n").fg(theme.muted)).visible(!preview.is_empty());
     }
 
     fn follow_asking(&mut self, app: &App) {
@@ -2018,11 +2005,10 @@ impl Conversation {
     }
 
     pub fn scroll_key(&self, key: &KeyEvent) -> bool {
-        let rows = f64::from(self.given.conversation);
-        if rows == 0.0 {
+        if self.given.conversation == 0 {
             return false;
         }
-        let page = (rows - 2.0).max(1.0);
+        let page = f64::from(self.scroll.rect().height).max(1.0);
         match () {
             () if key.matches("pageup") => drop(self.scroll.scroll_by(0.0, -page)),
             () if key.matches("pagedown") => drop(self.scroll.scroll_by(0.0, page)),
@@ -4089,28 +4075,53 @@ fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
     })
 }
 
-struct Working {
-    turn: ItemId,
-    started: Option<u64>,
+struct Activity {
+    view: View,
     mark: Text,
-    label: Text,
-    state: ThreadState,
+    thinking: Text,
+    time: Text,
+    state: Option<ThreadState>,
+    started: Option<u64>,
 }
 
-impl Working {
-    fn new(app: &App, under: &View, muted: Color, turn: ItemId, started: Option<u64>, state: ThreadState) -> Self {
-        let mark = Text::new(app, ThreadStanding::In(state).mark(0)).fg(muted).shrink(0.0);
-        let label = Text::new(app, "").fg(muted).wrap(WrapMode::None);
-        under.add(&View::new(app).row().gap(1).child(&mark).child(&label)).visible(true);
-        Self { turn, started, mark, label, state }
+impl Activity {
+    fn new(app: &App) -> Self {
+        let mark = Text::new(app, "").shrink(0.0);
+        let thinking = Text::new(app, "").wrap(WrapMode::None);
+        let time = Text::new(app, "").wrap(WrapMode::None);
+        let view = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .padding_edge(Edge::Left, LEFT)
+            .gap(1)
+            .child(&mark)
+            .child(&thinking)
+            .child(&time);
+        Self { view, mark, thinking, time, state: None, started: None }
+    }
+
+    fn show(&mut self, state: Option<ThreadState>, started: Option<u64>, thinking: bool, muted: Color, now: u64) {
+        self.view.visible(state.is_some());
+        if self.state != state
+            && let Some(state) = state
+        {
+            self.mark.set_text(ThreadStanding::In(state).mark(0));
+        }
+        self.state = state;
+        self.mark.fg(muted);
+        self.thinking.visible(thinking).fg(muted).set_text(if started.is_some() { "Thinking ·" } else { "Thinking" });
+        self.time.visible(started.is_some()).fg(muted);
+        if self.started != started {
+            self.started = started;
+            self.tick(now);
+        }
     }
 
     fn tick(&self, now: u64) {
-        let label = match self.started {
-            Some(start) => format!("Working for {}", elapsed(now.saturating_mul(1000).saturating_sub(start))),
-            None => "Working".to_owned(),
-        };
-        self.label.set_text(label);
+        if let Some(start) = self.started {
+            self.time.set_text(elapsed(now.saturating_sub(start)));
+        }
     }
 }
 

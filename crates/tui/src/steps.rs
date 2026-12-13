@@ -78,24 +78,18 @@ fn answers(thread: &Thread) -> HashSet<ItemId> {
     answers
 }
 
-/// A live group already labels a thought or a running tool. In Zen even the streaming reply is hidden.
+/// A visible action speaks for itself. In Zen even the streaming reply is hidden.
 pub fn thinking(thread: &Thread, left_out: &HashSet<ItemId>) -> bool {
     let Some(opener) = thread.running_turn else { return false };
-    let turn = thread.items.iter().rev().take_while(|item| item.id != opener);
-    let mut visible = turn.filter(|item| !left_out.contains(&item.id) && shows(item));
-    if visible.clone().next().is_some_and(|last| last.kind == ItemKind::Thinking) {
-        return false;
-    }
-    !visible.any(|item| {
+    let mut turn = thread.items.iter().rev().take_while(|item| item.id != opener);
+    !turn.any(|item| {
         item.state == ItemState::Open
+            && !left_out.contains(&item.id)
             && matches!(
                 item.kind,
-                ItemKind::AssistantText
-                    | ItemKind::Thinking
-                    | ItemKind::ToolCall
-                    | ItemKind::Setup
-                    | ItemKind::Compaction
+                ItemKind::AssistantText | ItemKind::ToolCall | ItemKind::Setup | ItemKind::Compaction
             )
+            && shows(item)
     })
 }
 
