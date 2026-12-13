@@ -48,7 +48,7 @@ A fresh service runs locally until you choose a kind when pairing or give it a l
 
 To join an existing group, press `Alt+,` on the new machine to open Settings. Choose **Environments** and **Join a group**, then pair with one member set to **Worker** or **Both**. The rest of the group appears automatically. **Online** means the machine has a live Lithium connection to at least one group member. Open its details to see which members it connects to.
 
-To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
+Run `lithium update` to upgrade. New installations follow **Stable**. To try development builds, choose **Dev** under Settings > General > Update channel on this machine, then run `lithium update`. Switching back to Stable waits until a stable release includes your Dev build. Nothing upgrades Lithium unasked.
 
 Lithium also installs through [mise](https://mise.jdx.dev). Add it to mise's own settings, `~/.config/mise/config.toml`, and run `mise install` in place of the script:
 

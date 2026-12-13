@@ -2792,6 +2792,11 @@ impl Screen {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
             }
+            Act::Channel(channel) => {
+                if !self.interface.choose_channel(channel) {
+                    self.dialogs.borrow_mut().settings.tell("Could not save the update channel on this machine.");
+                }
+            }
             Act::LoadedSkills(show) => {
                 self.interface.show_loaded_skills(show);
                 self.marks.page(app);
@@ -4706,6 +4711,7 @@ impl DialogSurroundings for Screen {
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
             loaded_skills: self.interface.shows_loaded_skills(),
+            channel: self.interface.update_channel(),
             readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),

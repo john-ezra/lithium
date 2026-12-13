@@ -3,12 +3,14 @@
 //! installed.
 
 use crate::fit::printable_line;
+use crate::interface::Interface;
 use crate::list::runs;
 use lithium_client::data::ThreadSummary;
 use lithium_client::files::write_whole;
 use lithium_client::link::Link;
 use lithium_client::local::{Home, RESTART_PENDING, started_as};
-use serde::Deserialize;
+use semver::Version;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -18,12 +20,77 @@ use std::process::{Command, Stdio};
 pub const SYNOPSIS: &str = "       lithium update [--yes]";
 
 pub const ABOUT: &str = "\
-lithium update upgrades Lithium through what installed it, its install script or mise, looking afresh for a newer
-release, and says which version it is now. Where that installed a newer version, or an update before it left the daemon
-running an older one, it names the daemon's threads at work, says that a restart ends their turns and every process in
-the threads' terminals, and asks whether to restart the daemon's service, as lithiumd service restart does, so that the
-daemon runs the newest. With --yes it restarts without asking, as a script, which has no terminal to ask at, needs it
-to. After that restart, or where no daemon is running, the older versions the install script unpacked are removed.";
+lithium update upgrades Lithium through what installed it, its install script or mise, looking on the channel
+chosen in Settings > General (Stable by default). Returning to Stable waits until it includes the installed Dev build.
+When the daemon needs a restart it names the threads at work and asks first. Restarting ends their turns and every
+process in the threads' terminals. Use --yes to restart without asking, including from a script without a terminal.
+After that restart, or where no daemon is running, the older versions the install script unpacked are removed.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Dev,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+impl Release {
+    fn version(&self, channel: Channel) -> Option<Version> {
+        let version = Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
+        let matches = match channel {
+            Channel::Stable => !self.prerelease && version.pre.is_empty(),
+            Channel::Dev => self.prerelease && !version.pre.is_empty(),
+        };
+        (!self.draft && matches && version.build.is_empty()).then_some(version)
+    }
+}
+
+fn github<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let url = format!("https://api.github.com/repos/john-ezra/lithium/{path}");
+    let response = Command::new("curl")
+        .args(["-fsSL", &url])
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("cannot ask GitHub for releases: {error}"))?;
+    if !response.status.success() {
+        return Err(format!("cannot read {url} ({})", response.status));
+    }
+    serde_json::from_slice(&response.stdout).map_err(|error| format!("cannot read GitHub's answer: {error}"))
+}
+
+impl Channel {
+    fn next(self, current: &str) -> Result<Option<Version>, String> {
+        let current = Version::parse(current).map_err(|error| format!("cannot read the installed version: {error}"))?;
+        let candidate = match self {
+            Self::Dev => {
+                let releases: Vec<Release> = github("releases")?;
+                releases.iter().filter_map(|release| release.version(self)).max()
+            }
+            Self::Stable => {
+                let latest: Release = github("releases/latest")?;
+                latest.version(self)
+            }
+        };
+        let Some(next) = candidate.filter(|v| v > &current) else { return Ok(None) };
+        if self == Self::Dev && !current.pre.is_empty() {
+            return Ok(Some(next));
+        }
+
+        // Either channel may lack changes from the other, even at a higher version. After a promotion
+        // the stable merge commit and its Dev parent have different IDs but identical source trees.
+        let comparison: serde_json::Value = github(&format!("compare/v{current}...v{next}?per_page=1"))?;
+        let tree = |path| comparison.pointer(path).and_then(|v| v.as_str()).ok_or("GitHub omitted the commit tree");
+        let included = tree("/base_commit/commit/tree/sha")? == tree("/merge_base_commit/commit/tree/sha")?;
+        Ok(included.then_some(next))
+    }
+}
 
 pub struct Update {
     pub installer: Installer,
@@ -63,6 +130,7 @@ const CURRENT: &str = "current";
 struct InstalledVersion {
     version: String,
     install_path: PathBuf,
+    active: Option<bool>,
 }
 
 pub fn command(args: impl Iterator<Item = OsString>) -> Result<bool, String> {
@@ -93,15 +161,36 @@ impl Update {
 
     pub async fn run(&self, socket: &Path) -> Result<(), String> {
         let before = self.installer.version()?;
-        self.installer.upgrade()?;
-        let after = self.installer.version()?;
+        let channel = Interface::in_state(&self.state).update_channel();
+        // Let the installer resolve its normal stable request, including any configured version pin.
+        let after = if channel == Channel::Stable && !before.contains('-') {
+            self.installer.upgrade(None)?;
+            self.installer.version()?
+        } else if let Some(next) = channel.next(&before)? {
+            self.installer.upgrade(Some(&next))?;
+            let selected = self.installer.version()?;
+            if selected != next.to_string() {
+                return Err(format!("the installer did not select {next}. Check the version pin before restarting"));
+            }
+            selected
+        } else {
+            match channel {
+                Channel::Stable => println!("Stable does not include this Dev build yet."),
+                Channel::Dev => println!("No newer Dev build includes the installed changes yet."),
+            }
+            before.clone()
+        };
+
         if after != before {
             println!("Lithium is now {after}, from {before}.");
         } else if self.state.join(RESTART_PENDING).exists() {
-            println!("Lithium is already the newest, {after}, which the daemon does not run yet.");
+            println!("The daemon is still waiting to restart on Lithium {after}.");
         } else {
-            println!("Lithium is already the newest, {after}.");
+            println!("Keeping Lithium {after}.");
             return Ok(());
+        }
+        if before.contains('-') || after.contains('-') || before.split('.').nth(1) != after.split('.').nth(1) {
+            println!("Update linked machines together. Different protocol versions cannot work together.");
         }
         if self.restart(socket, &after).await {
             self.installer.remove_older();
@@ -189,14 +278,17 @@ impl Installer {
         }
     }
 
-    /// The newest version installed.
+    /// The version selected by the installer.
     fn version(&self) -> Result<String, String> {
         match self {
             Self::Mise { mise, tool } => {
                 let versions = installed(mise)?.remove(tool);
-                let newest =
-                    versions.as_deref().and_then(<[InstalledVersion]>::last).map(|newest| newest.version.clone());
-                newest.ok_or_else(|| format!("mise does not list {tool} as installed: nothing was restarted"))
+                versions
+                    .into_iter()
+                    .flatten()
+                    .rfind(|v| v.active != Some(false))
+                    .map(|v| v.version)
+                    .ok_or_else(|| format!("mise has no active version of {tool}. Nothing was restarted"))
             }
             Self::Script { versions, .. } => {
                 in_use(versions).and_then(|folder| Some(folder.file_name()?.to_str()?.to_owned())).ok_or_else(|| {
@@ -206,16 +298,24 @@ impl Installer {
         }
     }
 
-    fn upgrade(&self) -> Result<(), String> {
+    fn upgrade(&self, target: Option<&Version>) -> Result<(), String> {
         let (mut command, by) = match self {
             Self::Mise { mise, tool } => {
                 let mut command = Command::new(mise);
-                command.args(["upgrade", tool]).env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s");
+                command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s");
+                if let Some(version) = target {
+                    command.arg("install").arg(format!("{tool}@{version}")).env("MISE_PRERELEASES", "1");
+                } else {
+                    command.args(["upgrade", tool]).env("MISE_PRERELEASES", "0");
+                }
                 (command, "mise")
             }
             Self::Script { versions, script } => {
                 let mut command = Command::new("sh");
                 command.arg(script).arg("upgrade");
+                if let Some(version) = target {
+                    command.env("LITHIUM_VERSION", version.to_string());
+                }
                 // The home these versions are in, whatever this shell names as Lithium's.
                 if let Some(home) = versions.parent() {
                     command.env("LITHIUM_HOME", home);

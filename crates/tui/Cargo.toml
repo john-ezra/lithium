@@ -10,6 +10,7 @@ jiff.workspace = true
 lithium-client.workspace = true
 opentui.workspace = true
 pulldown-cmark.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true

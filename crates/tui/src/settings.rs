@@ -12,6 +12,7 @@ use crate::keys_line::KeysLine;
 use crate::list::{HOME_KEYS, List, REMOVE_DROPPED, REMOVE_KEYS};
 use crate::notify;
 use crate::theme;
+use crate::update::Channel;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -77,7 +78,7 @@ impl Section {
 
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
+            Section::General => "Theme, alerts, tool calls, skills, thread width, project list, and updates",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -112,6 +113,10 @@ impl Section {
                 "projects",
                 "empty",
                 "sidebar",
+                "update channel",
+                "stable",
+                "dev",
+                "version",
             ],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
@@ -160,6 +165,7 @@ pub enum Act {
     Notify(notify::Mode),
     Visibility(Visibility),
     LoadedSkills(bool),
+    Channel(Channel),
     Readable(bool),
     EveryProject(bool),
     Accounts,
@@ -186,6 +192,7 @@ impl Act {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
+            | Act::Channel(_)
             | Act::LoadedSkills(_)
             | Act::Readable(_)
             | Act::EveryProject(_)
@@ -214,6 +221,7 @@ pub struct SettingsValues {
     pub notify: notify::Mode,
     pub visibility: Visibility,
     pub loaded_skills: bool,
+    pub channel: Channel,
     pub readable: bool,
     pub every_project: bool,
     pub accounts: Vec<Account>,
@@ -625,6 +633,15 @@ impl Settings {
                 lines.extend(listings.map(|(every, name, said)| {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
+                lines.push(Line::Heading("Update channel".to_owned()));
+                lines
+                    .push(Line::Said(format!("Lithium {} · Run lithium update to upgrade", env!("CARGO_PKG_VERSION"))));
+                for (channel, name, description) in [
+                    (Channel::Stable, "Stable", "Tested releases (default)"),
+                    (Channel::Dev, "Dev", "Early builds that may have bugs"),
+                ] {
+                    lines.push(choice(Act::Channel(channel), name, description.to_owned(), held.channel == channel));
+                }
             }
             Some(Section::Providers) => {
                 let accounts = held.accounts.iter().map(|account| one_line(app, &account.name)).collect::<Vec<_>>();
