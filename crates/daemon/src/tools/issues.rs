@@ -9,6 +9,8 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub(super) mod planning;
+mod relations;
+pub(super) use relations::{RELATIONS, SET_RELATION};
 
 /// Lengths in characters.
 const TITLE_LIMIT: usize = 1_024;

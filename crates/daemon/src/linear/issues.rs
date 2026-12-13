@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 pub(crate) const TRACKER: &str = "linear";
 pub(crate) const HOST: &str = "linear.app";
 
+pub(crate) mod relations;
+
 const COMMENTS: u32 = 50;
 
 const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
