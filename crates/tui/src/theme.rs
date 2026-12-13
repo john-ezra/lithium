@@ -2,6 +2,7 @@
 //! [`syntax`], where they draw, and keep no copy of either.
 
 use crate::frame::Room;
+use opentui::native::CursorStyle;
 use opentui::prelude::*;
 use opentui::syntax::SyntaxTheme;
 use opentui::term::TerminalPalette;
@@ -380,6 +381,8 @@ macro_rules! editing {
                 self.colors(theme.foreground, theme.input_bg)
                     .focused_colors(theme.foreground, theme.input_focused_bg)
                     .placeholder_color(theme.muted)
+                    // OpenTUI ignores the blink flag for Default, leaving both shape and blink to the terminal.
+                    .cursor_style(CursorStyle::Default, false)
                     .cursor_color(theme.cursor);
                 self
             }
