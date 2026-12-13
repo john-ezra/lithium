@@ -16,7 +16,7 @@ use crate::machines::{
 };
 use crate::window::Window;
 use lithium_client::daemons::{Daemons, MachinesListed, Reachability, Ticket};
-use lithium_client::data::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+use lithium_client::data::{Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
@@ -871,7 +871,7 @@ impl MachinesPage {
             (Some(_), _, Some(on)) => self.choice_lines(&mut lines, on),
             (Some(_), Some(member), None) => self.view_lines(&mut lines, member, &down),
             (Some(members), None, None) if self.adding => self.device_lines(&mut lines, members.is_empty()),
-            (Some(members), None, None) => self.list_lines(&mut lines, members, &down),
+            (Some(members), None, None) => self.list_lines(&mut lines, members),
         }
         self.rows.clear();
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + asked.len() + noticed.len());
@@ -886,7 +886,7 @@ impl MachinesPage {
         }
     }
 
-    fn list_lines(&self, lines: &mut Lines, members: &[Member], down: &impl Fn(&str) -> Option<Disconnected>) {
+    fn list_lines(&self, lines: &mut Lines, members: &[Member]) {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
         lines.text("This machine");
         let untold = || ("not yet told by the daemon".to_owned(), muted);
@@ -963,11 +963,7 @@ impl MachinesPage {
                 let row = Row::Member(member.name.clone());
                 let chosen = self.cursor.as_ref() == Some(&row);
                 let name = pad(app, &one_line(app, &member.name), width);
-                let state = if self.lost {
-                    ("unknown".to_owned(), muted)
-                } else {
-                    stands(lines.theme, member, down(&member.name).as_ref())
-                };
+                let state = self.availability(lines.theme, member);
                 lines.add(Some(chosen), &[(name, None), (kind_title(member.kind).to_owned(), muted)], Some(state));
                 lines.on(Mark::Row(row));
             }
@@ -1101,30 +1097,44 @@ impl MachinesPage {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
         let name = one_line(app, &member.name);
         let reached = member.can_be_dialed();
-        let disconnected = down(&member.name).filter(|_| reached);
-        let stood = reached.then(|| {
-            [(addresses_or(&member.addresses, ""), muted), stands(lines.theme, member, disconnected.as_ref())]
-        });
-        let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
-        lines.add(None, &heading.collect::<Vec<_>>(), None);
-        if let Some(disconnected) = disconnected.filter(|down| !down.untried) {
-            lines.said(&format!("Outgoing connection failed. {}", shown_reason(app, &disconnected.reason)), 0);
+        let disconnected = down(&member.name).filter(|_| reached && !member.off && !self.lost);
+        lines.add(
+            None,
+            &[(name.clone(), None), (kind_title(member.kind).to_owned(), muted)],
+            Some(self.availability(lines.theme, member)),
+        );
+        if self.lost {
+            lines.said("Waiting for this machine's daemon.", 0);
+        } else if let Some(links) = machines::connections(member) {
+            lines.said(&one_line(app, &links), 0);
+        } else if member.availability() == Availability::Unknown {
+            lines.said("Some members cannot report their connections right now.", 0);
         }
-        lines.said(&self.connected(member), 0);
-        if !reached {
+        lines.text("");
+        if reached {
+            lines.said(&format!("Address   {}", addresses_or(&member.addresses, "")), 0);
+        }
+        if !self.lost {
+            lines.said(&self.direct_link(member), 0);
+        }
+        if let Some(disconnected) = disconnected {
+            if disconnected.untried {
+                lines.said("Trying to connect directly.", 0);
+            } else {
+                let action = if disconnected.retrying { "Retrying the" } else { "Could not open an" };
+                lines.said(&format!("{action} outgoing connection. {}", shown_reason(app, &disconnected.reason)), 0);
+            }
+        }
+        if !reached && !member.connected && !self.lost {
             let why = match member.kind {
-                MachineKind::Controller => "is a controller, which listens nowhere",
-                MachineKind::Worker | MachineKind::Both => "has not said where it listens",
+                MachineKind::Controller => "Controllers only make outgoing connections.",
+                MachineKind::Worker | MachineKind::Both => "This member has no known listening address.",
             };
-            lines.said(
-                &format!(
-                    "{name} {why}, so nothing here reaches it. It links to this machine where it can, and learns of \
-                     the group as it does."
-                ),
-                0,
-            );
+            lines.said(why, 0);
         }
-        if let Some(unreached) = self.unreached(&name) {
+        if !member.connected
+            && let Some(unreached) = self.unreached(&name)
+        {
             lines.said(&unreached, 0);
         }
         lines.text("");
@@ -1132,12 +1142,8 @@ impl MachinesPage {
             let (title, value, means) = match switch {
                 Switch::On => {
                     let (value, means) = match is_on(member, switch) {
-                        true => {
-                            ("Yes", "off keeps it in the group, and links nothing here to it until it is switched on")
-                        }
-                        false => {
-                            ("No ", "in the group, but not linked from here: no threads shown, no agent works there")
-                        }
+                        true => ("Yes", "Switch off here and keep in the group"),
+                        false => ("No ", "Off here, still in the group"),
                     };
                     ("Switched on", Some(value), means)
                 }
@@ -1156,13 +1162,21 @@ impl MachinesPage {
         }
     }
 
-    fn connected(&self, member: &Member) -> String {
+    fn availability(&self, theme: Theme, member: &Member) -> Part {
+        let status = if self.lost { Availability::Unknown } else { member.availability() };
+        let color = match status {
+            Availability::Online => theme.success,
+            Availability::Offline | Availability::Unknown => theme.muted,
+        };
+        (machines::availability(status).to_owned(), Some(color))
+    }
+
+    fn direct_link(&self, member: &Member) -> String {
         match (member.connected, member.last_connected) {
-            _ if self.lost => "Not yet told by the daemon whether it is connected".to_owned(),
-            (true, Some(since)) => format!("Connected for {}", lasting(self.now.saturating_sub(since))),
-            (true, None) => "Connected".to_owned(),
-            (false, Some(at)) => format!("Last connected at {}", clock(at)),
-            (false, None) => "Not connected yet".to_owned(),
+            (true, Some(since)) => format!("Direct connection for {}", lasting(self.now.saturating_sub(since))),
+            (true, None) => "Direct connection active".to_owned(),
+            (false, Some(at)) => format!("No direct connection. Last connected here at {}", clock(at)),
+            (false, None) => "No direct connection to this machine.".to_owned(),
         }
     }
 
@@ -1172,7 +1186,7 @@ impl MachinesPage {
                 "This machine is a Controller. To let {name} connect to it, change this machine's kind to Worker or Both."
             )),
             Some(Reachability { listening, .. }) if listening.is_empty() => {
-                Some(format!("This machine listens at no address yet, so {name} cannot reach it until it does."))
+                Some(format!("This machine has no listening address for {name} to dial."))
             }
             _ => None,
         }
@@ -1241,21 +1255,6 @@ impl Lines<'_> {
         for piece in wrapped(self.app, said, self.inside.saturating_sub(indent)) {
             self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(color))], None);
         }
-    }
-}
-
-fn stands(theme: Theme, member: &Member, disconnected: Option<&Disconnected>) -> Part {
-    match disconnected {
-        _ if member.off => ("switched off".to_owned(), Some(theme.muted)),
-        Some(down) if down.untried => ("connecting".to_owned(), Some(theme.muted)),
-        Some(_) if member.connected => ("incoming only".to_owned(), Some(theme.warning)),
-        Some(disconnected) => {
-            let word = if disconnected.retrying { "reconnecting" } else { "disconnected" };
-            (word.to_owned(), Some(theme.warning))
-        }
-        None if member.connected => ("connected".to_owned(), Some(theme.success)),
-        None if !member.can_be_dialed() => ("disconnected".to_owned(), Some(theme.muted)),
-        None => ("connecting".to_owned(), Some(theme.muted)),
     }
 }
 
@@ -1439,6 +1438,7 @@ mod tests {
             kind: MachineKind::Both,
             off: false,
             connected: false,
+            other_links: Some(Vec::new()),
             last_connected: None,
         }
     }

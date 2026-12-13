@@ -25,7 +25,7 @@ impl fmt::Debug for PrivateKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PublicKey(pub(super) [u8; 32]);
 
 impl PrivateKey {

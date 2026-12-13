@@ -26,6 +26,8 @@
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
 //!   Each transport message then carries up to [`LINK_PAYLOAD`] bytes of the linked connection, or none to keep it
 //!   alive.
+//! - [`LINK_WITH_REPORTS`]: the same handshake and keepalive. A nonempty message begins with zero for connection
+//!   bytes or one for a JSON snapshot of live links. Earlier daemons close this handshake and are dialed with [`LINK`].
 //! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.
@@ -220,14 +222,35 @@ pub struct Member {
     /// Here alone: a member still, linked to by nothing of this machine's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// Whether a link stands now, either way.
+    /// Whether a direct link to this machine stands now, in either direction.
     pub connected: bool,
+    /// Known peers of this member other than this machine, by their names here. With no direct link,
+    /// an empty list means offline and an absent list means unknown. Earlier daemons omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_links: Option<Vec<String>>,
     /// Seconds since the Unix epoch. Kept on this machine alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Online,
+    Offline,
+    Unknown,
+}
+
 impl Member {
+    /// A link anywhere in the group establishes availability, regardless of the local switch.
+    pub fn availability(&self) -> Availability {
+        match self.other_links.as_deref() {
+            _ if self.connected => Availability::Online,
+            Some([]) => Availability::Offline,
+            Some(_) => Availability::Online,
+            None => Availability::Unknown,
+        }
+    }
+
     pub fn can_be_dialed(&self) -> bool {
         !self.addresses.is_empty()
     }
@@ -276,6 +299,8 @@ pub const PROLOGUE: &str = "lithium link";
 pub const PAIRING: u8 = 0x11;
 
 pub const LINK: u8 = 0x12;
+
+pub const LINK_WITH_REPORTS: u8 = 0x22;
 
 pub const TAILNET_PAIRING: u8 = 0x13;
 

@@ -7514,6 +7514,7 @@ mod tests {
                 kind: Default::default(),
                 off: false,
                 connected: true,
+                other_links: Some(Vec::new()),
                 last_connected: None,
             };
             GroupUpdate::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }

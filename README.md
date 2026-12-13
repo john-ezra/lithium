@@ -46,7 +46,7 @@ lithiumd service install
 
 A fresh service runs locally until you choose a kind when pairing or give it a listening address. To choose at installation, run `lithiumd service install --kind worker`, `--kind controller` or `--kind both`. A controller never listens. A worker or a machine that does both listens on Tailscale by default where installed, so your other devices signed in as you can pair without a code and run agents here. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
 
-To join an existing group, press `Alt+,` on the new machine to open Settings. Choose **Environments** and **Join a group**, then pair with one member set to **Worker** or **Both**. The rest of the group appears automatically.
+To join an existing group, press `Alt+,` on the new machine to open Settings. Choose **Environments** and **Join a group**, then pair with one member set to **Worker** or **Both**. The rest of the group appears automatically. **Online** means the machine has a live Lithium connection to at least one group member. Open its details to see which members it connects to.
 
 To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
 

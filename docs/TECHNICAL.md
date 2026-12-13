@@ -301,7 +301,13 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and connection status. Open a member for its addresses, connection history and settings. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
+Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and availability in the group.
+
+- **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
+- **Offline** means Lithium can account for every possible connection to the machine and there are none.
+- **Unknown** means Lithium cannot tell. This can happen if a member that could report a connection is unreachable or running an older version.
+
+Open a member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
 
 The other members can learn about a new machine at different times. If one of them has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
 
@@ -309,7 +315,7 @@ On a fresh machine, choose the kind of **this machine** as you pair. For example
 
 To pair by code, start on a worker or a machine set to both. There, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
-- `--list` shows each member, its kind, where the group dials it, and whether a link stands with it now.
+- `--list` shows each member, its kind, addresses, availability, known connections and local switch.
 - `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
 - `--switch-off <name>` keeps a member in the group but has this machine hold no link to it. Tasks delegated there from this machine are told to stop. The switch is this machine's alone: the member can still link to this machine, until it switches this one off in turn.
 
@@ -337,7 +343,7 @@ A project has one home: the machine that keeps its name, its defaults, and its s
 - **A choice cut short.** The interface asks the machine chosen first, and the others only once it has answered. Where that machine refuses, nothing is changed. Where another then fails to answer, both keep the project, the interface says which machine still does, and choosing the home again finishes it.
 - **A controller.** No other machine reaches a controller, so a project it is the home of shows only in its own interface, and it is chosen or changed only there.
 
-Every machine the choice changes must run a Lithium that knows the request. A machine on an older one is not linked at all until it is updated: the interface shows it as reconnecting, lists none of its folders or threads, and offers it nowhere, so nothing on it is changed.
+Every machine the choice changes must run a Lithium that knows the request. If its thread protocol is incompatible, the member's details show why the direct connection failed. Its folders and threads stay unavailable here until it is updated, even if another member sees it online.
 
 ### How a machine can be reached
 
@@ -378,7 +384,7 @@ A task already delegated runs to its end whatever kind is set afterwards.
 
 Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, kind, and addresses, and what is this machine's alone about each member, such as whether it is switched off. An agent link that Lithium 0.20.0 or earlier kept there is ignored. `reachable.json` is this machine's kind and how it can be reached. One kept by Lithium 0.19.2 or earlier is read as it stands, and where it says the machine is reached by nobody, the machine is a controller. Once the kind or the setting is changed the file is written anew, and an earlier Lithium put back over it does not read it and listens nowhere until `--reachable-by` is set there again. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
 
-What members send each other to keep the group alike is that list of machines and nothing else. No thread and no project travels that way.
+Alongside group membership, paired daemons share changes in live connections over their encrypted links. They identify machines by the public keys they already share. A report can pass through several members. Each daemon holds reports in memory and discards what it learned through a link when that link closes. The reports contain no thread, project, local name or switch. A daemon that predates reports can still connect with a compatible thread protocol.
 
 ## Working on Lithium
 

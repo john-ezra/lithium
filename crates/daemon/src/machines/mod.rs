@@ -6,6 +6,7 @@ mod files;
 mod kind;
 mod link;
 mod noise;
+mod presence;
 mod reachable;
 mod roster;
 mod tailnet;
@@ -22,8 +23,8 @@ use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::Favorites;
 use lithium_protocol::machines::{
-    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
-    REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member,
+    PAIRING, PairingCode, REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
@@ -65,10 +66,8 @@ pub(crate) struct Machines {
     held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
     /// From before the tasks delegated to each are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
-    /// Kept nowhere else.
-    seen: Mutex<Vec<link::LinkCount>>,
-    /// Told when the roster changes, a code is made, used, or revoked, or a member's first link comes to stand or its
-    /// last ends.
+    seen: Mutex<presence::Links>,
+    /// Told when the roster, codes or live links change.
     changed: watch::Sender<()>,
     reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
@@ -303,17 +302,7 @@ impl Machines {
 
     fn list(&self) -> Result<MachinesAnswer, String> {
         let roster = self.roster()?;
-        let members = roster
-            .members()
-            .map(|(entry, local)| Member {
-                name: local.name.clone(),
-                addresses: entry.dialed_at(),
-                kind: entry.kind(),
-                off: local.off,
-                connected: self.standing(&entry.key),
-                last_connected: local.last_connected,
-            })
-            .collect();
+        let members = lock(&self.seen).snapshot(&roster).members(&roster);
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
         let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
@@ -469,13 +458,16 @@ impl Machines {
         }
     }
 
-    async fn hear(&self, mut stream: TcpStream) -> io::Result<Heard> {
+    async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Heard> {
         Ok(match stream.read_u8().await? {
             PAIRING => self.paired(stream).await.map(|()| Heard::Nothing)?,
             TAILNET_PAIRING if self.pairs_over_tailnet() => {
                 self.paired_over_tailnet(stream).await.map(|()| Heard::Nothing)?
             }
-            LINK => self.linked(stream).await?.map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
+            first @ (LINK | LINK_WITH_REPORTS) => self
+                .linked(first, stream)
+                .await?
+                .map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
             GROUP => self.grouped(stream).await?.map_or(Heard::Nothing, Heard::Group),
             _ => Heard::Nothing,
         })

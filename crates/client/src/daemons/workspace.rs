@@ -5,6 +5,7 @@
 use super::streams::Reading;
 use super::{Daemons, Gone, MachinesListed, Notice, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
+use lithium_protocol::machines::Member;
 use lithium_protocol::{
     Account, Favorites, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request,
 };
@@ -131,22 +132,9 @@ impl Daemons {
     fn group_changed(&mut self, update: GroupUpdate) {
         match update {
             GroupUpdate::Machines { members, dialed_at, codes } => {
-                let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(&members));
-                let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
-                // A link that gave up is tried again each time the group is listed.
-                let refused = self.machines.all().into_iter().filter(|machine| {
-                    *machine != Machine::HERE
-                        && !gone.iter().any(|gone| gone.machine == *machine)
-                        && self.down(*machine).is_some_and(|down| !down.retrying)
-                });
-                let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
-                for (machine, name) in came.into_iter().chain(refused) {
-                    self.transport.get_mut().link(machine, &name);
-                }
-                self.told.extend(gone.iter().map(|gone| Notice::Went(gone.machine)));
-                self.went.extend(gone);
-                self.machines_listed = Some(MachinesListed { members, dialed_at, codes });
+                self.update_links(&members);
                 self.group_told.0.bump();
+                self.machines_listed = Some(MachinesListed { members, dialed_at, codes });
             }
             GroupUpdate::Reachability { needs_kind, kind, by, listening } => {
                 self.machines.here_is(kind);
@@ -154,5 +142,34 @@ impl Daemons {
                 self.group_told.1.bump();
             }
         }
+    }
+
+    fn update_links(&mut self, members: &[Member]) {
+        // An attempt can itself change availability. Retrying a refused link on that report would
+        // trigger another attempt. Manual refresh wakes the link independently.
+        if let Some(before) = &self.machines_listed
+            && before.members.len() == members.len()
+            && before
+                .members
+                .iter()
+                .zip(members)
+                .all(|(a, b)| a.name == b.name && a.kind == b.kind && a.off == b.off && a.addresses == b.addresses)
+        {
+            return;
+        }
+        let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
+        let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
+        // A change to the group can make a refused target reachable.
+        let refused = self.machines.all().into_iter().filter(|machine| {
+            *machine != Machine::HERE
+                && !gone.iter().any(|gone| gone.machine == *machine)
+                && self.down(*machine).is_some_and(|down| !down.retrying)
+        });
+        let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
+        for (machine, name) in came.into_iter().chain(refused) {
+            self.transport.get_mut().link(machine, &name);
+        }
+        self.told.extend(gone.iter().map(|gone| Notice::Went(gone.machine)));
+        self.went.extend(gone);
     }
 }

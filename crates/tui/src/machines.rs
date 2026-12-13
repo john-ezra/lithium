@@ -2,7 +2,7 @@
 //! machines page.
 
 use crate::fit::printable_line;
-use lithium_client::data::{MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
+use lithium_client::data::{Availability, MachineKind, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode};
 use lithium_client::link::Link;
 use lithium_client::response::Response;
 use lithium_client::response::machines::MachinesResponse;
@@ -52,10 +52,10 @@ address.
 --tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
 given one of them, by its name or its address, it adds it to the group with no code, dialing it at port 7300 or the
 --port given. This machine knows it as its own Tailscale names it, unless given <name>, or by the name it knows it by
-already, and it knows this machine as its Tailscale names this one. --list shows each other member, with its kind,
-where the group dials it, or, last, that it cannot be dialed, whether it is switched off, and when a link last stood
-between it and this machine, then where the group dials this machine, then each code not yet used, by its number, with
-the time it has left, then this machine's kind, how it can be reached, and where its daemon listens. --forget removes
+already, and it knows this machine as its Tailscale names this one. --list shows each member's kind, availability in
+the group, known connections, addresses and local switch. Online means a live Lithium link to any member. Unknown
+means this machine cannot tell. The list also shows where members dial this machine, unused codes and their time
+left, this machine's kind, how it can be reached, and where its daemon listens. --forget removes
 a member from the group, for every member: each link to it ends, and it keeps a group of itself alone. --switch-off
 keeps a member, by its name, and links nothing here to it: each task delegated there from this machine is told to
 stop, and it says how many, its threads are not shown, and no agent here works there, until --switch-on, with nothing
@@ -518,20 +518,40 @@ fn kinds_listed(here: MachineKind, members: &[Member]) -> String {
     listed
 }
 
+pub fn availability(status: Availability) -> &'static str {
+    match status {
+        Availability::Online => "Online",
+        Availability::Offline => "Offline",
+        Availability::Unknown => "Unknown",
+    }
+}
+
+pub fn connections(member: &Member) -> Option<String> {
+    let here = member.connected.then(|| "this machine".to_owned());
+    let others = member.other_links.iter().flatten().map(|name| printable_line(name));
+    let names = here.into_iter().chain(others).collect::<Vec<_>>();
+    (!names.is_empty()).then(|| format!("Connected to {}", names.join(", ")))
+}
+
 fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
     let rows: Vec<[String; 4]> = members
         .iter()
-        .filter(|member| member.can_be_dialed())
-        .chain(members.iter().filter(|member| !member.can_be_dialed()))
         .map(|member| {
             let addresses: Vec<String> = member.addresses.iter().map(ToString::to_string).collect();
             let addresses = if member.can_be_dialed() { addresses.join(", ") } else { CANNOT_BE_DIALED.to_owned() };
-            let off = if member.off { "switched off, " } else { "" };
-            let last = match (member.connected, member.last_connected) {
-                (true, _) => "connected now".to_owned(),
-                (false, last) => format!("last connected {}", last.map_or_else(|| "never".to_owned(), clock)),
-            };
-            [printable_line(&member.name), kind_name(member.kind).to_owned(), addresses, format!("{off}{last}")]
+            let mut status = availability(member.availability()).to_owned();
+            if let Some(links) = connections(member) {
+                status += &format!("  {links}");
+            }
+            if member.off {
+                status += "  Switched off here";
+            }
+            if !member.connected
+                && let Some(at) = member.last_connected
+            {
+                status += &format!("  Last direct connection {}", clock(at));
+            }
+            [printable_line(&member.name), kind_name(member.kind).to_owned(), addresses, status]
         })
         .collect();
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);

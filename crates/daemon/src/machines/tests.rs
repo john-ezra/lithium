@@ -89,6 +89,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
         kind: MachineKind::Both,
         off: false,
         connected: false,
+        other_links: Some(Vec::new()),
         last_connected: None,
     }
 }
@@ -129,9 +130,10 @@ async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_and_switche
     let members = daemon.list().await;
 
     let at = |address: &str| address.parse::<SocketAddr>().unwrap();
-    let mini = Member { off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
-    let desk = Member { last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
-    assert_eq!(members, [mini, desk, member("Framework", &[])]);
+    let mini = Member { other_links: None, off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
+    let desk =
+        Member { other_links: None, last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
+    assert_eq!(members, [mini, desk, Member { other_links: None, ..member("Framework", &[]) }]);
     let read = |name| std::fs::read_to_string(directory.join(name)).unwrap();
     assert_eq!((read(files::REACHES), read(files::ALLOWED)), (reaches, allowed));
 }

@@ -5,7 +5,7 @@ mod client;
 
 use client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
-    MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
+    Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
 };
 use lithium_protocol::request::CarriedProject;
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
@@ -156,6 +156,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
         kind: MachineKind::Both,
         off: false,
         connected: false,
+        other_links: Some(Vec::new()),
         last_connected: None,
     }
 }
@@ -209,6 +210,36 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     assert_eq!(linked.line().await, None);
     let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_controller_is_online_through_another_member_until_its_last_link_ends() {
+    let [desk_path, laptop_path, viewer_path] = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
+    let desk = Daemon::start(&desk_path, "127.0.0.1:0");
+    let laptop = Daemon::start(&laptop_path, "");
+    let viewer = Daemon::start(&viewer_path, "");
+    laptop.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
+    for (caller, name, alias) in [(&laptop, "Laptop", "Server"), (&viewer, "Viewer", "Desk")] {
+        let (code, address) = code_for(&desk, name);
+        assert_eq!(caller.ask(&MachinesRequest::Pair { name: alias.to_owned(), address, code }), MachinesAnswer::Done);
+    }
+    let first = Client::join_on(&laptop_path.0, "Server").await;
+    let second = Client::join_on(&laptop_path.0, "Server").await;
+    let observer = Client::join_on(&viewer_path.0, "Desk").await;
+    until("the viewer sees the laptop through the desk", || {
+        viewer.listed().iter().any(|m| m.name == "Laptop" && m.other_links == Some(vec!["Desk".to_owned()]))
+    });
+    drop(first);
+    let seen = viewer.member("Laptop");
+    assert_eq!(seen.kind, MachineKind::Controller);
+    assert_eq!(seen.availability(), Availability::Online);
+    assert!(!seen.connected && seen.last_connected.is_none());
+    drop(second);
+    until("the desk reports no laptop link", || viewer.member("Laptop").availability() == Availability::Offline);
+    let _reconnected = Client::join_on(&laptop_path.0, "Server").await;
+    until("the laptop is back", || viewer.member("Laptop").availability() == Availability::Online);
+    drop(observer);
+    until("the viewer has lost its only witness", || viewer.member("Laptop").availability() == Availability::Unknown);
 }
 
 #[tokio::test]

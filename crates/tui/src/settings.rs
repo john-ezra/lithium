@@ -84,7 +84,7 @@ impl Section {
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Each project's defaults, setup, and checkouts",
             Section::SourceControl => "Linear",
-            Section::Environments => "Machines linked with this one",
+            Section::Environments => "Machines in your group and their availability",
             Section::Archive => "Archived threads",
         }
     }
@@ -131,7 +131,9 @@ impl Section {
                 &["defaults", "project settings", "model", "new thread", "setup", "script", "worktree", "command"]
             }
             Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
-            Section::Environments => &["machines", "connections", "pair", "link", "allow", "tailscale"],
+            Section::Environments => {
+                &["machines", "availability", "online", "connections", "pair", "link", "allow", "tailscale"]
+            }
             Section::Archive => &["archived", "unarchive"],
         }
     }

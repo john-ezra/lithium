@@ -475,7 +475,7 @@ impl Sourced for WorkspaceUpdate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GroupUpdate {
-    /// Whenever a member comes, goes, or changes, a link with a member starts or ends, or a code is made, used, or
+    /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
     Machines { members: Vec<machines::Member>, dialed_at: Vec<std::net::SocketAddr>, codes: Vec<machines::UnusedCode> },

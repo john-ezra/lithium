@@ -1,10 +1,11 @@
 //! Nothing that passes over a link is kept or logged.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
+use super::presence::Snapshot;
 use super::roster::Roster;
 use super::{Machines, files, lock, since_epoch};
 use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachineKind, MachinesAnswer, QUIET_FOR, SILENT_FOR,
+    HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, QUIET_FOR, SILENT_FOR,
 };
 use std::collections::HashMap;
 use std::io;
@@ -29,37 +30,19 @@ pub(crate) struct Channel {
     transport: snow::TransportState,
     /// For a link this daemon made: ends it, whoever carries it, as the machine it is to is switched off.
     cut: Option<oneshot::Receiver<()>>,
-    /// For a link this daemon made: counts it as standing for as long as it is carried.
-    standing: Option<StandingLink>,
+    standing: StandingLink,
+    reports: bool,
 }
 
-pub(super) struct LinkCount {
-    key: PublicKey,
-    links: usize,
-}
-
-/// Counted among the links that stand for as long as this lasts.
-pub(super) struct StandingLink {
+/// Each authenticated link owns its observations for exactly as long as it is carried.
+struct StandingLink {
     machines: Arc<Machines>,
-    key: PublicKey,
+    id: u64,
 }
 
 impl StandingLink {
-    /// The link stands whether or not the time could be kept.
     fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
-        let first = {
-            let mut seen = lock(&machines.seen);
-            match seen.iter_mut().find(|seen| seen.key == key) {
-                Some(seen) => {
-                    seen.links += 1;
-                    false
-                }
-                None => {
-                    seen.push(LinkCount { key, links: 1 });
-                    true
-                }
-            }
-        };
+        let (id, first) = lock(&machines.seen).open(key);
         if first {
             if let Err(error) = machines.connected(key) {
                 eprintln!("lithiumd: cannot keep when another machine last connected: {error}");
@@ -67,24 +50,27 @@ impl StandingLink {
             machines.changed.send_replace(());
         }
         machines.exchange_with(&key, first);
-        Self { machines, key }
+        Self { machines, id }
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        let roster = self.machines.roster().ok()?;
+        Some(lock(&self.machines.seen).snapshot(&roster))
+    }
+
+    fn heard(&self, report: &[u8]) -> io::Result<()> {
+        let snapshot = serde_json::from_slice(report)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid group availability report"))?;
+        lock(&self.machines.seen).heard(self.id, snapshot);
+        self.machines.changed.send_replace(());
+        Ok(())
     }
 }
 
 impl Drop for StandingLink {
     fn drop(&mut self) {
-        let last = {
-            let mut seen = lock(&self.machines.seen);
-            let machines = seen.len();
-            seen.retain_mut(|seen| {
-                seen.links -= usize::from(seen.key == self.key);
-                seen.links > 0
-            });
-            seen.len() < machines
-        };
-        if last {
-            self.machines.changed.send_replace(());
-        }
+        lock(&self.machines.seen).close(self.id);
+        self.machines.changed.send_replace(());
     }
 }
 
@@ -233,7 +219,7 @@ impl Machines {
         let mut tried = Vec::new();
         for address in addresses {
             let attempt = || async {
-                tokio::time::timeout(LINKED_WITHIN, dial(LINK, address, &own, &key)).await.unwrap_or(Err(Fault::Silent))
+                tokio::time::timeout(LINKED_WITHIN, dial_link(address, &own, &key)).await.unwrap_or(Err(Fault::Silent))
             };
             let mut dialed = attempt().await;
             if !joining && matches!(dialed, Err(Fault::NotAllowed)) {
@@ -243,10 +229,10 @@ impl Machines {
                 dialed = attempt().await;
             }
             match dialed {
-                Ok((stream, transport)) => {
+                Ok((stream, transport, reports)) => {
                     self.dialed.through(name, || format!("linked to {name} again"));
-                    let standing = Some(StandingLink::begin(self.clone(), key));
-                    return Ok(Channel { stream, transport, cut: Some(cut), standing });
+                    let standing = StandingLink::begin(self.clone(), key);
+                    return Ok(Channel { stream, transport, cut: Some(cut), standing, reports });
                 }
                 Err(Fault::NotAllowed) => {
                     // The next address is the same machine.
@@ -263,10 +249,17 @@ impl Machines {
 
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
     /// member.
-    pub(super) async fn linked(&self, stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
-        let accepted = self.accept(LINK, stream, |roster, caller| roster.is_member(caller)).await?;
-        Ok(accepted
-            .map(|(stream, transport, caller)| (Channel { stream, transport, cut: None, standing: None }, caller)))
+    pub(super) async fn linked(
+        self: &Arc<Self>,
+        first: u8,
+        stream: TcpStream,
+    ) -> io::Result<Option<(Channel, PublicKey)>> {
+        let accepted = self.accept(first, stream, |roster, caller| roster.is_member(caller)).await?;
+        Ok(accepted.map(|(stream, transport, caller)| {
+            let standing = StandingLink::begin(self.clone(), caller);
+            let reports = first == LINK_WITH_REPORTS;
+            (Channel { stream, transport, cut: None, standing, reports }, caller)
+        }))
     }
 
     /// `None`, having sent nothing, unless `takes`, given the roster, takes the caller's key.
@@ -321,10 +314,7 @@ impl Machines {
             return;
         }
         let (reader, writer) = tokio::io::split(here);
-        let standing = StandingLink::begin(self.clone(), caller);
         let carrying = tokio::spawn(async move {
-            // Dropped as the carrying ends, however it does.
-            let _standing = standing;
             match carry(channel, reader, writer).await {
                 Err(error) if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
                     eprintln!("lithiumd: a link from another machine failed: {error}");
@@ -335,10 +325,6 @@ impl Machines {
         let mut links = lock(&self.links);
         links.retain(|(_, link)| !link.is_finished());
         links.push((caller, carrying));
-    }
-
-    pub(super) fn standing(&self, key: &PublicKey) -> bool {
-        lock(&self.seen).iter().any(|seen| seen.key == *key)
     }
 
     /// Ends also each link it is still making.
@@ -358,6 +344,22 @@ impl Machines {
     }
 }
 
+/// An earlier daemon closes a handshake of an unknown version without replying. Both formats still require the
+/// paired key. Never fall back on an invalid reply.
+async fn dial_link(
+    address: SocketAddr,
+    own: &PrivateKey,
+    key: &PublicKey,
+) -> Result<(TcpStream, snow::TransportState, bool), Fault> {
+    match dial(LINK_WITH_REPORTS, address, own, key).await {
+        Ok((stream, transport)) => Ok((stream, transport, true)),
+        Err(Fault::NotAllowed) => {
+            dial(LINK, address, own, key).await.map(|(stream, transport)| (stream, transport, false))
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
 /// one of an earlier Lithium that knows no such connection does.
 pub(super) async fn dial(
@@ -368,12 +370,13 @@ pub(super) async fn dial(
 ) -> Result<(TcpStream, snow::TransportState), Fault> {
     let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
     let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
-    stream.write_all(&[first]).await.map_err(Fault::Failed)?;
-    write_handshake(&mut stream, &mut handshake).await.map_err(Fault::Failed)?;
-    let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(|error| match error.kind() {
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
+    let failure = |error: io::Error| match error.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
         _ => Fault::Failed(error),
-    })?;
+    };
+    stream.write_all(&[first]).await.map_err(failure)?;
+    write_handshake(&mut stream, &mut handshake).await.map_err(failure)?;
+    let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(failure)?;
     read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
     let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
     Ok((stream, transport))
@@ -386,26 +389,44 @@ pub(crate) async fn carry(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let Channel { stream, transport, cut, standing } = channel;
-    let _standing = standing;
+    let Channel { stream, transport, cut, standing, reports } = channel;
     // Each way takes it only to seal or open a message, never across a wait.
     let transport = Mutex::new(transport);
     let (mut from, mut to) = stream.into_split();
     let sending = async {
+        let mut changes = standing.machines.follow();
+        changes.mark_changed();
+        let mut sent = None;
         let mut plain = vec![0; LINK_PAYLOAD];
+        let prefix = usize::from(reports);
+        let mut idle = tokio::time::Instant::now() + QUIET_FOR;
         loop {
-            let length = match tokio::time::timeout(QUIET_FOR, reader.read(&mut plain)).await {
-                Ok(Ok(0)) => {
-                    // The other end may be gone already, and the link with it.
-                    let _ = to.shutdown().await;
-                    return Ok(());
+            let length = tokio::select! {
+                read = reader.read(&mut plain[prefix..]) => {
+                    let read = read?;
+                    if read == 0 {
+                        let _ = to.shutdown().await;
+                        return Ok(());
+                    }
+                    if reports { plain[0] = 0; }
+                    read + prefix
                 }
-                Ok(read) => read?,
-                // A message of no bytes says the link is still there.
-                Err(_) => 0,
+                _ = changes.changed(), if reports => {
+                    let Some(snapshot) = standing.snapshot() else { continue };
+                    if sent.as_ref() == Some(&snapshot) {
+                        continue;
+                    }
+                    let message = snapshot.message();
+                    sent = Some(snapshot);
+                    plain[0] = 1;
+                    plain[1..=message.len()].copy_from_slice(&message);
+                    message.len() + 1
+                }
+                _ = tokio::time::sleep_until(idle) => 0,
             };
             let sealed = noise::seal(&mut lock(&transport), &plain[..length])?;
             noise::write_frame(&mut to, &sealed).await?;
+            idle = tokio::time::Instant::now() + QUIET_FOR;
         }
     };
     let receiving = async {
@@ -419,7 +440,16 @@ pub(crate) async fn carry(
                 Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the other machine fell silent")),
             };
             let plain = noise::open(&mut lock(&transport), &frame)?;
-            writer.write_all(&plain).await?;
+            let data = match (reports, plain.as_slice()) {
+                (_, []) => continue,
+                (false, data) | (true, [0, data @ ..]) => data,
+                (true, [1, report @ ..]) => {
+                    standing.heard(report)?;
+                    continue;
+                }
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown link message")),
+            };
+            writer.write_all(data).await?;
             writer.flush().await?;
         }
     };
