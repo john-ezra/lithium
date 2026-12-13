@@ -1,0 +1,55 @@
+name: Linux ARM64 release
+
+on:
+  push:
+    branches: [feat/linux-arm64-releases]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    env:
+      TAG: v0.24.5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Build the release archive
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.99.1 bin/package
+
+      - name: Check the archive and run both programs
+        working-directory: target/dist
+        run: |
+          name="lithium-${TAG#v}-linux-arm64"
+          sha256sum --check "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          "$name/bin/lithium" --help
+          test "$("$name/bin/lithiumd" --version)" = "lithiumd ${TAG#v}"
+          readelf -lW "$name/bin/lithium" "$name/bin/lithiumd" "$name/lib/opentui/libopentui.so" | grep -E 'File:|LOAD'
+
+      - name: Attach the archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="target/dist/lithium-${TAG#v}-linux-arm64.tar.gz"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+          gh release upload "$TAG" "$archive" "$archive.sha256"
+
+      - name: Install from the published release
+        run: |
+          export LITHIUM_VERSION="${TAG#v}"
+          export LITHIUM_HOME="$RUNNER_TEMP/home" LITHIUM_INSTALL_BIN_DIR="$RUNNER_TEMP/bin"
+          sh install.sh
+          "$LITHIUM_INSTALL_BIN_DIR/lithium" --help
+          "$LITHIUM_INSTALL_BIN_DIR/lithiumd" --version
