@@ -939,7 +939,7 @@ impl Screen {
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
         let on = match on {
-            Some(Click::Key(_)) => on,
+            Some(Click::Key(_) | Click::Command(_)) => on,
             on => self.link_under(app, event).or(on),
         };
         match event.kind {
@@ -1017,6 +1017,11 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => return Some(key),
+            Some(Click::Command(command)) => {
+                if keys::entry_of(command).place.holds(self.stack().place()) && self.works(app, command) {
+                    self.run(app, command);
+                }
+            }
             Some(Click::Link(target)) => self.follow(app, target, false),
             Some(Click::Row(row) | Click::Text(row)) => match self.point(app, row)? {
                 PointerAction::Press(key) => return Some(key),
