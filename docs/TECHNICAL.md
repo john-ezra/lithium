@@ -419,7 +419,7 @@ Unpacked into any folder, it runs from there. Each program finds its parts relat
 On macOS the daemon runs inside an app because macOS keeps a folder permission, such as reaching `~/Documents`, against a bare program's path, and each version unpacks into a folder of its own. A bare daemon would be asked again after every upgrade. An app keeps the permission against its identifier and signing team, wherever it is. `bin/package` signs what goes into the archive:
 
 - `LITHIUM_MAC_SIGN_IDENTITY` names the signing identity, as `security find-identity -v -p codesigning` lists it. With none, everything is signed ad hoc and the script says so. Only a Developer ID keeps the permission across upgrades.
-- `LITHIUM_MAC_NOTARY_PROFILE` names a keychain profile that `xcrun notarytool store-credentials` made. With it and a Developer ID, the script sends the library, the app, and the interface to Apple's notary service and makes no archive unless Apple accepts them.
+- `LITHIUM_MAC_NOTARY_PROFILE` names a keychain profile that `xcrun notarytool store-credentials` made. Setting a profile requires a Developer ID Application identity. The script sends the library, the app, and the interface to Apple's notary service and makes no archive unless Apple accepts them.
 
 ### Checking
 
@@ -456,15 +456,30 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 ### Releasing
 
-A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with three archives and their `.sha256` files. Each system builds its own archive with `bin/package`.
+The repository variable `AUTOMATIC_RELEASES` enables automatic releases when set to `true`. Once `bin/check` passes on a push to `main`, [Release](../.github/workflows/release.yml) builds that commit on three native GitHub runners in parallel. Each checks the archive's SHA-256 and runs both programs. The macOS runner signs and notarizes its build. The release goes public with generated notes only when all three archives and their checksums are ready.
 
-Versions are numbered `0.<minor>.<patch>`. The minor number rises when the protocol's version does, which is when an interface and a daemon of the two versions cannot speak to each other. The patch number rises otherwise.
+The tag `v0.<minor>.<patch>` gives the release version. [bin/next-version](../bin/next-version) compares the protocol version with the latest published tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Each runner writes the version into its own checkout before building. The development version is `0.0.0`. Automatic releases need no version commit.
 
-1. Raise `version` in `Cargo.toml` in a pull request of its own, and merge it.
-2. On x86-64 Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz target/dist/lithium-<version>-linux-x64.tar.gz.sha256`, which makes the tag.
-3. On the Mac, in a checkout at the tag, with the Developer ID certificate in the login keychain and a notarytool keychain profile for its team: `LITHIUM_MAC_SIGN_IDENTITY="Developer ID Application: <name> (<team>)" LITHIUM_MAC_NOTARY_PROFILE=<profile> bin/package`, then `gh release upload v<version> target/dist/lithium-<version>-macos-arm64.tar.gz target/dist/lithium-<version>-macos-arm64.tar.gz.sha256`.
-4. Check that the [Linux ARM64 release workflow](../.github/workflows/linux-arm64.yml) passed and the release has all six files. Publishing the release in step 2 starts the workflow. It builds the tag on a native ARM64 Linux runner, checks the archive, runs both programs and uploads the archive and checksum.
+GitHub holds the files in a draft while the runners work. A failed build leaves the previous release available. Rerun the whole Check workflow to retry. A commit already included in the latest release is skipped.
 
-The install script and mise both take the newest release. On ARM64, wait for the files for your system to appear before installing or upgrading.
+#### Setting up automatic releases
 
-The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges, not at the next release.
+Restrict the repository's `release` environment to the `main` branch. Use a dedicated [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) exported with its private key as a password-protected `.p12`, and an [App Store Connect team API key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api) for notarization.
+
+From a checkout of this repository on the machine holding the files, set the five environment secrets. Run the last three commands interactively and paste the values at the hidden prompts.
+
+```sh
+base64 < identity.p12 | gh secret set DEVELOPER_ID_P12 --env release
+gh secret set NOTARY_KEY --env release < AuthKey.p8
+gh secret set DEVELOPER_ID_PASSWORD --env release
+gh secret set NOTARY_KEY_ID --env release
+gh secret set NOTARY_ISSUER --env release
+```
+
+After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`. The next successful Check on `main` will cut a release. To release the current commit, rerun its whole workflow.
+
+#### Manual releases
+
+With automation off, set the workspace version in `Cargo.toml`, run `cargo update --workspace` and merge both files. Run `bin/package` at the merged commit on x86-64 Linux and on an Apple silicon Mac with signing and notarization configured. Create the release with `gh release create v<version> --target <commit> --generate-notes <files>`, supplying both archives and checksums. The [Linux ARM64 workflow](../.github/workflows/linux-arm64.yml) attaches the last two files after publication. Check for all six files before installing.
+
+The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.

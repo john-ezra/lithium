@@ -1,18 +1,20 @@
 name: Release
 
 on:
-  push:
-    branches: [feat/automated-releases]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   version:
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.next.outputs.version }}
       previous: ${{ steps.next.outputs.previous }}
+      draft: ${{ steps.next.outputs.draft }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,10 +28,17 @@ jobs:
           version=$(bin/next-version "$previous")
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ -n "$version" ]; then
+            draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" -F draft=true -F generate_release_notes=true \
+              -f tag_name="v$version" -f target_commitish="$GITHUB_SHA" -f name="Lithium $version" --jq .id)
+            echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          fi
 
   package:
     needs: version
-    if: needs.version.outputs.version != ''
+    permissions:
+      contents: write
+    if: needs.version.outputs.draft != ''
     strategy:
       matrix:
         include:
@@ -40,6 +49,9 @@ jobs:
           - platform: macos-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
+    environment:
+      name: release
+      deployment: false
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
@@ -57,11 +69,25 @@ jobs:
       - name: Set the release version in this checkout
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          sed -i.bak "s/^version = \"0[.]0[.]0\"$/version = \"$VERSION\"/" Cargo.toml
+          sed -E -i.bak "s/^version = \"0[.][0-9]+[.][0-9]+\"$/version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace
-          git diff --stat
 
-      - run: bin/package
+      - name: Prepare the signing identity and notarization profile
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: bash .github/import-signing-key.sh
+
+      - name: Build the release archive
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            : "${LITHIUM_MAC_SIGN_IDENTITY:?}" "${LITHIUM_MAC_NOTARY_PROFILE:?}"
+          fi
+          bin/package
 
       - name: Check the archive and run both programs
         working-directory: target/dist
@@ -71,3 +97,42 @@ jobs:
           tar -xzf "$name.tar.gz"
           "$name/bin/lithium" --help
           test "$("$name/bin/lithiumd" --version)" = "lithiumd $VERSION"
+
+      - name: Add the verified files to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="target/dist/lithium-$VERSION-$PLATFORM.tar.gz"
+          gh release upload "v$VERSION" "$archive" "$archive.sha256"
+
+  publish:
+    needs: [version, package]
+    if: always() && needs.version.outputs.draft != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRAFT: ${{ needs.version.outputs.draft }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PREVIOUS: ${{ needs.version.outputs.previous }}
+    steps:
+      - name: Publish only the complete release
+        if: needs.package.result == 'success'
+        run: |
+          test "$(gh release view --json tagName --jq .tagName)" = "$PREVIOUS"
+          gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$GITHUB_SHA" '
+            .draft and .target_commitish == $sha and .tag_name == "v\($v)" and
+            ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
+            ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
+              "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
+          gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false --jq .html_url
+
+      - name: Discard this run's unfinished draft
+        if: always() && (needs.package.result != 'success' || failure() || cancelled())
+        run: |
+          release="repos/$GH_REPO/releases/$DRAFT"
+          if [ "$(gh api "$release" --jq .draft)" = true ]; then
+            gh api --method DELETE "$release"
+          fi

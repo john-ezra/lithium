@@ -3,6 +3,7 @@ resolver = "3"
 members = ["crates/protocol", "crates/daemon", "crates/client", "crates/tui", "crates/reach", "crates/testing"]
 
 [workspace.package]
+# Release builds set this in the runner checkout using the latest tag and protocol version.
 version = "0.0.0"
 edition = "2024"
 publish = false

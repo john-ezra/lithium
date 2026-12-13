@@ -111,7 +111,8 @@ if [ "$platform" = macos-arm64 ]; then
     profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
     if ! codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
         if [ -n "$profile" ]; then
-            echo "package: the identity is not a Developer ID, so nothing is notarized" >&2
+            echo "package: notarization requires a Developer ID Application identity" >&2
+            exit 1
         fi
     elif [ -z "$profile" ]; then
         echo "package: signed with a Developer ID but not notarized, as LITHIUM_MAC_NOTARY_PROFILE is not set" >&2

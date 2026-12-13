@@ -58,3 +58,10 @@ jobs:
         working-directory: adapters/claude
 
       - run: bin/check
+
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTOMATIC_RELEASES == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
