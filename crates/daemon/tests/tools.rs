@@ -1247,6 +1247,14 @@ fn linear_answer(body: &Value) -> Value {
                 "labels": {"nodes": [{"id": "label-bug", "name": "Bug"}]}, "members": {"nodes": []}}]},
             "issueLabels": {"nodes": []},
         }),
+        "TeamProjects" => {
+            let mut nodes = vec![json!({"id":"atlas-id", "name":"Atlas"})];
+            if let Some(id) = variables["filter"]["id"]["eq"].as_str() {
+                nodes.retain(|node| node["id"] == id);
+            }
+            json!({"teams":{"nodes":[{"projects":{"nodes": nodes,"pageInfo":{"hasNextPage":false}}}]}})
+        }
+        "IssueUpdate" => json!({"issueUpdate":{"success":true}}),
         "IssueCreate" => json!({"issueCreate": {"success": true,
             "issue": {"identifier": "OPS-2", "url": "https://linear.app/stand-in/issue/OPS-2/found"}}}),
         "CommentCreate" => json!({"commentCreate": {"success": true}}),
@@ -1418,4 +1426,41 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     assert_eq!(connected(&mut there).await.unwrap()[0].teams, ["OPS"]);
     Client::ask_machines(&away.0, &switch(true)).await;
     until("cleared the old binding", async || connected(&mut there).await.filter(Vec::is_empty)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_an_issue_changes_only_the_requested_fields_and_keeps_the_linear_and_local_projects_distinct() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams: vec!["OPS".into()] }).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let projects = issue_tool(&mut bridge, "list_linear_projects", json!({})).await;
+    let project = &projects["projects"][0]["id"];
+    issue_tool(&mut bridge, "create_issue", json!({"title":"Found","priority":"high","linearProjectId":project})).await;
+    issue_tool(
+        &mut bridge,
+        "update_issue",
+        json!({"key":"OPS-2","body":"    code","priority":"none","clearProject":true}),
+    )
+    .await;
+    let other = json!({"name":"update_issue","arguments":{"key":"OPS-2","linearProjectId":"other-team"}});
+    assert_eq!(bridge.ask("tools/call", other).await["result"]["isError"], true);
+    let requests = asked.lock().unwrap();
+    let inputs = |operation: &str| {
+        requests
+            .iter()
+            .filter(|(_, body)| body["query"].as_str().unwrap().contains(operation))
+            .map(|(_, body)| body["variables"]["input"].clone())
+            .collect::<Vec<_>>()
+    };
+    let created = inputs("issueCreate(");
+    assert_eq!(created[0]["projectId"], "atlas-id");
+    assert_eq!(created[0]["priority"], 2);
+    assert_eq!(inputs("issueUpdate("), [json!({"description":"    code","priority":0,"projectId":null})]);
 }

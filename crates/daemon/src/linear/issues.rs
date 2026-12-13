@@ -95,6 +95,8 @@ pub(crate) fn entry(issue: &Value) -> Value {
         "url": issue["url"],
         "displayKey": issue["identifier"],
         "title": issue["title"],
+        "priority": issue["priorityLabel"],
+        "linearProject": issue["project"],
         "state": state(&issue["state"]),
         "author": actor(&issue["creator"], &issue["botActor"]),
         "assignees": login(&issue["assignee"]).into_iter().collect::<Vec<_>>(),
@@ -219,6 +221,8 @@ pub(crate) fn detail(issue: &Value) -> Value {
     json!({
         "displayKey": issue["identifier"],
         "title": issue["title"],
+        "priority": issue["priorityLabel"],
+        "linearProject": issue["project"],
         "state": state(&issue["state"]),
         "capabilities": capabilities(),
         "states": states.into_iter().map(state).collect::<Vec<_>>(),
@@ -259,43 +263,96 @@ fn team_issue(api: &Api, team: &str, key: &str) -> Result<Value, Refusal> {
     Ok(issue)
 }
 
-pub(crate) fn create(
-    api: &Api,
-    team_key: &str,
-    title: &str,
-    body: &str,
-    labels: &[String],
-    assignees: &[String],
-) -> Result<(String, String), Refusal> {
-    let (team, workspace_labels) = team(api, team_key)?;
-    let team_labels = team["labels"]["nodes"].as_array().cloned().unwrap_or_default();
-    let mut label_ids = Vec::new();
-    for name in labels {
-        let found = team_labels.iter().chain(&workspace_labels).find(|label| {
-            label["name"].as_str().is_some_and(|label| label.to_lowercase() == name.trim().to_lowercase())
-        });
-        let Some(found) = found else {
-            return Err(Refusal::failed(format!("Linear has no label named \"{name}\" for this team.")));
-        };
-        label_ids.push(found["id"].clone());
-    }
-    let mut input = json!({"teamId": team["id"], "title": title, "description": body, "labelIds": label_ids});
-    match assignees {
-        [] => {}
-        [first] => {
-            let members = team["members"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let same = |field: &Value| field.as_str().is_some_and(|said| said.to_lowercase() == first.to_lowercase());
-            let member = members
-                .iter()
-                .find(|user| user["id"] == first.as_str() || same(&user["email"]) || same(&user["displayName"]));
-            let Some(member) = member else {
-                return Err(Refusal::failed(format!("\"{first}\" is not a member of this Linear team.")));
-            };
-            input["assigneeId"] = member["id"].clone();
+pub(crate) struct Fields {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+    pub priority: Option<u8>,
+    pub project: Option<ProjectChange>,
+}
+
+pub(crate) enum ProjectChange {
+    Assign(String),
+    Clear,
+}
+
+impl Fields {
+    fn input(self, api: &Api, team_key: &str, creating: bool) -> Result<Value, Refusal> {
+        let mut input = json!({});
+        if let Some(title) = self.title {
+            input["title"] = json!(title);
         }
-        _ => return Err(Refusal::failed("A Linear issue has one assignee at most.")),
+        if let Some(body) = self.body {
+            input["description"] = json!(body);
+        }
+        if let Some(priority) = self.priority {
+            input["priority"] = json!(priority);
+        }
+        if let Some(change) = self.project {
+            input["projectId"] = match change {
+                ProjectChange::Assign(id) => {
+                    super::projects::require(api, team_key, &id)?;
+                    json!(id)
+                }
+                ProjectChange::Clear => Value::Null,
+            };
+        }
+        if creating || self.labels.is_some() || self.assignees.is_some() {
+            let (team, workspace_labels) = team(api, team_key)?;
+            if creating {
+                input["teamId"] = team["id"].clone();
+            }
+            if let Some(labels) = self.labels {
+                let team_labels = team["labels"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let mut ids = Vec::new();
+                for name in labels {
+                    let found = team_labels.iter().chain(&workspace_labels).find(|label| {
+                        label["name"].as_str().is_some_and(|label| label.to_lowercase() == name.to_lowercase())
+                    });
+                    let Some(found) = found else {
+                        return Err(Refusal::failed(format!("Linear has no label named {name} for this team.")));
+                    };
+                    ids.push(found["id"].clone());
+                }
+                input["labelIds"] = Value::Array(ids);
+            }
+            if let Some(assignees) = self.assignees {
+                match assignees.as_slice() {
+                    [] => input["assigneeId"] = Value::Null,
+                    [first] => {
+                        let members = team["members"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+                        let same = |field: &Value| {
+                            field.as_str().is_some_and(|said| said.to_lowercase() == first.to_lowercase())
+                        };
+                        let member = members.iter().find(|user| {
+                            user["id"] == first.as_str() || same(&user["email"]) || same(&user["displayName"])
+                        });
+                        let Some(member) = member else {
+                            return Err(Refusal::failed(format!("{first} is not a member of this Linear team.")));
+                        };
+                        input["assigneeId"] = member["id"].clone();
+                    }
+                    _ => return Err(Refusal::failed("A Linear issue has one assignee at most.")),
+                }
+            }
+        }
+        Ok(input)
     }
-    api.create(input)
+}
+
+pub(crate) fn create(api: &Api, team: &str, fields: Fields) -> Result<(String, String), Refusal> {
+    api.create(fields.input(api, team, true)?)
+}
+
+pub(crate) fn update(api: &Api, team: &str, key: &str, fields: Fields) -> Result<(), Refusal> {
+    let issue = team_issue(api, team, key)?;
+    let id = issue["id"].as_str().ok_or_else(Refusal::not_found)?;
+    let input = fields.input(api, team, false)?;
+    if input == json!({}) {
+        return Err(Refusal::failed("Choose at least one issue field to change."));
+    }
+    api.update(id, input)
 }
 
 pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str) -> Result<(), Refusal> {

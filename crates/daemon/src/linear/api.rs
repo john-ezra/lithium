@@ -37,12 +37,12 @@ pub(crate) struct Api<'a> {
 
 const USER: &str = "id name displayName email";
 const STATE: &str = "id name type position";
-const ISSUE: &str = "id identifier number title url createdAt updatedAt completedAt canceledAt \
+const ISSUE: &str = "id identifier number title url priorityLabel project { id name url } createdAt updatedAt completedAt canceledAt \
                      state { id name type position } team { key } creator { id name displayName email } \
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 
 impl Api<'_> {
-    fn call(&self, query: &str, variables: Value) -> Result<Value, Refusal> {
+    pub(super) fn call(&self, query: &str, variables: Value) -> Result<Value, Refusal> {
         let body = json!({"query": query, "variables": variables}).to_string();
         let sent = self
             .agent
