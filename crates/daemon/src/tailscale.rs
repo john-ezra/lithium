@@ -80,6 +80,7 @@ impl Owner {
 
 #[derive(Debug)]
 pub(crate) struct Status {
+    pub own_id: Option<String>,
     pub addresses: Vec<IpAddr>,
     /// In the order of their names.
     pub devices: Vec<Device>,
@@ -88,6 +89,7 @@ pub(crate) struct Status {
 
 #[derive(Debug)]
 pub(crate) struct Device {
+    pub id: Option<String>,
     pub name: String,
     /// IPv4 only.
     pub addresses: Vec<IpAddr>,
@@ -123,15 +125,25 @@ pub(crate) async fn status() -> Result<Status, Unavailable> {
                 name: name_of(peer.dns_name.as_deref(), peer.host_name.as_deref(), &addresses),
                 online: peer.online,
                 owner: Owner::of(peer.user(), !peer.tags.is_empty(), peer.shared(), own.user()),
+                id: peer.id.filter(|id| !id.is_empty()),
                 addresses,
             }
         })
         .collect();
     devices.sort_by(|one, other| one.name.cmp(&other.name));
-    Ok(Status { user: own.user(), addresses: own.addresses, devices })
+    Ok(Status { user: own.user(), addresses: own.addresses, own_id: own.id.filter(|id| !id.is_empty()), devices })
 }
 
 impl Status {
+    /// Only a device on this user's tailnet can be associated with a paired machine.
+    pub(crate) fn device_at(&self, address: IpAddr) -> Option<&str> {
+        self.devices
+            .iter()
+            .find(|peer| peer.owner == Owner::Own && peer.addresses.contains(&address.to_canonical()))?
+            .id
+            .as_deref()
+    }
+
     /// `None` where Tailscale places no device there, or names one that does not hold `source`'s address.
     pub(crate) async fn whois(&self, source: SocketAddr) -> Result<Option<(String, Owner)>, Unavailable> {
         let source_given = source.to_string();
@@ -234,6 +246,8 @@ struct StatusJson {
 // Each user is a number Tailscale leaves out, or writes as 0, where it names none, and anything else is not read.
 #[derive(Deserialize)]
 struct PeerJson {
+    #[serde(rename = "ID")]
+    id: Option<String>,
     #[serde(rename = "UserID")]
     user: Option<i64>,
     #[serde(rename = "DNSName")]

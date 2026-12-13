@@ -284,7 +284,7 @@ fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i6
     let device = |name: &str, user: Option<i64>, tagged: bool| {
         let tags = if tagged { serde_json::json!(["tag:server"]) } else { serde_json::Value::Null };
         let mut device = serde_json::json!({
-            "DNSName": format!("{name}.example-tailnet.ts.net."), "HostName": name,
+            "ID": format!("device-{name}"), "DNSName": format!("{name}.example-tailnet.ts.net."), "HostName": name,
             "TailscaleIPs": ["127.0.0.1", "fd7a:115c:a1e0::1"], "Online": true, "Tags": tags,
         });
         if let Some(user) = user {
@@ -355,6 +355,35 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
         let (_, linked) = Client::link(&from.0, to).await;
         assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
     }
+}
+
+/// A controller has no listening address. Offering it for pairing again would silently misreport membership.
+#[test]
+fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename() {
+    let (desk, laptop) = (SocketPath::new(), SocketPath::new());
+    let devices = tailscale(&desk, "desk", Some(1), &[("laptop", 1, false)]);
+    let peers = tailscale(&laptop, "laptop", Some(1), &[("desk", 1, false)]);
+    whois(&devices, "laptop", Some(1));
+    let target = Daemon::start_asking(&desk, "127.0.0.1:0", Some(&devices));
+    let caller = Daemon::start_asking(&laptop, "", Some(&peers));
+    caller.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
+    let pair =
+        MachinesRequest::PairTailnet { device: "desk".to_owned(), name: None, port: Some(listening(&target).port()) };
+    assert!(matches!(caller.ask(&pair), MachinesAnswer::Paired { .. }));
+    until("controller in group", || target.member("laptop").kind == MachineKind::Controller);
+    caller.stop();
+    target.stop();
+
+    let path = devices.join("status.json");
+    let mut status: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let device = &mut status["Peer"]["nodekey:laptop"];
+    device["DNSName"] = "renamed.example-tailnet.ts.net.".into();
+    device["TailscaleIPs"] = serde_json::json!(["100.64.1.2"]);
+    device["Online"] = false.into();
+    std::fs::write(&path, status.to_string()).unwrap();
+    let again = Daemon::start_asking(&desk, "127.0.0.1:0", Some(&devices));
+    let MachinesAnswer::Tailnet { devices } = again.ask(&MachinesRequest::Tailnet) else { panic!("no tailnet") };
+    assert_eq!(devices.iter().find(|d| d.name == "renamed").and_then(|d| d.member.as_deref()), Some("laptop"));
 }
 
 #[test]

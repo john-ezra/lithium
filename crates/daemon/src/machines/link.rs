@@ -46,7 +46,7 @@ pub(super) struct StandingLink {
 
 impl StandingLink {
     /// The link stands whether or not the time could be kept.
-    fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
+    fn begin(machines: Arc<Machines>, key: PublicKey, stream: &TcpStream) -> Self {
         let first = {
             let mut seen = lock(&machines.seen);
             match seen.iter_mut().find(|seen| seen.key == key) {
@@ -64,6 +64,7 @@ impl StandingLink {
             if let Err(error) = machines.connected(key) {
                 eprintln!("lithiumd: cannot keep when another machine last connected: {error}");
             }
+            machines.identify_link(key, stream);
             machines.changed.send_replace(());
         }
         machines.exchange_with(&key, first);
@@ -245,7 +246,7 @@ impl Machines {
             match dialed {
                 Ok((stream, transport)) => {
                     self.dialed.through(name, || format!("linked to {name} again"));
-                    let standing = Some(StandingLink::begin(self.clone(), key));
+                    let standing = Some(StandingLink::begin(self.clone(), key, &stream));
                     return Ok(Channel { stream, transport, cut: Some(cut), standing });
                 }
                 Err(Fault::NotAllowed) => {
@@ -321,7 +322,7 @@ impl Machines {
             return;
         }
         let (reader, writer) = tokio::io::split(here);
-        let standing = StandingLink::begin(self.clone(), caller);
+        let standing = StandingLink::begin(self.clone(), caller, &channel.stream);
         let carrying = tokio::spawn(async move {
             // Dropped as the carrying ends, however it does.
             let _standing = standing;

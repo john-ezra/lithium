@@ -1,5 +1,6 @@
 //! A pairing another machine makes is taken on this machine's own Tailscale's word about the connection in hand and
-//! nothing else. Once paired, each link is proven by the keys, and Tailscale is asked nothing more.
+//! nothing else. Once paired, only the keys prove a link. Tailscale IDs let discovery recognize a member
+//! even when it never accepts connections.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::roster::{MemberName, TAKEN};
@@ -10,18 +11,53 @@ use lithium_protocol::machines::{
 };
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 impl Machines {
+    /// Backfill code pairings and older groups from an authenticated link. Discovery never delays a link.
+    pub(super) fn identify_link(self: &Arc<Self>, peer: PublicKey, stream: &TcpStream) {
+        let Ok(source) = stream.peer_addr() else { return };
+        let machines = self.clone();
+        tokio::spawn(async move {
+            if let Ok(status) = tailscale::status().await
+                && let Err(error) = machines.identify(&status, peer, source)
+            {
+                eprintln!("lithiumd: could not save the tailnet association: {error}");
+            }
+        });
+    }
+
+    fn identify(&self, status: &tailscale::Status, peer: PublicKey, source: SocketAddr) -> Result<(), String> {
+        let own = super::files::read_key(&self.directory).map_err(super::said)?;
+        self.rewrite(|roster| {
+            if let (Some(own), Some(id)) = (own, &status.own_id) {
+                roster.identify(own.public(), id);
+            }
+            if let Some(id) = status.device_at(source.ip()) {
+                roster.identify(peer, id);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(super) async fn tailnet(&self) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let roster = self.roster()?;
         let devices = status.devices.into_iter().filter(|device| device.owner == Owner::Own).map(|device| {
-            let at = |(entry, _): &(&super::roster::Entry, &super::roster::Local)| {
-                entry.found_or_listening().iter().any(|address| device.addresses.contains(&address.ip()))
-            };
-            let member = roster.members().find(at).map(|(_, local)| local.name.clone());
+            // Only fall back to addresses for members without an ID. A reassigned IP belongs to the new device.
+            let known =
+                device.id.as_deref().and_then(|id| roster.members().find(|(entry, _)| entry.device_id() == Some(id)));
+            let member = known
+                .or_else(|| {
+                    roster.members().find(|(entry, _)| {
+                        entry.device_id().is_none()
+                            && entry.found_or_listening().iter().any(|address| device.addresses.contains(&address.ip()))
+                    })
+                })
+                .map(|(_, local)| local.name.clone());
             TailnetDevice { name: device.name, addresses: device.addresses, online: device.online, member }
         });
         Ok(MachinesAnswer::Tailnet { devices: devices.collect() })
@@ -73,11 +109,15 @@ impl Machines {
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
         let name = self.change(|roster| {
-            roster.join(target, naming, Some(address)).map_err(|_| {
+            let name = roster.join(target, naming, Some(address)).map_err(|_| {
                 "the other machine keeps this one, and this machine came to have another machine by that name as it \
                  paired"
                     .to_owned()
-            })
+            })?;
+            if let Some(id) = &found.id {
+                roster.identify(target, id);
+            }
+            Ok(name)
         })?;
         Ok(MachinesAnswer::Paired { name, address })
     }
@@ -95,7 +135,9 @@ impl Machines {
                 Err("it came in at an address that is not this machine's on the tailnet".to_owned())
             }
             Ok(status) => match status.whois(source).await {
-                Ok(Some((name, Owner::Own))) if named(&name).is_ok() => Ok(name),
+                Ok(Some((name, Owner::Own))) if named(&name).is_ok() => {
+                    Ok((name, status.device_at(source.ip()).map(str::to_owned)))
+                }
                 Ok(Some((_, Owner::Own))) => Err("Tailscale's name for its device cannot name a machine".to_owned()),
                 Ok(Some((_, owner))) => Err(format!("the device it comes from is {owner}")),
                 Ok(None) => Err("Tailscale places no device of the tailnet at its address".to_owned()),
@@ -103,7 +145,7 @@ impl Machines {
             },
             Err(why) => Err(why.to_string()),
         };
-        let name = match placed {
+        let (name, id) = match placed {
             Ok(name) => name,
             Err(why) => {
                 eprintln!("lithiumd: refused a pairing over Tailscale: {why}");
@@ -126,7 +168,13 @@ impl Machines {
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
         };
-        let kept = self.change(|roster| roster.join(caller, MemberName::Found(name), address).map_err(str::to_owned));
+        let kept = self.change(|roster| {
+            roster.join(caller, MemberName::Found(name), address).map_err(str::to_owned)?;
+            if let Some(id) = id {
+                roster.identify(caller, &id);
+            }
+            Ok(())
+        });
         if let Err(error) = &kept {
             eprintln!("lithiumd: cannot keep the pairing another machine made over Tailscale: {error}");
         }
