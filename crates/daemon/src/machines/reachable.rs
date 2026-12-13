@@ -3,9 +3,9 @@
 //! one before the change is told, so none is kept or made until a listener runs again. Where members found this
 //! machine is theirs to write, and nothing here takes it away.
 //!
-//! `reachable.json` is the one place this machine's kind is kept, and it is read before the first listener opens. What
-//! this machine's entry of the group says of its kind and of where it listens is written from what is in force here
-//! each time the roster is written, and is never read back.
+//! `reachable.json` decides this machine's kind before the first listener opens. This machine publishes its kind and
+//! listening addresses to the group. Only a service without a saved kind consults its previous listening addresses
+//! to distinguish an existing listener from a machine that never chose to listen.
 
 use super::files::Own;
 use super::roster::Roster;
@@ -118,9 +118,20 @@ pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
         .map_err(|error| format!("cannot keep this machine's kind: {error}"))
 }
 
+fn initial(directory: &std::path::Path) -> std::io::Result<Option<Own>> {
+    if let Some(own) = files::read_reachable(directory)? {
+        return Ok(Some(own));
+    }
+    // Before kinds, a service could already be listening. Membership alone does not mean it was.
+    let Some(key) = files::read_key(directory)? else { return Ok(None) };
+    let roster = files::read_group(directory)?;
+    let listened = roster.of(&key.public()).is_some_and(|kept| !kept.entry.listens.at.is_empty());
+    Ok(listened.then(Own::default))
+}
+
 pub(crate) fn stored_reachability() -> Result<Option<Own>, String> {
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
-    files::read_reachable(&home.userdata().join("machines")).map_err(|error| error.to_string())
+    initial(&home.userdata().join("machines")).map_err(|error| error.to_string())
 }
 
 impl Machines {
@@ -131,7 +142,7 @@ impl Machines {
         named: Vec<ListenAddress>,
         serve: mpsc::UnboundedSender<DuplexStream>,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let kept = match files::read_reachable(&self.directory) {
+        let kept = match initial(&self.directory) {
             Ok(kept) => kept,
             Err(error) => {
                 eprintln!(
