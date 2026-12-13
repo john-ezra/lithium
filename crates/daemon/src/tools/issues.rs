@@ -129,13 +129,13 @@ pub(super) const CREATE: Tool = Tool {
 pub(super) const UPDATE: Tool = Tool {
     name: "update_issue",
     title: "Edit issue",
-    description: "Change only the supplied fields of an issue by key or URL. Read it first when replacing text or labels.",
+    description: "Edit an issue by key or URL. Only supplied fields are sent. Read it first when replacing text or labels.",
     input: || {
         let mut properties = target_properties();
         properties.extend(issue_fields());
         properties.insert(
             "clearProject".to_owned(),
-            json!({"type":"boolean","description":"Remove the Linear project assignment."}),
+            json!({"type":"boolean","description":"Remove the Linear project assignment and its milestone."}),
         );
         object(properties, &[])
     },

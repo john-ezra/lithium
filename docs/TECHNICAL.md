@@ -98,7 +98,7 @@ A worktree an agent asks for, for a task it delegates or a thread it launches, r
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
-Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Edits preserve omitted fields. Use `clearProject` to remove the project assignment.
+Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
 Use `list_linear_project_statuses` before setting a team project’s `statusId`. Agents can read, create and update Linear projects with `read_linear_project`, `create_linear_project` and `update_linear_project`. The matching initiative tools (`list_linear_initiatives`, `read_linear_initiative`, `create_linear_initiative` and `update_linear_initiative`) work across the connected workspace. For either record, `description` is the summary and `content` is the Markdown overview. Use `set_linear_project_initiative` to add or remove a single membership. These tools use the group’s Linear connection directly and need no Linear CLI.
 
