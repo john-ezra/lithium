@@ -158,7 +158,7 @@ pub enum MachinesAnswer {
     Refused {
         reason: String,
     },
-    /// The other machine did not answer, which may change. `reason` is in words for the user.
+    /// A retry may succeed, including while a member learns of a first pairing. `reason` is in words for the user.
     Unreachable {
         reason: String,
     },

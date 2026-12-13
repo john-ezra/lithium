@@ -581,9 +581,23 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     let [a, b, c] = paths.each_ref().map(|path| Daemon::start(path, "127.0.0.1:0"));
     let (code, a_at) = code_for(&a, "B");
     assert_eq!(b.ask(&MachinesRequest::Pair { name: "A".to_owned(), address: a_at, code }), MachinesAnswer::Done);
+    // Let C learn of A before A learns of C. Restart B to finish any exchange already in flight.
+    let switch = |daemon: &Daemon, name: &str, on| {
+        let answer = daemon.ask(&MachinesRequest::Switch { name: name.to_owned(), on });
+        assert!(matches!(answer, MachinesAnswer::Switched { .. }));
+    };
+    switch(&a, "B", false);
+    switch(&b, "A", false);
+    b.stop();
+    let b = Daemon::start(&paths[1], "127.0.0.1:0");
     let (code, b_at) = code_for(&b, "C");
     assert_eq!(c.ask(&MachinesRequest::Pair { name: "B".to_owned(), address: b_at, code }), MachinesAnswer::Done);
     let c_at = listening(&c);
+    until("C knows A", || c.listed().iter().any(|member| member.name == "A"));
+    let (_, first) = Client::link(&paths[2].0, "A").await;
+    assert!(matches!(first, MachinesAnswer::Unreachable { .. }), "{first:?}");
+    switch(&b, "A", true);
+    switch(&a, "B", true);
 
     for (daemon, others) in
         [(&a, [("B", b_at), ("C", c_at)]), (&b, [("A", a_at), ("C", c_at)]), (&c, [("B", b_at), ("A", a_at)])]
