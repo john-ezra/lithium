@@ -726,6 +726,7 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "shlex",
  "tokio",
  "toml",
  "tree-sitter-bash",

@@ -77,7 +77,7 @@ impl Section {
 
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Theme, alerts, tool calls, thread width, and project list",
+            Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -103,6 +103,7 @@ impl Section {
                 "desktop",
                 "tool calls",
                 "activity",
+                "skills",
                 "hide",
                 "zen",
                 "width",
@@ -156,6 +157,7 @@ pub enum Act {
     Theme(theme::ThemeChoice),
     Notify(notify::Mode),
     Visibility(Visibility),
+    LoadedSkills(bool),
     Readable(bool),
     EveryProject(bool),
     Accounts,
@@ -182,6 +184,7 @@ impl Act {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
+            | Act::LoadedSkills(_)
             | Act::Readable(_)
             | Act::EveryProject(_)
             | Act::Mode(_) => "choose",
@@ -208,6 +211,7 @@ pub struct SettingsValues {
     pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
     pub visibility: Visibility,
+    pub loaded_skills: bool,
     pub readable: bool,
     pub every_project: bool,
     pub accounts: Vec<Account>,
@@ -601,6 +605,12 @@ impl Settings {
                         Visibility::Zen => "Shows only final answers",
                     };
                     choice(Act::Visibility(shown), shown.label(), said.to_owned(), held.visibility == shown)
+                }));
+                lines.push(Line::Heading("Skills in thread details".to_owned()));
+                lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
+                let skills = [(false, "Hide loaded skills", "The default"), (true, "Show loaded skills", "")];
+                lines.extend(skills.map(|(show, name, said)| {
+                    choice(Act::LoadedSkills(show), name, said.to_owned(), held.loaded_skills == show)
                 }));
                 lines.push(Line::Heading("Thread width".to_owned()));
                 let lane = format!("{LANE} columns. The default");

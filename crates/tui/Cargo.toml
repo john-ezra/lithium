@@ -12,6 +12,7 @@ opentui.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
 tree-sitter-bash.workspace = true

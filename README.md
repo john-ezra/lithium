@@ -19,6 +19,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 - Lets you star models with F in the model picker and shares favorites across linked machines.
 - Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
 - Pairs your machines into one group, so each of them shows and runs the threads of all of them.
+- Optionally lists the skills an agent has loaded in a thread, as far as its tool calls show.
 - Keeps the usage limits of the thread's provider in view.
 - Connects Linear once across paired machines. Choose teams per project so agents can file and edit issues, set priorities and manage Linear projects and initiatives from any checkout.
 - Starts agents on a schedule.

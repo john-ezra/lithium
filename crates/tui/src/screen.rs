@@ -2084,6 +2084,7 @@ impl Screen {
             now: (self.now)(),
             turn: self.turn,
             previous_open: self.previous_open(),
+            skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
             panes: self.panes_said(),
         };
         self.details.draw(app, &said)
@@ -2779,6 +2780,10 @@ impl Screen {
                 for conversation in shown.into_iter().chain(children) {
                     conversation.borrow_mut().set_visibility(app, visibility);
                 }
+            }
+            Act::LoadedSkills(show) => {
+                self.interface.show_loaded_skills(show);
+                self.marks.page(app);
             }
             Act::Readable(readable) => {
                 self.interface.keep_readable(readable);
@@ -4689,6 +4694,7 @@ impl DialogSurroundings for Screen {
             themes: self.look.offered(),
             notify: self.notifications.mode(),
             visibility: self.visibility.chosen(),
+            loaded_skills: self.interface.shows_loaded_skills(),
             readable: self.interface.keeps_readable(),
             every_project: self.interface.lists_every_project(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),

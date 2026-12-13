@@ -126,7 +126,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
-    interface.json       which columns are hidden, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
+    interface.json       which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
@@ -149,6 +149,12 @@ Each program's log is its standard error. Neither writes conversation content th
 | `VISUAL`, `EDITOR` | The editor a file named in a thread opens in, the first of them that is set, else `vi`. The interface gives it `+<line>` and the file's path, as `less` does, and hands it the terminal until it ends. |
 
 A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says. The interface takes `VISUAL` and `EDITOR` from the shell it runs in.
+
+## Skills loaded
+
+In Settings (Alt+,), open General and choose Show loaded skills. The details column lists each skill once across the thread, including earlier turns after compaction. This starts off and applies to all threads on this interface, even when tool calls are hidden in chat.
+
+The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
 
 ## Keys
 

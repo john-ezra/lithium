@@ -42,7 +42,7 @@ use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::{InlineSpan, Input as Field, MarkdownColors};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::ops::{Deref, Range};
@@ -159,6 +159,7 @@ pub struct Conversation {
     arming: u64,
     column: View,
     items: HashMap<ItemId, ItemDisplay>,
+    skills: OnceCell<crate::skills::Loaded>,
     /// The first `drawn` of the thread's items, in order, have been given a way to show.
     drawn: usize,
     /// Of the copy, as the conversation last drew from it.
@@ -280,6 +281,7 @@ impl Conversation {
                 arming: 0,
                 column,
                 items: HashMap::new(),
+                skills: OnceCell::new(),
                 drawn: 0,
                 drawn_at: Revision::default(),
                 named_at: Default::default(),
@@ -349,6 +351,11 @@ impl Conversation {
 
     pub fn thread(&self) -> Arc<Thread> {
         self.thread.read()
+    }
+
+    /// Start from the whole conversation the first time the column asks, then follow individual calls.
+    pub fn skills(&self) -> &crate::skills::Loaded {
+        self.skills.get_or_init(|| crate::skills::Loaded::from_items(&self.thread.read().items))
     }
 
     /// What the box holds, which a request that takes words is denied with.
@@ -655,6 +662,7 @@ impl Conversation {
         self.column.clear();
         self.steps.afresh();
         self.items.clear();
+        self.skills.take();
         self.pictures.clear(app);
         self.at.clear();
         self.runs.clear();
@@ -1132,6 +1140,9 @@ impl Conversation {
         let (thread, theme, room) = (&self.thread.read(), &theme, self.step_room(id));
         let picture_room = self.picture_room();
         let Some(item) = item(thread, id) else { return };
+        if let Some(skills) = self.skills.get_mut() {
+            skills.observe(item);
+        }
         let Some(ItemDisplay::Own { column, body, attached, gallery }) = self.items.get_mut(&id) else { return };
         #[cfg(test)]
         self.redrawn.push(id);

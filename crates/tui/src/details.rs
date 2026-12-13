@@ -37,6 +37,7 @@ pub struct DetailsContent<'a> {
     pub turn: usize,
     /// Whether the ended agents list under their row.
     pub previous_open: bool,
+    pub skills: Option<&'a crate::skills::Loaded>,
     /// What a command opens beside the thread, in the order shown.
     pub panes: Vec<PaneEntry>,
 }
@@ -297,6 +298,12 @@ impl Pen<'_> {
                 None => self.accounts_limits(&said.accounts, said.now),
             },
             thread.and_then(|thread| self.pull_requests(thread)),
+            said.skills.filter(|skills| !skills.names.is_empty()).map(|skills| {
+                let count = skills.names.len().to_string().fg(self.theme.muted);
+                let head = vec![self.heading("Skills loaded", Some(count))];
+                let entries = skills.names.iter().map(|name| vec![self.muted(&one_line(self.app, name))]).collect();
+                Section::listed(head, entries, usize::MAX)
+            }),
         ];
         let agents = self.agents(&said.agents, said.previous_open, said.turn);
         let after = thread.map(|thread| [self.todos(thread), self.commands(thread)]).into_iter().flatten().flatten();

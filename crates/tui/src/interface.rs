@@ -1,6 +1,6 @@
 //! `interface.json` in the state directory holds `threads_column` and `details_column`, in `every_project` whether the
-//! list shows a folder for each project rather than only for those with active threads, in `readable_line_length`
-//! whether a thread keeps to the lane rather than filling its pane, in `panes` the panes of each thread that has
+//! list shows a folder for each project, in `loaded_skills` whether details list skills (off by default),
+//! in `readable_line_length` whether a thread keeps to the lane, in `panes` the panes of each thread that has
 //! companions, under the identifier of the start that made it, and in `last_project` the project the user last sent a
 //! message in. A missing column key means its column shows, a missing `every_project` means only projects with active
 //! threads are listed, and a missing `readable_line_length` means a thread keeps to the lane. A file that is missing,
@@ -28,6 +28,8 @@ struct InterfaceFile {
     details_column: bool,
     #[serde(default)]
     every_project: bool,
+    #[serde(default)]
+    loaded_skills: bool,
     #[serde(default = "on")]
     readable_line_length: bool,
     #[serde(default, deserialize_with = "threads", skip_serializing_if = "Map::is_empty")]
@@ -69,6 +71,7 @@ impl Default for InterfaceFile {
             threads_column: true,
             details_column: true,
             every_project: false,
+            loaded_skills: false,
             readable_line_length: true,
             panes: Map::new(),
             last_project: None,
@@ -139,6 +142,15 @@ impl Interface {
     pub fn list_every_project(&mut self, every: bool) {
         self.kept.every_project = every;
         self.write(|kept| kept.every_project = every);
+    }
+
+    pub fn shows_loaded_skills(&self) -> bool {
+        self.kept.loaded_skills
+    }
+
+    pub fn show_loaded_skills(&mut self, show: bool) {
+        self.kept.loaded_skills = show;
+        self.write(|kept| kept.loaded_skills = show);
     }
 
     pub fn keeps_readable(&self) -> bool {
