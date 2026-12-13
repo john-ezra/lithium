@@ -125,6 +125,8 @@ pub(super) enum Fault {
     Failed(io::Error),
     /// As a machine does that does not allow this one.
     NotAllowed,
+    /// The group can tell us about a member before it tells that member about us.
+    Joining,
     /// Took longer than [`LINKED_WITHIN`].
     Silent,
 }
@@ -172,6 +174,9 @@ impl Fault {
         match self {
             Self::Unreached(error) => format!("{name} cannot be reached{at}: {error}"),
             Self::Failed(error) => format!("linking with {name} failed: {error}"),
+            Self::Joining => {
+                format!("{name}{at} has not accepted the first connection yet. The group may still be syncing.")
+            }
             Self::NotAllowed => {
                 let at = place.as_deref().unwrap_or(" in its place");
                 format!(
@@ -188,7 +193,7 @@ impl Machines {
     /// The link ends, wherever it has got to, once the member is switched off or removed.
     pub(crate) async fn link(self: &Arc<Self>, name: &str) -> Result<Channel, NoLink> {
         let unmade = |why| NoLink(Why::Unmade(why));
-        let (key, addresses, cut) = {
+        let (key, addresses, cut, joining) = {
             // Held as the switch holds it, so that a link is either refused or among those the switch ends.
             let _writing = lock(&self.writing);
             let roster = self.roster().map_err(unmade)?;
@@ -220,7 +225,8 @@ impl Machines {
             let mut held = lock(&self.held);
             held.retain(|(_, ends)| !ends.is_closed());
             held.push((entry.key, ends));
-            (entry.key, addresses, cut)
+            let joining = local.last_connected.is_none_or(|last| last < entry.joining);
+            (entry.key, addresses, cut, joining)
         };
         let own = self.key().map_err(unmade)?;
         let none = |tried| NoLink(Why::Tried { name: name.to_owned(), tried });
@@ -230,7 +236,7 @@ impl Machines {
                 tokio::time::timeout(LINKED_WITHIN, dial(LINK, address, &own, &key)).await.unwrap_or(Err(Fault::Silent))
             };
             let mut dialed = attempt().await;
-            if matches!(dialed, Err(Fault::NotAllowed)) {
+            if !joining && matches!(dialed, Err(Fault::NotAllowed)) {
                 // A daemon ending as it is dialed closes the handshake as one that does not hold this machine does;
                 // a moment later it has stopped listening, or is back.
                 tokio::time::sleep(CLOSED_AGAIN_AFTER).await;
@@ -244,7 +250,7 @@ impl Machines {
                 }
                 Err(Fault::NotAllowed) => {
                     // The next address is the same machine.
-                    tried = vec![(address, Fault::NotAllowed)];
+                    tried = vec![(address, if joining { Fault::Joining } else { Fault::NotAllowed })];
                     break;
                 }
                 Err(fault) => tried.push((address, fault)),

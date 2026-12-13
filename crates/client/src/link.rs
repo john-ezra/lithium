@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 /// The daemon says hello as soon as it accepts.
@@ -148,6 +148,19 @@ pub struct Links {
 struct LinkTask {
     outbox: Outbox,
     task: AbortHandle,
+    /// Wakes this link without replacing a healthy connection or starting a second attempt.
+    refresh: watch::Sender<()>,
+}
+
+impl LinkTask {
+    fn start(link: Option<Link>, path: PathBuf, on: Option<String>, told: Told) -> Self {
+        let (connection, queue) = mpsc::unbounded_channel();
+        let outbox = Outbox::new(connection);
+        let (refresh, requested) = watch::channel(());
+        let task =
+            tokio::spawn(keep(link.map(|up| (up, queue)), path, on, outbox.clone(), told, requested)).abort_handle();
+        Self { outbox, task, refresh }
+    }
 }
 
 impl Links {
@@ -190,6 +203,13 @@ impl Transport for Links {
     }
 
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest) {
+        if matches!(asked, MachinesRequest::Refresh) {
+            for (machine, link) in &self.carried {
+                if *machine != Machine::HERE {
+                    link.refresh.send_replace(());
+                }
+            }
+        }
         let (path, listener) = (self.path.clone(), self.listener.clone());
         self.runtime.spawn(async move {
             let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
@@ -562,22 +582,16 @@ impl Link {
             // Only an app that has ended refuses it, and then nothing is to be told.
             told.listener.hear(machine, Heard::Said(Box::new(held)));
         }
-        let (connection, queue) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
         let on = self.on.clone();
-        let task = tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told)).abort_handle();
-        LinkTask { outbox, task }
+        LinkTask::start(Some(self), path, on, told)
     }
 
     /// Holds nothing up for a link not yet up: the app is told at once it is [`Disconnected`], as when a link drops.
     fn later(machine: Machine, on: String, path: PathBuf, listener: Arc<dyn Listener>) -> LinkTask {
         let told = Told { machine, listener };
-        let (connection, _) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(connection);
         let reason = format!("lithium has yet to reach {on}");
         told.listener.hear(machine, Heard::Dropped(Disconnected { reason, retrying: true, untried: true }));
-        let task = tokio::spawn(keep(None, path, Some(on), outbox.clone(), told)).abort_handle();
-        LinkTask { outbox, task }
+        LinkTask::start(None, path, Some(on), told)
     }
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
@@ -629,18 +643,26 @@ async fn keep(
     on: Option<String>,
     outbox: Outbox,
     told: Told,
+    mut refresh: watch::Receiver<()>,
 ) {
     let mut waits = Backoff::new();
     loop {
         if let Some((up, queue)) = link.take() {
             let since = Instant::now();
             let Some(reason) = up.serve(queue, &told).await else { return };
+            refresh.mark_unchanged();
             waits.dropped_after(since.elapsed());
             if !told.tell(Heard::Dropped(Disconnected { reason, retrying: true, untried: false })).await {
                 return;
             }
         }
-        tokio::time::sleep(waits.take()).await;
+        tokio::select! {
+            () = tokio::time::sleep(waits.take()) => {},
+            changed = refresh.changed(), if on.is_some() => {
+                if changed.is_err() { return; }
+                waits = Backoff::new();
+            }
+        }
         let up = match Link::reach(&path, on.as_deref(), LocalUser::current(), HELLO_WITHIN).await {
             Ok(up) => up,
             Err(ConnectFailure::Unanswered(error)) => {
@@ -652,8 +674,14 @@ async fn keep(
             }
             Err(ConnectFailure::Refused(error)) => {
                 let reason = error.to_string();
-                told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await;
-                return;
+                if !told.tell(Heard::Dropped(Disconnected { reason, retrying: false, untried: false })).await
+                    || on.is_none()
+                    || refresh.changed().await.is_err()
+                {
+                    return;
+                }
+                waits = Backoff::new();
+                continue;
             }
         };
         let (connection, queue) = mpsc::unbounded_channel();
@@ -860,7 +888,11 @@ mod tests {
         let told = Told { machine: Machine::HERE, listener: Arc::new(Taking) };
 
         let kept = runtime.block_on(async {
-            tokio::time::timeout(LONGEST_WAIT * 2, keep(Some((link, queue)), path.clone(), None, outbox, told)).await
+            tokio::time::timeout(
+                LONGEST_WAIT * 2,
+                keep(Some((link, queue)), path.clone(), None, outbox, told, watch::channel(()).1),
+            )
+            .await
         });
 
         assert!(kept.is_ok(), "the link went on trying after the daemon was refused");

@@ -40,7 +40,7 @@ impl Daemons {
         self.ask_group(MachinesRequest::Tailnet)
     }
 
-    /// Answered as [`Daemons::list_tailnet`] is. Also begins, answered by nothing, an exchange of rosters with every
+    /// Answered as [`Daemons::list_tailnet`] is. Also wakes failed links and starts a roster exchange with each
     /// member that can be dialed and is switched on, one attempt each.
     pub fn refresh_machines(&self) -> Ticket {
         self.ask_group(MachinesRequest::Refresh)
