@@ -22,16 +22,18 @@ pub const COMMAND: &str = "service";
 
 pub const LOGIN: &str = "--login";
 
-const USAGE: &str = "\
-usage: lithiumd service install [--kind (controller | worker | both)]
-       lithiumd service restart
-       lithiumd service uninstall
+const HELP: &str = "\
+Usage: lithiumd service <command>
 
-install writes the service that runs this lithiumd from login on, with each of LITHIUM_LISTEN, LITHIUM_HOME, and
-LITHIUM_SOCKET that is set where it runs, and starts locally until you choose a kind. --kind saves this machine's kind before it starts. A worker or a
-machine that is both listens on Tailscale where installed unless LITHIUM_LISTEN says otherwise.
-Installing again restarts the service; restart starts it again, as after an upgrade; uninstall stops it and
-removes it. The service is named lithiumd, or as LITHIUM_SERVICE says.";
+  install [--kind <kind>]  Start the daemon now and at login
+  restart                  Restart the installed service
+  uninstall                Stop and remove the service
+
+Kinds: controller (send), worker (receive), both
+By default, worker and both let your Tailscale devices pair without a code.
+
+Installing again restarts the service. A restart ends running turns and
+processes in thread terminals.";
 
 const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"];
 
@@ -41,6 +43,10 @@ const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
 pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
     let args: Vec<_> = args.collect();
     let words: Vec<_> = args.iter().map(|word| word.to_str().unwrap_or_default()).collect();
+    if words.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
     let done = match words[..] {
         ["install"] => service().and_then(|service| service.install(None)),
         ["install", "--kind", kind] => {
@@ -48,7 +54,16 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
         }
         ["restart"] => service().and_then(|service| service.restart()),
         ["uninstall"] => service().and_then(|service| service.uninstall()),
-        _ => Err(USAGE.to_owned()),
+        _ => {
+            let reason = match words[..] {
+                [] => "choose install, restart or uninstall",
+                ["install", "--kind"] => "--kind requires controller, worker or both",
+                ["install" | "restart" | "uninstall", ..] => "unexpected service argument",
+                _ => "unknown service command",
+            };
+            eprintln!("lithiumd: {reason}\n\nRun 'lithiumd service --help' for usage.");
+            return ExitCode::FAILURE;
+        }
     };
     match done {
         Ok(said) => {

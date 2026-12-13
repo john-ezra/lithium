@@ -3,7 +3,7 @@
 //! under their tickets, and each snapshot replaces what an earlier connection said.
 
 use super::streams::Reading;
-use super::{Daemons, Gone, MachinesListed, Notice, Reachability, WriterOffer};
+use super::{Daemons, Gone, Notice, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
 use lithium_protocol::machines::Member;
 use lithium_protocol::{
@@ -131,10 +131,10 @@ impl Daemons {
 
     fn group_changed(&mut self, update: GroupUpdate) {
         match update {
-            GroupUpdate::Machines { members, dialed_at, codes } => {
-                self.update_links(&members);
+            GroupUpdate::Machines(list) => {
+                self.update_links(&list.members);
                 self.group_told.0.bump();
-                self.machines_listed = Some(MachinesListed { members, dialed_at, codes });
+                self.machines_listed = Some(list);
             }
             GroupUpdate::Reachability { needs_kind, kind, by, listening } => {
                 self.machines.here_is(kind);

@@ -73,7 +73,7 @@ cargo run --bin lithium
 Installed, the service already runs the daemon, and `lithium` is all there is to type.
 
 ```
-lithium [--on <machine>] [--agent <name>] [<folder>]
+lithium [--on <machine>] [--agent <name>]
 lithium [--on <machine>] --thread <id>
 lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
@@ -84,10 +84,11 @@ lithiumd (--help | --version)
 lithiumd service (install | restart | uninstall)
 ```
 
-`lithium --help` lists the interface's commands. `lithiumd --help` lists the daemon's commands and `lithiumd --version` prints its version. In short:
+`lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd --version` prints the daemon version.
 
-- `lithium` shows a new thread in the project you last sent a message in from this machine, on whichever machine of the group has it, or else in the project the group had at work most recently. Given `<folder>`, it shows that folder's project, which the daemon adds if it has none. `--thread <id>` opens a thread the daemon already has, and `--agent <name>` starts the new thread on that agent.
-- `--on <machine>` does the same on another machine of the group, by the name this machine knows it by, as [Pairing machines](#pairing-machines) says. The folder is then a folder there, named by its absolute path.
+- `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
+- `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
+- The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
 
 ### A project's setup command
@@ -307,13 +308,13 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and availability in the group.
+Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and availability in the group. The first row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
 - **Unknown** means Lithium cannot tell. This can happen if a member that could report a connection is unreachable or running an older version.
 
-Open a member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
+Open another member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
 
 The other members can learn about a new machine at different times. When the list changes, a host tells connected callers to fetch the updated list. This lets a controller learn about new members even though the host cannot dial it. If a member has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
 

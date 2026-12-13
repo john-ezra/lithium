@@ -47,7 +47,7 @@ use lithium_client::daemons::{
     WriterOffer,
 };
 use lithium_client::data::{
-    BranchList, GitStanding, ItemId, ProjectId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
+    BranchList, GitStanding, ItemId, Selection, SendId, Task, TerminalNumber, Thread, ThreadId, ThreadState,
     ThreadSummary, Upload,
 };
 use lithium_client::inbox::Inbox;
@@ -80,20 +80,8 @@ macro_rules! around {
 
 pub enum StartPage {
     Thread(Box<Opened>),
-    New {
-        agent: Option<String>,
-        folder: String,
-    },
-    /// As `New`, in a folder the daemon added as the project just now, which is made a checkout where another machine
-    /// keeps its repository.
-    Added {
-        agent: Option<String>,
-        folder: String,
-        project: ProjectId,
-    },
-    Home {
-        agent: Option<String>,
-    },
+    New { agent: Option<String>, folder: String },
+    Home { agent: Option<String> },
 }
 
 /// The screen says which pane has the keys, and so which box takes them, so the toolkit's own Tab, which moves the
@@ -163,11 +151,6 @@ pub fn build(
             ))
         }
         StartPage::New { agent, folder } => {
-            daemons.open_new_thread(NewThread::named(agent, folder));
-            PageContents::New(UnstartedThread::default())
-        }
-        StartPage::Added { agent, folder, project } => {
-            list.added(ProjectAt::new(on, project));
             daemons.open_new_thread(NewThread::named(agent, folder));
             PageContents::New(UnstartedThread::default())
         }
@@ -4021,8 +4004,7 @@ impl Screen {
         self.find_home(app);
     }
 
-    /// A new thread's page shown in a checkout before its project's home had listed, as `lithium <folder>` shows it
-    /// on a worker, goes to that home with what was typed.
+    /// If a checkout's home appears after the user starts typing, carry the draft over to it.
     fn leave_checkout(&mut self, app: &App) {
         let Some(new) = self.new_shown() else { return };
         let home = self.home_for_new(self.on, &new);
@@ -7492,9 +7474,7 @@ mod tests {
             .borrow()
             .iter()
             .any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start(request::Start { .. })));
-        app.proxy()
-            .send(GroupUpdate::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
-            .unwrap();
+        app.proxy().send(GroupUpdate::Machines(Default::default())).unwrap();
         let back = settled(&app);
         assert!(asked && !boxed(&starting).contains("Write it down"), "{starting}");
         assert!(boxed(&back).contains("Write it down"), "the first message was lost:\n{back}");
@@ -7523,7 +7503,7 @@ mod tests {
                 other_links: Some(Vec::new()),
                 last_connected: None,
             };
-            GroupUpdate::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
+            GroupUpdate::Machines(lithium_protocol::MachinesListed { members: vec![b], ..Default::default() })
         };
         app.proxy().send(reached("192.0.2.8:7300")).unwrap();
         app.press("alt+l");

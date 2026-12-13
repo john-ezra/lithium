@@ -1,7 +1,7 @@
 use crate::terminal::Terminal;
 use lithium_protocol::{
-    Answer, Delivery, Hello, Home, ItemKind, ItemState, TaskStatus, Thread, ThreadId, Writer, decode,
-    temporary_path_for_sockets,
+    Answer, ClientLine, DaemonLine, Delivery, Hello, Home, ItemKind, ItemState, ProjectId, RequestId, TaskStatus,
+    Thread, ThreadId, Writer, decode, encode, request, temporary_path_for_sockets,
 };
 use lithium_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use lithium_reach::stand_in::{
@@ -13,7 +13,7 @@ use std::cell::{OnceCell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -229,9 +229,8 @@ fn converse_with_the_test_agent(
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
     let first = RunRecorder::new("lithiumd, first run", start_daemon(places, daemon, daemon_runs, log)?, runs);
-    first.until_it_answers(&places.socket)?;
-    let (starting, mut terminal) =
-        start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
+    add_project(first.until_it_answers(&places.socket)?, &places.folder)?;
+    let (starting, mut terminal) = start_interface(places, interface, &["--agent".as_ref(), "test".as_ref()])?;
     let starting = RunRecorder::new("lithium, starting a thread and sending a message", starting, runs);
     // Idle shows only once the interface has connected.
     terminal.wait_for(NEW_THREAD, WAIT)?;
@@ -332,8 +331,7 @@ fn converse_with_claude(
 
     let started = RunRecorder::new("lithiumd, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
     started.until_it_answers(&places.socket)?;
-    let (starting, mut terminal) =
-        start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref(), places.folder.as_os_str()])?;
+    let (starting, mut terminal) = start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref()])?;
     let starting =
         RunRecorder::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
     terminal.wait_for(NEW_THREAD, WAIT)?;
@@ -806,15 +804,17 @@ impl<'r> RunRecorder<'r> {
     }
 
     /// The daemon sends its hello first on every connection, once it is listening.
-    fn until_it_answers(&self, socket: &Path) -> Result<(), String> {
+    fn until_it_answers(&self, socket: &Path) -> Result<BufReader<UnixStream>, String> {
         let deadline = Instant::now() + WAIT;
-        while !answers(socket, deadline) {
+        loop {
+            if let Some(connection) = answers(socket, deadline) {
+                return Ok(connection);
+            }
             if Instant::now() > deadline {
                 return Err(format!("{}: did not answer on its socket within {WAIT:?}", self.name));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
     }
 
     fn finish(mut self, expected: Vec<Expected>) -> Result<(), String> {
@@ -864,16 +864,30 @@ fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) 
 }
 
 /// Closing before sending a hello back ends the connection without the daemon doing anything more.
-fn answers(socket: &Path, deadline: Instant) -> bool {
+fn answers(socket: &Path, deadline: Instant) -> Option<BufReader<UnixStream>> {
     let left = deadline.saturating_duration_since(Instant::now());
-    let Ok(stream) = UnixStream::connect(socket) else { return false };
-    // A read timeout of zero would mean none.
-    if stream.set_read_timeout(Some(left.max(Duration::from_millis(1)))).is_err() {
-        return false;
-    }
+    let stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(left)).ok()?;
+    let mut connection = BufReader::new(stream);
     let mut hello = String::new();
-    BufReader::new(stream).read_line(&mut hello).is_ok()
-        && decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible())
+    connection.read_line(&mut hello).ok()?;
+    decode::<Hello>(&hello).ok()?.is_compatible().then_some(connection)
+}
+
+fn add_project(mut connection: BufReader<UnixStream>, folder: &Path) -> Result<(), String> {
+    let folder = folder.to_str().ok_or("the project path is not UTF-8")?.to_owned();
+    let add = ClientLine { id: RequestId(1), message: request::AddProject { folder }.into() };
+    let mut line = String::new();
+    let stream = connection.get_mut();
+    stream
+        .write_all(&encode(&Hello::current()))
+        .and_then(|()| stream.write_all(&encode(&add)))
+        .and_then(|()| connection.read_line(&mut line))
+        .map_err(|error| format!("cannot add the project: {error}"))?;
+    let Ok(DaemonLine::Reply(reply)) = decode(&line) else {
+        return Err("no reply to adding the project".to_owned());
+    };
+    reply.read::<ProjectId>().map(|_| ()).map_err(|failure| failure.message)
 }
 
 fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(ObservedProcess, Terminal), String> {

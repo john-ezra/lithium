@@ -2971,11 +2971,6 @@ impl List {
         }
     }
 
-    /// The folder the interface was started in was added as a project as it started.
-    pub fn added(&mut self, project: ProjectAt) {
-        self.added = Some(project);
-    }
-
     /// Where the daemon does not add it, it is asked for again as typed while the list has the keys.
     fn not_added(&mut self, app: &App, machine: Machine, folder: &str, reason: &str, cx: &mut dyn Context) {
         self.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
@@ -3709,7 +3704,7 @@ mod tests {
     }
 
     /// A second project of a repository that already has a home would show the project twice, each with settings of
-    /// its own, and with nothing said where that home has yet to be reached, as it is while `lithium <folder>` starts,
+    /// its own, and with nothing said where that home has yet to be reached,
     /// or where the folder is held as a project for a third machine that is off while its first thread is sent.
     /// And a project a machine had already must stay one when its folder is added again: made a checkout, its name and
     /// settings would go out of use with nothing said.

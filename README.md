@@ -64,13 +64,9 @@ versions_host_exclude = ["john-ezra/lithium"]
 
 ## Using it
 
-Open a project by its folder:
+Run `lithium` to open a new thread in your last project. Press Alt+L to choose a project or thread. To add a project, press A in that list and choose a folder.
 
-```sh
-lithium ~/code/my-project
-```
-
-Lithium adds the folder as a project if it is new, and shows a thread in it. With no folder, `lithium` shows a new thread in the project you last worked in. Type a message and press Enter to start the agent.
+Type a message and press Enter to start the agent. Run `lithium --help` for command-line options.
 
 | Key | What it does |
 | --- | --- |

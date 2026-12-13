@@ -20,7 +20,7 @@ use crate::revision::Revision;
 use crate::schedules::Schedules;
 use crate::thread_list::ListCopy;
 use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Start, StartChoice, Unsent, above};
-use lithium_protocol::machines::{MachineKind, MachinesRequest, Member, ReachableBy, UnusedCode};
+use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, GitStanding,
     ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId, RuntimeMode,
@@ -41,6 +41,7 @@ mod streams;
 mod threads;
 mod workspace;
 
+pub use lithium_protocol::MachinesListed;
 pub use shown::{Page, Shown};
 
 pub struct Daemons {
@@ -142,15 +143,6 @@ pub struct Reachability {
     pub kind: MachineKind,
     pub by: Option<ReachableBy>,
     pub listening: Vec<SocketAddr>,
-}
-
-/// The group as this machine's daemon last listed it. `members` leaves out this machine; `dialed_at` is empty where
-/// the group cannot dial it; `codes` are those still good and unused, oldest first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MachinesListed {
-    pub members: Vec<Member>,
-    pub dialed_at: Vec<SocketAddr>,
-    pub codes: Vec<UnusedCode>,
 }
 
 /// Why the daemon did not open again a thread followed when the link dropped.

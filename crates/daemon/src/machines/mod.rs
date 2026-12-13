@@ -21,11 +21,11 @@ pub(crate) use reachable::{Standing, install_kind, stored_reachability};
 use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
-use lithium_protocol::Favorites;
 use lithium_protocol::machines::{
     GRANTED, GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member,
     PAIRING, PairingCode, REFUSED, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
+use lithium_protocol::{Favorites, MachinesListed};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
 use std::io;
@@ -150,20 +150,8 @@ impl Machines {
         self.changed.subscribe()
     }
 
-    pub(crate) fn told(&self) -> Result<lithium_protocol::GroupUpdate, String> {
-        match self.list()? {
-            MachinesAnswer::Machines { members, dialed_at, codes } => {
-                Ok(lithium_protocol::GroupUpdate::Machines { members, dialed_at, codes })
-            }
-            _ => unreachable!("a list answers with the group"),
-        }
-    }
-
     pub(crate) fn members(&self) -> Result<Vec<Member>, String> {
-        match self.list()? {
-            MachinesAnswer::Machines { members, .. } => Ok(members),
-            _ => unreachable!("a list answers with the group"),
-        }
+        Ok(self.list()?.members)
     }
 
     pub(crate) fn going_off(&self, name: &str) -> bool {
@@ -179,7 +167,9 @@ impl Machines {
         let answer = match request {
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
-            MachinesRequest::List => self.list(),
+            MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
+                MachinesAnswer::Machines { members, dialed_at, codes }
+            }),
             MachinesRequest::Forget { name } => self.forget(&name),
             MachinesRequest::Link { name } => {
                 return self
@@ -300,13 +290,14 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    fn list(&self) -> Result<MachinesAnswer, String> {
+    pub(crate) fn list(&self) -> Result<MachinesListed, String> {
         let roster = self.roster()?;
         let members = lock(&self.seen).snapshot(&roster).members(&roster);
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
         let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
-        Ok(MachinesAnswer::Machines { members, dialed_at, codes: self.unused() })
+        let local_name = here.map(|kept| kept.entry.name.clone()).filter(|name| !name.is_empty());
+        Ok(MachinesListed { local_name, members, dialed_at, codes: self.unused() })
     }
 
     fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
