@@ -113,7 +113,7 @@ struct Page {
 /// What can be done to the thread under the mark, which goes when the mark leaves it.
 #[derive(Clone, Copy)]
 struct ThreadActionsMenu {
-    thread: ThreadAt,
+    row: Spot,
     /// The entry under the menu's own mark.
     on: Command,
 }
@@ -766,7 +766,7 @@ impl List {
         let asked = match &self.asking {
             Some(ListPrompt::Folder(browser)) => browser.machine() == machine,
             Some(ListPrompt::Name(target)) => of_it(*target),
-            Some(ListPrompt::Actions(actions)) => actions.thread.machine == machine,
+            Some(ListPrompt::Actions(actions)) => matches!(actions.row, Spot::Thread(at) if at.machine == machine),
             Some(ListPrompt::Machine(_)) | None => false,
         };
         if asked {
@@ -1585,9 +1585,12 @@ impl List {
         Some(PointerAction::enter())
     }
 
-    /// Whether the row is a thread's, which then takes the mark.
+    /// Marks a thread or draft for its actions menu.
     pub fn mark_thread(&mut self, row: RowClick) -> bool {
-        let thread = self.window.pointed(row).filter(|spot| matches!(spot, Spot::Thread(_)) && !self.asks_the_user());
+        let thread = self
+            .window
+            .pointed(row)
+            .filter(|spot| matches!(spot, Spot::Thread(_) | Spot::Draft(_)) && !self.asks_the_user());
         self.cursor = thread.or(self.cursor);
         thread.is_some()
     }
@@ -1631,14 +1634,11 @@ impl List {
         let thread = self.chosen_thread(app, &list).map(|(_, thread)| thread);
         let project = matches!(chosen, Some(Spot::Project(_)));
         let shown = !self.archive;
+        let draft = matches!(chosen, Some(Spot::Draft(_)));
         let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
         match command {
             Command::NewThread => {
-                shown
-                    && (thread.is_some()
-                        || project
-                        || matches!(chosen, Some(Spot::Draft(_)))
-                        || (chosen.is_none() && !self.page.folder.is_empty()))
+                shown && (thread.is_some() || project || draft || (chosen.is_none() && !self.page.folder.is_empty()))
             }
             Command::Rename => shown && (thread.is_some() || project),
             Command::Retitle => shown && thread.is_some(),
@@ -1653,8 +1653,8 @@ impl List {
                     |(at, thread): (ThreadAt, &ThreadSummary)| self.alone(at) && thread.allows(Action::ChangeProject);
                 shown && self.chosen_thread(app, &list).is_some_and(moves)
             }
-            Command::Delete => thread.is_some() || (shown && (project || matches!(chosen, Some(Spot::Draft(_))))),
-            Command::ThreadActions => thread.is_some(),
+            Command::Delete => thread.is_some() || (shown && (project || draft)),
+            Command::ThreadActions => thread.is_some() || (shown && draft),
             Command::AddProject => shown,
             _ => false,
         }
@@ -1663,11 +1663,13 @@ impl List {
     pub fn title(&self, app: &App, command: Command) -> &'static str {
         let list = self.copy.read();
         let thread = self.chosen_thread(app, &list).map(|(_, thread)| thread);
-        let project = matches!(self.chosen(app), Some(Spot::Project(_)));
+        let chosen = self.chosen(app);
+        let project = matches!(chosen, Some(Spot::Project(_)));
         match command {
             Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
             Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
             Command::Delete if project => "Remove project",
+            Command::Delete if matches!(chosen, Some(Spot::Draft(_))) => "Delete draft",
             Command::Rename if project => "Rename project",
             Command::Rename => "Rename thread",
             command => entry_of(command).title,
@@ -2423,7 +2425,7 @@ impl List {
             self.tell(ended);
         }
         if let Some(ListPrompt::Actions(actions)) = &self.asking
-            && self.cursor != Some(Spot::Thread(actions.thread))
+            && self.cursor != Some(actions.row)
         {
             self.asking = None;
         }
@@ -2902,12 +2904,6 @@ impl List {
                 }
                 return;
             }
-            Command::ThreadActions => {
-                if let Some(on) = self.actions(app).first().copied() {
-                    self.asking = Some(ListPrompt::Actions(ThreadActionsMenu { thread: id, on }));
-                }
-                return;
-            }
             Command::Delete => return self.ask_delete(app, Target::Thread(id), cx),
             Command::Retitle => {
                 let asked = cx.daemons().regenerate_title(id);
@@ -3125,6 +3121,11 @@ impl Feature for List {
                 };
                 let title = project.title.clone();
                 self.ask(ListPrompt::Name(Target::Project(id)), &title);
+            }
+            (Command::ThreadActions, Some(row)) => {
+                if let Some(on) = self.actions(app).first().copied() {
+                    self.asking = Some(ListPrompt::Actions(ThreadActionsMenu { row, on }));
+                }
             }
             (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
             (Command::Delete, Some(Spot::Project(key))) => {
