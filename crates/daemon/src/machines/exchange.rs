@@ -173,6 +173,9 @@ impl Machines {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
                 let given = self.give_roster(&key, &mut connection).await;
+                if given.is_ok() {
+                    self.identify_link(key, &connection.stream);
+                }
                 connection.close().await;
                 given
             }
@@ -277,7 +280,10 @@ impl Machines {
                     }
                     return;
                 }
-                Some(Request::Roster(members)) => self.answer_roster(caller, members).map(Answer::Roster),
+                Some(Request::Roster(members)) => self.answer_roster(caller, members).map(|roster| {
+                    self.identify_link(caller, &stream);
+                    Answer::Roster(roster)
+                }),
                 None => Ok(Answer::Unknown),
             };
             let answer = match answered {

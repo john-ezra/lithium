@@ -1,9 +1,8 @@
 //! Each entry has five parts, each with writers of its own, so that no writer takes away what another wrote: its
 //! membership, written by a pairing and a removal; where members found it, written by a pairing that learns where it
 //! is; and where it listens and its kind, each written by the machine alone; and the Tailscale device observed
-//! when members connect. Each part carries a [`stamp`], and
-//! [`Roster::merge`] takes each part where it is the greater, so that members that heard the same entries in any order
-//! hold the same roster.
+//! when members connect. Each part carries a [`stamp`]. [`Roster::merge`] takes each part where it is the greater,
+//! so that members that heard the same entries in any order hold the same roster.
 
 use super::noise::PublicKey;
 use super::since_epoch;
@@ -273,6 +272,10 @@ impl Roster {
         }
         self.set_local(key, Some(local));
         Ok(name)
+    }
+
+    pub fn needs_device(&self, key: &PublicKey) -> bool {
+        self.of(key).is_some_and(|kept| kept.here.is_some() && kept.entry.device.is_none())
     }
 
     /// A lookup may complete after removal. It must never recreate a member.

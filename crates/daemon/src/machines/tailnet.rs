@@ -16,9 +16,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 impl Machines {
-    /// Backfill code pairings and older groups from an authenticated link. Discovery never delays a link.
+    /// An authenticated roster exchange also happens without an open interface. Discovery never delays it.
     pub(super) fn identify_link(self: &Arc<Self>, peer: PublicKey, stream: &TcpStream) {
         let Ok(source) = stream.peer_addr() else { return };
+        if !self.roster().is_ok_and(|roster| roster.needs_device(&peer)) {
+            return;
+        }
         let machines = self.clone();
         tokio::spawn(async move {
             if let Ok(status) = tailscale::status().await
@@ -35,7 +38,9 @@ impl Machines {
             if let (Some(own), Some(id)) = (own, &status.own_id) {
                 roster.identify(own.public(), id);
             }
-            if let Some(id) = status.device_at(source.ip()) {
+            if roster.needs_device(&peer)
+                && let Some(id) = status.device_at(source.ip())
+            {
                 roster.identify(peer, id);
             }
             Ok(())
