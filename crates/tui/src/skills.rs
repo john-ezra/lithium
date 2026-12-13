@@ -2,6 +2,7 @@
 //! the provider may never have been opened.
 
 use lithium_client::data::{Attachment, Input, Item, ItemKind, ItemState};
+use opentui::syntax::tree_sitter::{Node, Parser};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -24,9 +25,9 @@ impl Loaded {
         }
         match &item.input {
             Some(Input::Command { command: Attachment::Inline { text, .. } }) if text.contains("SKILL.md") => {
-                if let Some(paths) = read_paths(text) {
-                    self.names.extend(paths.iter().filter_map(|path| skill_folder(path)).map(str::to_owned));
-                }
+                let paths = read_paths(text);
+                let names = paths.iter().filter_map(|path| skill_folder(path));
+                self.names.extend(names.filter(|name| !read_error(&item.attachments, name)).map(str::to_owned));
             }
             Some(Input::Tool { input: Attachment::Inline { text, .. } }) => {
                 if let Some(name) = tool_skill(&item.text, text) {
@@ -58,20 +59,88 @@ fn skill_folder(path: &str) -> Option<&str> {
     (!matches!(folder, "" | "." | "..") && !folder.contains('$')).then_some(folder)
 }
 
-// Codex wraps a command in the user's shell. Stick to simple reads, where success applies to every file.
-fn read_paths(command: &str) -> Option<Vec<String>> {
-    if command.trim().contains([';', '|', '&', '<', '>', '`', '(', ')', '\n', '*', '?']) {
+// A pipeline or a later command can succeed even when the reader reported an error.
+fn read_error(output: &[Attachment], name: &str) -> bool {
+    output.iter().any(|part| {
+        let text = match part {
+            Attachment::Inline { text, .. } | Attachment::Stored { preview: Some(text), .. } => text,
+            _ => return false,
+        };
+        text.lines().any(|line| {
+            let Some(("cat" | "head" | "tail" | "sed", reason)) = line.split_once(": ") else { return false };
+            reason.split_once("/SKILL.md").is_some_and(|(path, _)| path.rsplit('/').next() == Some(name))
+        })
+    })
+}
+
+fn read_paths(command: &str) -> Vec<String> {
+    // Codex wraps the script in the user's shell. Its quotes belong to the wrapper.
+    let outer = shlex::split(command);
+    let script = match outer.as_deref() {
+        Some([shell, flag, body])
+            if matches!(shell.rsplit('/').next(), Some("sh" | "bash" | "zsh" | "fish"))
+                && matches!(flag.as_str(), "-lc" | "-c") =>
+        {
+            body.as_str()
+        }
+        _ => command,
+    };
+    if !script.contains([';', '|', '&', '<', '>', '\n', '(', ')']) {
+        return simple_read(script).unwrap_or_default();
+    }
+    let mut parser = Parser::new();
+    let mut paths = Vec::new();
+    if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_ok()
+        && let Some(tree) = parser.parse(script, None)
+    {
+        let root = tree.root_node();
+        for statement in root.named_children(&mut root.walk()) {
+            collect_reads(statement, script, &mut paths);
+        }
+    }
+    paths
+}
+
+// Stay at the top level so that examples, here-documents and conditional bodies are never treated as calls.
+// Only the last statement has a known exit status. Earlier && chains may have stopped at their first command.
+fn collect_reads(mut statement: Node<'_>, script: &str, paths: &mut Vec<String>) {
+    let last = statement.next_named_sibling().is_none();
+    while statement.kind() == "list" {
+        if statement.child(1).is_none_or(|op| op.kind() != "&&") {
+            return;
+        }
+        if last && let Some(right) = statement.named_child(1) {
+            collect_read(right, script, paths);
+        }
+        let Some(left) = statement.named_child(0) else { return };
+        statement = left;
+    }
+    collect_read(statement, script, paths);
+}
+
+fn collect_read(statement: Node<'_>, script: &str, paths: &mut Vec<String>) {
+    let reader = match statement.kind() {
+        "command" => statement,
+        "pipeline" => match statement.named_child(0) {
+            Some(first) if first.kind() == "command" => first,
+            _ => return,
+        },
+        _ => return,
+    };
+    let command = &script[reader.byte_range()];
+    if command.contains("SKILL.md")
+        && !reader.has_error()
+        && let Some(read) = simple_read(command)
+    {
+        paths.extend(read);
+    }
+}
+
+fn simple_read(script: &str) -> Option<Vec<String>> {
+    if script.contains(unquoted("<>`()*?")) {
         return None;
     }
-    let outer = shlex::split(command)?;
-    let (script, mut words) = if let [shell, flag, body] = outer.as_slice()
-        && matches!(shell.rsplit('/').next()?, "sh" | "bash" | "zsh" | "fish")
-        && matches!(flag.as_str(), "-lc" | "-c")
-    {
-        (body.as_str(), shlex::split(body)?)
-    } else {
-        (command, outer)
-    };
+    let mut words = shlex::split(script)?;
     let (program, args) = words.split_first()?;
     let skip = match program.rsplit('/').next()? {
         "cat" | "head" | "tail" => 1,
@@ -126,6 +195,29 @@ mod tests {
     use super::*;
     use crate::testing::{THREAD, inline};
     use lithium_protocol::{ItemId, Thread, ThreadEvent};
+
+    #[test]
+    fn compound_commands_count_reads_but_skip_examples_fallbacks_and_missing_files() {
+        let mut thread = Thread::new(THREAD, "codex", "/work");
+        let item = ItemId(1);
+        let command = inline(
+            r#"/bin/bash -lc "cat skills/one/SKILL.md; git status
+cat my\ skills/{two,three,missing}/SKILL.md |head -125; echo 'example; cat skills/quoted/SKILL.md'
+true || cat skills/skipped/SKILL.md
+false && cat skills/conditional/SKILL.md
+cd project && sed -n '1,40p' skills/four/SKILL.md""#,
+        );
+        thread.apply(&ThreadEvent::ItemStarted { item, kind: ItemKind::ToolCall, text: "Run cat".into(), at: None });
+        thread.apply(&ThreadEvent::InputGiven { item, input: Input::Command { command } });
+        thread.apply(&ThreadEvent::AttachmentAdded {
+            item,
+            attachment: inline("cat: 'my skills/missing/SKILL.md': No such file or directory"),
+        });
+        thread.apply(&ThreadEvent::ItemCompleted { item, at: None });
+
+        let expected = ["one", "two", "three", "four"].map(str::to_owned);
+        assert_eq!(Loaded::from_items(&thread.items).names, BTreeSet::from(expected));
+    }
 
     #[test]
     fn a_grouped_read_lists_each_skill_once_and_keeps_quoted_braces_literal() {
