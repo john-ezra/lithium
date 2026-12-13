@@ -6,6 +6,7 @@
 mod api;
 mod asked;
 pub(crate) mod issues;
+pub(crate) mod planning;
 pub(crate) mod projects;
 
 pub(crate) use asked::answer;

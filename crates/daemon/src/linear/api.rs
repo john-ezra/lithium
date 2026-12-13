@@ -152,7 +152,7 @@ impl Api<'_> {
     }
 }
 
-fn applied(result: &Value) -> Result<(), Refusal> {
+pub(super) fn applied(result: &Value) -> Result<(), Refusal> {
     match result["success"] {
         Value::Bool(true) => Ok(()),
         _ => Err(Refusal::failed("Linear did not apply the change.")),

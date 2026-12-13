@@ -1241,6 +1241,31 @@ fn linear_answer(body: &Value) -> Value {
             issue["attachments"] = json!({"nodes": []});
             json!({"issue": issue})
         }
+        "ProjectStatuses" => {
+            json!({"projectStatuses":{"nodes":[{"id":"active","name":"In progress"}],"pageInfo":{"hasNextPage":false}}})
+        }
+        "Initiatives" => {
+            let mut nodes = vec![json!({"id":"north","name":"North"}), json!({"id":"outside","name":"Another team"})];
+            if variables["filter"]["leadTeam"]["null"] == true {
+                nodes.retain(|node| node["id"] != "outside");
+            }
+            if let Some(id) = variables["filter"]["id"]["eq"].as_str() {
+                nodes.retain(|node| node["id"] == id);
+            }
+            json!({"initiatives":{"nodes":nodes,"pageInfo":{"hasNextPage":false}}})
+        }
+        "ProjectCreate" => json!({"projectCreate":{"success":true,"project":{"id":"atlas-id"}}}),
+        "ProjectUpdate" => json!({"projectUpdate":{"success":true,"project":{"id":"atlas-id"}}}),
+        "InitiativeCreate" => json!({"initiativeCreate":{"success":true,"initiative":{"id":"north"}}}),
+        "InitiativeUpdate" => json!({"initiativeUpdate":{"success":true,"initiative":{"id":"north"}}}),
+        "Project" => {
+            json!({"project":{"id":"atlas-id","initiativeToProjects":{"nodes":[{"id":"link","initiative":{"id":"north"}}],"pageInfo":{"hasNextPage":false}}}})
+        }
+        "Initiative" => {
+            json!({"initiative":{"id":"north","projects":{"nodes":[{"id":"atlas-id"}],"pageInfo":{"hasNextPage":false}}}})
+        }
+        "InitiativeLink" => json!({"initiativeToProjectCreate":{"success":true}}),
+        "InitiativeUnlink" => json!({"initiativeToProjectDelete":{"success":true}}),
         "Team" => json!({
             "teams": {"nodes": [{"id": format!("team-{}", variables["key"].as_str().unwrap().to_lowercase()),
                 "key": variables["key"], "name": "A team", "states": {"nodes": []},
@@ -1279,6 +1304,66 @@ async fn issue_tool(bridge: &mut Bridged, name: &str, arguments: Value) -> Value
     let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
     assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
     answer["result"]["structuredContent"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planning_tools_keep_team_projects_and_workspace_initiatives_distinct_and_unlink_only_the_requested_pair() {
+    let (url, asked) = linear_stand_in().await;
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::from_millis(5));
+    client::start_daemon(&path, agents.reaching_linear_at(url));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    linear_ask(&mut client, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    linear_ask(&mut client, LinearAsk::Bind { project: thread.project, teams: vec!["OPS".into()] }).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let statuses = issue_tool(&mut bridge, "list_linear_project_statuses", json!({})).await;
+    let status = &statuses["statuses"][0]["id"];
+    let project = issue_tool(&mut bridge, "create_linear_project", json!({"name":"Atlas","statusId":status})).await;
+    let id = &project["id"];
+    issue_tool(
+        &mut bridge,
+        "update_linear_project",
+        json!({"linearProjectId":id,"content":"    plan","priority":"high"}),
+    )
+    .await;
+    issue_tool(&mut bridge, "create_linear_initiative", json!({"name":"North"})).await;
+    let initiatives = issue_tool(&mut bridge, "list_linear_initiatives", json!({})).await;
+    let initiative = &initiatives["initiatives"][0]["id"];
+    issue_tool(&mut bridge, "update_linear_initiative", json!({"initiativeId":initiative,"status":"Active"})).await;
+    let mut args = json!({"linearProjectId":id,"initiativeId":initiative,"action":"add"});
+    issue_tool(&mut bridge, "set_linear_project_initiative", args.clone()).await;
+    let read = issue_tool(&mut bridge, "read_linear_project", json!({"linearProjectId":id})).await;
+    assert_eq!(&read["initiativeToProjects"]["nodes"][0]["initiative"]["id"], initiative);
+    let read = issue_tool(&mut bridge, "read_linear_initiative", json!({"initiativeId":initiative})).await;
+    assert_eq!(&read["projects"]["nodes"][0]["id"], id);
+    args["action"] = json!("remove");
+    issue_tool(&mut bridge, "set_linear_project_initiative", args.clone()).await;
+    args["linearProjectId"] = json!("outside");
+    let request = json!({"name":"set_linear_project_initiative","arguments":args});
+    assert_eq!(bridge.ask("tools/call", request).await["result"]["isError"], true);
+    for args in [json!({"initiativeId":"outside","status":"Active"}), json!({"initiativeId":"north","content":""})] {
+        let request = json!({"name":"update_linear_initiative","arguments":args});
+        assert_eq!(bridge.ask("tools/call", request).await["result"]["isError"], true);
+    }
+    let requests = asked.lock().unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|(_, b)| b["query"].as_str().unwrap().starts_with("mutation"))
+        .map(|(_, b)| b["variables"].clone())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            json!({"input":{"name":"Atlas","teamIds":["team-ops"],"statusId":"active"}}),
+            json!({"id":"atlas-id","input":{"content":"    plan","priority":2}}),
+            json!({"input":{"name":"North"}}),
+            json!({"id":"north","input":{"status":"Active"}}),
+            json!({"input":{"projectId":"atlas-id","initiativeId":"north"}}),
+            json!({"id":"link"}),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
