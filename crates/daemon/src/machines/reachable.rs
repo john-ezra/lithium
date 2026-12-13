@@ -94,12 +94,22 @@ impl Listeners {
     }
 }
 
+impl Own {
+    // Only an explicit choice can enable a listener on an older installation that had none.
+    fn choosing(mut self, kind: MachineKind) -> Self {
+        self.kind = kind;
+        if kind != MachineKind::Controller && self.by.is_none() && tailscale::installed() {
+            self.by = Some(ReachableBy::Tailscale);
+        }
+        self
+    }
+}
+
 pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
     let directory = home.userdata().join("machines");
-    let mut own = files::read_reachable(&directory).map_err(|error| error.to_string())?.unwrap_or_default();
-    own.kind = kind;
+    let own = files::read_reachable(&directory).map_err(|error| error.to_string())?.unwrap_or_default().choosing(kind);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -108,18 +118,9 @@ pub(crate) fn install_kind(kind: MachineKind) -> Result<(), String> {
         .map_err(|error| format!("cannot keep this machine's kind: {error}"))
 }
 
-fn initial(directory: &std::path::Path) -> std::io::Result<Option<Own>> {
-    // A machine could join a group before it was ever asked for its kind.
-    if let Some(own) = files::read_reachable(directory)? {
-        return Ok(Some(own));
-    }
-    let roster = files::read_group(directory)?;
-    Ok(roster.members().next().map(|_| Own::default()))
-}
-
 pub(crate) fn stored_reachability() -> Result<Option<Own>, String> {
     let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
-    initial(&home.userdata().join("machines")).map_err(|error| error.to_string())
+    files::read_reachable(&home.userdata().join("machines")).map_err(|error| error.to_string())
 }
 
 impl Machines {
@@ -130,7 +131,7 @@ impl Machines {
         named: Vec<ListenAddress>,
         serve: mpsc::UnboundedSender<DuplexStream>,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let kept = match initial(&self.directory) {
+        let kept = match files::read_reachable(&self.directory) {
             Ok(kept) => kept,
             Err(error) => {
                 eprintln!(
@@ -247,7 +248,7 @@ impl Machines {
     /// is nowhere to listen, though a machine made no controller with nowhere to listen is one all the same.
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
         let kept = match change {
-            Change::Kind(kind) => Own { kind, ..listeners.kept },
+            Change::Kind(kind) => listeners.kept.choosing(kind),
             Change::By(by) => Own { by: Some(by), ..listeners.kept },
         };
         let standing = listeners.standing(kept, false);

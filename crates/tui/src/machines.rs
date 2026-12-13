@@ -335,7 +335,7 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
 pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[SocketAddr]) -> String {
     let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
     let listens = match addresses.is_empty() {
-        true => "Its daemon listens at no address yet.".to_owned(),
+        true => "No listener is active. Check the daemon log and Tailscale or LITHIUM_LISTEN.".to_owned(),
         false => format!("Its daemon listens for other machines at {}.", addresses.join(", ")),
     };
     let reached = by.map(|by| match by {
@@ -350,8 +350,8 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
         (MachineKind::Controller, None) => controller.to_owned(),
         (MachineKind::Controller, Some(reached)) => format!("{controller} Made both, it can be reached {reached}."),
         (MachineKind::Worker | MachineKind::Both, None) => format!(
-            "This machine is {}, and has been given nowhere to listen, so no other machine can reach it yet: lithium \
-             pair --reachable-by has it listen.",
+            "This machine is {} but has no listener. Choose controller to send work only, or choose worker or both \
+             with Tailscale installed or LITHIUM_LISTEN set.",
             a_kind(kind)
         ),
         (MachineKind::Worker | MachineKind::Both, Some(reached)) => {
@@ -413,7 +413,7 @@ async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>, allow:
             "a controller cannot accept a pairing. Make a code on the other machine and enter it here".to_owned()
         );
     }
-    if needs_kind || chosen != kind {
+    if requested.is_some() || needs_kind {
         let MachinesResponse::Kind { machine: None, kind: now } = answered(link.set_kind(None, chosen).await)? else {
             return Err(NOT_ASKED.to_owned());
         };
@@ -479,7 +479,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         }
         (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { needs_kind: true, .. } => {
+                MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
                     Ok("This machine is local only. Choose its kind when pairing.".to_owned())
                 }
                 MachinesResponse::Reachability { kind, .. } => Ok(kinds_listed(kind, &members)),
@@ -489,7 +489,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
         (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
         (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
             match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { needs_kind: true, .. } => {
+                MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
                     Ok("This machine is local only. Choose its kind when pairing.".to_owned())
                 }
                 MachinesResponse::Reachability { kind, by, listening, .. } => {
