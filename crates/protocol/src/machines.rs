@@ -27,7 +27,8 @@
 //!   Each transport message then carries up to [`LINK_PAYLOAD`] bytes of the linked connection, or none to keep it
 //!   alive.
 //! - [`LINK_WITH_REPORTS`]: the same handshake and keepalive. A nonempty message begins with zero for connection
-//!   bytes or one for a JSON snapshot of live links. Earlier daemons close this handshake and are dialed with [`LINK`].
+//!   bytes or one for a JSON snapshot of live links. Two carries the same snapshot and asks the caller to fetch a
+//!   changed roster. Earlier daemons close this handshake and are dialed with [`LINK`].
 //! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.

@@ -309,7 +309,7 @@ Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose
 
 Open a member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
 
-The other members can learn about a new machine at different times. If one of them has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
+The other members can learn about a new machine at different times. When the list changes, a host tells connected callers to fetch the updated list. This lets a controller learn about new members even though the host cannot dial it. If a member has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
 
 On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. A controller must initiate pairing, so make a code on the other machine. Making a code here offers `worker` and `both`.
 

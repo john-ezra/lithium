@@ -31,7 +31,13 @@ pub(crate) struct Channel {
     /// For a link this daemon made: ends it, whoever carries it, as the machine it is to is switched off.
     cut: Option<oneshot::Receiver<()>>,
     standing: StandingLink,
-    reports: bool,
+    format: LinkFormat,
+}
+
+enum LinkFormat {
+    Original,
+    Calling(PublicKey),
+    Answering { revision: u64 },
 }
 
 /// Each authenticated link owns its observations for exactly as long as it is carried.
@@ -229,10 +235,10 @@ impl Machines {
                 dialed = attempt().await;
             }
             match dialed {
-                Ok((stream, transport, reports)) => {
+                Ok((stream, transport, format)) => {
                     self.dialed.through(name, || format!("linked to {name} again"));
                     let standing = StandingLink::begin(self.clone(), key);
-                    return Ok(Channel { stream, transport, cut: Some(cut), standing, reports });
+                    return Ok(Channel { stream, transport, cut: Some(cut), standing, format });
                 }
                 Err(Fault::NotAllowed) => {
                     // The next address is the same machine.
@@ -254,11 +260,14 @@ impl Machines {
         first: u8,
         stream: TcpStream,
     ) -> io::Result<Option<(Channel, PublicKey)>> {
+        // The caller asks for the roster as soon as we answer. Watch for changes from before that request.
+        let revision = self.exchanges.present();
         let accepted = self.accept(first, stream, |roster, caller| roster.is_member(caller)).await?;
         Ok(accepted.map(|(stream, transport, caller)| {
             let standing = StandingLink::begin(self.clone(), caller);
-            let reports = first == LINK_WITH_REPORTS;
-            (Channel { stream, transport, cut: None, standing, reports }, caller)
+            let format =
+                if first == LINK_WITH_REPORTS { LinkFormat::Answering { revision } } else { LinkFormat::Original };
+            (Channel { stream, transport, cut: None, standing, format }, caller)
         }))
     }
 
@@ -350,11 +359,11 @@ async fn dial_link(
     address: SocketAddr,
     own: &PrivateKey,
     key: &PublicKey,
-) -> Result<(TcpStream, snow::TransportState, bool), Fault> {
+) -> Result<(TcpStream, snow::TransportState, LinkFormat), Fault> {
     match dial(LINK_WITH_REPORTS, address, own, key).await {
-        Ok((stream, transport)) => Ok((stream, transport, true)),
+        Ok((stream, transport)) => Ok((stream, transport, LinkFormat::Calling(*key))),
         Err(Fault::NotAllowed) => {
-            dial(LINK, address, own, key).await.map(|(stream, transport)| (stream, transport, false))
+            dial(LINK, address, own, key).await.map(|(stream, transport)| (stream, transport, LinkFormat::Original))
         }
         Err(other) => Err(other),
     }
@@ -389,7 +398,12 @@ pub(crate) async fn carry(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let Channel { stream, transport, cut, standing, reports } = channel;
+    let Channel { stream, transport, cut, standing, format } = channel;
+    let reports = !matches!(format, LinkFormat::Original);
+    let mut announced = match format {
+        LinkFormat::Answering { revision } => Some(revision),
+        _ => None,
+    };
     // Each way takes it only to seal or open a message, never across a wait.
     let transport = Mutex::new(transport);
     let (mut from, mut to) = stream.into_split();
@@ -413,12 +427,18 @@ pub(crate) async fn carry(
                 }
                 _ = changes.changed(), if reports => {
                     let Some(snapshot) = standing.snapshot() else { continue };
-                    if sent.as_ref() == Some(&snapshot) {
+                    // A controller cannot be dialed back. Let the caller fetch changes through the
+                    // authenticated roster exchange, even when the set of live links stays the same.
+                    let current = standing.machines.exchanges.present();
+                    let refresh = announced.is_some_and(|revision| revision != current);
+                    if refresh {
+                        announced = Some(current);
+                    } else if sent.as_ref() == Some(&snapshot) {
                         continue;
                     }
                     let message = snapshot.message();
                     sent = Some(snapshot);
-                    plain[0] = 1;
+                    plain[0] = if refresh { 2 } else { 1 };
                     plain[1..=message.len()].copy_from_slice(&message);
                     message.len() + 1
                 }
@@ -443,8 +463,13 @@ pub(crate) async fn carry(
             let data = match (reports, plain.as_slice()) {
                 (_, []) => continue,
                 (false, data) | (true, [0, data @ ..]) => data,
-                (true, [1, report @ ..]) => {
+                (true, [kind @ (1 | 2), report @ ..]) => {
                     standing.heard(report)?;
+                    if *kind == 2
+                        && let LinkFormat::Calling(peer) = format
+                    {
+                        standing.machines.exchange_with(&peer, true);
+                    }
                     continue;
                 }
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown link message")),

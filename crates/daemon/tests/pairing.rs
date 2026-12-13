@@ -218,20 +218,24 @@ async fn a_controller_is_online_through_another_member_until_its_last_link_ends(
     let desk = Daemon::start(&desk_path, "127.0.0.1:0");
     let laptop = Daemon::start(&laptop_path, "");
     let viewer = Daemon::start(&viewer_path, "");
-    laptop.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
-    for (caller, name, alias) in [(&laptop, "Laptop", "Server"), (&viewer, "Viewer", "Desk")] {
+    let pair = |caller: &Daemon, name: &str, alias: &str| {
         let (code, address) = code_for(&desk, name);
         assert_eq!(caller.ask(&MachinesRequest::Pair { name: alias.to_owned(), address, code }), MachinesAnswer::Done);
-    }
+    };
+    pair(&viewer, "Viewer", "Desk");
+    let observer = Client::join_on(&viewer_path.0, "Desk").await;
+    pair(&laptop, "Laptop", "Server");
+    until("the viewer learns of the new member", || viewer.listed().iter().any(|m| m.name == "Laptop"));
+    laptop.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
     let first = Client::join_on(&laptop_path.0, "Server").await;
     let second = Client::join_on(&laptop_path.0, "Server").await;
-    let observer = Client::join_on(&viewer_path.0, "Desk").await;
-    until("the viewer sees the laptop through the desk", || {
-        viewer.listed().iter().any(|m| m.name == "Laptop" && m.other_links == Some(vec!["Desk".to_owned()]))
+    until("the viewer sees the new controller through the desk", || {
+        viewer.listed().iter().any(|m| {
+            m.name == "Laptop" && m.kind == MachineKind::Controller && m.other_links == Some(vec!["Desk".to_owned()])
+        })
     });
     drop(first);
     let seen = viewer.member("Laptop");
-    assert_eq!(seen.kind, MachineKind::Controller);
     assert_eq!(seen.availability(), Availability::Online);
     assert!(!seen.connected && seen.last_connected.is_none());
     drop(second);
