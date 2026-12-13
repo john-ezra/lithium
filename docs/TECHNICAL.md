@@ -15,7 +15,7 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the archive that [Building](#building) describes, for Linux on x86-64 and for macOS on Apple silicon.
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the [archives](#building) for Linux (x86-64 and ARM64) and macOS (Apple silicon).
 
 Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
 
@@ -456,14 +456,15 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 ### Releasing
 
-A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with the two archives `bin/package` builds and the `.sha256` file of each. One is made on a Linux machine and one on a Mac, since each is built on the system it is for.
+A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with three archives and their `.sha256` files. Each system builds its own archive with `bin/package`.
 
 Versions are numbered `0.<minor>.<patch>`. The minor number rises when the protocol's version does, which is when an interface and a daemon of the two versions cannot speak to each other. The patch number rises otherwise.
 
 1. Raise `version` in `Cargo.toml` in a pull request of its own, and merge it.
-2. On Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz target/dist/lithium-<version>-linux-x64.tar.gz.sha256`, which makes the tag.
+2. On x86-64 Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz target/dist/lithium-<version>-linux-x64.tar.gz.sha256`, which makes the tag.
 3. On the Mac, in a checkout at the tag, with the Developer ID certificate in the login keychain and a notarytool keychain profile for its team: `LITHIUM_MAC_SIGN_IDENTITY="Developer ID Application: <name> (<team>)" LITHIUM_MAC_NOTARY_PROFILE=<profile> bin/package`, then `gh release upload v<version> target/dist/lithium-<version>-macos-arm64.tar.gz target/dist/lithium-<version>-macos-arm64.tar.gz.sha256`.
+4. Check that the [Linux ARM64 release workflow](../.github/workflows/linux-arm64.yml) passed and the release has all six files. Publishing the release in step 2 starts the workflow. It builds the tag on a native ARM64 Linux runner, checks the archive, runs both programs and uploads the archive and checksum.
 
-The install script and mise both take the newest release, so between the second step and the third a Mac finds no archive for itself in it.
+The install script and mise both take the newest release. On ARM64, wait for the files for your system to appear before installing or upgrading.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges, not at the next release.
