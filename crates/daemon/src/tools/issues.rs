@@ -16,7 +16,7 @@ const TITLE_LIMIT: usize = 1_024;
 const BODY_LIMIT: usize = 65_536;
 const QUERY_LIMIT: usize = 200;
 const LABELS_LIMIT: usize = 50;
-const ASSIGNEES_LIMIT: usize = 25;
+const ASSIGNEES_LIMIT: usize = 1;
 const LIST_LIMIT: u64 = 50;
 const LONGEST_LIST: u64 = 100;
 
@@ -63,7 +63,7 @@ pub(super) const LIST: Tool = Tool {
 pub(super) const READ: Tool = Tool {
     name: "read_issue",
     title: "Read issue",
-    description: "Read an issue: body, state, labels, assignees, recent comments and linked pull requests. Pass its \
+    description: "Read an issue: body, priority, project, state, labels, assignees, recent comments and linked pull requests. Pass its \
                   url, or its key.",
     input: || object(target_properties(), &[]),
     access: Access::Reads,
@@ -71,25 +71,78 @@ pub(super) const READ: Tool = Tool {
     call: read,
 };
 
+const PRIORITIES: [&str; 5] = ["none", "urgent", "high", "medium", "low"];
+
+fn issue_fields() -> Map<String, Value> {
+    json!({
+        "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
+        "body":{"type":"string","maxLength":BODY_LIMIT,"description":"Full Markdown description. An empty string clears it."},
+        "labels":{"type":"array","items":{"type":"string","minLength":1},"maxItems":LABELS_LIMIT,"description":"Replacement list. An empty array clears labels."},
+        "assignees":{"type":"array","items":{"type":"string","minLength":1},"maxItems":ASSIGNEES_LIMIT,"description":"One team member or an empty array to unassign."},
+        "priority":{"type":"string","enum":PRIORITIES},
+        "linearProjectId":{"type":"string","minLength":1,"description":"Linear project UUID from list_linear_projects, distinct from the local projectId."},
+    }).as_object().unwrap().clone()
+}
+
+fn scoped() -> Map<String, Value> {
+    json!({
+        "projectId":{"type":"integer","minimum":0,"description":"Local Lithium project. Defaults to this thread's project."},
+        "scope":{"type":"string","minLength":1,"description":"Bound team key. Defaults to the project's first team."},
+    }).as_object().unwrap().clone()
+}
+
+pub(super) const PROJECTS: Tool = Tool {
+    name: "list_linear_projects",
+    title: "List Linear projects",
+    description: "List projects for a bound team. Pass nextCursor as cursor for another page.",
+    input: || {
+        let mut properties = scoped();
+        properties.insert("cursor".to_owned(), json!({"type":"string","minLength":1}));
+        object(properties, &[])
+    },
+    access: Access::Reads,
+    open_world: true,
+    call: |caller, arguments| {
+        calling(caller, arguments, |linear, context, args| {
+            let scope = trimmed(args, "scope", usize::MAX)?;
+            let (_, team) = context.scope(scope.as_deref(), None)?;
+            let api = linear.api(&context.connected()?.key);
+            let cursor = trimmed(args, "cursor", usize::MAX)?;
+            crate::linear::projects::list(&api, &team, None, cursor.as_deref()).map_err(|r| refused("listProjects", r))
+        })
+    },
+};
+
 pub(super) const CREATE: Tool = Tool {
     name: "create_issue",
     title: "Create issue",
     description: "File an issue in a project's tracker.",
     input: || {
-        let properties = json!({
-            "projectId": {"type": "integer", "minimum": 0, "description": "Defaults to this thread's project."},
-            "scope": {"type": "string", "minLength": 1,
-                "description": "A bound team or repository, such as OPS. Defaults to the project's first."},
-            "title": {"type": "string", "minLength": 1, "maxLength": TITLE_LIMIT},
-            "body": {"type": "string", "maxLength": BODY_LIMIT},
-            "labels": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": LABELS_LIMIT},
-            "assignees": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": ASSIGNEES_LIMIT},
-        });
-        object(properties.as_object().cloned().unwrap_or_default(), &["title"])
+        let mut properties = scoped();
+        properties.extend(issue_fields());
+        object(properties, &["title"])
     },
     access: Access::Acts,
     open_world: true,
     call: create,
+};
+
+pub(super) const UPDATE: Tool = Tool {
+    name: "update_issue",
+    title: "Edit issue",
+    description: "Edit an issue by key or URL. Only supplied fields are sent. Read it first when replacing text or labels.",
+    input: || {
+        let mut properties = target_properties();
+        properties.extend(issue_fields());
+        properties.insert(
+            "clearProject".to_owned(),
+            json!({"type":"boolean","description":"Remove the Linear project assignment and its milestone."}),
+        );
+        object(properties, &[])
+    },
+    access: Access::Acts,
+    open_world: true,
+    call: update,
 };
 
 pub(super) const COMMENT: Tool = Tool {
@@ -458,17 +511,64 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     })
 }
 
+fn priority(arguments: &Map<String, Value>) -> Result<Option<u8>, Failure> {
+    trimmed(arguments, "priority", 16)?
+        .map(|value| {
+            PRIORITIES
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&value))
+                .map(|n| n as u8)
+                .ok_or_else(|| invalid("Use none, urgent, high, medium or low for priority."))
+        })
+        .transpose()
+}
+
+fn fields(args: &Map<String, Value>) -> Result<issues::Fields, Failure> {
+    let list = |name: &str, limit| match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        _ => names(args, name, limit).map(Some),
+    };
+    let id = trimmed(args, "linearProjectId", 128)?;
+    let project = match args.get("clearProject") {
+        None | Some(Value::Bool(false)) => id.map(issues::ProjectChange::Assign),
+        Some(Value::Bool(true)) if id.is_none() => Some(issues::ProjectChange::Clear),
+        _ => return Err(invalid("Use clearProject: true alone to remove a project assignment.")),
+    };
+    Ok(issues::Fields {
+        title: trimmed(args, "title", TITLE_LIMIT)?,
+        body: body(args, "body", BODY_LIMIT)?,
+        labels: list("labels", LABELS_LIMIT)?,
+        assignees: list("assignees", ASSIGNEES_LIMIT)?,
+        priority: priority(args)?,
+        project,
+    })
+}
+
+fn update(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
+    calling(caller, arguments, |linear, context, arguments| {
+        let fields = fields(arguments)?;
+        let target = resolve(linear, context, arguments)?;
+        if !target.writable {
+            return Err(read_only("update"));
+        }
+        let api = linear.api(&context.connected()?.key);
+        issues::update(&api, &target.team, &target.key, fields).map_err(|r| refused("update", r))?;
+        Ok(target.identity())
+    })
+}
+
 fn create(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     calling(caller, arguments, |linear, context, arguments| {
-        let title = trimmed(arguments, "title", TITLE_LIMIT)?.ok_or_else(|| invalid("`title` must say something."))?;
-        let body = body(arguments, "body", BODY_LIMIT)?.unwrap_or_default();
-        let labels = names(arguments, "labels", LABELS_LIMIT)?;
-        let assignees = names(arguments, "assignees", ASSIGNEES_LIMIT)?;
+        let mut fields = fields(arguments)?;
+        if fields.title.is_none() {
+            return Err(invalid("A title is required."));
+        }
+        fields.body.get_or_insert_default();
+        fields.labels.get_or_insert_default();
         let scope = trimmed(arguments, "scope", usize::MAX)?;
         let (project, team) = context.scope(scope.as_deref(), None)?;
         let api = linear.api(&context.connected()?.key);
-        let (key, url) = issues::create(&api, &team, &title, &body, &labels, &assignees)
-            .map_err(|refusal| refused("create", refusal))?;
+        let (key, url) = issues::create(&api, &team, fields).map_err(|refusal| refused("create", refusal))?;
         Ok(json!({
             "projectId": project.0,
             "tracker": TRACKER,
