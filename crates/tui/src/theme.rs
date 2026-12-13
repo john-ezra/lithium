@@ -7,7 +7,7 @@ use opentui::prelude::*;
 use opentui::syntax::SyntaxTheme;
 use opentui::term::TerminalPalette;
 use opentui::widget::DiffColors;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -108,6 +108,14 @@ thread_local! {
     /// Views live on the interface's one thread, as the theme in force does.
     static SYNTAX: RefCell<Arc<SyntaxTheme>> =
         RefCell::new(Arc::new(on(&TerminalPalette::default(), None, None).syntax));
+    static CURSOR: Cell<CursorStyle> = const { Cell::new(CursorStyle::Default) };
+}
+
+/// Output can restart the terminal's blink timer. OpenTUI ignores the blink flag for Default, so a steady
+/// cursor during replies and spinner updates needs an explicit shape.
+pub fn steady_cursor(steady: bool) -> bool {
+    let style = if steady { CursorStyle::Block } else { CursorStyle::Default };
+    CURSOR.replace(style) != style
 }
 
 /// How code is colored by its language, from the same palette as [`App::theme`].
@@ -381,8 +389,7 @@ macro_rules! editing {
                 self.colors(theme.foreground, theme.input_bg)
                     .focused_colors(theme.foreground, theme.input_focused_bg)
                     .placeholder_color(theme.muted)
-                    // OpenTUI ignores the blink flag for Default, leaving both shape and blink to the terminal.
-                    .cursor_style(CursorStyle::Default, false)
+                    .cursor_style(CURSOR.get(), false)
                     .cursor_color(theme.cursor);
                 self
             }

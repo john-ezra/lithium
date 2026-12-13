@@ -4530,6 +4530,13 @@ impl Screen {
             (id, thread.title.as_str(), WatchedThread { state: thread.state, asks, unseen: thread.unseen })
         });
         self.notifications.watch(app, self.focused, rows);
+        let working = listed.threads.iter().any(|(id, thread)| {
+            listed.listed.contains(&id.machine) && matches!(thread.state, ThreadState::Working | ThreadState::Waiting)
+        });
+        if theme::steady_cursor(working) {
+            self.marks.all(app);
+            return;
+        }
         self.marks.list(app);
         if self.stack().dialog() == Some(DialogKind::Search) {
             self.marks.over(app);
