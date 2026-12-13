@@ -78,13 +78,34 @@ fn answers(thread: &Thread) -> HashSet<ItemId> {
     answers
 }
 
+/// A live group already labels a thought or a running tool. In Zen even the streaming reply is hidden.
+pub fn thinking(thread: &Thread, left_out: &HashSet<ItemId>) -> bool {
+    let Some(opener) = thread.running_turn else { return false };
+    let turn = thread.items.iter().rev().take_while(|item| item.id != opener);
+    let mut visible = turn.filter(|item| !left_out.contains(&item.id) && shows(item));
+    if visible.clone().next().is_some_and(|last| last.kind == ItemKind::Thinking) {
+        return false;
+    }
+    !visible.any(|item| {
+        item.state == ItemState::Open
+            && matches!(
+                item.kind,
+                ItemKind::AssistantText
+                    | ItemKind::Thinking
+                    | ItemKind::ToolCall
+                    | ItemKind::Setup
+                    | ItemKind::Compaction
+            )
+    })
+}
+
 /// One line of what the agent last thought or said in the running turn, which Zen shows while the turn's answer is
 /// still to come, as T3 Code's `liveAnswerPreview`.
 pub fn live_answer(thread: &Thread) -> Option<String> {
     let opener = thread.running_turn?;
     let turn = thread.items.iter().rev().take_while(|item| item.id != opener);
     let said = turn.filter(|item| matches!(item.kind, ItemKind::AssistantText | ItemKind::Thinking));
-    said.map(|item| first_sentence(&item.text)).find(|line| !line.is_empty())
+    said.map(preview).find(|line| !line.is_empty())
 }
 
 /// Each delegating call, mapped to the item its task's card shows after: the last item before it that is no such call,
@@ -423,8 +444,14 @@ pub fn opening(thought: &str) -> String {
     plain(&shown_of(thought).lines().map(unmarked_line).collect::<Vec<_>>().join(" "))
 }
 
-pub fn first_sentence(thought: &str) -> String {
-    let opening = shown_of(thought);
+pub fn preview(item: &Item) -> String {
+    // Codex streams several summaries into one item, separated by blank lines.
+    let text = if item.kind == ItemKind::Thinking {
+        item.text.trim_end().rsplit("\n\n").next().unwrap_or_default()
+    } else {
+        &item.text
+    };
+    let opening = shown_of(text);
     let first = opening.lines().next().unwrap_or_default().trim();
     if let Some(heading) = first.strip_prefix("**").and_then(|rest| rest.strip_suffix("**"))
         && !heading.is_empty()

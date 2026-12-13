@@ -74,6 +74,33 @@ pub(super) fn add(options: &mut Value, arguments: &[String]) {
     }
 }
 
+/// The SDK sets --thinking-display itself unless the launch arguments choose the thinking mode.
+pub(super) fn summaries(options: &mut Value) {
+    let extra = &options["extraArgs"];
+    if extra.get("thinking-display").is_some() || extra["thinking"] == "disabled" {
+        return;
+    }
+    let settings = extra.get("settings");
+    let inline = settings.and_then(Value::as_str).and_then(object);
+    if inline.is_some_and(|settings| {
+        ["alwaysThinkingEnabled", "showThinkingSummaries"]
+            .iter()
+            .any(|key| settings.get(*key) == Some(&Value::Bool(false)))
+    }) {
+        return;
+    }
+    // Never put a second --settings over the user's, or expand a settings file onto the command line.
+    let default_settings = settings.is_none();
+    if extra.get("thinking").is_some() {
+        options["extraArgs"]["thinking-display"] = json!("summarized");
+    } else {
+        options["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+    }
+    if default_settings {
+        options["settings"]["showThinkingSummaries"] = json!(true);
+    }
+}
+
 pub(crate) fn settings(arguments: &[String], folder: &Path) -> Result<Option<Map<String, Value>>, String> {
     let Some(value) = flags(arguments).remove("settings") else { return Ok(None) };
     let value = value.as_str().unwrap_or_default().trim();

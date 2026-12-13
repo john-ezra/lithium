@@ -377,7 +377,12 @@ impl Server {
         self.next - 1
     }
 
-    async fn start(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<(RequestId, OwedAnswer), TurnFailed> {
+    async fn start(
+        &mut self,
+        turn: &mut Turn,
+        begin: TurnInput<'_>,
+        summary: String,
+    ) -> Result<(RequestId, OwedAnswer), TurnFailed> {
         let input = match begin {
             TurnInput::Message(text) => input(text, turn.attachments()).await?,
             TurnInput::Resume => Vec::new(),
@@ -404,6 +409,7 @@ impl Server {
         let guidance = Guidance { harness: "Codex", model: runs_on, effort: effort.as_deref(), tools };
         let additional_context = additional_context(&guidance);
         let params = TurnStartParams {
+            summary,
             thread_id: self.conversation.clone(),
             input,
             model,
@@ -429,7 +435,38 @@ impl Server {
 
     async fn call<T: DeserializeOwned>(&mut self, request: ClientRequest) -> Result<T, CallFailure> {
         let id = self.next_id();
-        call(&mut self.adapter, id, request, STARTING).await
+        let mut pending = Vec::new();
+        let result =
+            call_hearing(&mut self.adapter, id, request, STARTING, |kind, message| pending.push((kind, message))).await;
+        for (kind, message) in pending {
+            self.between(kind, &message);
+        }
+        result
+    }
+
+    // Commands and subagents can finish between turns, even while Codex is answering config/read.
+    fn between(&mut self, kind: NotificationMethod, message: &Unread) {
+        if message.about.conversation.as_ref().is_some_and(|of| *of != self.conversation) {
+            match kind.read(message) {
+                Ok(notification) => drop(self.hear_of_subagent(&message.about, notification)),
+                Err(_) => eprintln!("lithiumd: skipped what Codex said of a subagent between turns"),
+            }
+            return;
+        }
+        match kind {
+            NotificationMethod::TurnStarted => eprintln!("lithiumd: passed over a turn Codex started by itself"),
+            NotificationMethod::ItemStarted | NotificationMethod::ItemCompleted => {
+                if let Ok(notification) = kind.read(message) {
+                    self.hear_own(&message.about, &notification);
+                }
+            }
+            NotificationMethod::GoalUpdated | NotificationMethod::GoalCleared => match kind.read(message) {
+                Ok(Notification::GoalUpdated(updated)) => self.goal = Some(updated.goal),
+                Ok(_) => self.goal = None,
+                Err(_) => eprintln!("lithiumd: skipped what Codex said of a goal between turns"),
+            },
+            _ => {}
+        }
     }
 
     fn set_goal(&mut self, objective: Option<String>, status: GoalStatus) -> RequestId {
@@ -519,6 +556,16 @@ async fn call<T: DeserializeOwned>(
     request: ClientRequest,
     doing: &str,
 ) -> Result<T, CallFailure> {
+    call_hearing(adapter, id, request, doing, |_, _| {}).await
+}
+
+async fn call_hearing<T: DeserializeOwned>(
+    adapter: &mut Adapter,
+    id: i64,
+    request: ClientRequest,
+    doing: &str,
+    mut hear: impl FnMut(NotificationMethod, Unread),
+) -> Result<T, CallFailure> {
     let owed = adapter.ask(&protocol::request(id, request));
     loop {
         let line = match adapter.awaiting(Some(&owed)).await {
@@ -541,6 +588,7 @@ async fn call<T: DeserializeOwned>(
                     Err(error) => Err(CallFailure::Refused(error)),
                 };
             }
+            Ok(Incoming::Notification { kind, message }) => hear(kind, message),
             Ok(Incoming::Request { id, kind, .. }) => turn_away(adapter, &id, Some(kind)),
             Ok(Incoming::Unanswered { id }) => turn_away(adapter, &id, None),
             Ok(_) => {}
@@ -694,13 +742,39 @@ impl CodexAgent {
     /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
     /// Writing the message counts toward the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<Option<Delivered>, TurnFailed> {
-        if let Some(mut server) = self.server.take()
-            && server.adapter.written().await.is_some()
+        let mut kept = self.server.take();
+        if let Some(server) = &mut kept
+            && server.adapter.written().await.is_none()
         {
-            let (started, owed) = match server.start(turn, begin).await {
+            kept = None;
+        }
+        loop {
+            let (mut server, reused) = match kept.take() {
+                Some(server) => (server, true),
+                _ => match self.connect(turn).await? {
+                    Some(server) => (server, false),
+                    None => return Ok(None),
+                },
+            };
+            // Some models default to no summaries. An explicit choice in the project's config wins on every turn.
+            let mut summary = None;
+            if !matches!(begin, TurnInput::Compact) {
+                let cwd = self.folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
+                let read = ClientRequest::ConfigRead(protocol::ConfigReadParams { cwd, include_layers: false });
+                match until_interrupted(turn, server.call::<protocol::ConfigReadResponse>(read)).await {
+                    None => return Ok(None),
+                    Some(Ok(answer)) => summary = answer.config.model_reasoning_summary,
+                    Some(Err(CallFailure::Stopped(_))) if reused => continue,
+                    Some(Err(CallFailure::Stopped(why))) => return Err(unsent(why)),
+                    Some(Err(CallFailure::Refused(_) | CallFailure::Unreadable)) => {}
+                }
+            }
+            let (started, owed) = match server.start(turn, begin, summary.unwrap_or_else(|| "auto".to_owned())).await {
                 Ok(started) => started,
                 Err(failed) => {
-                    self.server = Some(server);
+                    if reused {
+                        self.server = Some(server);
+                    }
                     return Err(failed);
                 }
             };
@@ -710,19 +784,10 @@ impl CodexAgent {
             match given {
                 Ok(()) => return Ok(Some(Delivered { server, started, owed })),
                 Err(DeliveryFailure::Late) => return Err(late()),
-                Err(DeliveryFailure::Ended) => {}
-            }
-        }
-        let Some(mut server) = self.connect(turn).await? else { return Ok(None) };
-        let (started, owed) = server.start(turn, begin).await?;
-        let Some(given) = until_interrupted(turn, server.adapter.give(&owed)).await else {
-            return Ok(None);
-        };
-        match given {
-            Ok(()) => Ok(Some(Delivered { server, started, owed })),
-            Err(DeliveryFailure::Late) => Err(late()),
-            Err(DeliveryFailure::Ended) => {
-                Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
+                Err(DeliveryFailure::Ended) if reused => continue,
+                Err(DeliveryFailure::Ended) => {
+                    return Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await));
+                }
             }
         }
     }
@@ -1489,34 +1554,7 @@ impl Agent for CodexAgent {
                         eprintln!("lithiumd: turned away a request Codex made while no turn ran");
                         turn_away(&mut server.adapter, &id, None);
                     }
-                    // Codex's subagents go on between the thread's turns.
-                    Ok(Incoming::Notification { kind, message })
-                        if message.about.conversation.as_ref().is_some_and(|of| *of != server.conversation) =>
-                    {
-                        match kind.read(&message) {
-                            Ok(notification) => drop(server.hear_of_subagent(&message.about, notification)),
-                            Err(_) => eprintln!("lithiumd: skipped what Codex said of a subagent between turns"),
-                        }
-                    }
-                    Ok(Incoming::Notification { kind: NotificationMethod::TurnStarted, .. }) => {
-                        eprintln!("lithiumd: passed over a turn Codex started by itself");
-                    }
-                    Ok(Incoming::Notification {
-                        kind: kind @ (NotificationMethod::ItemStarted | NotificationMethod::ItemCompleted),
-                        message,
-                    }) => {
-                        if let Ok(notification) = kind.read(&message) {
-                            server.hear_own(&message.about, &notification);
-                        }
-                    }
-                    Ok(Incoming::Notification {
-                        kind: kind @ (NotificationMethod::GoalUpdated | NotificationMethod::GoalCleared),
-                        message,
-                    }) => match kind.read(&message) {
-                        Ok(Notification::GoalUpdated(updated)) => server.goal = Some(updated.goal),
-                        Ok(_) => server.goal = None,
-                        Err(_) => eprintln!("lithiumd: skipped what Codex said of a goal between turns"),
-                    },
+                    Ok(Incoming::Notification { kind, message }) => server.between(kind, &message),
                     Ok(_) => {}
                     Err(error) => eprintln!("lithiumd: skipped a line from Codex between turns, which is {error}"),
                 }
@@ -1558,14 +1596,15 @@ mod tests {
         assert_eq!(json!(input), json!(wanted));
     }
 
-    /// The first `n` answers of a signed-in Codex starting "conversation", each a write of its own; the fourth names
+    /// The first `n` answers of a signed-in Codex starting "conversation", each a write of its own; the fifth names
     /// the turn "turn".
     fn answers(n: usize) -> Vec<Vec<u8>> {
         let written = [
             r#"{"id":0,"result":{"userAgent":"lithium/0.999.0 (stand-in)"}}"#,
             r#"{"id":1,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}"#,
             r#"{"id":2,"result":{"thread":{"id":"conversation"}}}"#,
-            r#"{"id":3,"result":{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}}"#,
+            r#"{"id":3,"result":{"config":{}}}"#,
+            r#"{"id":4,"result":{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}}"#,
         ];
         written[..n].iter().map(|answer| format!("{answer}\n").into_bytes()).collect()
     }
@@ -1604,7 +1643,7 @@ mod tests {
         let unacknowledged = "Codex had not said whether it took this message 60 seconds after it was sent, so \
                               Lithium stopped it. This message may or may not have reached Codex; if you still want it \
                               answered, send it again.";
-        for (answered, why) in [(1, unstarted), (3, unacknowledged)] {
+        for (answered, why) in [(1, unstarted), (4, unacknowledged)] {
             let (sent, let_go) = (Arc::default(), Arc::default());
             let agent = codex(vec![Script { writes: answers(answered), closing: false }], &sent, &let_go);
 
@@ -1620,7 +1659,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silence_once_codex_has_named_the_turn_does_not_end_it() {
         let (sent, let_go) = (Arc::default(), Arc::default());
-        let agent = codex(vec![Script { writes: answers(4), closing: false }], &sent, &let_go);
+        let agent = codex(vec![Script { writes: answers(5), closing: false }], &sent, &let_go);
 
         let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 10).await;
 
@@ -1630,8 +1669,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_message_behind_a_turn_whose_answer_did_not_come_goes_once_to_a_new_app_server_in_the_conversation() {
-        let first = [answers(3), vec![[naming(3, "turn"), completed("turn")].concat()]].concat();
-        let resumed = [answers(3), vec![[naming(3, "third"), completed("third")].concat()]].concat();
+        let first = [
+            answers(4),
+            vec![[naming(4, "turn"), completed("turn")].concat(), line(&json!({"id":5,"result":{"config":{}}}))],
+        ]
+        .concat();
+        let resumed = [answers(4), vec![[naming(4, "third"), completed("third")].concat()]].concat();
         let scripts = vec![Script { writes: first, closing: false }, Script { writes: resumed, closing: false }];
         let (sent, let_go) = (Arc::default(), Arc::default());
         let agent = codex(scripts, &sent, &let_go);
@@ -1650,10 +1693,10 @@ mod tests {
         let first: Vec<_> = requests(0).collect();
         let second: Vec<_> = requests(1).collect();
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert_eq!(first[4..], ["turn/start", "turn/start"].map(str::to_owned));
-        assert_eq!(second[3..], ["thread/resume", "turn/start"].map(str::to_owned));
+        assert_eq!(first[4..], ["config/read", "turn/start", "config/read", "turn/start"].map(str::to_owned));
+        assert_eq!(second[3..], ["thread/resume", "config/read", "turn/start"].map(str::to_owned));
         let resume: Value = lines(1).nth(3).unwrap();
-        let third: Value = lines(1).nth(4).unwrap();
+        let third: Value = lines(1).nth(5).unwrap();
         assert_eq!(
             (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
             (&json!("conversation"), &json!("Third"))
@@ -1708,14 +1751,15 @@ mod tests {
             vec![
                 line(&json!({"id": 3, "result": {"goal": null}})),
                 line(&json!({"id": 4, "result": {"goal": goal("paused")}})),
-                naming(5, "turn"),
+                line(&json!({"id":5,"result":{"config":{}}})),
+                naming(6, "turn"),
                 [
-                    line(&json!({"id": 6, "result": {"goal": goal("active")}})),
+                    line(&json!({"id": 7, "result": {"goal": goal("active")}})),
                     worked("turn", "First"),
                     worked("next", "Next"),
                 ]
                 .concat(),
-                line(&json!({"id": 7, "result": {"goal": goal("paused")}})),
+                line(&json!({"id": 8, "result": {"goal": goal("paused")}})),
             ],
         ]
         .concat();
@@ -1728,14 +1772,15 @@ mod tests {
         let expected = [(UserMessage, "/goal Ship it"), (AssistantText, "First"), (AssistantText, "Next")];
         assert_eq!(items, expected.map(|(kind, text)| (kind, text.to_owned())));
         assert!(took >= GOAL_GRACE, "{took:?}");
-        let goal_requests = ["thread/goal/get", "thread/goal/set", "turn/start", "thread/goal/set", "thread/goal/set"];
+        let goal_requests =
+            ["thread/goal/get", "thread/goal/set", "config/read", "turn/start", "thread/goal/set", "thread/goal/set"];
         assert_eq!(methods(&sent)[0][4..], goal_requests.map(str::to_owned));
         let lines: Vec<Value> =
             sent.lock().unwrap()[0].iter().map(|line| serde_json::from_str(line).unwrap()).collect();
-        let statuses: Vec<_> = [5, 7, 8].map(|at| lines[at]["params"]["status"].clone()).into();
+        let statuses: Vec<_> = [5, 8, 9].map(|at| lines[at]["params"]["status"].clone()).into();
         assert_eq!(statuses, [json!("paused"), json!("active"), json!("paused")]);
         let started = "This thread's goal is already set. Do not call create_goal. Start working on it now: Ship it";
-        assert_eq!(lines[6]["params"]["input"][0]["text"], json!(started));
+        assert_eq!(lines[7]["params"]["input"][0]["text"], json!(started));
     }
 
     #[tokio::test]

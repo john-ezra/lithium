@@ -74,6 +74,8 @@ fn options(session: Option<&str>) -> Value {
     let mut options = json!({
         "cwd": temp_folder(),
         "includePartialMessages": true,
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "settings": {"showThinkingSummaries": true},
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
         "settingSources": ["user", "project", "local"],
         "permissionMode": "bypassPermissions",
@@ -2633,7 +2635,7 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its
     assert!(first.iter().any(|line| line["type"] == "apply_flag_settings" && line["settings"] == flags), "{first:#?}");
     let again = given_to("Third").expect("the third message reached no Claude");
     assert_eq!((&again[0]["permissionMode"], &again[0]["model"]), (&json!("default"), &json!("sonnet[1m]")));
-    assert_eq!((&again[0]["effort"], &again[0]["settings"]), (&json!("high"), &json!({"fastMode": true})));
+    assert_eq!((&again[0]["effort"], &again[0]["settings"]["fastMode"]), (&json!("high"), &json!(true)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

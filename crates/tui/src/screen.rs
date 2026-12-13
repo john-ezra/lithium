@@ -2200,10 +2200,10 @@ impl Screen {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
         let conversation = conversation.clone();
         let conversation = conversation.borrow();
+        conversation.tick(app);
         if conversation.thread().tasks.iter().all(|task| task.ended.is_some() || task.started.is_none()) {
             return;
         }
-        conversation.tick(app);
         drop(conversation);
         if self.stack().dialog() == Some(DialogKind::Agents) {
             self.marks.over(app);
@@ -2216,6 +2216,12 @@ impl Screen {
     /// them again only while they show one.
     fn spin(&mut self, app: &App) {
         self.turn = self.turn.wrapping_add(1);
+        if let Some(conversation) = self.page_conversation() {
+            conversation.borrow().spin(self.turn);
+        }
+        for (_, conversation) in self.children_shown() {
+            conversation.borrow().spin(self.turn);
+        }
         if self.threads_show() {
             self.list.spin(self.turn);
         }

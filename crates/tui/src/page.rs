@@ -1143,6 +1143,8 @@ impl Page {
         let Some(new) = self.new_shown(model.unsent()) else { return (Vec::new(), None) };
         let project = facts.project.as_deref().map(|project| one_line(app, project));
         let asks = match project {
+            _ if self.shown.starting() && new.worktree => "Setting up worktree…",
+            _ if self.shown.starting() => "Thinking",
             _ if model.alone() => "What should we work on?",
             _ if new.folder.is_empty() && facts.awaiting_projects => "",
             _ if new.folder.is_empty() => {

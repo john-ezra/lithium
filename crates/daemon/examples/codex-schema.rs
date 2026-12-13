@@ -14,6 +14,7 @@ const UNIONS: &[(&str, &[&str])] = &[
         &[
             "initialize",
             "account/read",
+            "config/read",
             "account/rateLimits/read",
             "model/list",
             "thread/start",
@@ -67,6 +68,7 @@ const UNIONS: &[(&str, &[&str])] = &[
 const ANSWERS: &[&str] = &[
     "InitializeResponse",
     "v2/GetAccountResponse",
+    "v2/ConfigReadResponse",
     "v2/GetAccountRateLimitsResponse",
     "v2/ModelListResponse",
     "v2/SkillsListResponse",

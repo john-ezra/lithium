@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 /// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
-pub const SCHEMA_OF: &str = "codex-cli 0.174.0";
+pub const SCHEMA_OF: &str = "codex-cli 0.177.4";
 
 /// Codex gives it as a number or as text, and an answer gives it back as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -174,6 +174,8 @@ pub enum ClientRequest {
     AccountRead(AccountReadParams),
     #[serde(rename = "account/rateLimits/read")]
     RateLimitsRead(RateLimitsReadParams),
+    #[serde(rename = "config/read")]
+    ConfigRead(ConfigReadParams),
     #[serde(rename = "model/list")]
     ModelList(ModelListParams),
     #[serde(rename = "thread/start")]
@@ -355,6 +357,25 @@ pub struct ThreadForkParams {
     pub config: Config,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReadParams {
+    pub cwd: String,
+    pub include_layers: bool,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct ConfigReadResponse {
+    pub config: SummarySettings,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct SummarySettings {
+    pub model_reasoning_summary: Option<String>,
+}
+
 /// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
 pub type Config = serde_json::Map<String, Value>;
 
@@ -362,6 +383,7 @@ pub type Config = serde_json::Map<String, Value>;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
+    pub summary: String,
     pub thread_id: String,
     pub input: Vec<UserInput>,
     /// None for the one the conversation runs on.
@@ -1803,6 +1825,7 @@ mod tests {
             }),
             ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
             ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true }),
+            ClientRequest::ConfigRead(ConfigReadParams { cwd: "/work".to_owned(), include_layers: false }),
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
             ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: config() }),
@@ -1871,6 +1894,7 @@ mod tests {
             let effort = matches!(mode, ModeKind::Plan).then(|| "high".to_owned());
             let settings = CollaborationSettings { model: "gpt-6.2-sol".to_owned(), reasoning_effort: effort.clone() };
             requests.push(ClientRequest::TurnStart(TurnStartParams {
+                summary: "auto".to_owned(),
                 effort,
                 service_tier: matches!(mode, ModeKind::Plan).then(|| "fast".to_owned()),
                 thread_id: thread(),
@@ -2026,6 +2050,13 @@ mod tests {
         let user_agent = "lithium/0.173.0 (Linux)".to_owned();
         let mut read: Vec<(&str, Value, Reader)> = vec![
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
+            (
+                "v2/ConfigReadResponse",
+                value(ConfigReadResponse {
+                    config: SummarySettings { model_reasoning_summary: Some("none".to_owned()) },
+                }),
+                typed::<ConfigReadResponse>,
+            ),
             (
                 "v2/TurnStartResponse",
                 value(TurnStartResponse { turn: TurnRef { id: turn() } }),

@@ -4,7 +4,7 @@
 
 | What | Where it comes from |
 | --- | --- |
-| The program that printed it | `codex-cli 0.174.0`, built from the release tag `rust-v0.174.0` of `github.com/openai/codex`, tag object `1aa9d8b4d3737552402b954ea6cd8a83e8307605`, commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01` |
+| The program that printed it | `codex-cli 0.177.4`, built from the release tag `rust-v0.177.4` of `github.com/openai/codex`, tag object `14cc20e95e9a22439fdd9a5ae1a52a6b3269263e`, commit `50c90d2e9294930c2a5ee77eb106498f1e2a096e` |
 | `LICENSE` | `LICENSE` at that commit, unchanged |
 | `NOTICE` | `NOTICE` at that commit, unchanged |
 
@@ -20,7 +20,7 @@ It adds one member of its own, `codex`, naming the version that printed the sche
 
 ## What was left out
 
-- Every definition of the bundle's 971 that the messages Lithium speaks do not refer to.
+- Every definition in the bundle that the messages Lithium speaks do not refer to.
 - Every branch of the four unions for a method Lithium does not speak.
 - The other files the generator writes beside the bundle: one schema for each message, and the `v1` and `v2` folders of them.
 

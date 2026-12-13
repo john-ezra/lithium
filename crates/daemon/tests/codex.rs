@@ -70,7 +70,7 @@ fn turn_start(id: i64, conversation: &str, text: &str) -> Value {
     json!({
         "id": id, "method": "turn/start",
         "params": {
-            "threadId": conversation, "input": [{"type": "text", "text": text}],
+            "threadId": conversation, "summary": "auto", "input": [{"type": "text", "text": text}],
             "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}
         }
     })
@@ -89,6 +89,10 @@ fn turn_interrupt(id: i64, conversation: &str, turn: &str) -> Value {
 
 fn decided(id: i64, decision: &str) -> Value {
     json!({"id": id, "result": {"decision": decision}})
+}
+
+fn config_read(id: i64) -> Value {
+    json!({"id": id, "method": "config/read", "params": {"cwd": temp_folder(), "includeLayers": false}})
 }
 
 fn launch(conversation: Option<&str>, lines: impl IntoIterator<Item = Value>) -> Vec<Value> {
@@ -120,7 +124,7 @@ struct TranscriptLine<'a> {
     frame: Option<&'a RawValue>,
 }
 
-const T3_CODE_ONLY: &[&str] = &["config/read", "thread/name/set", "thread/backgroundTerminals/terminate"];
+const SKIPPED_IN_RECORDING: &[&str] = &["config/read", "thread/name/set", "thread/backgroundTerminals/terminate"];
 
 impl Recording {
     fn read(path: &str) -> Self {
@@ -141,7 +145,7 @@ impl Recording {
                         recording.processes.extend(process.take());
                         passed_over.clear();
                     }
-                    if T3_CODE_ONLY.contains(&sent["method"].as_str().unwrap_or("")) {
+                    if SKIPPED_IN_RECORDING.contains(&sent["method"].as_str().unwrap_or("")) {
                         passed_over.insert(sent["id"].clone());
                         continue;
                     }
@@ -220,7 +224,20 @@ async fn play(
     mut output: DuplexStream,
     given: Arc<Mutex<Vec<Vec<Value>>>>,
 ) {
-    let (last, earlier) = exchanges.split_last().expect("a recorded process is sent at least one line");
+    // Recordings predate the per-turn settings lookup or made it elsewhere in the session.
+    let mut script = Vec::new();
+    for next in exchanges {
+        if next.sent["method"] == "turn/start"
+            && !script.last().is_some_and(|last: &Exchange| last.sent["method"] == "config/read")
+        {
+            script.push(exchange(
+                json!({"id":"config","method":"config/read"}),
+                [json!({"id":"config","result":{"config":{}}})],
+            ));
+        }
+        script.push(next);
+    }
+    let (last, earlier) = script.split_last().expect("a recorded process is sent at least one line");
     let mut lines = BufReader::new(input).lines();
     let process = {
         let mut given = given.lock().unwrap();
@@ -314,7 +331,7 @@ async fn codexs_plan_shows_as_it_last_said_it() {
         .map(|text| Todo { text: text.to_owned(), state: TodoState::Done });
     assert_eq!(thread.items[2].todos, done);
     let conversation = "00000000-0000-7000-8000-000000000001";
-    assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6.2-sol")])]);
+    assert_eq!(given, [launch(None, [config_read(3), recorded_turn_start(4, conversation, prompt, "gpt-6.2-sol")])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -351,8 +368,10 @@ async fn recorded_turns_replay_in_one_conversation_of_one_app_server() {
         [launch(
             None,
             [
-                recorded_turn_start(3, conversation, first, "gpt-6-luna"),
-                recorded_turn_start(4, conversation, second, "gpt-6-luna")
+                config_read(3),
+                recorded_turn_start(4, conversation, first, "gpt-6-luna"),
+                config_read(5),
+                recorded_turn_start(6, conversation, second, "gpt-6-luna")
             ]
         )]
     );
@@ -443,8 +462,11 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
     assert_eq!(
         given,
         [
-            launch(None, [recorded_turn_start(3, conversation, &prompts[0], "gpt-6-luna")]),
-            launch(Some(conversation), [recorded_turn_start(3, conversation, &prompts[1], "gpt-6-luna")])
+            launch(None, [config_read(3), recorded_turn_start(4, conversation, &prompts[0], "gpt-6-luna")]),
+            launch(
+                Some(conversation),
+                [config_read(3), recorded_turn_start(4, conversation, &prompts[1], "gpt-6-luna")]
+            )
         ]
     );
 }
@@ -490,7 +512,7 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_codexs_conversation_cut_af
         }
     });
     assert_eq!(given[1][3], forks);
-    assert_eq!(given[1][4]["params"]["threadId"], "019dd6ba-47b7-7092-8688-9cf7fe5f6498");
+    assert_eq!(given[1][5]["params"]["threadId"], "019dd6ba-47b7-7092-8688-9cf7fe5f6498");
 }
 
 #[test]
@@ -521,7 +543,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
     assert_eq!(
         given.lock().unwrap()[1],
-        launch(Some(conversation), [recorded_turn_start(3, conversation, &prompts[1], "gpt-6-luna")])
+        launch(Some(conversation), [config_read(3), recorded_turn_start(4, conversation, &prompts[1], "gpt-6-luna")])
     );
 }
 
@@ -550,7 +572,11 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
         given,
         [launch(
             None,
-            [recorded_turn_start(3, conversation, &prompt, "gpt-6-luna"), turn_interrupt(4, conversation, turn)]
+            [
+                config_read(3),
+                recorded_turn_start(4, conversation, &prompt, "gpt-6-luna"),
+                turn_interrupt(5, conversation, turn)
+            ]
         )]
     );
 }
@@ -587,7 +613,11 @@ async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_wit
         given,
         [launch(
             None,
-            [recorded_turn_start(3, conversation, &prompt, "gpt-6-luna"), turn_interrupt(4, conversation, turn)]
+            [
+                config_read(3),
+                recorded_turn_start(4, conversation, &prompt, "gpt-6-luna"),
+                turn_interrupt(5, conversation, turn)
+            ]
         )]
     );
 }
@@ -623,10 +653,10 @@ async fn a_message_sent_into_the_turn_goes_to_codex_and_one_it_refuses_as_the_tu
     client.settle(&mut thread).await;
 
     let steer = json!({
-        "id": 4, "method": "turn/steer",
+        "id": 5, "method": "turn/steer",
         "params": {"threadId": "conversation", "expectedTurnId": "turn", "input": [{"type": "text", "text": "Second"}]}
     });
-    assert_eq!(played(&given).await[0][4..], [turn_start(3, "conversation", "First"), steer]);
+    assert_eq!(played(&given).await[0][4..], [config_read(3), turn_start(4, "conversation", "First"), steer]);
     let notice = "Codex did not take the message sent into this turn, so it has not read it. Send it again to have it \
                   answered. Codex said: no active turn to steer";
     assert_eq!(
@@ -655,6 +685,22 @@ fn greeted(resumes: bool) -> Vec<Exchange> {
 
 fn exchange(sent: Value, written: impl IntoIterator<Item = Value>) -> Exchange {
     Exchange { sent, written: written.into_iter().map(|line| line.to_string()).collect() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_uses_the_folders_summary_preference_including_an_explicit_opt_out() {
+    let [replied, completed] = reply("turn", "Hi.");
+    let exchanges = vec![
+        exchange(
+            json!({"id": 3, "method": "config/read"}),
+            [json!({"id": 3, "result": {"config": {"model_reasoning_summary": "none"}}})],
+        ),
+        exchange(json!({"id": 4, "method": "turn/start"}), [turn_started(4, "turn"), replied, completed]),
+    ];
+    let (_, given) = answering(exchanges, &["Hello"], None).await;
+    let request = |method| given.iter().find(|line| line["method"] == method).unwrap();
+    assert_eq!(request("config/read")["params"]["cwd"], temp_folder());
+    assert_eq!(request("turn/start")["params"]["summary"], "none");
 }
 
 fn turn_started(id: i64, turn: &str) -> Value {
@@ -760,7 +806,7 @@ async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
     );
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(text, "command: /bin/bash -lc 'rm draft.txt'\ncwd: /work\nreason: Removing a file needs your approval.");
-    assert_eq!(given, [turn_start(3, "conversation", "Tidy up"), decided(0, "decline")]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Tidy up"), decided(0, "decline")]);
 }
 
 /// Codex reports a background command's end whenever it ends, in a later turn or between turns.
@@ -785,10 +831,16 @@ async fn commands_codex_leaves_running_show_until_codex_says_they_ended() {
             ],
         ),
         exchange(
+            json!({"id": "settings", "method": "config/read"}),
+            [
+                told("item/completed", "first", command("build", "npm run build", "completed")),
+                json!({"id": "settings", "result": {"config": {}}}),
+            ],
+        ),
+        exchange(
             json!({"id": 4, "method": "turn/start"}),
             [
                 turn_started(4, "second"),
-                told("item/completed", "first", command("build", "npm run build", "completed")),
                 replied,
                 completed,
                 told("item/completed", "first", command("serve", "npm run dev", "completed")),
@@ -813,7 +865,9 @@ async fn commands_codex_leaves_running_show_until_codex_says_they_ended() {
     let both = named(&thread);
     counts(&mut watcher, thread.id, 2).await;
     client.exchange_on(&mut thread, "Anything else?", supervised()).await;
-    client.follow_until(&mut thread, |thread| thread.commands.is_empty()).await;
+    tokio::time::timeout(Duration::from_secs(5), client.follow_until(&mut thread, |thread| thread.commands.is_empty()))
+        .await
+        .expect("a finished command still shows as running");
     counts(&mut watcher, thread.id, 0).await;
 
     assert_eq!(both, ["npm run build", "npm run dev"]);
@@ -832,7 +886,9 @@ async fn counts(watcher: &mut Client, thread: ThreadId, running: u32) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_allowed_for_the_session_run_unasked_until_the_mode_changes() {
-    let asks = |id, request, turn| exchange(json!({"id": id}), [turn_started(id, turn), asks_to_run(request, turn)]);
+    let asks = |id, request, turn| {
+        exchange(json!({"id": id, "method": "turn/start"}), [turn_started(id, turn), asks_to_run(request, turn)])
+    };
     let exchanges = vec![
         asks(3, 0, "one"),
         exchange(decided(0, "acceptForSession"), reply("one", "Removed.")),
@@ -895,7 +951,7 @@ async fn more_access_the_user_allows_is_granted_as_asked_for_the_turn() {
 
     let detail = "network\ncwd: /work\nreason: Fetching the crate needs the network.";
     assert_eq!(request_shown(&thread), ("Let Codex have more access for this turn", detail));
-    assert_eq!(given, [turn_start(3, "conversation", "Fetch it"), granted]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Fetch it"), granted]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -918,7 +974,7 @@ async fn a_request_codex_withdraws_fails_and_is_never_answered() {
             (AssistantText, "Done another way.", false)
         ]
     );
-    assert_eq!(given, [turn_start(3, "conversation", "Tidy up")]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Tidy up")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -956,7 +1012,12 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
     let given = given.lock().unwrap()[0][4..].to_vec();
     assert_eq!(
         given,
-        [turn_start(3, "conversation", "Tidy up"), turn_interrupt(4, "conversation", "turn"), decided(0, "decline")]
+        [
+            config_read(3),
+            turn_start(4, "conversation", "Tidy up"),
+            turn_interrupt(5, "conversation", "turn"),
+            decided(0, "decline")
+        ]
     );
 }
 
@@ -975,7 +1036,7 @@ async fn a_request_lithium_does_not_answer_is_refused_and_the_turn_goes_on() {
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread)[1..], [(AssistantText, "I will look it up myself.", false)]);
-    assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Go"), refused]);
 }
 
 /// Codex makes one before it calls a tool on the daemon's MCP server.
@@ -1008,7 +1069,7 @@ async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_tu
     let selection = Selection { model: Some(model), mode: RuntimeMode::Auto, plan: true, options: options.into() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
-    let params = &played(&given).await[0][4]["params"];
+    let params = &played(&given).await[0][5]["params"];
     assert_eq!(
         (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"], &params["sandboxPolicy"]),
         (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"), &json!({"type": "workspaceWrite"}))
@@ -1045,7 +1106,7 @@ async fn in_full_access_a_command_and_a_tool_servers_request_are_allowed_without
     client.exchange_on(&mut thread, "Tidy up", None).await;
 
     assert!(thread.items.iter().all(|item| item.kind != PermissionRequest), "{thread:#?}");
-    assert_eq!(played(&given).await[0][5..], [decided(0, "accept"), accepted]);
+    assert_eq!(played(&given).await[0][6..], [decided(0, "accept"), accepted]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1064,7 +1125,7 @@ async fn a_tool_servers_request_the_user_allows_is_answered_with_its_form_filled
 
     let detail = "server: lithium\nmessage: Allow the lithium MCP server to run tool \"task_status\"?";
     assert_eq!(request_shown(&thread), ("Allow the lithium MCP server to run tool \"task_status\"?", detail));
-    assert_eq!(given[1..], [accepted]);
+    assert_eq!(given[2..], [accepted]);
 }
 
 fn rate_limits(snapshot: Value) -> Value {
@@ -1140,7 +1201,10 @@ async fn a_message_codex_will_not_take_fails_with_its_reason_and_the_next_goes_t
             (AssistantText, "Here.", false),
         ]
     );
-    assert_eq!(given, [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two")]);
+    assert_eq!(
+        given,
+        [config_read(3), turn_start(4, "conversation", "One"), config_read(5), turn_start(6, "conversation", "Two")]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1177,8 +1241,8 @@ async fn a_thread_rewound_to_before_a_message_has_codex_drop_that_turn_and_the_r
         ]
     );
     let revert =
-        json!({"id": 5, "method": "thread/revert", "params": {"threadId": "conversation", "beforeTurnId": "turn-2"}});
-    assert_eq!(played(&given).await[0][6], revert);
+        json!({"id": 7, "method": "thread/revert", "params": {"threadId": "conversation", "beforeTurnId": "turn-2"}});
+    assert_eq!(played(&given).await[0][8], revert);
 }
 
 fn of_conversation(mut line: Value, conversation: &str) -> Value {
@@ -1219,7 +1283,13 @@ async fn what_codex_writes_of_the_last_turn_before_naming_the_next_is_not_the_ne
             (AssistantText, "Second reply.", false),
         ]
     );
-    let sent = [turn_start(3, "conversation", "One"), turn_start(4, "conversation", "Two"), decided(5, "decline")];
+    let sent = [
+        config_read(3),
+        turn_start(4, "conversation", "One"),
+        config_read(5),
+        turn_start(6, "conversation", "Two"),
+        decided(5, "decline"),
+    ];
     assert_eq!(given, sent);
 }
 
@@ -1265,7 +1335,7 @@ async fn what_codex_writes_of_another_conversation_is_not_this_turns() {
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Mine.", false)]);
-    assert_eq!(given, [turn_start(3, "conversation", "Go"), decided(4, "decline")]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Go"), decided(4, "decline")]);
 }
 
 /// The timeout catches Codex waiting on Lithium while Lithium waits on Codex.
@@ -1282,7 +1352,7 @@ async fn a_request_of_no_turn_made_before_the_turn_is_named_is_refused_at_once()
         tokio::time::timeout(Duration::from_secs(10), answering(exchanges, &["Go"], None)).await.unwrap();
 
     assert_eq!(conversation(&thread), [(UserMessage, "Go", false), (AssistantText, "Done.", false)]);
-    assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Go"), refused]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1296,7 +1366,7 @@ async fn a_request_made_before_codex_refuses_the_message_is_declined() {
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread)[1], (Failure, "Codex did not take this message: The thread is busy.", false));
-    assert_eq!(given, [turn_start(3, "conversation", "Go"), decided(0, "decline")]);
+    assert_eq!(given, [config_read(3), turn_start(4, "conversation", "Go"), decided(0, "decline")]);
 }
 
 async fn put(before: Vec<Value>, request: Value, answer: Option<Answer>, answered: Value) -> (Thread, Vec<Value>) {
@@ -1304,7 +1374,7 @@ async fn put(before: Vec<Value>, request: Value, answer: Option<Answer>, answere
     let exchanges =
         vec![exchange(json!({"id": 3, "method": "turn/start"}), written), exchange(answered, reply("turn", "Done."))];
     let (thread, given) = answering(exchanges, &["Go"], answer).await;
-    (thread, given[1..].to_vec())
+    (thread, given[2..].to_vec())
 }
 
 fn asks_command(params: Value) -> Value {
@@ -1363,7 +1433,7 @@ async fn a_request_lithium_cannot_read_is_refused_and_the_turn_goes_on() {
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
     assert_eq!(conversation(&thread)[1..], [(AssistantText, "Done.", false)]);
-    assert_eq!(given[1..], [refused]);
+    assert_eq!(given[2..], [refused]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1391,7 +1461,10 @@ async fn a_recorded_command_the_user_allows_runs() {
     let conversation = "01a0d604-1f8d-7522-8fe1-371c6626896e";
     assert_eq!(
         given,
-        [launch(None, [recorded_turn_start(3, conversation, &prompt, "gpt-6-sol"), decided(0, "accept")])]
+        [launch(
+            None,
+            [config_read(3), recorded_turn_start(4, conversation, &prompt, "gpt-6-sol"), decided(0, "accept")]
+        )]
     );
 }
 
@@ -1542,12 +1615,17 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             launch(
                 None,
                 [
-                    recorded_turn_start(3, conversation, &prompts[0], "gpt-6.2-sol"),
+                    config_read(3),
+                    recorded_turn_start(4, conversation, &prompts[0], "gpt-6.2-sol"),
                     decided(0, "accept"),
-                    recorded_turn_start(4, conversation, &prompts[1], "gpt-6.2-sol")
+                    config_read(5),
+                    recorded_turn_start(6, conversation, &prompts[1], "gpt-6.2-sol")
                 ]
             ),
-            launch(Some(conversation), [recorded_turn_start(3, conversation, &prompts[2], "gpt-6.2-sol")]),
+            launch(
+                Some(conversation),
+                [config_read(3), recorded_turn_start(4, conversation, &prompts[2], "gpt-6.2-sol")]
+            ),
         ]
     );
 }
@@ -1606,7 +1684,7 @@ async fn sent_one(exchanges: Vec<Exchange>) -> (Thread, Vec<Value>) {
 async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
     let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
     let garbled_answer = json!({"id": 1, "result": {"account": null}});
-    let versions = "Lithium follows codex-cli 0.174.0, and this is Codex 0.999.0.";
+    let versions = "Lithium follows codex-cli 0.177.4, and this is Codex 0.999.0.";
     let garbled = format!("Codex said whether anyone is signed in to it in a way Lithium cannot follow. {versions}");
     let mut cases = vec![
         (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
@@ -1650,7 +1728,7 @@ async fn a_codex_with_someone_signed_in_or_needing_no_sign_in_is_sent_the_messag
         let (thread, given) = sent_one(exchanges).await;
 
         assert_eq!(conversation(&thread), [(UserMessage, "Hello", false), (AssistantText, "Hi.", false)], "{answer}");
-        assert_eq!(given, launch(None, [turn_start(3, "conversation", "Hello")]));
+        assert_eq!(given, launch(None, [config_read(3), turn_start(4, "conversation", "Hello")]));
     }
 }
 
@@ -1693,6 +1771,7 @@ while read -r line; do
         printf '{"id":%s,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}\n' "$id" ;;
     *'"method":"thread/start"'* | *'"method":"thread/resume"'*)
         printf '{"id":%s,"result":{"thread":{"id":"conversation-1"}}}\n' "$id" ;;
+    *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
         turns=$((turns + 1))
         turn=turn-$turns
@@ -1776,7 +1855,10 @@ async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(3, "conversation-1", "Second")]));
+    assert_eq!(
+        sent_to(&launches, 2),
+        launch(Some("conversation-1"), [config_read(3), turn_start(4, "conversation-1", "Second")])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1792,8 +1874,11 @@ async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(3, "conversation-1", "First")]));
-    assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(3, "conversation-1", "Second")]));
+    assert_eq!(sent_to(&launches, 1), launch(None, [config_read(3), turn_start(4, "conversation-1", "First")]));
+    assert_eq!(
+        sent_to(&launches, 2),
+        launch(Some("conversation-1"), [config_read(3), turn_start(4, "conversation-1", "Second")])
+    );
 }
 
 /// Codex cannot resume a conversation that has no turn, so the next message starts another.
@@ -1810,8 +1895,8 @@ async fn a_message_an_app_server_took_before_stopping_unanswered_fails_its_turn_
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 1), launch(None, [turn_start(3, "conversation-1", "First")]));
-    assert_eq!(sent_to(&launches, 2), launch(None, [turn_start(3, "conversation-1", "Second")]));
+    assert_eq!(sent_to(&launches, 1), launch(None, [config_read(3), turn_start(4, "conversation-1", "First")]));
+    assert_eq!(sent_to(&launches, 2), launch(None, [config_read(3), turn_start(4, "conversation-1", "Second")]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1890,7 +1975,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
             (
                 Failure,
                 "Codex wrote what Lithium cannot follow, so this turn was stopped. Lithium follows codex-cli \
-                 0.174.0, and this is Codex 0.999.0.",
+                 0.177.4, and this is Codex 0.999.0.",
                 false
             ),
             (UserMessage, "Second", false),
@@ -1927,8 +2012,14 @@ async fn a_turn_codex_ends_once_interrupted_keeps_its_app_server_for_the_next_me
         ),
         "{items:?}"
     );
-    let interrupt = turn_interrupt(4, "conversation-1", "turn-1");
-    let lines = [turn_start(3, "conversation-1", "First"), interrupt, turn_start(5, "conversation-1", "Second")];
+    let interrupt = turn_interrupt(5, "conversation-1", "turn-1");
+    let lines = [
+        config_read(3),
+        turn_start(4, "conversation-1", "First"),
+        interrupt,
+        config_read(6),
+        turn_start(7, "conversation-1", "Second"),
+    ];
     assert_eq!(sent_to(&launches, 1), launch(None, lines));
 }
 
@@ -1996,7 +2087,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
     assert!(ended, "the app-server's group was left with a process in it");
     assert_eq!(
         sent_to(&launches, 1)[4..],
-        [turn_start(3, "conversation-1", "First"), turn_interrupt(4, "conversation-1", "turn-1")]
+        [config_read(3), turn_start(4, "conversation-1", "First"), turn_interrupt(5, "conversation-1", "turn-1")]
     );
     assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
 }

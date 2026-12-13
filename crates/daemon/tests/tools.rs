@@ -77,6 +77,7 @@ while read -r line; do
         printf '%s\n' "$line" > "$OPTIONS.part"
         mv "$OPTIONS.part" "$OPTIONS"
         printf '{"id":%s,"result":{"thread":{"id":"conversation"}}}\n' "$id" ;;
+    *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
         printf '%s\n' "$line" > "$OPTIONS.turn.part"
         mv "$OPTIONS.turn.part" "$OPTIONS.turn"

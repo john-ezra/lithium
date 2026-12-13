@@ -1017,7 +1017,8 @@ impl ClaudeAgent {
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude's adapter would not start: {error}"));
         let issued = self.claude.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
-        let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
+        let mut options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
+        launch::summaries(&mut options);
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
         let told =
