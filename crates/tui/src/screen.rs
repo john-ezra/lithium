@@ -6975,8 +6975,8 @@ mod tests {
         app.press("enter");
 
         assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
-        assert!(rows(&both).iter().any(|row| row.contains("Earlier question") && !row.contains("mini")), "{both}");
-        assert!(rows(&both).iter().any(|row| row.contains("Port the app") && row.ends_with("test mini")), "{both}");
+        assert!(rows(&both).iter().any(|row| row.contains("Earlier question")), "{both}");
+        assert!(rows(&both).iter().any(|row| row.contains("Port the app")), "{both}");
         assert_eq!(opening, Some((mini, ClientMessage::Open(request::Open { thread: THREAD }))));
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "Projects mini reconnecting · 1 asking", "{one_down}");
@@ -7202,8 +7202,8 @@ mod tests {
         assert_eq!((titled("lithium"), titled("notes")), (1, 2), "{grouped}");
         let lithium = rows.iter().position(|row| row.starts_with("lithium")).unwrap();
         let under: Vec<&String> = rows[lithium + 1..].iter().take_while(|row| !row.starts_with("notes")).collect();
-        assert!(under.iter().any(|row| row.contains("Fix the list") && !row.ends_with("mini")), "{grouped}");
-        assert!(under.iter().any(|row| row.contains("Port the app") && row.ends_with("mini")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Fix the list")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Port the app")), "{grouped}");
     }
 
     /// A checkout drawn as a second project would show its copy of the name and settings as the project's, and a new

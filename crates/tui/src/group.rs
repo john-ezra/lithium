@@ -58,11 +58,6 @@ impl<'a> Group<'a> {
         others().find(|(at, _)| at.machine == machine).or_else(|| others().next()).or(self.homes.first()).copied()
     }
 
-    pub fn spans_machines(&self) -> bool {
-        let first = self.first().0.machine;
-        self.members().any(|(at, _)| at.machine != first)
-    }
-
     fn activity(&self) -> Option<u64> {
         self.members().filter_map(|(_, project)| project.activity()).max()
     }

@@ -332,7 +332,7 @@ const ADD_FROM: &str = "~/";
 enum Row<'a> {
     Draft(DraftId),
     Project(Group<'a>),
-    Thread { machine: Machine, thread: &'a ThreadSummary, among: bool, project: Option<&'a str> },
+    Thread { machine: Machine, thread: &'a ThreadSummary, project: Option<&'a str> },
     Settled { count: usize, open: bool },
 }
 
@@ -2248,7 +2248,7 @@ impl List {
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread { machine, thread, among, project } => {
+                Row::Thread { machine, thread, project } => {
                     let stands = self.row_stands(&list, &family, *machine, thread);
                     let (word, color) = stands.word(&theme);
                     let (state, state_columns) = match narrow {
@@ -2265,13 +2265,6 @@ impl List {
                         room -= 2 + columns(app, &running);
                     }
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
-                    // Among another machine's threads in one group only the name tells them apart, so there the title
-                    // gives way to it.
-                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, &name));
-                    let apart = machine_name.as_ref().filter(|_| *among);
-                    let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
-                    let apart = apart.filter(|name| !name.is_empty());
-                    room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
                     let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
                     let mut shows = |name: &str| {
                         let wants = 2 + columns(app, name);
@@ -2296,7 +2289,6 @@ impl List {
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
                     let shows_agent = !narrow && shows_branch && shows(&agent_name);
-                    let machine_name = apart.or_else(|| machine_name.filter(|name| shows_agent && shows(name)));
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
@@ -2329,9 +2321,6 @@ impl List {
                     if shows_agent {
                         let name = format!("  {agent_name}");
                         view.add(&Text::new(app, name).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                    if let Some(name) = machine_name {
-                        view.add(&Text::new(app, format!("  {name}")).fg(theme.muted).wrap(WrapMode::None));
                     }
                 }
             }
@@ -2752,8 +2741,8 @@ fn rows<'a>(
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
     for group in group::groups(projects, grouping) {
-        let (among, title) = (group.spans_machines(), group.title());
-        let in_folder = |(machine, thread)| Row::Thread { machine, thread, among, project: None };
+        let title = group.title();
+        let in_folder = |(machine, thread)| Row::Thread { machine, thread, project: None };
         let own = group.members().filter_map(|(at, _)| under.remove(&at));
         let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
         if archive {
@@ -2768,7 +2757,7 @@ fn rows<'a>(
         }
         let mut active = Vec::new();
         for (machine, thread) in threads {
-            let apart = (machine, thread, among, title);
+            let apart = (machine, thread, title);
             match thread.place {
                 place if place.settled.is_some() => settled.push(apart),
                 place if place.pinned.is_some() => pinned.push(apart),
@@ -2801,10 +2790,9 @@ fn rows<'a>(
         });
         folders.extend(active.into_iter().map(in_folder));
     }
-    let apart = |(machine, thread, among, title): (Machine, &'a ThreadSummary, bool, &'a str)| Row::Thread {
+    let apart = |(machine, thread, title): (Machine, &'a ThreadSummary, &'a str)| Row::Thread {
         machine,
         thread,
-        among,
         project: Some(title),
     };
     pinned.sort_unstable_by_key(|(machine, thread, ..)| {
