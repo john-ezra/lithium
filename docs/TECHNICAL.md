@@ -98,7 +98,7 @@ A worktree an agent asks for, for a task it delegates or a thread it launches, r
 
 In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
-Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Edits preserve omitted fields. Use `clearProject` to remove the project assignment.
+Agents can use `list_linear_projects` to find projects for a team. Pass a Linear project UUID as `linearProjectId` to `create_issue` or `update_issue`. The numeric `projectId` selects the Lithium checkout. Set priority to urgent, high, medium, low or none. Lithium sends only the fields you edit. With `clearProject`, Linear removes the assignment and its milestone.
 
 Each paired machine stores the key privately and calls Linear directly, even while another machine is offline. New members receive it over the encrypted group connection. Press `x` in Issues to disconnect the group and clear its teams. Offline members catch up when they reconnect. Removing a machine cannot revoke a copy it already has. Revoke the key in Linear if that machine should lose access.
 
