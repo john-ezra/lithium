@@ -25,7 +25,7 @@ pub struct NamedKeys {
 }
 
 pub struct Line {
-    keys: Vec<(Range<usize>, KeyEvent)>,
+    clicks: Vec<(Range<usize>, Click)>,
 }
 
 impl Line {
@@ -36,17 +36,17 @@ impl Line {
         parts: impl IntoIterator<Item = (&'a str, Option<KeyEvent>)>,
         wide: usize,
     ) -> Self {
-        let (mut keys, mut from) = (Vec::new(), from);
+        let (mut clicks, mut from) = (Vec::new(), from);
         for (part, key) in parts {
             let to = (from + columns(app, part)).min(wide);
-            keys.extend(key.map(|key| (from..to, key)));
+            clicks.extend(key.map(|key| (from..to, Click::Key(key))));
             from = to + 3;
         }
-        Self { keys }
+        Self { clicks }
     }
 
-    pub fn keyed(keys: Vec<(Range<usize>, KeyEvent)>) -> Self {
-        Self { keys }
+    pub fn clickable(clicks: Vec<(Range<usize>, Click)>) -> Self {
+        Self { clicks }
     }
 
     pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
@@ -74,8 +74,8 @@ impl NamedKeys {
             let (x, y) = (usize::from(x), usize::from(y));
             let line = lines.get(y.checked_sub(top)?)?;
             let column = x.checked_sub(left)?;
-            let (_, key) = line.keys.iter().find(|(columns, _)| columns.contains(&column))?;
-            Some(Click::Key(*key))
+            let (_, click) = line.clicks.iter().find(|(columns, _)| columns.contains(&column))?;
+            Some(click.clone())
         });
     }
 }

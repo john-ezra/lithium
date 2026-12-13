@@ -1,7 +1,6 @@
-use crate::click::Clicks;
+use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys_line::{Line, NamedKeys};
-use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -13,7 +12,7 @@ pub struct Label {
     pub style: Style,
     /// Parts it from the label before it on its side, and shows only where one does.
     pub lead: &'static str,
-    pub key: Option<KeyEvent>,
+    pub click: Option<Click>,
     /// Where the row is too narrow, the highest gives way first, and 0 never does: the first such on the left is cut to
     /// fit instead.
     pub gives_way: u8,
@@ -64,27 +63,27 @@ impl Row {
                 left.remove(0);
             }
         }
-        let (spans, keys) = self.drawn(app, &left);
+        let (spans, keys) = self.drawn(app, left);
         self.left.set_text(spans);
         self.left_keys.show(vec![keys]);
-        let (spans, keys) = self.drawn(app, &right);
+        let (spans, keys) = self.drawn(app, right);
         self.right.set_text(spans);
         self.right_keys.show(vec![keys]);
     }
 
-    fn drawn(&self, app: &App, labels: &[Label]) -> (Vec<Span<'static>>, Line) {
-        let (mut spans, mut keys, mut at, quiet) = (Vec::new(), Vec::new(), 0, app.theme().muted);
-        for (number, label) in labels.iter().enumerate() {
+    fn drawn(&self, app: &App, labels: Vec<Label>) -> (Vec<Span<'static>>, Line) {
+        let (mut spans, mut clicks, mut at, quiet) = (Vec::new(), Vec::new(), 0, app.theme().muted);
+        for (number, label) in labels.into_iter().enumerate() {
             if number > 0 {
                 spans.push(label.lead.fg(quiet));
                 at += columns(app, label.lead);
             }
             let length = columns(app, &label.text);
-            keys.extend(label.key.map(|key| (at..at + length, key)));
-            spans.push(Span::styled(label.text.clone(), label.style));
+            clicks.extend(label.click.map(|click| (at..at + length, click)));
+            spans.push(Span::styled(label.text, label.style));
             at += length;
         }
-        (spans, Line::keyed(keys))
+        (spans, Line::clickable(clicks))
     }
 }
 

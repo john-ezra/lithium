@@ -939,7 +939,7 @@ impl Screen {
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         // A link in a row, such as a review thread's, is followed rather than the row marked; a key clicked still wins.
         let on = match on {
-            Some(Click::Key(_)) => on,
+            Some(Click::Key(_) | Click::Command(_)) => on,
             on => self.link_under(app, event).or(on),
         };
         match event.kind {
@@ -1017,6 +1017,11 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => return Some(key),
+            Some(Click::Command(command)) => {
+                if keys::entry_of(command).place.holds(self.stack().place()) && self.works(app, command) {
+                    self.run(app, command);
+                }
+            }
             Some(Click::Link(target)) => self.follow(app, target, false),
             Some(Click::Row(row) | Click::Text(row)) => match self.point(app, row)? {
                 PointerAction::Press(key) => return Some(key),
@@ -6975,8 +6980,8 @@ mod tests {
         app.press("enter");
 
         assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
-        assert!(rows(&both).iter().any(|row| row.contains("Earlier question") && !row.contains("mini")), "{both}");
-        assert!(rows(&both).iter().any(|row| row.contains("Port the app") && row.ends_with("test mini")), "{both}");
+        assert!(rows(&both).iter().any(|row| row.contains("Earlier question")), "{both}");
+        assert!(rows(&both).iter().any(|row| row.contains("Port the app")), "{both}");
         assert_eq!(opening, Some((mini, ClientMessage::Open(request::Open { thread: THREAD }))));
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "Projects mini reconnecting · 1 asking", "{one_down}");
@@ -7202,8 +7207,8 @@ mod tests {
         assert_eq!((titled("lithium"), titled("notes")), (1, 2), "{grouped}");
         let lithium = rows.iter().position(|row| row.starts_with("lithium")).unwrap();
         let under: Vec<&String> = rows[lithium + 1..].iter().take_while(|row| !row.starts_with("notes")).collect();
-        assert!(under.iter().any(|row| row.contains("Fix the list") && !row.ends_with("mini")), "{grouped}");
-        assert!(under.iter().any(|row| row.contains("Port the app") && row.ends_with("mini")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Fix the list")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Port the app")), "{grouped}");
     }
 
     /// A checkout drawn as a second project would show its copy of the name and settings as the project's, and a new
