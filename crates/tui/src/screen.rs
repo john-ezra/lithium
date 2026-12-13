@@ -7486,9 +7486,7 @@ mod tests {
             .borrow()
             .iter()
             .any(|(on, message)| *on == mini && matches!(message, ClientMessage::Start(request::Start { .. })));
-        app.proxy()
-            .send(GroupUpdate::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() })
-            .unwrap();
+        app.proxy().send(GroupUpdate::Machines(Default::default())).unwrap();
         let back = settled(&app);
         assert!(asked && !boxed(&starting).contains("Write it down"), "{starting}");
         assert!(boxed(&back).contains("Write it down"), "the first message was lost:\n{back}");
@@ -7517,7 +7515,7 @@ mod tests {
                 other_links: Some(Vec::new()),
                 last_connected: None,
             };
-            GroupUpdate::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
+            GroupUpdate::Machines(lithium_protocol::MachinesListed { members: vec![b], ..Default::default() })
         };
         app.proxy().send(reached("192.0.2.8:7300")).unwrap();
         app.press("alt+l");

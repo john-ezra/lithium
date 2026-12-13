@@ -301,13 +301,13 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and availability in the group.
+Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and availability in the group. The first row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
 - **Unknown** means Lithium cannot tell. This can happen if a member that could report a connection is unreachable or running an older version.
 
-Open a member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
+Open another member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
 
 The other members can learn about a new machine at different times. When the list changes, a host tells connected callers to fetch the updated list. This lets a controller learn about new members even though the host cannot dial it. If a member has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
 

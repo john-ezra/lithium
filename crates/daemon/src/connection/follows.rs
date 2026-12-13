@@ -164,8 +164,8 @@ impl Source<GroupUpdate, ()> for GroupFeed {
             match machines {
                 Err(_) => return Streamed::End(Ended::Failed(stopping())),
                 // A roster that cannot be read is not sent; the next change sends it.
-                Ok(true) => match self.daemon.machines.told() {
-                    Ok(told) => return Streamed::Item(told),
+                Ok(true) => match self.daemon.machines.list() {
+                    Ok(list) => return Streamed::Item(GroupUpdate::Machines(list)),
                     Err(_) => continue,
                 },
                 Ok(false) => {

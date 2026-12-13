@@ -471,6 +471,19 @@ impl Sourced for WorkspaceUpdate {
     }
 }
 
+/// The group as this daemon knows it. Only other machines are in `members`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinesListed {
+    /// This machine's name from the shared roster, when it has learned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+    pub members: Vec<machines::Member>,
+    /// Empty when the group cannot dial this machine.
+    pub dialed_at: Vec<std::net::SocketAddr>,
+    /// Still good and unused, oldest first.
+    pub codes: Vec<machines::UnusedCode>,
+}
+
 /// An item of the group's stream: each replaces what the client was told of the same before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -478,7 +491,7 @@ pub enum GroupUpdate {
     /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
-    Machines { members: Vec<machines::Member>, dialed_at: Vec<std::net::SocketAddr>, codes: Vec<machines::UnusedCode> },
+    Machines(MachinesListed),
     /// Whenever this machine's kind or how it is paired with is set, or the daemon listens at another address. Each is
     /// as [`machines::MachinesAnswer::Reachability`] gives it.
     Reachability {
