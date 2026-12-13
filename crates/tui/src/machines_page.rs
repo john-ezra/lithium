@@ -893,12 +893,14 @@ impl MachinesPage {
         let chosen = Some(self.cursor == Some(Row::Kind));
         let label = pad(app, "Kind", LABEL);
         match &self.reachable {
-            Some(Reachability { needs_kind: true, .. }) if members.is_empty() => {
-                lines.add(
-                    chosen,
-                    &[(label, None), ("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)],
-                    None,
-                );
+            Some(Reachability { needs_kind: true, .. }) => {
+                let mut parts = vec![(label, None)];
+                if members.is_empty() {
+                    parts.extend([("Local only".to_owned(), None), ("Choose when pairing".to_owned(), muted)]);
+                } else {
+                    parts.push(("Choose a kind".to_owned(), None));
+                }
+                lines.add(chosen, &parts, None);
                 lines.on(Mark::Row(Row::Kind));
             }
             Some(Reachability { kind, .. }) => {
@@ -926,7 +928,7 @@ impl MachinesPage {
                 lines.on(Mark::Row(Row::Reachable));
                 if *kind != MachineKind::Controller && listening.is_empty() && (!*needs_kind || !members.is_empty()) {
                     let reason = if by.is_none() {
-                        "Choose Kind here. Controller sends work only. Worker and Both need Tailscale or a listening address."
+                        "Choose Controller to send work only. To receive work, select Worker or Both with Tailscale installed or a listening address set."
                     } else {
                         "No listener is active. Check Tailscale or the listening address in the daemon log."
                     };
@@ -952,11 +954,10 @@ impl MachinesPage {
             lines.on(Mark::Row(Row::Code(code.id)));
         }
         lines.text("");
+        lines.text("Group");
         if members.is_empty() {
-            lines.text("Group");
             lines.said("Pair once with a member to see the whole group here.", 4);
         } else {
-            lines.text("Group");
             let width = members.iter().map(|member| columns(app, &one_line(app, &member.name))).max().unwrap_or(0);
             for member in members {
                 let row = Row::Member(member.name.clone());
@@ -1011,7 +1012,7 @@ impl MachinesPage {
     fn device_lines(&self, lines: &mut Lines, joining: bool) {
         let (app, muted) = (lines.app, Some(lines.theme.muted));
         lines.text(if joining { "Join a group" } else { "Add machine" });
-        lines.said("Choose a Worker or Both. Start pairing from a Controller to add it.", 0);
+        lines.said("Pick a machine set to Worker or Both. A Controller must start pairing.", 0);
         lines.text("");
         lines.text("Your Tailscale devices");
         lines.said("Online means the device is on Tailscale. It may not be running Lithium.", 0);
@@ -1076,6 +1077,9 @@ impl MachinesPage {
             }
         };
         lines.add(None, &heading, None);
+        if matches!(on, Choosing::Kind(None, _)) && self.reachable.as_ref().is_some_and(|here| here.by.is_none()) {
+            lines.said("Worker and Both listen on Tailscale if installed. Your other devices signed in as you can then pair without a code.", 0);
+        }
         lines.text("");
         let now = self.chosen_now(on);
         for choice in on.among(self.pairing.as_ref()) {
@@ -1103,8 +1107,8 @@ impl MachinesPage {
         });
         let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
         lines.add(None, &heading.collect::<Vec<_>>(), None);
-        if let Some(disconnected) = disconnected {
-            lines.said(&shown_reason(app, &disconnected.reason), 0);
+        if let Some(disconnected) = disconnected.filter(|down| !down.untried) {
+            lines.said(&format!("Outgoing connection failed. {}", shown_reason(app, &disconnected.reason)), 0);
         }
         lines.said(&self.connected(member), 0);
         if !reached {
@@ -1165,8 +1169,7 @@ impl MachinesPage {
     fn unreached(&self, name: &str) -> Option<String> {
         match &self.reachable {
             Some(Reachability { kind: MachineKind::Controller, .. }) => Some(format!(
-                "Nothing can reach this machine while it is a controller: {name} stays in the group, and links again \
-                 once Kind, the page's first row, is Both."
+                "This machine is a Controller. To let {name} connect to it, change this machine's kind to Worker or Both."
             )),
             Some(Reachability { listening, .. }) if listening.is_empty() => {
                 Some(format!("This machine listens at no address yet, so {name} cannot reach it until it does."))
@@ -1244,6 +1247,8 @@ impl Lines<'_> {
 fn stands(theme: Theme, member: &Member, disconnected: Option<&Disconnected>) -> Part {
     match disconnected {
         _ if member.off => ("switched off".to_owned(), Some(theme.muted)),
+        Some(down) if down.untried => ("connecting".to_owned(), Some(theme.muted)),
+        Some(_) if member.connected => ("incoming only".to_owned(), Some(theme.warning)),
         Some(disconnected) => {
             let word = if disconnected.retrying { "reconnecting" } else { "disconnected" };
             (word.to_owned(), Some(theme.warning))

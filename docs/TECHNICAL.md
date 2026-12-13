@@ -285,7 +285,7 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-Paired machines are one group. Every member shows and runs the threads of every other member beside its own, and every member holds the same list of who is in the group. A machine added or removed on any member is added or removed for all of them.
+Pair once with a machine that accepts connections to join its group. Members share the list of machines, including controllers that can only connect out. Adding or removing a machine on any member changes the group for all of them.
 
 ```
 lithium pair --allow <name> [--kind <kind>]
@@ -301,11 +301,13 @@ lithium pair --kind (controller | worker | both) [--of <name>]
 lithium pair --reachable-by (code | tailscale)
 ```
 
-Settings' Environments, which Alt+, opens, does all of this from the interface.
+Open Settings with `Alt+,` and choose **Environments**. On a new machine, choose **Join a group** and select a member set to Worker or Both, or choose **Pair by code**. A controller always starts pairing. Once paired, this page lists each member with its kind and connection status. Open a member for its addresses, connection history and settings. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
+
+The other members can learn about a new machine at different times. If one of them has yet to accept a first connection, the interface keeps trying as the group catches up. Press **r** to exchange the list again and retry failed connections immediately. Connected members stay connected and switched-off members stay off.
 
 On a fresh machine, choose the kind of **this machine** as you pair. For example, run `lithium pair --tailscale desktop --kind controller` on a laptop. Without `--kind`, the interface or terminal asks once. In a script, pass the kind on the first pairing. The choice takes effect before pairing and stays even if pairing fails. A controller must initiate pairing, so make a code on the other machine. Making a code here offers `worker` and `both`.
 
-Any two machines pair with a code. On one, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
+To pair by code, start on a worker or a machine set to both. There, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
 - `--list` shows each member, its kind, where the group dials it, and whether a link stands with it now.
 - `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
@@ -344,7 +346,9 @@ How another machine proves itself when it pairs with this one is a setting the d
 - `code`. A machine pairs with it by code, and the members of its group link to it.
 - `tailscale`. As `code`, and a device signed in to Tailscale as the same user pairs with it with no code.
 
-`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. Once set, it is kept in the state directory and wins on every later start. Until it is set, the daemon goes by `LITHIUM_LISTEN` as it starts: `tailscale` where that names any place, and where it names none the daemon listens nowhere until the setting is made. A machine with nowhere to listen is still `both`, not a controller: it listens as soon as it is given a place. A controller keeps the setting and listens nowhere whatever it says.
+`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. The daemon saves that choice. A fresh daemon listens only at addresses you give it. Choosing `worker` or `both` enables Tailscale pairing by default where Tailscale is installed. A saved choice of `code` still requires a code. A controller keeps its settings and never listens.
+
+An older machine can belong to a group without ever having chosen its kind or opened a listener. Upgrading it leaves it that way. Choose Controller to send work only, or select Worker or Both to receive work. You can select Both even if that was already the default. If the machine is set to listen but no listener is active, check Tailscale and the daemon log.
 
 `LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is not a controller's and has been set to be reached listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
 
@@ -354,7 +358,9 @@ How another machine proves itself when it pairs with this one is a setting the d
 
 What proves that the two machines belong together is Tailscale's word, on each machine, that the other is signed in as the same Tailscale user. That is the price of pairing in one step. Anyone who can add a device to that Tailscale account, and any program running on one of its devices, can pair with these machines and run agents on them as their user. Pairing by code stays for machines that are not on the same tailnet as the same user.
 
-Lithium asks Tailscale through its own command, `tailscale status` and `tailscale whois`, and only to list devices, to pair, and to find the address to listen at. It reads none of Tailscale's files.
+Lithium uses `tailscale status` and `tailscale whois` to list devices, pair, find its listening address and recognize group members. It reads none of Tailscale's files. The list marks paired devices even when they are offline or have no listening address.
+
+Lithium keeps a member's Tailscale device ID alongside its public key in `group.json` and shares it only over encrypted group connections. For older groups and code pairings, Lithium learns missing IDs when the machines next exchange group membership with Tailscale available. Until then it can match known listening addresses. A device ID helps identify a machine after a rename or address change. It grants no access. Removing a member clears its device ID.
 
 ### Where agents may work
 

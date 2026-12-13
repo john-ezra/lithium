@@ -19,7 +19,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 - Opens the files and web addresses an agent names, by keyboard or with a click on an address: a file in a pane beside the conversation, at the line it names, or in your editor, a pull request in its pane, and any other address in your browser.
 - Lets you star models with F in the model picker and shares favorites across linked machines.
 - Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
-- Pairs your machines into one group, so each of them shows and runs the threads of all of them.
+- Pairs your machines into one group. Connect through one member to see threads on the machines that accept work.
 - Optionally lists the skills an agent has loaded in a thread, as far as its tool calls show.
 - Keeps the usage limits of the thread's provider in view.
 - Connects Linear once across paired machines. Choose teams per project so agents can file and edit issues, set priorities and manage Linear projects and initiatives from any checkout.
@@ -45,6 +45,8 @@ lithiumd service install
 ```
 
 A fresh service runs locally until you choose a kind when pairing or give it a listening address. To choose at installation, run `lithiumd service install --kind worker`, `--kind controller` or `--kind both`. A controller never listens. A worker or a machine that does both listens on Tailscale by default where installed, so your other devices signed in as you can pair without a code and run agents here. See [Pairing machines](docs/TECHNICAL.md#pairing-machines).
+
+To join an existing group, press `Alt+,` on the new machine to open Settings. Choose **Environments** and **Join a group**, then pair with one member set to **Worker** or **Both**. The rest of the group appears automatically.
 
 To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
 

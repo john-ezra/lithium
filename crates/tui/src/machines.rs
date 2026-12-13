@@ -25,10 +25,10 @@ lithium pair --allow <name> [--kind <kind>]
        lithium pair --reachable-by (code | tailscale)";
 
 pub const ABOUT: &str = "\
-Paired machines are one group: each member links to each other member, and what one member adds or removes, every
-member learns from it, as their daemons tell one another, at once and as each starts.
+Pair once with a worker or a machine that does both to join its group. Each member learns who joins and leaves.
 When pairing, --kind sets this machine before it pairs. The first pairing asks if no kind was chosen. A controller
-initiates pairing, so make the code on the other machine.
+initiates pairing, so make the code on the other machine. Choosing worker or both enables listening on Tailscale
+where installed, unless configured otherwise. Your other devices signed in as you can then pair without a code.
 lithium pair --allow prints a code with which one other machine pairs with this one, good once and for five minutes;
 it joins this machine's group, and this machine knows it as <name> from then on. It prints a pairing link beside it
 for each address the daemon listens at, which holds the address and the code. On the other machine, lithium pair
@@ -45,8 +45,8 @@ which nothing can dial, is changed only on itself. The kinds alone decide where 
 those of every machine but a worker may work on every other machine but a controller.
 --reachable-by sets how another machine pairs with this one, kept from then on over what the daemon was started with:
 code, so that it pairs only with a code; or tailscale, so that your devices on Tailscale pair with it with no code
-too. Until it is set, a daemon listens wherever LITHIUM_LISTEN names, taking pairings as tailscale does, and nowhere
-if it names nothing. While machines can reach it, it listens at the addresses LITHIUM_LISTEN names, or with none
+too. Before you choose a kind or set how to reach this machine, a fresh daemon listens only where LITHIUM_LISTEN
+names, taking pairings as tailscale does. While machines can reach it, it listens at the addresses named, or with none
 named, at this machine's Tailscale address, port 7300, and the group dials it at each of those that is a particular
 address.
 --tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
@@ -338,24 +338,23 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
         true => "No listener is active. Check the daemon log and Tailscale or LITHIUM_LISTEN.".to_owned(),
         false => format!("Its daemon listens for other machines at {}.", addresses.join(", ")),
     };
-    let reached = by.map(|by| match by {
-        ReachableBy::Code => {
-            "by code only: another machine pairs with it with a code, and the members of its group link to it"
-        }
-        ReachableBy::Tailscale => "by your devices on Tailscale, which pair with it with no code, and by code",
+    let pairing = by.map(|by| match by {
+        ReachableBy::Code => "pairing requires a code",
+        ReachableBy::Tailscale => "your devices signed in to Tailscale as you can pair without a code",
     });
-    let controller = "This machine is a controller: its daemon listens nowhere, so no other machine reaches it, and no \
-                      agent may be delegated to it.";
-    match (kind, reached) {
+    let controller = "This machine is a controller. It can connect to other machines but accepts no incoming work.";
+    match (kind, pairing) {
         (MachineKind::Controller, None) => controller.to_owned(),
-        (MachineKind::Controller, Some(reached)) => format!("{controller} Made both, it can be reached {reached}."),
+        (MachineKind::Controller, Some(pairing)) => {
+            format!("{controller} If you choose worker or both, {pairing}.")
+        }
         (MachineKind::Worker | MachineKind::Both, None) => format!(
             "This machine is {} but has no listener. Choose controller to send work only, or choose worker or both \
              with Tailscale installed or LITHIUM_LISTEN set.",
             a_kind(kind)
         ),
-        (MachineKind::Worker | MachineKind::Both, Some(reached)) => {
-            format!("This machine is {}, and can be reached {reached}. {listens}", a_kind(kind))
+        (MachineKind::Worker | MachineKind::Both, Some(pairing)) => {
+            format!("This machine is {} and {pairing}. {listens}", a_kind(kind))
         }
     }
 }
@@ -393,6 +392,7 @@ fn prompt_kind(allow: bool) -> Result<MachineKind, String> {
     }
     eprintln!("  worker       Receive delegated work only");
     eprintln!("  both         Send and receive work");
+    eprintln!("Worker and both allow your Tailscale devices to pair without a code by default.");
     eprint!("This machine ({choices}): ");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|error| error.to_string())?;
@@ -546,7 +546,7 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
     } else {
         let dialed: Vec<String> = dialed_at.iter().map(ToString::to_string).collect();
         listed += &match dialed.is_empty() {
-            true => "\nThe group dials this machine nowhere it knows of.".to_owned(),
+            true => "\nThe group has no address for incoming connections to this machine.".to_owned(),
             false => format!("\nThe group dials this machine at {}.", dialed.join(", ")),
         };
     }
@@ -593,8 +593,8 @@ fn tailnet_listed(devices: &[TailnetDevice]) -> String {
     }
     if devices.is_empty() {
         listed += "\n    no device";
-    } else {
-        listed += "\nlithium pair --tailscale <device> adds one to the group.";
+    } else if devices.iter().any(|device| device.member.is_none()) {
+        listed += "\nUse lithium pair --tailscale <device> to pair with a machine set to worker or both.";
     }
     listed
 }
