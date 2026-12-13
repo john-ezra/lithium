@@ -25,7 +25,7 @@ impl Loaded {
         match &item.input {
             Some(Input::Command { command: Attachment::Inline { text, .. } }) if text.contains("SKILL.md") => {
                 if let Some(paths) = read_paths(text) {
-                    self.names.extend(paths.filter_map(|path| skill_folder(&path).map(str::to_owned)));
+                    self.names.extend(paths.iter().filter_map(|path| skill_folder(path)).map(str::to_owned));
                 }
             }
             Some(Input::Tool { input: Attachment::Inline { text, .. } }) => {
@@ -59,24 +59,66 @@ fn skill_folder(path: &str) -> Option<&str> {
 }
 
 // Codex wraps a command in the user's shell. Stick to simple reads, where success applies to every file.
-fn read_paths(command: &str) -> Option<impl Iterator<Item = String>> {
+fn read_paths(command: &str) -> Option<Vec<String>> {
     if command.trim().contains([';', '|', '&', '<', '>', '`', '(', ')', '\n', '*', '?']) {
         return None;
     }
-    let mut words = shlex::split(command)?;
-    if let [shell, flag, body] = words.as_slice()
+    let outer = shlex::split(command)?;
+    let (script, mut words) = if let [shell, flag, body] = outer.as_slice()
         && matches!(shell.rsplit('/').next()?, "sh" | "bash" | "zsh" | "fish")
         && matches!(flag.as_str(), "-lc" | "-c")
     {
-        words = shlex::split(body)?;
-    }
+        (body.as_str(), shlex::split(body)?)
+    } else {
+        (command, outer)
+    };
     let (program, args) = words.split_first()?;
     let skip = match program.rsplit('/').next()? {
         "cat" | "head" | "tail" => 1,
         "sed" if matches!(args, [option, range, ..] if option == "-n" && range.ends_with('p')) => 3,
         _ => return None,
     };
-    Some(words.into_iter().skip(skip))
+    words.drain(..skip);
+    if !script.contains('{') {
+        return Some(words);
+    }
+
+    // Brace expansion precedes quote removal. Only inspect file arguments, never a sed expression.
+    let raw = script.split(unquoted(" \t\n")).filter(|word| !word.is_empty()).skip(skip);
+    let mut expanded = Vec::new();
+    for (word, path) in raw.zip(words) {
+        let group = word.match_indices(unquoted("{")).find(|&(at, _)| !word[..at].ends_with('$'));
+        if let Some((at, _)) = group
+            && let Some((list, suffix)) = word[at + 1..].split_once(unquoted("}"))
+            && !list.contains(unquoted("{"))
+            && list.contains(unquoted(","))
+        {
+            let prefix = &word[..at];
+            for name in list.split(unquoted(",")) {
+                expanded.extend(shlex::split(&format!("{prefix}{name}{suffix}"))?);
+            }
+        } else {
+            expanded.push(path);
+        }
+    }
+    Some(expanded)
+}
+
+fn unquoted(delimiters: &'static str) -> impl FnMut(char) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    move |ch| {
+        match (quote, ch) {
+            _ if escaped => escaped = false,
+            (Some('\''), '\\') => {}
+            (_, '\\') => escaped = true,
+            (Some(open), _) if ch == open => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, _) => return delimiters.contains(ch),
+            _ => {}
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +126,23 @@ mod tests {
     use super::*;
     use crate::testing::{THREAD, inline};
     use lithium_protocol::{ItemId, Thread, ThreadEvent};
+
+    #[test]
+    fn a_grouped_read_lists_each_skill_once_and_keeps_quoted_braces_literal() {
+        let mut thread = Thread::new(THREAD, "codex", "/work");
+        let item = ItemId(1);
+        let command = inline(
+            r#"/bin/bash -lc "cat my\ skills/{review,writing}/SKILL.md skills/review/SKILL.md 'skills/{one,two}/SKILL.md'""#,
+        );
+        thread.apply(&ThreadEvent::ItemStarted { item, kind: ItemKind::ToolCall, text: "Run cat".into(), at: None });
+        thread.apply(&ThreadEvent::InputGiven { item, input: Input::Command { command } });
+        thread.apply(&ThreadEvent::ItemCompleted { item, at: None });
+
+        assert_eq!(
+            Loaded::from_items(&thread.items).names,
+            BTreeSet::from(["review".into(), "writing".into(), "{one,two}".into()])
+        );
+    }
 
     #[test]
     fn only_successful_loads_count_even_when_the_same_skill_is_read_again() {
