@@ -1,0 +1,69 @@
+#!/bin/sh
+# Finish a staged release. In CI the signing runner uses this script from main and never runs the build.
+set -eu
+root=${1:?expected the staged folder}
+dest=${2:?expected the archive directory}
+work=$(dirname "$root")
+name=$(basename "$root")
+
+# macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
+# The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
+if [ "$(uname -s)" = Darwin ]; then
+    app="$root/lib/Lithium.app"
+    dylib="$root/lib/opentui/libopentui.dylib"
+    if [ -n "${LITHIUM_MAC_SIGN_IDENTITY:-}" ]; then
+        set -- --sign "$LITHIUM_MAC_SIGN_IDENTITY" --options runtime --timestamp
+    else
+        echo "package: LITHIUM_MAC_SIGN_IDENTITY is not set, so the programs are signed ad hoc" >&2
+        set -- --sign -
+    fi
+    codesign --force "$@" "$dylib"
+    codesign --force "$@" --entitlements bin/package.entitlements "$app"
+    codesign --force "$@" --identifier lithium --entitlements bin/package.entitlements "$root/bin/lithium"
+
+    profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
+    if ! codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+        if [ -n "$profile" ]; then
+            echo "package: notarization requires a Developer ID Application identity" >&2
+            exit 1
+        fi
+    elif [ -z "$profile" ]; then
+        echo "package: signed with a Developer ID but not notarized, as LITHIUM_MAC_NOTARY_PROFILE is not set" >&2
+    else
+        # A bare program cannot be stapled, and neither is the app, so macOS fetches each ticket from Apple when it
+        # first checks the file.
+        mkdir "$work/notarize"
+        cp "$root/bin/lithium" "$dylib" "$work/notarize/"
+        ditto "$app" "$work/notarize/Lithium.app"
+        ditto -c -k "$work/notarize" "$work/notarize.zip"
+        result=$(xcrun notarytool submit "$work/notarize.zip" --keychain-profile "$profile" --wait \
+            --output-format json) || true
+        status=$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null) || status=
+        if [ "$status" != Accepted ]; then
+            echo "package: notarization ended ${status:-without a status}, so no archive is made: $result" >&2
+            if id=$(printf '%s' "$result" | plutil -extract id raw -o - - 2>/dev/null); then
+                xcrun notarytool log "$id" --keychain-profile "$profile" >&2
+            fi
+            exit 1
+        fi
+        echo "package: notarized, submission $(printf '%s' "$result" | plutil -extract id raw -o - -)" >&2
+    fi
+fi
+
+# Owners by number, as this machine's user means nothing where the archive is unpacked. BSD tar, which macOS has,
+# would otherwise also add a ._ entry for each file with extended attributes.
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    set -- --owner=0 --group=0 --numeric-owner
+else
+    set -- --uid 0 --gid 0 --numeric-owner --no-mac-metadata --no-xattrs
+fi
+tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
+mkdir -p "$dest"
+mv "$work/$name.tar.gz" "$dest/"
+# Named without its folder, as install.sh's download of it is.
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dest" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+else
+    (cd "$dest" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+fi
+echo "package: made $dest/$name.tar.gz and its .sha256" >&2
