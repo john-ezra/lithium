@@ -46,7 +46,9 @@ impl Release {
         let version = Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
         let matches = match channel {
             Channel::Stable => !self.prerelease && version.pre.is_empty(),
-            Channel::Dev => self.prerelease && !version.pre.is_empty(),
+            Channel::Dev => {
+                self.prerelease && version.pre.strip_prefix("build.").is_some_and(|n| n.parse::<u64>().is_ok())
+            }
         };
         (!self.draft && matches && version.build.is_empty()).then_some(version)
     }

@@ -7,7 +7,7 @@ use std::process::Command;
 fn returning_to_stable_keeps_dev_until_stable_includes_its_changes() {
     let folder = TestFolder::new("release", 16);
     let home = folder.path();
-    let dev = "0.25.0-dev.42";
+    let dev = "0.25.0-build.42";
     let versions = home.join("versions");
     let build = versions.join(dev);
     fs::create_dir_all(build.join("bin")).unwrap();

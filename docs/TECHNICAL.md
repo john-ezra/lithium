@@ -53,7 +53,13 @@ Each line of the mise settings in the README's steps answers to something:
 
 ### Upgrading
 
-To upgrade, run `lithium update`. It has what installed Lithium fetch the newest release, the install script or mise, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+Open **Settings > General > Update channel** to see the running version and choose which releases this machine follows. Stable (the default) follows releases from `main`. Dev follows GitHub prereleases from `dev`. Changing the setting leaves the installed programs and running daemon alone.
+
+Run `lithium update` to fetch a newer build on the selected channel through the install script or mise. For Dev builds and a return to Stable, the command uses `curl` to ask GitHub for release information, then requests the exact version. With mise, use the README's `latest` setting so the commands and service follow the new version. No change to mise's settings is needed. On a channel change, the command checks that the new build includes the installed changes before installing it. A hotfix with a higher version number alone is insufficient.
+
+Keep linked machines on compatible builds. A change to the protocol can interrupt connections until the other machines are updated too. Dev builds can change the protocol more than once before the next stable release.
+
+After installing, `lithium update` offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
 
 ## Running
 
@@ -126,7 +132,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     linear.json          the group's Linear key, team selections and changes, including a disconnect
     machines/            this machine's key, its group, and shared model favorites
     keybindings.json     your own keys, if you set any
-    interface.json       which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
+    interface.json       the update channel, which columns are hidden, whether loaded skills are shown, whether every project is listed, whether a thread keeps to a readable line length, the panes each thread had open, and the project last used
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
@@ -468,11 +474,17 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 ### Releasing
 
-The repository variable `AUTOMATIC_RELEASES` enables automatic releases when set to `true`. Once `bin/check` passes on a push to `main`, [Release](../.github/workflows/release.yml) builds that commit on three native GitHub runners in parallel. Each checks the archive's SHA-256 and runs both programs. The macOS runner signs and notarizes its build. The release goes public with generated notes only when all three archives and their checksums are ready.
+Keep `main` as the default branch. Start ordinary work from `dev` and target `dev` in pull requests. [Check](../.github/workflows/check.yml) runs on pull requests and pushes to both branches.
 
-The tag `v0.<minor>.<patch>` gives the release version. [bin/next-version](../bin/next-version) compares the protocol version with the latest published tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Each runner writes the version into its own checkout before building. The development version is `0.0.0`. Automatic releases need no version commit.
+- **Dev.** After Check passes on a push to `dev`, [Release](../.github/workflows/release.yml) builds that commit and publishes a prerelease. To retry the latest checked tip, use **Actions > Release > Run workflow** on `main`. Commits that have already shipped are skipped. The workflow runs from `main` so the release environment stays restricted to that branch.
+- **Stable.** Promote tested work with a pull request from `dev` into `main`. Check that its head is the commit you tested. Use a merge commit between these permanent branches so the next release includes only new work. After Check passes on the push to `main`, Release publishes the stable build as Latest. Its notes start at the previous stable tag, even if there have been several prereleases.
+- **Emergency fixes.** Branch from `main` under `fix/hotfix-*` and open a pull request into `main`. Merge `main` back into `dev` through a pull request with a merge commit before publishing another Dev build.
 
-GitHub holds the files in a draft while the runners work. A failed build leaves the previous release available. Rerun the whole Check workflow to retry. A commit already included in the latest release is skipped.
+The repository variable `AUTOMATIC_RELEASES` enables automatic releases on both branches when set to `true`. A manual Dev run can still be requested while automation is paused.
+
+[bin/next-version](../bin/next-version) compares the thread protocol to the last published stable tag. A change raises the minor number and resets the patch to zero. Otherwise the patch rises by one. Stable tags use `v0.<minor>.<patch>`. Dev adds `-build.<number>`, as in `v0.25.0-build.42`. The number counts commits reachable from the build. This suffix lets mise move its `latest` link when the user explicitly installs a Dev release. Each runner writes the version into its own checkout. A source checkout builds as `0.0.0` without version commits.
+
+Three native runners package the same commit in parallel. Each verifies its archive's SHA-256 and runs both programs. A separate macOS runner signs and notarizes the tested build using only signing code from `main`. It never runs the candidate programs. GitHub holds the files in a draft until all three archives and checksums are ready. A failed build leaves the previous release available. Rerun the failed Release workflow to retry the same commit.
 
 #### Setting up automatic releases
 
@@ -487,7 +499,7 @@ gh secret set NOTARY_APPLE_ID --env release
 gh secret set NOTARY_PASSWORD --env release
 ```
 
-After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`. The next successful Check on `main` will cut a release. To release the current commit, rerun its whole workflow.
+After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`. The next successful Check on a new push to `main` will cut a stable release.
 
 #### Manual releases
 

@@ -1,27 +1,37 @@
 name: Release
 
 on:
-  workflow_call:
-    secrets:
-      DEVELOPER_ID_P12:
-        required: true
-      DEVELOPER_ID_PASSWORD:
-        required: true
-      NOTARY_APPLE_ID:
-        required: true
-      NOTARY_PASSWORD:
-        required: true
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
+    branches: [main, dev]
 
 permissions:
   contents: read
 
+# Keep checked pushes in order, including when several arrive during notarization.
+concurrency:
+  group: publish
+  queue: max
+
+env:
+  BRANCH: ${{ github.event.workflow_run.head_branch || 'dev' }}
+
 jobs:
   version:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+        vars.AUTOMATIC_RELEASES == 'true'))
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.next.outputs.version }}
+      commit: ${{ steps.next.outputs.commit }}
       previous: ${{ steps.next.outputs.previous }}
       draft: ${{ steps.next.outputs.draft }}
     steps:
@@ -32,16 +42,51 @@ jobs:
       - id: next
         env:
           GH_TOKEN: ${{ github.token }}
+          CHECKED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           previous=$(gh release view --json tagName --jq .tagName)
-          version=$(bin/next-version "$previous")
+          # A workflow_run checkout is main. Build the exact commit that passed, even when the branch moved.
+          commit=${CHECKED_SHA:-$(git rev-parse refs/remotes/origin/dev)}
+          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$BRANCH"
+          start=$previous
+          prerelease=false
+          title=Lithium
+          if [[ "$BRANCH" == main ]]; then
+            version=$(bin/next-version "$previous" "$commit" main)
+          else
+            version=$(bin/next-version "$previous" "$commit" dev)
+            [[ -n "$version" ]] || exit 0
+
+            last=$(gh release list --limit 100 --json tagName,isDraft,isPrerelease --jq '
+              [.[] | select(.isPrerelease and (.isDraft | not)) | .tagName | select(contains("-build."))][0] // empty')
+            if [[ -n "$last" ]]; then
+              if git merge-base --is-ancestor "$commit" "$last"; then exit 0; fi
+              git merge-base --is-ancestor "$last" "$commit"
+              if ! git merge-base --is-ancestor "$last" "$previous"; then start=$last; fi
+            fi
+
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=dev&event=push&head_sha=$commit" \
+                --jq '.workflow_runs[0].conclusion // "pending"')
+              if [[ "$result" != success ]]; then
+                echo "Check on dev at $commit has not passed ($result)."
+                exit 1
+              fi
+            fi
+            version="$version-build.$(git rev-list --count "$commit")"
+            prerelease=true
+            title="Lithium Dev"
+          fi
+          [[ -n "$version" ]] || exit 0
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          gh api "$releases/generate-notes" -f tag_name="v$version" -f target_commitish="$commit" \
+            -f previous_tag_name="$start" --jq .body > "$RUNNER_TEMP/notes"
+          draft=$(gh api "$releases" -F draft=true -F prerelease="$prerelease" -F body=@"$RUNNER_TEMP/notes" \
+            -f tag_name="v$version" -f target_commitish="$commit" -f name="$title $version" --jq .id)
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ -n "$version" ]; then
-            draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" -F draft=true -F generate_release_notes=true \
-              -f tag_name="v$version" -f target_commitish="$GITHUB_SHA" -f name="Lithium $version" --jq .id)
-            echo "draft=$draft" >> "$GITHUB_OUTPUT"
-          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
 
   package:
     needs: version
@@ -58,9 +103,6 @@ jobs:
           - platform: macos-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    environment:
-      name: release
-      deployment: false
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
@@ -68,6 +110,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -81,21 +124,8 @@ jobs:
           sed -E -i.bak "s/^version = \"0[.][0-9]+[.][0-9]+\"$/version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace
 
-      - name: Prepare the signing identity and notarization profile
-        if: runner.os == 'macOS'
-        env:
-          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
-          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
-        run: bash .github/import-signing-key.sh
-
       - name: Build the release archive
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            : "${LITHIUM_MAC_SIGN_IDENTITY:?}" "${LITHIUM_MAC_NOTARY_PROFILE:?}"
-          fi
-          bin/package
+        run: bin/package
 
       - name: Check the archive and run both programs
         working-directory: target/dist
@@ -113,8 +143,55 @@ jobs:
           archive="target/dist/lithium-$VERSION-$PLATFORM.tar.gz"
           gh release upload "v$VERSION" "$archive" "$archive.sha256"
 
-  publish:
+  sign:
     needs: [version, package]
+    runs-on: macos-15
+    permissions:
+      contents: write
+    environment:
+      name: release
+      deployment: false
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: lithium-${{ needs.version.outputs.version }}-macos-arm64
+    steps:
+      # Use the workflow's main commit for all signing code. Never run a Dev script or binary on this runner.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Unpack the tested macOS build from the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir staging
+          cd staging
+          gh release download "v$VERSION" --pattern "$NAME.tar.gz" --pattern "$NAME.tar.gz.sha256"
+          shasum -a 256 --check "$NAME.tar.gz.sha256"
+          tar -xzf "$NAME.tar.gz"
+
+      - name: Prepare the signing identity and notarization profile
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: bash .github/import-signing-key.sh
+
+      - name: Sign and notarize the tested programs
+        run: |
+          : "${LITHIUM_MAC_SIGN_IDENTITY:?}" "${LITHIUM_MAC_NOTARY_PROFILE:?}"
+          bin/archive "staging/$NAME" signed
+          codesign --verify "staging/$NAME/lib/Lithium.app"
+          codesign --verify "staging/$NAME/bin/lithium"
+
+      - name: Replace this run's ad hoc archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$VERSION" "signed/$NAME.tar.gz" "signed/$NAME.tar.gz.sha256" --clobber
+
+  publish:
+    needs: [version, package, sign]
     if: always() && needs.version.outputs.draft != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -125,20 +202,24 @@ jobs:
       DRAFT: ${{ needs.version.outputs.draft }}
       VERSION: ${{ needs.version.outputs.version }}
       PREVIOUS: ${{ needs.version.outputs.previous }}
+      COMMIT: ${{ needs.version.outputs.commit }}
     steps:
       - name: Publish only the complete release
-        if: needs.package.result == 'success'
+        if: needs.sign.result == 'success'
         run: |
           test "$(gh release view --json tagName --jq .tagName)" = "$PREVIOUS"
-          gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$GITHUB_SHA" '
-            .draft and .target_commitish == $sha and .tag_name == "v\($v)" and
+          gh api "repos/$GH_REPO/releases/$DRAFT" | jq -e --arg v "$VERSION" --arg sha "$COMMIT" '
+            .draft and .prerelease == ($ENV.BRANCH == "dev") and
+            .target_commitish == $sha and .tag_name == "v\($v)" and
             ([.assets[] | select(.state == "uploaded") | .name] | sort) ==
             ([("linux-x64", "linux-arm64", "macos-arm64") as $platform |
               "lithium-\($v)-\($platform).tar.gz" + ("", ".sha256")] | sort)'
-          gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false --jq .html_url
+          latest=false
+          if [[ "$BRANCH" == main ]]; then latest=true; fi
+          gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT" -F draft=false -f make_latest="$latest" --jq .html_url
 
       - name: Discard this run's unfinished draft
-        if: always() && (needs.package.result != 'success' || failure() || cancelled())
+        if: always() && (needs.sign.result != 'success' || failure() || cancelled())
         run: |
           release="repos/$GH_REPO/releases/$DRAFT"
           if [ "$(gh api "$release" --jq .draft)" = true ]; then

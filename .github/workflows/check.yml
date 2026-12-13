@@ -3,7 +3,7 @@ name: Check
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
 
 permissions:
   contents: read
@@ -23,8 +23,19 @@ jobs:
       RUST_VERSION: 1.99.1
       NODE_VERSION: 26
     steps:
-      # A squash merge carries each commit's co-author lines onto main, where GitHub lists whoever they name as a
-      # contributor, and only rewriting main takes that back.
+      - name: Reserve main for promotions and emergency fixes
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        env:
+          HEAD_BRANCH: ${{ github.head_ref }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          if [[ "$SAME_REPO" != true || ( "$HEAD_BRANCH" != dev && "$HEAD_BRANCH" != fix/hotfix-* ) ]]; then
+            echo "::error::Target dev for normal changes. Only promote dev or merge an emergency fix from fix/hotfix-* into main."
+            exit 1
+          fi
+
+      # A squash merge carries each commit's co-author lines onto the target, where GitHub lists whoever they name as a
+      # contributor, and only rewriting history takes that back.
       - name: Refuse commits that credit an agent
         if: github.event_name == 'pull_request'
         env:
@@ -58,16 +69,3 @@ jobs:
         working-directory: adapters/claude
 
       - run: bin/check
-
-  release:
-    needs: check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTOMATIC_RELEASES == 'true'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release.yml
-    # The called workflow needs these names even when the values exist only in its release environment.
-    secrets:
-      DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
-      DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
-      NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-      NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}

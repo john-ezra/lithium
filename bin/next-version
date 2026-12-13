@@ -11,18 +11,32 @@ minor=${BASH_REMATCH[1]}
 patch=${BASH_REMATCH[2]}
 
 # A delayed check or a rerun can finish after a newer commit has shipped.
-if git merge-base --is-ancestor HEAD "$latest"; then
+candidate=${2:-HEAD}
+if git merge-base --is-ancestor "$candidate" "$latest"; then
     exit 0
 fi
-git merge-base --is-ancestor "$latest" HEAD
+if [[ ${3:-main} == main ]]; then
+    git merge-base --is-ancestor "$latest" "$candidate"
+else
+    # A promotion creates a merge commit on main. Its tree already came from dev, while a hotfix needs
+    # to come back to dev before the next build.
+    base=$(git merge-base "$latest" "$candidate")
+    if ! git diff --quiet "$base" "$latest"; then
+        echo "Bring the changes on main back to dev before releasing." >&2
+        exit 1
+    fi
+    if git diff --quiet "$latest" "$candidate"; then
+        exit 0
+    fi
+fi
 
 protocol() {
     git show "$1:crates/protocol/src/lib.rs" | sed -nE 's/^pub const PROTOCOL_VERSION: u32 = ([0-9]+);$/\1/p'
 }
 previous=$(protocol "$latest")
-current=$(protocol HEAD)
+current=$(protocol "$candidate")
 if [[ -z $previous || -z $current ]]; then
-    echo "Cannot read the protocol version at $latest and HEAD" >&2
+    echo "Cannot read the protocol version at $latest and $candidate" >&2
     exit 1
 fi
 if [[ $previous == "$current" ]]; then
