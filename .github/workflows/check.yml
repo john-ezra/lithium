@@ -65,3 +65,9 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
+    # The called workflow needs these names even when the values exist only in its release environment.
+    secrets:
+      DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+      DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+      NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+      NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}

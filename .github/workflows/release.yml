@@ -2,6 +2,15 @@ name: Release
 
 on:
   workflow_call:
+    secrets:
+      DEVELOPER_ID_P12:
+        required: true
+      DEVELOPER_ID_PASSWORD:
+        required: true
+      NOTARY_APPLE_ID:
+        required: true
+      NOTARY_PASSWORD:
+        required: true
 
 permissions:
   contents: read
