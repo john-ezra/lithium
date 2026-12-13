@@ -464,16 +464,15 @@ GitHub holds the files in a draft while the runners work. A failed build leaves 
 
 #### Setting up automatic releases
 
-Restrict the repository's `release` environment to the `main` branch. Use a dedicated [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) exported with its private key as a password-protected `.p12`, and an [App Store Connect team API key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api) for notarization.
+Restrict the repository's `release` environment to the `main` branch. Export the existing Developer ID Application certificate with its private key as a password-protected `.p12`. The runner reads the team ID from the signing identity. For [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow), use the Apple Account email and an [app-specific password](https://support.apple.com/en-us/102654) for that account. Keep the account's primary password out of GitHub.
 
-From a checkout of this repository on the machine holding the files, set the five environment secrets. Run the last three commands interactively and paste the values at the hidden prompts.
+From a checkout of this repository on the machine holding the file, set the following environment secrets. Enter the export password, Apple Account email and app-specific password at the last three commands' hidden prompts.
 
 ```sh
 base64 < identity.p12 | gh secret set DEVELOPER_ID_P12 --env release
-gh secret set NOTARY_KEY --env release < AuthKey.p8
 gh secret set DEVELOPER_ID_PASSWORD --env release
-gh secret set NOTARY_KEY_ID --env release
-gh secret set NOTARY_ISSUER --env release
+gh secret set NOTARY_APPLE_ID --env release
+gh secret set NOTARY_PASSWORD --env release
 ```
 
 After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`. The next successful Check on `main` will cut a release. To release the current commit, rerun its whole workflow.
