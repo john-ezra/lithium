@@ -552,6 +552,12 @@ After setting the secrets, run `gh variable set AUTOMATIC_RELEASES --body true`.
 
 #### Manual releases
 
-With automation off, set the workspace version in `Cargo.toml`, run `cargo update --workspace` and merge both files. Run `bin/package` at the merged commit on x86-64 Linux and on an Apple silicon Mac with signing and notarization configured. Create the release with `gh release create v<version> --target <commit> --generate-notes <files>`, supplying both archives and checksums. The [Linux ARM64 workflow](../.github/workflows/linux-arm64.yml) attaches the last two files after publication. Check for all six files before installing.
+To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before merging into `main`. Wait for Check to pass on the merge commit.
+
+1. Fetch tags with `git fetch origin --tags`. Run `bin/next-version "$(gh release view --json tagName --jq .tagName)" <commit> main` with the full commit SHA. If it prints no version, stop. That commit has already shipped.
+2. Start with a clean checkout of that commit on x86-64 Linux, ARM64 Linux and a Mac with Apple silicon. In each checkout, set `workspace.package.version` in `Cargo.toml` to the printed version, run `cargo update --workspace` and leave the version changes uncommitted.
+3. Run `bin/package` on each machine. On the Mac, set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE` so the archive is signed and notarized.
+4. Collect the three archives and their matching `.sha256` files from `target/dist/` in one directory. Verify each checksum there and run both programs from each archive on its platform.
+5. Run `gh release create v<version> --target <commit> --generate-notes <files>` from the repository, replacing `<files>` with the paths to all six files. GitHub CLI uploads them before publishing.
 
 The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.
