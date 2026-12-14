@@ -95,6 +95,7 @@ pub(crate) async fn respond(
 
 #[derive(Default)]
 pub(crate) struct Update {
+    pub(crate) base: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) body: Option<String>,
     pub(crate) ready: Option<bool>,
@@ -107,6 +108,9 @@ pub(crate) struct Update {
 pub(crate) async fn update(daemon: &Daemon, folder: &Path, target: &Target, update: &Update) -> Result<(), String> {
     let git = daemon.git();
     let mut edits = vec!["edit"];
+    if let Some(base) = &update.base {
+        edits.extend(["--base", base.trim()]);
+    }
     if let Some(title) = &update.title {
         edits.extend(["--title", title.trim()]);
     }

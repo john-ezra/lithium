@@ -101,14 +101,16 @@ pub(super) const CREATE: Tool = Tool {
 pub(super) const UPDATE: Tool = Tool {
     name: "pull_request_update",
     title: "Update pull request",
-    description: "Changes a pull request's title, body, labels, or reviewers, closes or reopens it, or marks it ready \
-                  for review (`ready` false makes it a draft again).",
+    description: "Changes a pull request's base branch, title, body, labels, or reviewers, closes or reopens it, or \
+                  marks it ready for review (`ready` false makes it a draft again).",
     input: || {
         let names = json!({"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
             "maxItems": 25});
         let mut reviewers = names.clone();
         reviewers["description"] = json!("Logins, or org/team for a team.");
         with_target(json!({
+            "base": {"type": "string", "minLength": 1, "description": "New target branch in the repository \
+                receiving the pull request. Omit to keep the current base."},
             "title": {"type": "string", "minLength": 1},
             "body": {"type": "string"},
             "ready": {"type": "boolean"},
@@ -598,6 +600,7 @@ fn create(caller: Caller, given: Map<String, Value>) -> CallFuture {
 struct UpdateAsked {
     number: Option<u64>,
     repository: Option<String>,
+    base: Option<String>,
     title: Option<String>,
     body: Option<String>,
     ready: Option<bool>,
@@ -610,7 +613,11 @@ struct UpdateAsked {
 fn update(caller: Caller, given: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let asked: UpdateAsked = arguments(given)?;
-        let changes = asked.title.is_some()
+        if asked.base.as_deref().is_some_and(|base| base.trim().is_empty()) {
+            return Err(invalid("`base` must not be empty."));
+        }
+        let changes = asked.base.is_some()
+            || asked.title.is_some()
             || asked.body.is_some()
             || asked.ready.is_some()
             || asked.state.is_some()
@@ -618,7 +625,7 @@ fn update(caller: Caller, given: Map<String, Value>) -> CallFuture {
             || asked.remove_labels.is_some()
             || asked.request_reviewers.is_some();
         if !changes {
-            return Err(nothing("Pass title, body, ready, state, addLabels, removeLabels, or requestReviewers."));
+            return Err(nothing("Pass base, title, body, ready, state, addLabels, removeLabels, or requestReviewers."));
         }
         let open = match asked.state.as_deref() {
             None => None,
@@ -629,6 +636,7 @@ fn update(caller: Caller, given: Map<String, Value>) -> CallFuture {
         let (folder, target) =
             locate(&caller, PullRequestRef { number: asked.number, repository: asked.repository.as_deref() }).await?;
         let update = Update {
+            base: asked.base,
             title: asked.title,
             body: asked.body,
             ready: asked.ready,
@@ -852,8 +860,16 @@ case "$1 $2" in
     else echo '[]'; fi;;
   'repo view') echo main;;
   'pr create') touch "$0.created"; echo https://github.com/Owner/Repo/pull/7;;
-  'pr view') if [ -e "$0.merged" ]; then state=MERGED; else state=OPEN; fi
-    echo "{\"headRefOid\":\"abcdef1234567890abcdef1234567890abcdef12\",\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"work\",\"baseRefName\":\"main\",\"isDraft\":false}";;
+  'pr view'|'api graphql')
+    if [ -e "$0.merged" ]; then state=MERGED; else state=OPEN; fi
+    if [ -e "$0.base" ]; then base=$(cat "$0.base"); else base=main; fi
+    pull=$(printf '{"url":"https://github.com/Owner/Repo/pull/7","headRefOid":"abcdef1234567890abcdef1234567890abcdef12","state":"%s","title":"Add the greeting","headRefName":"work","baseRefName":"%s","isDraft":false}' "$state" "$base")
+    if [ "$1" = pr ]; then echo "$pull"; else printf '{"data":{"repository":{"pullRequest":%s}}}' "$pull"; fi;;
+  'pr edit') [ "$3" = https://github.com/Owner/Repo/pull/7 ] || exit 1
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --base ]; then echo "$2" > "$0.base"; fi
+      shift
+    done;;
   'pr merge') touch "$0.merged";;
   *) exit 1;;
 esac
@@ -945,6 +961,19 @@ esac
             lines: None,
             ended: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retargeting_a_pull_request_changes_the_base_the_agent_reads_back() {
+        let directory = TestDirectory::new();
+        let (caller, _, _, _) = served(&directory).await;
+        let target = json!({"repository": "owner/repo", "number": 7});
+        let mut edit = target.clone();
+        edit["base"] = json!("dev");
+        call(&UPDATE, &caller, edit).await.map_err(|failure| failure.message).unwrap();
+
+        let read = call(&READ, &caller, target).await.map_err(|failure| failure.message).unwrap();
+        assert_eq!(read["baseBranch"], "dev");
     }
 
     #[tokio::test(flavor = "multi_thread")]
