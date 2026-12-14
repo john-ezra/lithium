@@ -210,6 +210,14 @@ In Settings (Alt+,), open General and choose Hide loaded skills or Show loaded s
 
 The list appears after a successful skill call or a recognizable read of a `SKILL.md` file. For file reads the name comes from the enclosing folder. A provider can load instructions silently, so the list can be incomplete.
 
+## Markdown files
+
+Markdown files open in Preview. A skill's YAML metadata stays visible above the rendered instructions. Press P or click the hint at the bottom of the pane to switch between Preview and the numbered Source view. Each view keeps its own scroll position.
+
+Links to a specific line and Find (Ctrl+F) open Source so you can see the exact text. After searching, press Esc to end Find and P to return to Preview. Files over 4 MiB open in Source only.
+
+![The same skill in Preview on the left and Source on the right](MARKDOWN.png)
+
 ## Keys
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.

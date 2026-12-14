@@ -103,7 +103,7 @@ On the laptop, press `Alt+L` and open the desktop's project.
 - Start without a project and turn the conversation's folder into one later.
 - Fork from a reply or open a side chat while your agent works.
 - Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, and usage limits.
-- Open files at the lines an agent mentions, view images, and run multiple terminals per thread.
+- Open files at the lines an agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), view images, and run multiple terminals per thread.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
 - Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.
 - Schedule agents to run recurring tasks.

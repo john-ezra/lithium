@@ -1,9 +1,10 @@
-//! A file a thread names, beside it, as T3 Code's file viewer shows one: read whole by the daemon of the thread's
-//! machine, read-only, opened at the line named, and scrolled and searched with the keys. Only the rows that fit are
-//! drawn, each colored by its language and cleaned of what would reach the terminal as a command as it is, so that a
-//! file of any length the daemon sends costs what a screenful does to show; a search reads the whole file once a key,
-//! and keeps no list of matches.
+//! A thread's daemon reads the whole file. Source draws only the rows that fit, so even a large file costs a
+//! screenful to draw. Find searches the original text once per key without keeping a list of matches. Markdown
+//! opens in Preview unless the link names a line, which belongs to Source.
 
+mod preview;
+
+use self::preview::Preview;
 use crate::click::Clicks;
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Keyed, Model};
@@ -87,9 +88,9 @@ enum State {
 /// As T3 Code searches at most: past it, its plain viewer for large files has no find.
 const SEARCHED_MOST: usize = 64 * 1024 * 1024;
 
-/// As far as a diff is colored. What colors a file is held whole, about eight times the file, and is found at about a
-/// third of a second a megabyte.
-const COLORED_MOST: usize = 4 * 1024 * 1024;
+/// As far as a diff is colored. Preview and syntax highlighting both hold a whole document in memory. Past this
+/// size only the windowed source view runs.
+const FORMATTED_MOST: usize = 4 * 1024 * 1024;
 
 /// What colors the lines of the file a read brought, found apart from the interface. Taken by the pane that asked.
 pub struct FileHighlight {
@@ -162,6 +163,7 @@ fn shows_as(character: char) -> Option<&'static str> {
     match character {
         '\t' => Some("    "),
         '\r' => Some(""),
+        '\n' => None,
         character if character.is_control() => Some("•"),
         _ => None,
     }
@@ -207,6 +209,8 @@ pub struct FilePane {
     title: Text,
     status: Text,
     rows: View,
+    preview: Option<Preview>,
+    source: bool,
     finding_line: Text,
     keys: Text,
     pub named: KeysLine,
@@ -236,7 +240,12 @@ impl FilePane {
         let finding_line = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
-        let view = View::new(app).column().child(&bar).child(&rows).child(&finding_line).child(&keys).visible(false);
+        let view = View::new(app).column().child(&bar).child(&rows).visible(false);
+        let preview = Preview::for_path(app, &id.path());
+        if let Some(preview) = &preview {
+            view.add(&preview.scroll);
+        }
+        view.add(&finding_line).add(&keys);
         let wheeled = Rc::new(Cell::new(0));
         clicks.wheel(&rows, {
             let wheeled = wheeled.clone();
@@ -249,6 +258,8 @@ impl FilePane {
             title,
             status,
             rows,
+            preview,
+            source: false,
             finding_line,
             keys,
             named,
@@ -267,6 +278,7 @@ impl FilePane {
 
     /// As a link names one: marked, and brought into sight once the file shows.
     pub fn show_line(&mut self, line: u32) {
+        self.source = true;
         (self.line, self.reveal) = (Some(line), true);
     }
 
@@ -280,7 +292,7 @@ impl FilePane {
         self.state = match said {
             Ok(text) => {
                 let read = LoadedFile::new(text);
-                if text.len() <= COLORED_MOST {
+                if text.len() <= FORMATTED_MOST {
                     color(app, ticket, Arc::clone(&read.text), named.to_owned());
                 }
                 State::Read(read)
@@ -316,10 +328,24 @@ impl FilePane {
         {
             return;
         }
+        if self.active_preview().is_some() {
+            self.top = Top { line: self.line_in_sight() as usize - 1, row: 0 };
+            self.shown = 0..0;
+        }
+        self.source = true;
         if self.finding.is_none() {
             self.finding = Some(Finding { query: String::new(), sought: String::new(), total: 0, at: None });
         }
         self.search(app);
+    }
+
+    fn available_preview(&self) -> Option<&Preview> {
+        let State::Read(read) = &self.state else { return None };
+        self.preview.as_ref().filter(|_| read.text.len() <= FORMATTED_MOST)
+    }
+
+    fn active_preview(&self) -> Option<&Preview> {
+        self.available_preview().filter(|_| !self.source)
     }
 
     /// Into find's query, while find is open.
@@ -362,6 +388,10 @@ impl FilePane {
         match () {
             () if key.matches("escape") => Some(ViewerRequest::Close),
             () if key.matches("r") => Some(ViewerRequest::Read),
+            () if key.matches("p") && self.available_preview().is_some() => {
+                self.source = !self.source;
+                None
+            }
             // As T3 Code opens any file in the editor, those its viewer will not show included.
             () if key.matches("e") => Some(ViewerRequest::Edit(self.line_in_sight())),
             () => {
@@ -373,8 +403,9 @@ impl FilePane {
 
     /// The line named where it shows, else the first shown.
     fn line_in_sight(&self) -> u32 {
-        if !matches!(self.state, State::Read(_)) {
-            return self.line.unwrap_or(1);
+        let State::Read(read) = &self.state else { return self.line.unwrap_or(1) };
+        if let Some(preview) = self.active_preview() {
+            return preview.line_in_sight(read);
         }
         let named = self.line.filter(|line| self.shown.contains(&(*line as usize).saturating_sub(1)));
         named.unwrap_or(u32::try_from(self.shown.start + 1).unwrap_or(u32::MAX))
@@ -382,14 +413,21 @@ impl FilePane {
 
     fn scroll_key(&mut self, app: &App, key: &KeyEvent) {
         let page = isize::try_from(self.body_rows()).unwrap_or(1).max(1);
-        match () {
-            () if key.matches("up") => self.scroll(app, -1),
-            () if key.matches("down") => self.scroll(app, 1),
-            () if key.matches("pageup") => self.scroll(app, -page),
-            () if key.matches("pagedown") || key.matches("space") => self.scroll(app, page),
-            () if key.matches("home") => self.top = Top::default(),
-            () if key.matches("end") => self.top = self.last_top(app),
-            () => {}
+        let by = match () {
+            () if key.matches("up") => Some(-1),
+            () if key.matches("down") => Some(1),
+            () if key.matches("pageup") => Some(-page),
+            () if key.matches("pagedown") || key.matches("space") => Some(page),
+            () => None,
+        };
+        match (self.active_preview(), by) {
+            (Some(preview), Some(rows)) => drop(preview.scroll.scroll_by(0.0, rows as f64)),
+            (None, Some(rows)) => self.scroll(app, rows),
+            (Some(preview), _) if key.matches("home") => drop(preview.scroll.scroll_to(0.0, 0.0)),
+            (Some(preview), _) if key.matches("end") => drop(preview.scroll.scroll_to_bottom()),
+            (None, _) if key.matches("home") => self.top = Top::default(),
+            (None, _) if key.matches("end") => self.top = self.last_top(app),
+            _ => {}
         }
     }
 
@@ -543,6 +581,7 @@ impl FilePane {
             ],
             None => vec![
                 Some(Hint::own("esc", "close")),
+                self.available_preview().map(|_| Hint::own("p", if self.source { "preview" } else { "source" })),
                 read.then(|| Hint::own("↑↓", "scroll")),
                 find.filter(|_| matches!(&self.state, State::Read(read) if read.searchable())),
                 edits.then(|| Hint::own("e", "editor")),
@@ -556,6 +595,15 @@ impl FilePane {
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         self.draw_finding(app, &theme, inside);
+        let previewing = self.active_preview().is_some();
+        self.rows.visible(!previewing);
+        if let Some(preview) = &mut self.preview {
+            preview.scroll.visible(previewing);
+            if previewing && let (State::Read(read), Some(ticket)) = (&self.state, self.read) {
+                preview.show(app, &theme, read, ticket);
+                return;
+            }
+        }
         self.draw_rows(app, &theme);
     }
 
@@ -563,6 +611,9 @@ impl FilePane {
         match &self.state {
             State::Reading => "reading".to_owned(),
             State::Refused(_) => String::new(),
+            State::Read(_) if self.available_preview().is_some() => {
+                if self.source { "Source" } else { "Preview" }.to_owned()
+            }
             State::Read(read) if read.count() == 1 => "1 line".to_owned(),
             State::Read(read) => format!("{} lines", read.count()),
         }

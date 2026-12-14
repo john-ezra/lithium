@@ -1,5 +1,5 @@
-//! What Lithium reads of a reply's Markdown apart from OpenTUI, which draws it: its code blocks, which OpenTUI draws
-//! without naming them, and its images, which OpenTUI draws as their alt text.
+//! What Lithium needs alongside OpenTUI's rendered Markdown: source locations in a file, and code blocks and images
+//! in a reply.
 
 use crate::links;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -38,6 +38,20 @@ pub struct Reply<'a> {
     pub code_blocks: Vec<CodeBlock>,
     /// The images of each block that holds any, in the order the blocks come.
     pub galleries: Vec<Vec<Image>>,
+}
+
+/// Source byte offsets in the same order as OpenTUI's top-level block rows.
+pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut depth = 0;
+    Parser::new_ext(markdown, READ_AS).into_offset_iter().filter_map(move |(event, range)| {
+        let starts = depth == 0 && matches!(event, Event::Start(_) | Event::Rule);
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        starts.then_some(range.start)
+    })
 }
 
 /// Plain text for previews, keeping the contents of code spans and links.
