@@ -161,8 +161,21 @@ fn raise_open_files_limit() {
 
 fn clear_restart_pending(marker: &Path) {
     let Ok(awaited) = std::fs::read_to_string(marker) else { return };
-    if newer(awaited.trim(), env!("CARGO_PKG_VERSION")) {
+    let current = env!("CARGO_PKG_VERSION");
+    if newer(awaited.trim(), current) {
         return;
+    }
+    // Only a service actually running the requested script install can retire its predecessor.
+    if awaited.trim() == current
+        && let Some(versions) = marker.parent().and_then(Path::parent).map(|home| home.join("versions"))
+        && let Ok(binary) = versions.join("current/bin/lithiumd").canonicalize()
+        && std::env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p == binary)
+        && let Ok(selected) = versions.join("current/bin/lithium").canonicalize()
+        && let Ok(script @ lithium_update::Installer::Script { .. }) =
+            lithium_update::Installer::of(Path::new("mise"), &selected)
+        && script.version().as_deref() == Ok(current)
+    {
+        script.remove_older();
     }
     if let Err(error) = std::fs::remove_file(marker) {
         eprintln!("lithiumd: cannot remove {}: {error}", marker.display());
@@ -170,8 +183,8 @@ fn clear_restart_pending(marker: &Path) {
 }
 
 fn newer(version: &str, than: &str) -> bool {
-    let numbers = |version: &str| version.split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok();
-    matches!((numbers(version), numbers(than)), (Some(version), Some(than)) if version > than)
+    use lithium_update::Version;
+    matches!((Version::parse(version), Version::parse(than)), (Ok(version), Ok(than)) if version > than)
 }
 
 #[derive(Debug, PartialEq, Eq)]

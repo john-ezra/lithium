@@ -1,0 +1,212 @@
+use lithium_protocol::machines::Channel;
+pub use semver::Version;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+impl Release {
+    fn version(&self, channel: Channel) -> Option<Version> {
+        let version = Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
+        let matches = match channel {
+            Channel::Stable => !self.prerelease && version.pre.is_empty(),
+            Channel::Dev => {
+                self.prerelease && version.pre.strip_prefix("build.").is_some_and(|n| n.parse::<u64>().is_ok())
+            }
+        };
+        (!self.draft && matches && version.build.is_empty()).then_some(version)
+    }
+}
+
+fn github<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let url = format!("https://api.github.com/repos/john-ezra/lithium/{path}");
+    let response = Command::new("curl")
+        .args(["-fsSL", "--max-time", "30", &url])
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("cannot ask GitHub for releases: {error}"))?;
+    if !response.status.success() {
+        return Err(format!("cannot read {url} ({})", response.status));
+    }
+    serde_json::from_slice(&response.stdout).map_err(|error| format!("cannot read GitHub's answer: {error}"))
+}
+
+pub fn next_release(channel: Channel, current: &str) -> Result<Option<Version>, String> {
+    let current = Version::parse(current).map_err(|error| format!("cannot read the installed version: {error}"))?;
+    let candidate = match channel {
+        Channel::Dev => {
+            let releases: Vec<Release> = github("releases")?;
+            releases.iter().filter_map(|release| release.version(channel)).max()
+        }
+        Channel::Stable => {
+            let latest: Release = github("releases/latest")?;
+            latest.version(channel)
+        }
+    };
+    let Some(next) = candidate.filter(|v| v > &current) else { return Ok(None) };
+    if channel == Channel::Dev && !current.pre.is_empty() {
+        return Ok(Some(next));
+    }
+
+    // Either channel may lack changes from the other, even at a higher version. After a promotion
+    // the stable merge commit and its Dev parent have different IDs but identical source trees.
+    let comparison: serde_json::Value = github(&format!("compare/v{current}...v{next}?per_page=1"))?;
+    let tree = |path| comparison.pointer(path).and_then(|v| v.as_str()).ok_or("GitHub omitted the commit tree");
+    let included = tree("/base_commit/commit/tree/sha")? == tree("/merge_base_commit/commit/tree/sha")?;
+    Ok(included.then_some(next))
+}
+
+/// What installed this program, and so what fetches a newer one.
+pub enum Installer {
+    Mise {
+        mise: PathBuf,
+        /// As mise lists it.
+        tool: String,
+    },
+    /// Lithium's own install.sh.
+    Script {
+        /// Holds a folder for each version unpacked, and [`CURRENT`].
+        versions: PathBuf,
+        /// The copy that came with this program's version.
+        script: PathBuf,
+    },
+}
+
+/// install.sh's link, in the folder of its versions, to the one in use.
+pub const CURRENT: &str = "current";
+
+#[derive(Deserialize)]
+struct InstalledVersion {
+    version: String,
+    install_path: PathBuf,
+    active: Option<bool>,
+}
+
+impl Installer {
+    /// `program` with every link resolved, so that it lies inside the install that holds it.
+    pub fn of(mise: &Path, program: &Path) -> Result<Self, String> {
+        if let Some(version) = program.parent().and_then(Path::parent)
+            && let Some(versions) = version.parent()
+            && versions.join(CURRENT).is_symlink()
+        {
+            return Ok(Self::Script { versions: versions.to_owned(), script: version.join("install.sh") });
+        }
+        let holds = |version: &InstalledVersion| {
+            let folder = version.install_path.canonicalize().unwrap_or_else(|_| version.install_path.clone());
+            program.starts_with(folder)
+        };
+        let tool = installed(mise).and_then(|tools| {
+            let held = tools.into_iter().find(|(_, versions)| versions.iter().any(holds));
+            held.map(|(tool, _)| tool).ok_or_else(|| "no tool that mise lists as installed holds it".to_owned())
+        });
+        match tool {
+            Ok(tool) => Ok(Self::Mise { mise: mise.to_owned(), tool }),
+            Err(why) => Err(format!(
+                "this Lithium, {}, was installed neither by its install script nor through mise ({why}), so it is \
+                 updated however it was installed",
+                program.display()
+            )),
+        }
+    }
+
+    /// The version selected by the installer.
+    pub fn version(&self) -> Result<String, String> {
+        self.selected().map(|(version, _)| version)
+    }
+
+    pub fn selected(&self) -> Result<(String, PathBuf), String> {
+        match self {
+            Self::Mise { mise, tool } => {
+                let versions = installed(mise)?.remove(tool);
+                versions
+                    .into_iter()
+                    .flatten()
+                    .rfind(|v| v.active != Some(false))
+                    .map(|v| (v.version, v.install_path))
+                    .ok_or_else(|| format!("mise has no active version of {tool}. Nothing was restarted"))
+            }
+            Self::Script { versions, .. } => {
+                in_use(versions).and_then(|folder| Some((folder.file_name()?.to_str()?.to_owned(), folder))).ok_or_else(
+                    || format!("{} leads to no version: nothing was restarted", versions.join(CURRENT).display()),
+                )
+            }
+        }
+    }
+
+    pub fn upgrade(&self, target: Option<&Version>) -> Result<(), String> {
+        let (mut command, by) = match self {
+            Self::Mise { mise, tool } => {
+                let mut command = Command::new(mise);
+                command.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s");
+                if let Some(version) = target {
+                    command.arg("install").arg(format!("{tool}@{version}")).env("MISE_PRERELEASES", "1");
+                } else {
+                    command.args(["upgrade", tool]).env("MISE_PRERELEASES", "0");
+                }
+                (command, "mise")
+            }
+            Self::Script { versions, script } => {
+                let mut command = Command::new("sh");
+                command.arg(script).arg("upgrade");
+                if let Some(version) = target {
+                    command.env("LITHIUM_VERSION", version.to_string());
+                }
+                // The home these versions are in, whatever this shell names as Lithium's.
+                if let Some(home) = versions.parent() {
+                    command.env("LITHIUM_HOME", home);
+                }
+                (command, "the install script")
+            }
+        };
+        let upgraded = command.status().map_err(|error| format!("cannot run {by}: {error}"))?;
+        match upgraded.success() {
+            true => Ok(()),
+            false => Err(format!("{by} did not upgrade Lithium ({upgraded}), so nothing was restarted")),
+        }
+    }
+
+    /// For once no daemon runs an older version: one that does goes on finding its parts in that version's folder.
+    /// What mise installed is mise's to remove.
+    pub fn remove_older(&self) {
+        let Self::Script { versions, .. } = self else { return };
+        let Some(in_use) = in_use(versions) else { return };
+        let Ok(folders) = std::fs::read_dir(versions) else { return };
+        for folder in folders.flatten() {
+            let path = versions.join(folder.file_name());
+            if folder.file_type().is_ok_and(|kind| kind.is_dir())
+                && path.canonicalize().is_ok_and(|path| path != in_use)
+                && let Err(error) = std::fs::remove_dir_all(&path)
+            {
+                println!("Cannot remove the older version in {}: {error}.", path.display());
+            }
+        }
+    }
+}
+
+/// The folder [`CURRENT`] leads to, where that is a version's, directly inside `versions`.
+fn in_use(versions: &Path) -> Option<PathBuf> {
+    let in_use = versions.join(CURRENT).canonicalize().ok()?;
+    (in_use.parent()? == versions.canonicalize().ok()?).then_some(in_use)
+}
+
+/// mise lists a tool's versions oldest first.
+fn installed(mise: &Path) -> Result<BTreeMap<String, Vec<InstalledVersion>>, String> {
+    let unrun = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => "there is no mise on PATH".to_owned(),
+        _ => format!("cannot run mise: {error}"),
+    };
+    let listed = Command::new(mise).args(["ls", "--installed", "--json"]).stderr(Stdio::inherit()).output();
+    let listed = listed.map_err(unrun)?;
+    if !listed.status.success() {
+        return Err(format!("mise did not list what it installed ({})", listed.status));
+    }
+    serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
+}

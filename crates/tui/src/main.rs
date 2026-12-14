@@ -263,6 +263,8 @@ impl Request {
     }
 }
 
+struct Reopen;
+
 fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::Error>> {
     // Handed to the client library, whose links run on it.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -308,7 +310,23 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let app = App::new(screen::app_options())?;
     let own = UserPlaces { home: std::env::var("HOME").ok(), state, interface };
     show(&app, Linked { runtime, links }, machines, started_on, path, start, own);
+    // An upgrade can remove the folder of this interface before it is reopened.
+    let program = std::env::current_exe().and_then(|p| p.canonicalize());
+    let reopen = std::rc::Rc::new(std::cell::Cell::new(false));
+    app.on_message({
+        let reopen = reopen.clone();
+        move |cx, _: &Reopen| {
+            reopen.set(true);
+            cx.app().quit();
+        }
+    });
     app.run()?;
+    if reopen.get() {
+        use std::os::unix::process::CommandExt;
+        let installer = lithium_update::Installer::of(Path::new("mise"), &program?)?;
+        let binary = installer.selected()?.1.join("bin/lithium");
+        return Err(std::process::Command::new(binary).exec().into());
+    }
     Ok(())
 }
 

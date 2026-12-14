@@ -85,6 +85,13 @@ struct Service {
 }
 
 /// `LITHIUM_SERVICE` names another, so that one installed to be tried leaves the user's own alone.
+pub(crate) fn require_login_service() -> Result<(), String> {
+    if std::env::args_os().nth(1).is_none_or(|arg| arg != LOGIN) {
+        return Err("Foreground daemon. Use lithium update on this machine.".into());
+    }
+    service()?.installed()
+}
+
 fn service() -> Result<Service, String> {
     let name = match std::env::var("LITHIUM_SERVICE") {
         Ok(name) if !name.is_empty() => name,

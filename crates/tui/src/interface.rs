@@ -12,9 +12,9 @@
 
 use crate::frame::Column;
 use crate::panes::{Panes, StoredChild};
-use crate::update::Channel;
+use lithium_client::data::Channel;
 use lithium_client::data::SendId;
-use lithium_client::files::write_whole;
+use lithium_client::local::edit_interface;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -162,15 +162,6 @@ impl Interface {
         self.kept.update_channel
     }
 
-    // The update command runs in another process. Only show a choice it can actually read.
-    pub fn choose_channel(&mut self, channel: Channel) -> bool {
-        let saved = self.write(|kept| kept.update_channel = channel);
-        if saved {
-            self.kept.update_channel = channel;
-        }
-        saved
-    }
-
     pub fn keeps_readable(&self) -> bool {
         self.kept.readable_line_length
     }
@@ -207,14 +198,6 @@ impl Interface {
 
     fn write(&self, change: impl FnOnce(&mut InterfaceFile)) -> bool {
         let Some(state) = &self.state else { return false };
-        let mut kept = InterfaceFile::read(state);
-        change(&mut kept);
-        let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
-        let text = serde_json::to_string_pretty(&kept).map(|text| text + "\n");
-        let saved = text.is_ok_and(|text| write_whole(state, &incoming, &state.join(FILE), &text).is_ok());
-        if !saved {
-            let _ = std::fs::remove_file(&incoming);
-        }
-        saved
+        edit_interface(state, change).is_ok()
     }
 }

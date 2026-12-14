@@ -1,3 +1,5 @@
+mod updates;
+
 use crate::accounts::provider_name;
 use crate::chooser::{ChooserLine, draw_choices, mode_description, mode_name};
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -12,7 +14,6 @@ use crate::keys_line::KeysLine;
 use crate::list::{HOME_KEYS, List, REMOVE_DROPPED, REMOVE_KEYS};
 use crate::notify;
 use crate::theme;
-use crate::update::Channel;
 use crate::visibility::Visibility;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
@@ -26,10 +27,12 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use updates::{Manage, Updates};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     General,
+    Updates,
     Keybindings,
     Providers,
     Threads,
@@ -41,7 +44,7 @@ pub enum Section {
 }
 
 const GROUPS: [(Option<&str>, &[Section]); 5] = [
-    (None, &[Section::General, Section::Keybindings]),
+    (None, &[Section::General, Section::Updates, Section::Keybindings]),
     (Some("Agents"), &[Section::Providers, Section::Threads, Section::ScheduledTasks]),
     (Some("Code"), &[Section::Projects, Section::SourceControl]),
     (Some("Connections"), &[Section::Environments]),
@@ -65,6 +68,7 @@ impl Section {
     pub fn name(self) -> &'static str {
         match self {
             Section::General => "General",
+            Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
             Section::Threads => "Threads",
@@ -78,7 +82,8 @@ impl Section {
 
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Theme, alerts, tool calls, skills, thread width, project list, and updates",
+            Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
+            Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -113,11 +118,8 @@ impl Section {
                 "projects",
                 "empty",
                 "sidebar",
-                "update channel",
-                "stable",
-                "dev",
-                "version",
             ],
+            Section::Updates => &["update channel", "stable", "dev", "version"],
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
                 "accounts",
@@ -150,7 +152,7 @@ impl Section {
             Section::SourceControl => Some(SeparatePage::Linear),
             Section::Environments => Some(SeparatePage::Machines),
             Section::Archive => Some(SeparatePage::Archived),
-            Section::General | Section::Providers | Section::Threads | Section::Projects => None,
+            Section::General | Section::Updates | Section::Providers | Section::Threads | Section::Projects => None,
         }
     }
 
@@ -165,7 +167,7 @@ pub enum Act {
     Notify(notify::Mode),
     Visibility(Visibility),
     LoadedSkills(bool),
-    Channel(Channel),
+    Manage(Manage),
     Readable(bool),
     EveryProject(bool),
     Accounts,
@@ -192,7 +194,7 @@ impl Act {
             Act::Theme(_)
             | Act::Notify(_)
             | Act::Visibility(_)
-            | Act::Channel(_)
+            | Act::Manage(_)
             | Act::LoadedSkills(_)
             | Act::Readable(_)
             | Act::EveryProject(_)
@@ -221,7 +223,6 @@ pub struct SettingsValues {
     pub notify: notify::Mode,
     pub visibility: Visibility,
     pub loaded_skills: bool,
-    pub channel: Channel,
     pub readable: bool,
     pub every_project: bool,
     pub accounts: Vec<Account>,
@@ -293,6 +294,7 @@ pub struct Settings {
     notice: Text,
     keys: Text,
     pub named: KeysLine,
+    pub updates: Updates,
     page: Option<Section>,
     at: Section,
     cursor: Option<Act>,
@@ -330,6 +332,7 @@ impl Settings {
             notice,
             keys,
             named,
+            updates: Updates::default(),
             page: None,
             at: Section::General,
             cursor: None,
@@ -360,7 +363,7 @@ impl Settings {
         }
         (self.page, self.cursor, self.homing) = (Some(section), None, None);
         self.window.to_first();
-        None
+        (section == Section::Updates).then_some(SettingsChoice::Act(Act::Manage(Manage::Refresh)))
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -426,7 +429,10 @@ impl Settings {
                         self.window.to_first();
                         None
                     }
-                    Mark::Act(act @ (Act::Remove(_) | Act::MakeHome { .. })) => {
+                    Mark::Act(
+                        act
+                        @ (Act::Remove(_) | Act::MakeHome { .. } | Act::Manage(Manage::Install(_) | Manage::Reopen)),
+                    ) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
                             Some(why) => self.tell(&why),
@@ -470,6 +476,7 @@ impl Settings {
         let inside = usize::from(width).saturating_sub(2);
         let asking = self.asking.as_ref().map(|asking| asking.act);
         let asked = asking.and_then(|act| match act {
+            Act::Manage(action) => self.updates.question(app, action, inside),
             Act::Remove(project) => list.removal_asked(app, project, inside),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
             _ => None,
@@ -548,6 +555,11 @@ impl Settings {
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
         let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         self.keys.set_text(match (asked, asking) {
+            (Some(_), Some(Act::Manage(_))) => self.named.asked(
+                app,
+                &[Hint::own("ctrl+y", "confirm"), Hint::own("any other key", "cancel")],
+                usize::from(width),
+            ),
             (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
             (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
             (None, _) => self.named.row(app, hints.collect(), usize::from(width)),
@@ -633,16 +645,8 @@ impl Settings {
                 lines.extend(listings.map(|(every, name, said)| {
                     choice(Act::EveryProject(every), name, said.to_owned(), held.every_project == every)
                 }));
-                lines.push(Line::Heading("Update channel".to_owned()));
-                lines
-                    .push(Line::Said(format!("Lithium {} · Run lithium update to upgrade", env!("CARGO_PKG_VERSION"))));
-                for (channel, name, description) in [
-                    (Channel::Stable, "Stable", "Tested releases (default)"),
-                    (Channel::Dev, "Dev", "Early builds that may have bugs"),
-                ] {
-                    lines.push(choice(Act::Channel(channel), name, description.to_owned(), held.channel == channel));
-                }
             }
+            Some(Section::Updates) => self.updates.lines(app, &mut lines),
             Some(Section::Providers) => {
                 let accounts = held.accounts.iter().map(|account| one_line(app, &account.name)).collect::<Vec<_>>();
                 let accounts = if accounts.is_empty() { "None yet".to_owned() } else { accounts.join(", ") };
@@ -846,6 +850,9 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
+        if self.updates.heard(ticket, &answer, cx) {
+            return;
+        }
         let Some(at) = self.removals.iter().position(|(asked, _)| *asked == ticket) else {
             let machines = cx.daemons().machines();
             let ended = self.moves.heard(app, ticket, answer, &|machine| machines.name(machine), cx);

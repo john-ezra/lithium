@@ -721,10 +721,10 @@ dependencies = [
  "lithium-client",
  "lithium-protocol",
  "lithium-testing",
+ "lithium-update",
  "lithiumd",
  "opentui",
  "pulldown-cmark",
- "semver",
  "serde",
  "serde_json",
  "shlex",
@@ -789,6 +789,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lithium-update"
+version = "0.0.0"
+dependencies = [
+ "lithium-protocol",
+ "semver",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lithiumd"
 version = "0.0.0"
 dependencies = [
@@ -797,6 +807,7 @@ dependencies = [
  "libc",
  "lithium-protocol",
  "lithium-testing",
+ "lithium-update",
  "serde",
  "serde_json",
  "sha2",

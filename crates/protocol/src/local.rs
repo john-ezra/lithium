@@ -143,6 +143,34 @@ impl LocalUser {
     }
 }
 
+/// The daemon can change the channel while an interface saves its panes. Lock the directory
+/// across read and rename, since a lock on the replaced file stays with the old inode.
+pub fn edit_interface<T>(state: &Path, change: impl FnOnce(&mut T)) -> io::Result<()>
+where
+    T: Default + serde::de::DeserializeOwned + serde::Serialize,
+{
+    use std::fs::{DirBuilder, File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    DirBuilder::new().recursive(true).mode(0o700).create(state)?;
+    let guard = File::open(state)?;
+    guard.lock()?;
+    let path = state.join("interface.json");
+    let mut settings = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => T::default(),
+        Err(error) => return Err(error),
+    };
+    change(&mut settings);
+    let incoming = state.join(format!(".incoming-interface-{}", std::process::id()));
+    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&incoming)?;
+    let mut text = serde_json::to_vec_pretty(&settings)?;
+    text.push(b'\n');
+    file.write_all(&text)?;
+    std::fs::rename(incoming, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

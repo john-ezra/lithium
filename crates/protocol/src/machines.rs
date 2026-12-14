@@ -37,6 +37,40 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Dev,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseAction {
+    Status,
+    Choose(Channel),
+    Check,
+    Install { target: String, offer: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOffer {
+    pub target: String,
+    pub offer: u64,
+    pub turns: usize,
+    pub terminals: usize,
+    pub threads: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseStatus {
+    pub running: String,
+    pub channel: Channel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateOffer>,
+}
+
 /// Raised by any change a peer of the previous version would misread.
 pub const MACHINES_VERSION: u32 = 10;
 
@@ -67,6 +101,8 @@ pub enum ConnectionHello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
+    /// A machine manages its own release. None names this machine.
+    Release { machine: Option<String>, action: ReleaseAction },
     /// Good once and for five minutes. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`]
     /// where a member has that name.
     Allow { name: String },
@@ -114,6 +150,9 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Release {
+        status: ReleaseStatus,
+    },
     /// `id` is the number [`MachinesRequest::Revoke`] takes; `listening` is where the daemon listens now.
     Code {
         id: u64,

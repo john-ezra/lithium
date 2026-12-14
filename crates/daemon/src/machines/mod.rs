@@ -8,6 +8,7 @@ mod link;
 mod noise;
 mod presence;
 mod reachable;
+mod release;
 mod roster;
 mod tailnet;
 #[cfg(test)]
@@ -53,6 +54,7 @@ const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 pub(crate) struct Machines {
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
+    updates: release::Updates,
     list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
@@ -128,6 +130,7 @@ impl Machines {
         Self {
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
+            updates: release::Updates::default(),
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
@@ -144,6 +147,11 @@ impl Machines {
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
         }
+    }
+
+    pub(crate) fn with_threads(mut self, threads: &Arc<crate::daemon::ThreadTable>) -> Self {
+        self.updates.threads = Arc::downgrade(threads);
+        self
     }
 
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
@@ -165,6 +173,7 @@ impl Machines {
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         let answer = match request {
+            MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
