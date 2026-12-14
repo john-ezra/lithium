@@ -1,20 +1,14 @@
 //! The user's own login is read only to leave out his own comments, and is kept nowhere.
 
-use super::pulls::{CHECK_FIELDS, Check, checks};
+use super::pulls::{CHECK_FIELDS, Check, SNAPSHOT_FIELDS, checks, snapshot_of};
 use super::{Revalidation, Target, graphql, revalidate};
 use crate::git::Git;
-use lithium_protocol::{PullRequestSnapshot, PullRequestState};
+use lithium_protocol::PullRequestSnapshot;
 use serde_json::{Value, json};
 use std::path::Path;
 
 pub(crate) struct PullRequestDetails {
-    pub(crate) state: PullRequestState,
-    pub(crate) title: String,
-    pub(crate) head_branch: String,
-    pub(crate) base_branch: String,
-    pub(crate) is_draft: bool,
-    /// In milliseconds since the Unix epoch.
-    pub(crate) ended: Option<u64>,
+    pub(crate) snapshot: PullRequestSnapshot,
     pub(crate) head: Option<String>,
     pub(crate) checks: Vec<Check>,
     /// `mergeable`, `conflicting`, or `unknown` while GitHub has yet to work it out.
@@ -27,19 +21,6 @@ pub(crate) struct PullRequestDetails {
     pub(crate) merged_by: Option<String>,
     pub(crate) merge_commit: Option<String>,
     pub(crate) queue_removal: Option<QueueRemoval>,
-}
-
-impl PullRequestDetails {
-    pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
-        PullRequestSnapshot {
-            state: self.state,
-            title: self.title.clone(),
-            head_branch: self.head_branch.clone(),
-            base_branch: self.base_branch.clone(),
-            is_draft: self.is_draft,
-            ended: self.ended,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -67,7 +48,7 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
         "query($owner: String!, $name: String!, $number: Int!, $queue: Boolean!) {{
           viewer {{ login }}
           repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{
-            state title isDraft headRefName baseRefName headRefOid mergeable mergedAt closedAt
+            {SNAPSHOT_FIELDS} headRefOid mergeable
             author {{ login }} mergedBy {{ login }} mergeCommit {{ oid }}
             removals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) @include(if: $queue) {{
               nodes {{ ... on RemovedFromMergeQueueEvent {{ id createdAt reason }} }}
@@ -137,16 +118,7 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Pu
     let contexts = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
     let removal = nodes(&pull["removals"]).pop();
     Ok(PullRequestDetails {
-        state: match pull["state"].as_str() {
-            Some("MERGED") => PullRequestState::Merged,
-            Some("CLOSED") => PullRequestState::Closed,
-            _ => PullRequestState::Open,
-        },
-        title: text(&pull["title"]).unwrap_or_default(),
-        head_branch: text(&pull["headRefName"]).unwrap_or_default(),
-        base_branch: text(&pull["baseRefName"]).unwrap_or_default(),
-        is_draft: pull["isDraft"] == true,
-        ended: super::pulls::ended_of(pull),
+        snapshot: snapshot_of(pull),
         head: text(&pull["headRefOid"]),
         checks: checks(contexts.as_array().map(Vec::as_slice).unwrap_or_default()),
         mergeability: match pull["mergeable"].as_str() {

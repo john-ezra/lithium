@@ -5,7 +5,7 @@ use crate::daemon::Daemon;
 use crate::git::Git;
 use crate::github::Target;
 use crate::github::pulls::{self, Rerun};
-use crate::github::watch::{PullRequestDetails, read};
+use crate::github::watch::read;
 use crate::sync;
 use crate::thread::Thread;
 use crate::watch::{self, WatchRead};
@@ -27,7 +27,7 @@ pub(crate) async fn detail(
 ) -> Result<(PullRequestDetail, At), String> {
     let target = Target::of(&host, &repository, number).ok_or_else(|| unnamed(&repository))?;
     let detail = pulls::detail(daemon.git(), Path::new(&folder), &target).await?;
-    let at = sync::record(&daemon, &target, &detail.snapshot());
+    let at = sync::record(&daemon, &target, &detail.snapshot);
     Ok((detail.shown(), at))
 }
 
@@ -203,8 +203,8 @@ pub(crate) async fn watch(
     // A failed read is left to the watch's next look.
     let folder = PathBuf::from(thread.folder());
     let read = read(daemon.git(), &folder, target).await.ok();
-    if let Some(read) = read.as_ref().filter(|read| read.state != PullRequestState::Open) {
-        return Ok(ended(read.state));
+    if let Some(read) = read.as_ref().filter(|read| read.snapshot.state != PullRequestState::Open) {
+        return Ok(ended(read.snapshot.state));
     }
     let checks = read.as_ref().and_then(|read| pulls::checks_state(&read.checks));
     let now = watch::now();
@@ -215,7 +215,7 @@ pub(crate) async fn watch(
         until_merged.unwrap_or(false),
         read.as_ref().map(|_| checks == Some("pending")),
     );
-    let snapshot = read.as_ref().map(PullRequestDetails::snapshot);
+    let snapshot = read.as_ref().map(|read| read.snapshot.clone());
     thread.pull_requests().watch(agent_link(target), begun.clone(), snapshot).map_err(NotWatched::NotKept)?;
     // The watch's first read, so that checks finishing before the next look are news.
     if let Some(read) = &read {

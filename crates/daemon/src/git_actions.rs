@@ -85,14 +85,15 @@ async fn status(git: &Git, folder: &Path, syncing: &SyncQueue) -> Result<GitStat
         return Ok(status);
     }
     let Ok(Some(found)) = github::branch_pull_request(git, folder, &branch).await else { return Ok(status) };
-    syncing.looked_up(&found.url, found.state, found.is_draft);
-    if status.default_branch && found.state != PullRequestState::Open {
+    let snapshot = found.snapshot;
+    syncing.looked_up(&found.url, snapshot.state, snapshot.is_draft);
+    if status.default_branch && snapshot.state != PullRequestState::Open {
         return Ok(status);
     }
-    if found.state == PullRequestState::Merged && found.head.is_some() && found.head == git.commit(folder).await {
+    if snapshot.state == PullRequestState::Merged && found.head.is_some() && found.head == git.commit(folder).await {
         let merged_into_default = match git.default_branch(folder, &remote).await {
-            Some(default) => found.base == default,
-            None => DEFAULT_BRANCHES.contains(&found.base.as_str()),
+            Some(default) => snapshot.base_branch == default,
+            None => DEFAULT_BRANCHES.contains(&snapshot.base_branch.as_str()),
         };
         if merged_into_default {
             status.ahead_of_default = Some(0);
@@ -101,7 +102,7 @@ async fn status(git: &Git, folder: &Path, syncing: &SyncQueue) -> Result<GitStat
             }
         }
     }
-    status.pull_request = Some(found.state);
+    status.pull_request = Some(snapshot.state);
     Ok(status)
 }
 

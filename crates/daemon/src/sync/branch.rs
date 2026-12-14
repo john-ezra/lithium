@@ -135,11 +135,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
             }
         };
         looked.failed = None;
-        looked.found = found.as_ref().map(|found| found.state == PullRequestState::Open);
+        looked.found = found.as_ref().map(|found| found.snapshot.state == PullRequestState::Open);
         if let Some(found) = &found {
-            daemon.syncing().looked_up(&found.url, found.state, found.is_draft);
+            daemon.syncing().looked_up(&found.url, found.snapshot.state, found.snapshot.is_draft);
         }
-        let found = found.and_then(|found| Some((link_of(&found, &branch.1)?, found.ended)));
+        let found = found.and_then(link_of);
         for member in &group.members {
             member.thread.pull_requests().find(kept_by(member, found.as_ref(), &branch.1));
         }
@@ -149,8 +149,9 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
 /// A pull request that ended before the thread was made is of an earlier use of the branch's name, and is not taken
 /// unless the thread keeps it already. Finding none it takes, a thread in no worktree of its own keeps a merged or
 /// closed one whose head is still its branch.
-fn kept_by(member: &Member, found: Option<&(PullRequestLink, Option<u64>)>, branch: &str) -> Option<PullRequestLink> {
-    let theirs = found.filter(|(link, ended)| {
+fn kept_by(member: &Member, found: Option<&PullRequestLink>, branch: &str) -> Option<PullRequestLink> {
+    let theirs = found.filter(|link| {
+        let ended = link.snapshot.as_ref().and_then(|read| read.ended);
         let earlier = ended.zip(member.made).is_some_and(|(ended, made)| ended < made);
         let kept = member.kept.as_ref().is_some_and(|kept| kept.names(&link.host, &link.repository, link.number));
         !earlier || kept
@@ -159,10 +160,10 @@ fn kept_by(member: &Member, found: Option<&(PullRequestLink, Option<u64>)>, bran
         let read = kept.snapshot.as_ref();
         !member.worktree && read.is_some_and(|read| read.head_branch == branch && read.state != PullRequestState::Open)
     };
-    theirs.map(|(link, _)| link.clone()).or_else(|| member.kept.as_ref().filter(ended_here).cloned())
+    theirs.cloned().or_else(|| member.kept.as_ref().filter(ended_here).cloned())
 }
 
-fn link_of(found: &OfBranch, branch: &str) -> Option<PullRequestLink> {
+fn link_of(found: OfBranch) -> Option<PullRequestLink> {
     let target = Target::parse(&found.url)?;
     Some(PullRequestLink {
         repository: target.repository(),
@@ -170,7 +171,7 @@ fn link_of(found: &OfBranch, branch: &str) -> Option<PullRequestLink> {
         number: target.number,
         url: target.url,
         source: LinkSource::Branch,
-        snapshot: Some(found.snapshot(branch)),
+        snapshot: Some(found.snapshot),
         watch: None,
         linked: None,
     })
@@ -190,7 +191,7 @@ async fn pull_request_of(git: &Git, folder: &Path, branch: &str) -> Result<Optio
         Some(default) => default == branch,
         None => DEFAULT_BRANCHES.contains(&branch),
     };
-    Ok(Some(found).filter(|found| !default || found.state == PullRequestState::Open))
+    Ok(Some(found).filter(|found| !default || found.snapshot.state == PullRequestState::Open))
 }
 
 #[cfg(test)]
@@ -211,11 +212,11 @@ mod tests {
     /// thread a test makes.
     const GH: &str = r#"#!/bin/sh
 if [ -e "$0.earlier" ]; then state=MERGED ended='"2001-01-01T00:00:00Z"'; else state=OPEN ended=null; fi
-echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"isDraft\":false,\"headRefOid\":\"abc\",\"baseRefName\":\"main\",\"updatedAt\":\"2026-11-28T09:30:00Z\",\"title\":\"Add the greeting\",\"mergedAt\":$ended,\"closedAt\":$ended,\"headRefName\":\"work\",\"isCrossRepository\":false}]"
+echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"isDraft\":false,\"headRefOid\":\"abc\",\"baseRefName\":\"main\",\"updatedAt\":\"2026-11-28T09:30:00Z\",\"title\":\"Add the greeting\",\"additions\":42,\"deletions\":1,\"mergedAt\":$ended,\"closedAt\":$ended,\"headRefName\":\"work\",\"isCrossRepository\":false}]"
 "#;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_thread_keeps_its_branchs_pull_request_but_not_one_of_an_earlier_use_of_the_name() {
+    async fn a_thread_follows_its_branchs_pull_request_but_not_one_of_an_earlier_use_of_the_name() {
         let directory = TestDirectory::new();
         let root = directory.beside("branch");
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -248,5 +249,13 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         std::fs::remove_file(bin.join("gh.earlier")).unwrap();
         look(&daemon, &mut Memory::default(), Scope::All, now()).await;
         assert_eq!(kept(), Some((7, Some(PullRequestStanding::Open))));
+
+        let shown = || thread.glance(|held| held.shown_pull_requests()[0].snapshot.clone().unwrap()).unwrap();
+        let target = Target::parse("https://github.com/Owner/Repo/pull/7").unwrap();
+        let mut newer = shown();
+        let lines = Some(lithium_protocol::Lines { added: 74, removed: 6 });
+        newer.lines = lines;
+        crate::sync::record(&daemon, &target, &newer);
+        assert_eq!(shown().lines, lines);
     }
 }

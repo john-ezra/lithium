@@ -128,7 +128,7 @@ enum ResyncCause {
 impl ResyncCause {
     fn of(event: &ThreadEvent) -> Option<Self> {
         Some(match event {
-            ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => Self::Linked(Box::new(link.clone())),
+            ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => Self::Linked(link.clone()),
             ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. } => Self::ItemEnded(*item),
             ThreadEvent::TurnCompleted { .. } => Self::TurnEnded,
             ThreadEvent::Settled { .. } => Self::Settled,
@@ -341,7 +341,7 @@ mod tests {
     /// Open until a file `gh.merged` is beside it, and from then on merged, at a time after any thread a test makes.
     const GH: &str = r#"#!/bin/sh
 if [ -e "$0.merged" ]; then state=MERGED merged='"2999-01-01T00:00:00Z"'; else state=OPEN merged=null; fi
-echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"work\",\"baseRefName\":\"main\",\"isDraft\":false,\"updatedAt\":\"2026-11-28T09:30:00Z\",\"mergedAt\":$merged,\"closedAt\":$merged}"
+echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"work\",\"baseRefName\":\"main\",\"isDraft\":false,\"additions\":37,\"deletions\":8,\"updatedAt\":\"2026-11-28T09:30:00Z\",\"mergedAt\":$merged,\"closedAt\":$merged}"
 "#;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -365,6 +365,7 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
             head_branch: "work".to_owned(),
             base_branch: "main".to_owned(),
             is_draft: false,
+            lines: None,
             ended,
         };
         let link = PullRequestLink {
@@ -384,7 +385,8 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
 
         look(&daemon, &mut memory, Scope::All, now()).await;
 
-        let merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
+        let mut merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
+        merged.lines = Some(lithium_protocol::Lines { added: 37, removed: 8 });
         assert_eq!((thread.pull_requests().links()[0].snapshot.clone(), settled()), (Some(merged), false));
     }
 }

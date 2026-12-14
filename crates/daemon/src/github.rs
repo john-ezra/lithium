@@ -8,7 +8,7 @@ pub(crate) mod watch;
 use crate::child::group::CapturedOutput;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::{PullRequestAddress, PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{PullRequestAddress, PullRequestSnapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -206,56 +206,33 @@ pub(crate) async fn pr(git: &Git, folder: &Path, args: &[&str], input: Option<&s
 }
 
 pub(crate) async fn open_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<PullRequest>, String> {
-    let listed = of_branch(git, folder, head, "open", "number,url,title,isDraft").await?;
+    let listed = of_branch(git, folder, head, "open", "number,url,title,isDraft,headRefName").await?;
     let invalid = |_| "GitHub CLI returned invalid PR list JSON.".to_owned();
     listed.into_iter().next().map(|pull| serde_json::from_value(pull).map_err(invalid)).transpose()
 }
 
 pub(crate) struct OfBranch {
     pub(crate) url: String,
-    pub(crate) state: PullRequestState,
-    pub(crate) is_draft: bool,
+    pub(crate) snapshot: PullRequestSnapshot,
     pub(crate) head: Option<String>,
-    pub(crate) base: String,
-    pub(crate) title: String,
-    /// In milliseconds since the Unix epoch.
-    pub(crate) ended: Option<u64>,
-}
-
-impl OfBranch {
-    pub(crate) fn snapshot(&self, branch: &str) -> PullRequestSnapshot {
-        PullRequestSnapshot {
-            state: self.state,
-            title: self.title.clone(),
-            head_branch: branch.to_owned(),
-            base_branch: self.base.clone(),
-            is_draft: self.is_draft,
-            ended: self.ended,
-        }
-    }
 }
 
 pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<OfBranch>, String> {
-    let fields = "url,state,isDraft,headRefOid,baseRefName,updatedAt,title,mergedAt,closedAt";
-    let mut listed = of_branch(git, folder, head, "all", fields).await?;
+    let fields = format!("url,headRefOid,updatedAt,{}", pulls::SNAPSHOT_FIELDS);
+    let mut listed = of_branch(git, folder, head, "all", &fields).await?;
     // GitHub writes its times alike, to the second in UTC, so they sort as text.
     listed.sort_by(|left, right| right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str()));
     let chosen = listed.iter().find(|pull| pull["state"] == "OPEN").or(listed.first());
-    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     Ok(chosen.map(|pull| OfBranch {
-        url: text(&pull["url"]),
-        state: pulls::state_of(&pull["state"]),
-        is_draft: pull["isDraft"] == true,
+        url: pull["url"].as_str().unwrap_or_default().to_owned(),
+        snapshot: pulls::snapshot_of(pull),
         head: pull["headRefOid"].as_str().map(str::to_owned),
-        base: text(&pull["baseRefName"]),
-        title: text(&pull["title"]),
-        ended: pulls::ended_of(pull),
     }))
 }
 
 /// Leaves out a pull request of another fork's branch of the same name.
 async fn of_branch(git: &Git, folder: &Path, head: &str, state: &str, fields: &str) -> Result<Vec<Value>, String> {
-    let fields = format!("{fields},headRefName,headRepository,headRepositoryOwner,isCrossRepository");
+    let fields = format!("{fields},headRepository,headRepositoryOwner,isCrossRepository");
     let asked = ["pr", "list", "--head", head, "--state", state, "--limit", "20", "--json", &fields];
     let listed: Vec<Value> = serde_json::from_str(&gh(git, folder, &asked).await?)
         .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;

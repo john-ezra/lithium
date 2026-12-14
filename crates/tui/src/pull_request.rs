@@ -455,6 +455,7 @@ impl PullRequestPane {
     pub fn differs(&self, snapshot: &PullRequestSnapshot) -> bool {
         self.read.as_ref().is_some_and(|read| {
             (read.state, read.is_draft, read.title.as_str()) != (snapshot.state, snapshot.is_draft, &snapshot.title)
+                || snapshot.lines.is_some_and(|lines| (read.additions, read.deletions) != (lines.added, lines.removed))
         })
     }
 
@@ -1011,6 +1012,11 @@ struct Pen<'a> {
 
 type Line = Vec<Span<'static>>;
 
+pub(crate) fn line_counts(added: u64, removed: u64, theme: &Theme) -> [Span<'static>; 3] {
+    let colors = theme::diff(theme);
+    [format!("+{added}").fg(colors.added_sign), " ".into(), format!("−{removed}").fg(colors.removed_sign)]
+}
+
 impl Pen<'_> {
     /// Each review thread drawn goes into `threads`, in the order drawn.
     fn body(&self, built: &BuildInputs, threads: &mut Vec<(String, View)>) -> Vec<View> {
@@ -1042,13 +1048,8 @@ impl Pen<'_> {
         }
         let branches = format!("{} ← {}", one_line(self.app, &read.base_branch), one_line(self.app, &read.head_branch));
         let files = if read.changed_files == 1 { "1 file".to_owned() } else { format!("{} files", read.changed_files) };
-        let colors = theme::diff(theme);
-        let size = vec![
-            format!("{files}  ").fg(theme.muted),
-            format!("+{}", read.additions).fg(colors.added_sign),
-            " ".into(),
-            format!("−{}", read.deletions).fg(colors.removed_sign),
-        ];
+        let mut size = vec![format!("{files}  ").fg(theme.muted)];
+        size.extend(line_counts(read.additions, read.deletions, theme));
         vec![first, vec![cut_end(self.app, &branches, self.inside).fg(theme.muted)], size]
     }
 
@@ -1645,6 +1646,7 @@ mod tests {
                 head_branch: "checks".to_owned(),
                 base_branch: "main".to_owned(),
                 is_draft: false,
+                lines: None,
                 ended: None,
             };
             let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
@@ -1726,6 +1728,7 @@ mod tests {
             head_branch: "checks".to_owned(),
             base_branch: "main".to_owned(),
             is_draft: false,
+            lines: None,
             ended: None,
         };
         let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());

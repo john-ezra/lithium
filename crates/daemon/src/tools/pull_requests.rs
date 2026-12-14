@@ -381,17 +381,17 @@ fn read(caller: Caller, given: Map<String, Value>) -> CallFuture {
         let (folder, target) = locate(&caller, named).await?;
         let git = caller.daemon.git();
         let detail = pulls::detail(git, &folder, &target).await.map_err(failed)?;
-        sync::record(&caller.daemon, &target, &detail.snapshot());
+        sync::record(&caller.daemon, &target, &detail.snapshot);
         let wants = |section: Section| sections.contains(&section);
         let mut said = identity(&target);
         let unresolved = detail.threads.iter().filter(|thread| !thread.is_resolved).count();
         let summary = json!({
-            "title": detail.title,
-            "state": detail.state,
-            "isDraft": detail.is_draft,
+            "title": detail.snapshot.title,
+            "state": detail.snapshot.state,
+            "isDraft": detail.snapshot.is_draft,
             "author": detail.author,
-            "headBranch": detail.head_branch,
-            "baseBranch": detail.base_branch,
+            "headBranch": detail.snapshot.head_branch,
+            "baseBranch": detail.snapshot.base_branch,
             "headSha": detail.head_sha,
             "mergeability": detail.mergeability,
             "behindBy": detail.behind_by,
@@ -942,6 +942,7 @@ esac
             head_branch: "work".to_owned(),
             base_branch: "main".to_owned(),
             is_draft: false,
+            lines: None,
             ended: None,
         }
     }

@@ -56,14 +56,8 @@ fn json_of(text: &str) -> Result<Value, String> {
 
 pub(crate) struct Detail {
     pub(crate) url: String,
-    pub(crate) title: String,
-    pub(crate) state: PullRequestState,
-    pub(crate) is_draft: bool,
-    /// In milliseconds since the Unix epoch.
-    pub(crate) ended: Option<u64>,
+    pub(crate) snapshot: PullRequestSnapshot,
     pub(crate) author: Option<String>,
-    pub(crate) head_branch: String,
-    pub(crate) base_branch: String,
     pub(crate) head_sha: Option<String>,
     pub(crate) mergeability: &'static str,
     pub(crate) behind_by: Option<u64>,
@@ -74,8 +68,6 @@ pub(crate) struct Detail {
     /// In milliseconds since the Unix epoch.
     pub(crate) updated: Option<u64>,
     pub(crate) changed_files: u64,
-    pub(crate) additions: u64,
-    pub(crate) deletions: u64,
     pub(crate) labels: Vec<String>,
     /// Users by login and teams by name, as GitHub lists them.
     pub(crate) requested: Vec<String>,
@@ -125,19 +117,19 @@ impl Detail {
         discussions.sort_by_key(|discussion| discussion.remarks[0].at);
         PullRequestDetail {
             url: self.url.clone(),
-            title: self.title.clone(),
-            state: self.state,
-            is_draft: self.is_draft,
+            title: self.snapshot.title.clone(),
+            state: self.snapshot.state,
+            is_draft: self.snapshot.is_draft,
             author: self.author.clone(),
-            head_branch: self.head_branch.clone(),
-            base_branch: self.base_branch.clone(),
+            head_branch: self.snapshot.head_branch.clone(),
+            base_branch: self.snapshot.base_branch.clone(),
             head: self.head_sha.clone(),
             merge_methods: self.merge_methods.clone(),
             access: self.access,
             updated: self.updated,
             changed_files: self.changed_files,
-            additions: self.additions,
-            deletions: self.deletions,
+            additions: self.snapshot.lines.map_or(0, |lines| lines.added),
+            deletions: self.snapshot.lines.map_or(0, |lines| lines.removed),
             labels: self.labels.clone(),
             body: self.body.clone(),
             checks: self.checks.iter().map(Check::shown).collect(),
@@ -185,17 +177,6 @@ impl Detail {
             latest.iter().filter(|(author, _)| !self.requested.iter().any(|name| name.eq_ignore_ascii_case(author)));
         let unasked = unasked.filter_map(|(author, review)| Some(reviewer(author, Some(verdict(review)?))));
         asked.chain(unasked).collect()
-    }
-
-    pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
-        PullRequestSnapshot {
-            state: self.state,
-            title: self.title.clone(),
-            head_branch: self.head_branch.clone(),
-            base_branch: self.base_branch.clone(),
-            is_draft: self.is_draft,
-            ended: self.ended,
-        }
     }
 }
 
@@ -283,9 +264,9 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
           repository(owner: $owner, name: $name) {{
           mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerPermission
           pullRequest(number: $number) {{
-            url title body state isDraft mergeable headRefName baseRefName headRefOid mergedAt closedAt updatedAt
+            {SNAPSHOT_FIELDS} url body mergeable headRefOid updatedAt
             viewerCanUpdate viewerDidAuthor
-            additions deletions changedFiles
+            changedFiles
             author {{ login }}
             autoMergeRequest {{ enabledAt }}
             labels(first: 50) {{ nodes {{ name }} }}
@@ -397,13 +378,8 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     });
     Ok(Detail {
         url: text(&pull["url"]).unwrap_or_else(|| target.url.clone()),
-        title: text(&pull["title"]).unwrap_or_default(),
-        state: state_of(&pull["state"]),
-        is_draft: pull["isDraft"] == true,
-        ended: ended_of(pull),
+        snapshot: snapshot_of(pull),
         author: text(&pull["author"]["login"]),
-        head_branch: text(&pull["headRefName"]).unwrap_or_default(),
-        base_branch: text(&pull["baseRefName"]).unwrap_or_default(),
         head_sha: text(&pull["headRefOid"]),
         mergeability: match pull["mergeable"].as_str() {
             Some("MERGEABLE") => "mergeable",
@@ -431,8 +407,6 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         },
         updated: pull["updatedAt"].as_str().and_then(super::watch::millis),
         changed_files: pull["changedFiles"].as_u64().unwrap_or_default(),
-        additions: pull["additions"].as_u64().unwrap_or_default(),
-        deletions: pull["deletions"].as_u64().unwrap_or_default(),
         labels: names(&pull["labels"]["nodes"], |node| node["name"].as_str().map(str::to_owned)),
         requested,
         body: text(&pull["body"]).unwrap_or_default(),
@@ -445,7 +419,7 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     })
 }
 
-pub(super) fn state_of(state: &Value) -> PullRequestState {
+fn state_of(state: &Value) -> PullRequestState {
     match state.as_str() {
         Some("MERGED") => PullRequestState::Merged,
         Some("CLOSED") => PullRequestState::Closed,
@@ -454,7 +428,7 @@ pub(super) fn state_of(state: &Value) -> PullRequestState {
 }
 
 /// In milliseconds since the Unix epoch; `None` while it is open.
-pub(super) fn ended_of(pull: &Value) -> Option<u64> {
+fn ended_of(pull: &Value) -> Option<u64> {
     let at = match state_of(&pull["state"]) {
         PullRequestState::Open => return None,
         PullRequestState::Merged => &pull["mergedAt"],
@@ -752,13 +726,17 @@ pub(crate) async fn head_and_snapshot(
     folder: &Path,
     target: &Target,
 ) -> Result<(Option<String>, PullRequestSnapshot), String> {
-    let asked =
-        ["view", &target.url, "--json", "headRefOid,state,title,headRefName,baseRefName,isDraft,mergedAt,closedAt"];
+    let fields = format!("{SNAPSHOT_FIELDS},headRefOid");
+    let asked = ["view", &target.url, "--json", &fields];
     let said = json_of(&pr(git, folder, &asked, None).await?)?;
     Ok((said["headRefOid"].as_str().map(str::to_owned), snapshot_of(&said)))
 }
 
-fn snapshot_of(said: &Value) -> PullRequestSnapshot {
+// Commas separate fields for gh and are whitespace in GraphQL.
+pub(super) const SNAPSHOT_FIELDS: &str =
+    "state,title,headRefName,baseRefName,isDraft,mergedAt,closedAt,additions,deletions";
+
+pub(super) fn snapshot_of(said: &Value) -> PullRequestSnapshot {
     let text = |key: &str| said[key].as_str().unwrap_or_default().to_owned();
     PullRequestSnapshot {
         state: state_of(&said["state"]),
@@ -766,6 +744,10 @@ fn snapshot_of(said: &Value) -> PullRequestSnapshot {
         head_branch: text("headRefName"),
         base_branch: text("baseRefName"),
         is_draft: said["isDraft"] == true,
+        lines: said["additions"]
+            .as_u64()
+            .zip(said["deletions"].as_u64())
+            .map(|(added, removed)| Lines { added, removed }),
         ended: ended_of(said),
     }
 }
@@ -778,8 +760,8 @@ pub(crate) struct Summary {
 }
 
 pub(crate) async fn summary(git: &Git, folder: &Path, target: &Target) -> Result<Summary, String> {
-    let asked =
-        ["view", &target.url, "--json", "state,title,headRefName,baseRefName,isDraft,updatedAt,mergedAt,closedAt"];
+    let fields = format!("{SNAPSHOT_FIELDS},updatedAt");
+    let asked = ["view", &target.url, "--json", &fields];
     let said = json_of(&pr(git, folder, &asked, None).await?)?;
     let at = |key: &str| said[key].as_str().and_then(super::watch::millis);
     Ok(Summary { snapshot: snapshot_of(&said), updated_at: at("updatedAt"), closed_at: at("closedAt") })

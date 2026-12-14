@@ -163,6 +163,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         head_branch: "feat/x".to_owned(),
         base_branch: "main".to_owned(),
         is_draft: true,
+        lines: Some(Lines { added: 13, removed: 2 }),
         ended: Some(1_795_858_260_000),
     };
     let watch = PullRequestWatch {
@@ -925,7 +926,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             number: 7,
             watch: Box::new(watch),
         },
-        ThreadEvent::PullRequestLinked { link: link.clone() },
+        ThreadEvent::PullRequestLinked { link: Box::new(link.clone()) },
         ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
         ThreadEvent::PullRequestFound { found: Some(Box::new(found)) },
         ThreadEvent::PullRequestFound { found: None },

@@ -5,8 +5,8 @@ use super::log::Log;
 use super::turn;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    Action, At, Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, PullRequestLink, PullRequestSnapshot,
-    PullRequestWatch, ThreadEvent,
+    Action, At, Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, LinkSource, PullRequestLink,
+    PullRequestSnapshot, PullRequestWatch, ThreadEvent,
 };
 
 /// The thread as the pull requests it links reach it.
@@ -23,7 +23,7 @@ impl PullRequests<'_> {
             return Ok(true);
         }
         let link = PullRequestLink { linked: Some(crate::projects::now()), ..link };
-        match state.log.publish(ThreadEvent::PullRequestLinked { link }) {
+        match state.log.publish(ThreadEvent::PullRequestLinked { link: Box::new(link) }) {
             true => Ok(false),
             false => Err("Lithium is stopping, so the link was not kept."),
         }
@@ -42,15 +42,25 @@ impl PullRequests<'_> {
         }
     }
 
-    /// Where the thread took the snapshot, where it links the pull request and held another.
+    /// A fresh read also reaches a pull request shown from the branch before it has been linked.
     pub(crate) fn read(&self, host: &str, repository: &str, number: u64, snapshot: &PullRequestSnapshot) -> Option<At> {
         let mut state = self.0.record.peek();
-        let link = state.log.thread().pull_requests.iter().find(|link| link.names(host, repository, number));
-        if link.is_none_or(|link| link.snapshot.as_ref() == Some(snapshot)) {
+        let link = state.log.thread().shown_pull_requests().iter().find(|link| link.names(host, repository, number))?;
+        if link.snapshot.as_ref() == Some(snapshot) {
             return None;
         }
-        let (host, repository, snapshot) = (host.to_owned(), repository.to_owned(), snapshot.clone());
-        state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot }).then(|| state.log.at())
+        let event = if link.source == LinkSource::Branch {
+            let found = PullRequestLink { snapshot: Some(snapshot.clone()), ..link.clone() };
+            ThreadEvent::PullRequestFound { found: Some(Box::new(found)) }
+        } else {
+            ThreadEvent::PullRequestSynced {
+                host: host.to_owned(),
+                repository: repository.to_owned(),
+                number,
+                snapshot: snapshot.clone(),
+            }
+        };
+        state.log.publish(event).then(|| state.log.at())
     }
 
     pub(crate) fn find(&self, found: Option<PullRequestLink>) {
@@ -85,7 +95,7 @@ impl PullRequests<'_> {
             number,
             watch: Box::new(watch),
         };
-        let kept = (linked || state.log.publish(ThreadEvent::PullRequestLinked { link }))
+        let kept = (linked || state.log.publish(ThreadEvent::PullRequestLinked { link: Box::new(link) }))
             && snapshot.is_none_or(|snapshot| state.log.publish(synced(snapshot)))
             && state.log.publish(watched);
         kept.then_some(()).ok_or("Lithium is stopping, so the watch was not kept.")

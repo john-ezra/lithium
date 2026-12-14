@@ -262,7 +262,7 @@ pub(crate) fn weigh(
     now: u64,
 ) -> (PullRequestWatch, Option<WatchNotice>) {
     let report = evaluate(watch, read, now);
-    let news = (!report.changes.is_empty()).then(|| told(number, url, &read.base_branch, &report));
+    let news = (!report.changes.is_empty()).then(|| told(number, url, &read.snapshot.base_branch, &report));
     (PullRequestWatch { ended: report.exhausted, ..report.next }, news)
 }
 
@@ -501,11 +501,11 @@ fn tag_length(text: &str) -> Option<usize> {
 }
 
 fn ended(number: u64, url: &str, read: &PullRequestDetails) -> WatchNotice {
-    let merged = read.state == PullRequestState::Merged;
+    let merged = read.snapshot.state == PullRequestState::Merged;
     let how = match merged {
         true => format!(
             "was merged into {}{}{}",
-            read.base_branch,
+            read.snapshot.base_branch,
             read.merged_by.as_ref().map_or(String::new(), |login| format!(" by {login}")),
             read.merge_commit
                 .as_ref()
@@ -725,9 +725,9 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         };
         let answered_before = std::mem::replace(&mut kept.watches, answered);
         (kept.read_at, kept.failures) = (Some(now), 0);
-        let snapshot = read.snapshot();
+        let snapshot = &read.snapshot;
         for member in &members {
-            if read.state != PullRequestState::Open {
+            if snapshot.state != PullRequestState::Open {
                 let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
                 let answered = answered_before.get(&member.watch.started).map_or(&[][..], Vec::as_slice);
                 let by_agent = unanswered(&closing_calls(member), answered);

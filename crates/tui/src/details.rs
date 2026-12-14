@@ -13,7 +13,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint};
 use crate::limits::{self, Fill, Gauge, LimitGauges, NOT_YET_KNOWN};
 use crate::list::{ThreadStanding, standing_word};
-use crate::pull_request::PullRequestId;
+use crate::pull_request::{PullRequestId, line_counts};
 use crate::todos;
 use crate::viewer::FileId;
 use lithium_client::data::{Account, BackgroundCommand, ContextUsage, Limits, Thread, ThreadState, Todo};
@@ -423,9 +423,23 @@ impl Pen<'_> {
             let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
             let watched = link.watching().map(|_| " · watched".fg(theme.muted));
             let named = [Some(format!("#{}", link.number).fg(theme.foreground)), stands, watched];
-            let title = link.snapshot.as_ref().map(|snapshot| one_line(self.app, &snapshot.title));
-            let title = title.filter(|title| !title.is_empty()).map(|title| self.muted(&title));
-            [named.into_iter().flatten().collect()].into_iter().chain(title).collect()
+            let mut first: Line = named.into_iter().flatten().collect();
+            let Some(snapshot) = &link.snapshot else { return vec![first] };
+            let title = one_line(self.app, &snapshot.title);
+            if let Some(lines) = snapshot.lines.filter(|lines| lines.added != 0 || lines.removed != 0) {
+                let counts = line_counts(lines.added, lines.removed, theme);
+                let used = self.width(&first) + self.width(&counts);
+                if used >= self.inside {
+                    return vec![first, self.spread(title.fg(theme.muted), counts)];
+                }
+                first.push(" ".repeat(self.inside - used).into());
+                first.extend(counts);
+            }
+            let mut rows = vec![first];
+            if !title.is_empty() {
+                rows.push(self.muted(&title));
+            }
+            rows
         };
         let shown = thread.shown_pull_requests();
         let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
@@ -479,12 +493,9 @@ impl Pen<'_> {
             let failed = (failed > 0).then(|| format!("{failed} failed").fg(theme.error));
             let count = (!previous_open).then(|| format!("{}", lineage.previous.len()).fg(theme.muted));
             let right: Line = failed.into_iter().chain(count).flat_map(|part| [" ".into(), part]).skip(1).collect();
-            let beside: usize = right.iter().map(|span| columns(self.app, &span.content)).sum();
             let mark = if previous_open { "▾" } else { "▸" };
             let name = format!("{mark} {}", agents::PREVIOUS);
-            let name = cut_end(self.app, &name, self.inside.saturating_sub(beside + 1));
-            let gap = self.inside.saturating_sub(columns(self.app, &name) + beside);
-            let head = vec![[name.fg(theme.muted), " ".repeat(gap).into()].into_iter().chain(right).collect()];
+            let head = vec![self.spread(name.fg(theme.muted), right)];
             let previous = || lineage.previous.iter().map(|agent| (agent, false));
             let entries = if previous_open { previous().map(entry).collect() } else { Vec::new() };
             let (head_press, joined) = (Some(DetailsAction::PreviousAgents), !sections.is_empty());
@@ -527,11 +538,15 @@ impl Pen<'_> {
     fn row(&self, line: Line, marked: Option<bool>) -> Line {
         let margin = usize::from(MARGIN);
         let Some(first) = marked else { return [" ".repeat(margin).into()].into_iter().chain(line).collect() };
-        let width: usize = line.iter().map(|span| columns(self.app, &span.content)).sum();
+        let width = self.width(&line);
         let lead = format!("{:margin$}", if first { "›" } else { "" }).fg(self.theme.highlight_fg);
         let rest = " ".repeat(self.inside.saturating_sub(width) + margin).into();
         let lit = |span: Span<'static>| Span { style: span.style.bg(self.theme.highlight_bg), ..span };
         [lead].into_iter().chain(line).chain([rest]).map(lit).collect()
+    }
+
+    fn width(&self, line: &[Span<'_>]) -> usize {
+        line.iter().map(|span| columns(self.app, &span.content)).sum()
     }
 
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {
@@ -542,13 +557,18 @@ impl Pen<'_> {
         vec![cut_end(self.app, text, self.inside).fg(self.theme.muted)]
     }
 
-    fn spread(&self, left: Span<'static>, right: Option<Span<'static>>) -> Line {
-        let beside = right.as_ref().map_or(0, |right| columns(self.app, &right.content) + 1);
-        let cut = cut_end(self.app, &left.content, self.inside.saturating_sub(beside));
-        let gap = self.inside.saturating_sub(columns(self.app, &cut) + beside.saturating_sub(1));
-        let left = Span { content: cut.into(), ..left };
-        let right = right.map(|right| [" ".repeat(gap).into(), right]);
-        [left].into_iter().chain(right.into_iter().flatten()).collect()
+    fn spread(&self, left: Span<'static>, right: impl IntoIterator<Item = Span<'static>>) -> Line {
+        let right: Line = right.into_iter().collect();
+        let beside = self.width(&right);
+        let room = self.inside.saturating_sub(beside + usize::from(!right.is_empty()));
+        let cut = cut_end(self.app, &left.content, room);
+        let gap = self.inside.saturating_sub(columns(self.app, &cut) + beside);
+        let mut line = vec![Span { content: cut.into(), ..left }];
+        if !right.is_empty() {
+            line.push(" ".repeat(gap).into());
+            line.extend(right);
+        }
+        line
     }
 
     fn meter(&self, percent: u8, color: Color) -> Line {

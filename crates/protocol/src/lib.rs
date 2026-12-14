@@ -1054,7 +1054,7 @@ pub enum ThreadEvent {
         project: ProjectId,
     },
     PullRequestLinked {
-        link: PullRequestLink,
+        link: Box<PullRequestLink>,
     },
     PullRequestUnlinked {
         host: String,
@@ -1395,6 +1395,9 @@ pub struct PullRequestSnapshot {
     pub head_branch: String,
     pub base_branch: String,
     pub is_draft: bool,
+    /// GitHub's totals for the whole pull request, absent from older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Lines>,
     /// When it merged or closed unmerged, in milliseconds since the Unix epoch; `None` while open, and in a read kept
     /// before this was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2229,7 +2232,7 @@ impl Thread {
             ThreadEvent::ProjectChanged { project } => self.project = *project,
             ThreadEvent::PullRequestLinked { link } => {
                 if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
-                    self.pull_requests.push(link.clone());
+                    self.pull_requests.push(link.as_ref().clone());
                 }
             }
             ThreadEvent::PullRequestUnlinked { host, repository, number } => {
