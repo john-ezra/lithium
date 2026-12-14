@@ -429,7 +429,10 @@ impl Settings {
                         self.window.to_first();
                         None
                     }
-                    Mark::Act(act @ (Act::Remove(_) | Act::MakeHome { .. })) => {
+                    Mark::Act(
+                        act
+                        @ (Act::Remove(_) | Act::MakeHome { .. } | Act::Manage(Manage::Install(_) | Manage::Reopen)),
+                    ) => {
                         let refused = self.refused.iter().find(|(refused, _)| *refused == act);
                         match refused.map(|(_, why)| why.clone()) {
                             Some(why) => self.tell(&why),
@@ -473,6 +476,7 @@ impl Settings {
         let inside = usize::from(width).saturating_sub(2);
         let asking = self.asking.as_ref().map(|asking| asking.act);
         let asked = asking.and_then(|act| match act {
+            Act::Manage(action) => self.updates.question(app, action, inside),
             Act::Remove(project) => list.removal_asked(app, project, inside),
             Act::MakeHome { of, to } => list.home_asked(app, of, to, inside, held.unreached),
             _ => None,
@@ -551,6 +555,11 @@ impl Settings {
         let escape = if self.page.is_some() { Hint::own("esc", "back") } else { Hint::own("esc", "close") };
         let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         self.keys.set_text(match (asked, asking) {
+            (Some(_), Some(Act::Manage(_))) => self.named.asked(
+                app,
+                &[Hint::own("ctrl+y", "confirm"), Hint::own("any other key", "cancel")],
+                usize::from(width),
+            ),
             (Some(_), Some(Act::MakeHome { .. })) => self.named.asked(app, HOME_KEYS, usize::from(width)),
             (Some(_), _) => self.named.asked(app, REMOVE_KEYS, usize::from(width)),
             (None, _) => self.named.row(app, hints.collect(), usize::from(width)),

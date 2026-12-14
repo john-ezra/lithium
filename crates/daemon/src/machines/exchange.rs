@@ -287,7 +287,10 @@ impl Machines {
                     if !allowed {
                         return;
                     }
-                    Ok(Answer::Release { result: self.own_release(action) })
+                    if matches!(action, ReleaseAction::Check | ReleaseAction::Install { .. }) {
+                        return;
+                    }
+                    Ok(Answer::Release { result: self.handle_release(action).await })
                 }
                 Some(Request::SetKind { kind }) => {
                     if self.roster().is_ok_and(|roster| roster.is_member(&caller)) {

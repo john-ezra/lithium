@@ -3,7 +3,7 @@
 //! serves the socket reads every message. Errors are in words for the user.
 
 use crate::machine::Machine;
-use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
+use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, ReleaseAction};
 use lithium_protocol::{
     Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, LocalUser, PROTOCOL_VERSION, Project,
     ProjectId, Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate,
@@ -212,12 +212,38 @@ impl Transport for Links {
         }
         let (path, listener) = (self.path.clone(), self.listener.clone());
         self.runtime.spawn(async move {
-            let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
-            let answer = answering.await.map_err(|error| error.to_string());
+            let answer = ask_machine(&path, &asked).await.map_err(|error| error.to_string());
             let told = Told { machine: Machine::HERE, listener };
             told.tell(Heard::Machines(MachinesReply { request, answer })).await;
         });
     }
+}
+
+/// Losing the service connection is expected during a restart. Only a fresh daemon
+/// reporting the selected version confirms it. Never repeat the install request.
+async fn ask_machine(path: &Path, asked: &MachinesRequest) -> io::Result<MachinesAnswer> {
+    let answer = Link::connect_for_machines(path).await?.ask(asked).await;
+    let MachinesRequest::Release { machine, action: ReleaseAction::Install { target, .. } } = asked else {
+        return answer;
+    };
+    if matches!(answer, Ok(MachinesAnswer::Refused { .. })) {
+        return answer;
+    }
+    let query = MachinesRequest::Release { machine: machine.clone(), action: ReleaseAction::Status };
+    let verify = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Ok(mut link) = Link::connect_for_machines(path).await
+                && let Ok(MachinesAnswer::Release { status }) = link.ask(&query).await
+                && status.running == *target
+            {
+                return MachinesAnswer::Release { status };
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), verify)
+        .await
+        .map_err(|_| io::Error::other(format!("Could not confirm Lithium {target}. Refresh to check.")))
 }
 
 /// Always the connection the app was last told of. A message is never carried over to the next connection, which
@@ -308,7 +334,8 @@ impl Link {
 
     async fn for_machines(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
         let opening = encode(&MachinesHello::current());
-        let mut link = Self::meet(path, user, hello_within, &opening).await?;
+        // A restart can change the thread protocol. Machine requests only need MachinesHello.
+        let (mut link, _) = Self::meet(path, user, hello_within, &opening).await?;
         let line = next_line(&mut link.lines).await.map_err(ConnectFailure::Unanswered)?;
         link.received += 1;
         let hello: MachinesHello =
@@ -363,7 +390,11 @@ impl Link {
     }
 
     async fn connect_as(path: &Path, user: LocalUser, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        Self::meet(path, user, hello_within, &encode(&Hello::current())).await
+        let (link, hello) = Self::meet(path, user, hello_within, &encode(&Hello::current())).await?;
+        if !hello.is_compatible() {
+            return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
+        }
+        Ok(link)
     }
 
     async fn meet(
@@ -371,7 +402,7 @@ impl Link {
         user: LocalUser,
         hello_within: Duration,
         opening: &[u8],
-    ) -> Result<Self, ConnectFailure> {
+    ) -> Result<(Self, Hello), ConnectFailure> {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::Unanswered(io::Error::new(
                 error.kind(),
@@ -438,12 +469,9 @@ impl Link {
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
         let hello: Hello =
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
-        if !hello.is_compatible() {
-            return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
-        }
         let lines = reader.lines();
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
-        Ok(Self { lines, received: 1, writer, on: None, held, sending, numbering })
+        Ok((Self { lines, received: 1, writer, on: None, held, sending, numbering }, hello))
     }
 
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads

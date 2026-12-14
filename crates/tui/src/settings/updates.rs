@@ -9,6 +9,9 @@ pub enum Manage {
     Refresh,
     Machine(usize),
     All(Channel),
+    Check,
+    Install(usize),
+    Reopen,
 }
 
 #[derive(Default)]
@@ -20,21 +23,23 @@ pub struct Updates {
 
 struct Row {
     machine: Option<String>,
-    pending: Option<Ticket>,
+    pending: Option<(Ticket, ReleaseAction)>,
+    result: Option<String>,
     status: Result<ReleaseStatus, String>,
 }
 
 impl Row {
     fn ask(machine: Option<String>, cx: &mut dyn Context) -> Self {
-        let mut row = Row { machine, pending: None, status: Err("Reading settings…".into()) };
+        let mut row = Row { machine, pending: None, result: None, status: Err("Reading settings…".into()) };
         row.send(ReleaseAction::Status, cx);
         row
     }
 
     fn send(&mut self, action: ReleaseAction, cx: &mut dyn Context) {
-        let ticket = cx.daemons().manage_release(self.machine.clone(), action);
+        let ticket = cx.daemons().manage_release(self.machine.clone(), action.clone());
         cx.hear(ticket);
-        self.pending = Some(ticket);
+        self.result = None;
+        self.pending = Some((ticket, action));
     }
 }
 
@@ -43,7 +48,24 @@ impl Updates {
         self.listing.is_some() || self.rows.iter().any(|row| row.pending.is_some())
     }
 
-    pub fn run(&mut self, action: Manage, cx: &mut dyn Context) {
+    pub fn question(&self, app: &App, action: Manage, width: usize) -> Option<Vec<String>> {
+        if action == Manage::Reopen {
+            return Some(crate::fit::wrapped(app, "Reopen Lithium? Unsent drafts in this window will be lost.", width));
+        }
+        let Manage::Install(i) = action else { return None };
+        let status = self.rows.get(i)?.status.as_ref().ok()?;
+        let update = status.update.as_ref()?;
+        let mut text = format!(
+            "Install {} and restart this machine’s daemon? This ends {} active turns and all processes in {} terminals.",
+            update.target, update.turns, update.terminals
+        );
+        if !update.threads.is_empty() {
+            text.push_str(&format!(" Affected threads include {}.", one_line(app, &update.threads.join(", "))));
+        }
+        Some(crate::fit::wrapped(app, &text, width))
+    }
+
+    pub fn run(&mut self, app: &App, action: Manage, cx: &mut dyn Context) {
         match action {
             Manage::Machine(i) => {
                 let Some(row) = self.rows.get_mut(i) else { return };
@@ -54,6 +76,22 @@ impl Updates {
                         Err(_) => ReleaseAction::Status,
                     };
                     row.send(action, cx);
+                }
+            }
+            Manage::Reopen => {
+                let _ = app.proxy().send(crate::Reopen);
+            }
+            Manage::Check => {
+                if let Some(row) = self.rows.first_mut().filter(|r| r.pending.is_none() && r.status.is_ok()) {
+                    row.send(ReleaseAction::Check, cx);
+                }
+            }
+            Manage::Install(i) => {
+                if let Some(row) = self.rows.get_mut(i).filter(|r| r.pending.is_none())
+                    && let Ok(status) = &row.status
+                    && let Some(update) = &status.update
+                {
+                    row.send(ReleaseAction::Install { target: update.target.clone(), offer: update.offer }, cx);
                 }
             }
             _ if self.busy() => {}
@@ -90,12 +128,27 @@ impl Updates {
             }
             return true;
         }
-        let Some(row) = self.rows.iter_mut().find(|row| row.pending == Some(ticket)) else { return false };
-        row.pending = None;
-        row.status = match answer {
-            Answer::Response(Response::Machines(MachinesResponse::Release(status))) => Ok(status.clone()),
-            _ => Err(failure()),
+        let Some(row) = self.rows.iter_mut().find(|row| row.pending.as_ref().is_some_and(|(t, _)| *t == ticket)) else {
+            return false;
         };
+        let (_, action) = row.pending.take().unwrap();
+        match answer {
+            Answer::Response(Response::Machines(MachinesResponse::Release(status))) => {
+                row.result = match action {
+                    ReleaseAction::Install { .. } => Some(format!("Updated to {}", status.running)),
+                    ReleaseAction::Check if status.update.is_none() => Some("No newer compatible release".into()),
+                    _ => None,
+                };
+                row.status = Ok(status.clone());
+            }
+            _ if matches!(action, ReleaseAction::Check | ReleaseAction::Install { .. }) && row.status.is_ok() => {
+                if let Ok(status) = &mut row.status {
+                    status.update = None;
+                }
+                row.result = Some(failure());
+            }
+            _ => row.status = Err(failure()),
+        }
         true
     }
 
@@ -107,6 +160,7 @@ impl Updates {
             chosen: false,
         };
         let busy = self.busy();
+        lines.push(choice(Manage::Check, "Check for updates", "On this machine".into()));
         if busy {
             lines.push(Line::Said("Waiting for machines…".into()));
         } else {
@@ -125,8 +179,24 @@ impl Updates {
                     };
                     let version = one_line(app, &status.running);
                     lines.push(Line::Heading(format!("{name} · {version}")));
-                    let said = if row.pending.is_some() { "Saving…".into() } else { format!("Switch to {next}") };
+                    let said = match &row.pending {
+                        Some((_, ReleaseAction::Check)) => "Checking…".into(),
+                        Some((_, ReleaseAction::Install { .. })) => "Installing and waiting for restart…".into(),
+                        Some(_) => "Saving…".into(),
+                        None => format!("Switch to {next}"),
+                    };
                     lines.push(choice(Manage::Machine(i), current, said));
+                    if let Some(result) = &row.result {
+                        lines.push(Line::Said(one_line(app, result)));
+                    }
+                    if row.pending.is_none() {
+                        if let Some(update) = &status.update {
+                            lines.push(choice(Manage::Install(i), "Update", one_line(app, &update.target)));
+                        }
+                        if row.machine.is_none() && status.running != env!("CARGO_PKG_VERSION") {
+                            lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface".into()));
+                        }
+                    }
                 }
                 Err(why) => {
                     lines.push(Line::Heading(name));

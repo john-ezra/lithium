@@ -54,6 +54,7 @@ const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 pub(crate) struct Machines {
     pub(crate) linear: Arc<crate::linear::Linear>,
     directory: PathBuf,
+    updates: release::Updates,
     list: ListSender,
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
@@ -129,6 +130,7 @@ impl Machines {
         Self {
             linear: Arc::new(crate::linear::Linear::new(store.linear().to_owned(), endpoint.to_owned())),
             directory: store.machines().to_owned(),
+            updates: release::Updates::default(),
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
@@ -145,6 +147,11 @@ impl Machines {
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
         }
+    }
+
+    pub(crate) fn with_threads(mut self, threads: &Arc<crate::daemon::ThreadTable>) -> Self {
+        self.updates.threads = Arc::downgrade(threads);
+        self
     }
 
     pub(crate) fn follow(&self) -> watch::Receiver<()> {

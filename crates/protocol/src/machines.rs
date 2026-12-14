@@ -45,17 +45,30 @@ pub enum Channel {
     Dev,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseAction {
     Status,
     Choose(Channel),
+    Check,
+    Install { target: String, offer: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOffer {
+    pub target: String,
+    pub offer: u64,
+    pub turns: usize,
+    pub terminals: usize,
+    pub threads: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseStatus {
     pub running: String,
     pub channel: Channel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateOffer>,
 }
 
 /// Raised by any change a peer of the previous version would misread.

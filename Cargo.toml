@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/daemon", "crates/client", "crates/tui", "crates/reach", "crates/testing"]
+members = ["crates/update", "crates/protocol", "crates/daemon", "crates/client", "crates/tui", "crates/reach", "crates/testing"]
 
 [workspace.package]
 # Release builds set this in the runner checkout using the latest tag and protocol version.
@@ -17,6 +17,7 @@ libc = "0.2.191"
 lithium-client = { path = "crates/client" }
 lithium-protocol = { path = "crates/protocol" }
 lithium-testing = { path = "crates/testing" }
+lithium-update = { path = "crates/update" }
 # Without the default `static` feature, the interface links OpenTUI's shared library, which carries FFmpeg under the
 # LGPL, so that whoever receives Lithium can replace that library.
 opentui = { version = "=0.9.9", default-features = false, features = ["tokio", "tree-sitter"] }
